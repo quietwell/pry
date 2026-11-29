@@ -2,7 +2,7 @@
 
 #include "build_version.h"
 
-#define PRY_AGENT_VERSION "0.0.0+" PRY_GIT_SHA PRY_GIT_DIRTY
+#define PRY_AGENT_VERSION "0.0.1+" PRY_GIT_SHA PRY_GIT_DIRTY
 
 #include <windows.h>
 #include <string>
