@@ -1,0 +1,48 @@
+{
+  "manifest_version": "0.3",
+  "name": "pry",
+  "display_name": "Pry",
+  "version": "0.0.1",
+  "description": "Connects Claude Desktop to the local pry orchestrator MCP endpoint (default http://127.0.0.1:8765/mcp).",
+  "long_description": "A dependency-free stdio bridge to the pry orchestrator's streamable-HTTP MCP endpoint. Start the orchestrator with `pry start`. If it is not running, the connector stays up, reports how to start it, and reconnects on its own; after an orchestrator restart it re-initializes and refreshes the tool list.",
+  "author": {
+    "name": "pry"
+  },
+  "icon": "icon.png",
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": [
+        "${__dirname}/server/index.js"
+      ],
+      "env": {
+        "PRY_MCP_URL": "${user_config.mcp_url}",
+        "PRY_MCP_TOKEN": "${user_config.auth_token}"
+      }
+    }
+  },
+  "user_config": {
+    "mcp_url": {
+      "type": "string",
+      "title": "MCP endpoint",
+      "description": "The orchestrator's MCP URL (mcp.bind / mcp.port / mcp.path in configs\\local.yaml).",
+      "default": "http://127.0.0.1:8765/mcp",
+      "required": false
+    },
+    "auth_token": {
+      "type": "string",
+      "title": "Bearer token",
+      "description": "Only if mcp.auth_token is set in the orchestrator config.",
+      "sensitive": true,
+      "required": false
+    }
+  },
+  "compatibility": {
+    "platforms": ["win32", "darwin", "linux"],
+    "runtimes": {
+      "node": ">=18.0.0"
+    }
+  }
+}

@@ -88,6 +88,29 @@ uv run pry-server --config ..\configs\local.yaml
 
 `configs\local.yaml` is git-ignored because it holds the agent token. `scripts\install_orchestrator_service.ps1` installs the MCP host as a Windows service with automatic restart.
 
+**Running it day to day.** The `pry` CLI (in `orchestrator\.venv\Scripts\`, or `uv run pry` from `orchestrator\`) reads `configs\local.yaml` by default and runs the orchestrator in the background:
+
+```powershell
+pry                 # one-line status and the common commands
+pry start           # start in the background, wait for /health (uses the service if installed)
+pry status          # pid, uptime, URLs, connected views and machines (exit code 3 = not running)
+pry restart         # after editing tool code
+pry stop            # stops only a process that looks like pry, unless you pass --force
+pry logs -f         # follow logging.file, or the last start's stderr (pry logs err | boot | start | service)
+pry open            # dashboard in the browser (also: logs, artifacts, config, repo; --print for the path)
+pry serve           # foreground, same as pry-server
+```
+
+Every command takes `--config <file>` and `--json`.
+
+**`pry` not found?** `uv sync` installs the command to `orchestrator\.venv\Scripts\pry.exe`, but that folder is not on `PATH`, so a new shell reports the term as not recognized. Any of these works:
+
+- call it by full path: `orchestrator\.venv\Scripts\pry.exe status`
+- `uv run pry status` from `orchestrator\`, or `python -m pry.cli status` with the venv activated
+- put a `pry.cmd` shim in a folder on `PATH`, such as `%USERPROFILE%\.local\bin`, containing `@"<repo>\orchestrator\.venv\Scripts\pry.exe" %*`
+
+If `uv sync` fails with "Access is denied" on `pry-server.exe`, the orchestrator is still running: run `pry stop` first.
+
 **Updating a target.** After the first deployment, `scripts\update_target.py` pushes new builds through the agent's own gRPC channel — no WinRM needed — and reads the host, ports and token from `configs\local.yaml`:
 
 ```powershell
@@ -101,7 +124,21 @@ Agents are replaced by a detached on-target script that stops the service, moves
 
 pry speaks MCP over streamable HTTP. The orchestrator listens on `http://127.0.0.1:8765/mcp` by default and needs no auth unless `mcp.auth_token` is set. Point your client at that URL.
 
-**Claude Desktop** — add this to `%APPDATA%\Claude\claude_desktop_config.json`, then restart the app:
+**The quick way.** The `pry` CLI finds the MCP clients installed on this machine and adds pry to their user-scope config. It keeps your other servers, comments and formatting, backs each file up first, and is safe to re-run:
+
+```powershell
+cd orchestrator
+uv run pry clients                      # what is installed, and where pry is registered
+uv run pry clients add --detected       # every detected client (or name them: claude-code opencode ...)
+uv run pry clients add cursor --dry-run # show the diff, write nothing
+uv run pry clients remove --all
+```
+
+It covers Claude Code, Claude Desktop, opencode, Kilo, Cursor, Devin, Antigravity and pi. The endpoint URL comes from `configs\local.yaml`, or from `--url`. `--token` adds the bearer header for `mcp.auth_token`. `pry clients snippet <client>` prints the entry so you can paste it by hand. Manual steps per client follow.
+
+**Claude Desktop** — the recommended route is the `pry.mcpb` extension: double-click [`configs/mcp_clients/pry.mcpb`](configs/mcp_clients/pry.mcpb), or use Settings → Extensions → Install. It is a small stdio bridge that Desktop runs with its own Node, so there is no `npx` and no console window flashing on chat switch. Set the endpoint (default `http://127.0.0.1:8765/mcp`) and, only if `mcp.auth_token` is set, the bearer token in the extension's settings. If the orchestrator is down, the extension stays connected and reconnects on its own. Use it *instead of* the config-file entry below, not both (`pry clients remove claude-desktop` removes that entry). Rebuild details are in [`configs/mcp_clients/README.md`](configs/mcp_clients/README.md).
+
+Without the extension, add this to `%APPDATA%\Claude\claude_desktop_config.json`, then restart the app:
 
 ```json
 {
@@ -111,7 +148,7 @@ pry speaks MCP over streamable HTTP. The orchestrator listens on `http://127.0.0
 }
 ```
 
-`scripts\install_claude_desktop.ps1` merges the entry for you (backing up the previous file); `-StdioFallback` is for older builds without streamable-HTTP support and `-Remove` undoes it.
+`pry clients add claude-desktop` (or the older `scripts\install_claude_desktop.ps1`, now a wrapper around it) merges the entry for you; `--stdio-fallback` is for older builds without streamable-HTTP support, and an existing `npx mcp-remote` bridge is kept unless you pass `--http`.
 
 **Claude Code**
 
@@ -124,6 +161,10 @@ The repository also ships a project-scope registration in [`.mcp.json`](.mcp.jso
 **Other clients** — [`configs/mcp_clients/`](configs/mcp_clients/) has ready-to-paste snippets for Kilo, Cursor, Devin, Antigravity, pi.dev and opencode, and project-scope registrations for most of them are already committed.
 
 To check the connection, ask the assistant to list pry's tools, or call `target_manage(action='tool_index')`.
+
+### Troubleshooting
+
+**Claude Desktop extension.** Desktop runs its own installed copy of `pry.mcpb`, not the file in the repo, so a rebuild only takes effect after reinstalling: uninstall it in Settings → Extensions, install the new file, restart Desktop, and check the version shown in Settings. Desktop's log is `%APPDATA%\Claude\logs\mcp-server-Pry.log` (or its MSIX-virtualized equivalent). If pry tools are missing or calls say to run `pry start`, the orchestrator is down. Full details are in [`configs/mcp_clients/README.md`](configs/mcp_clients/README.md#claude-desktop-extension).
 
 ## Usage
 
