@@ -8,7 +8,7 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-FF7A1A"></a>
 </p>
 
-**pry** is a [Model Context Protocol](https://modelcontextprotocol.io) server that gives AI assistants hands-on tooling for Windows security research. A kernel driver and a user-mode agent on an isolated lab VM sit behind a single local MCP endpoint, so an assistant can inspect, debug and instrument a live Windows target and keep what it learns in a shared findings ledger.
+**pry** is a [Model Context Protocol](https://modelcontextprotocol.io) server that lets AI assistants pry open applications and malware on a remote Windows machine, from the binary on disk to the live process in memory. A kernel driver and a user-mode agent on an isolated lab VM sit behind a single local MCP endpoint, so an assistant can inspect, debug and instrument a live target and keep what it learns in a shared findings ledger.
 
 > [!WARNING]
 > pry is for authorized security research, testing and education only. Use it only on systems you own or have explicit permission to assess. You are responsible for how you use it.
@@ -100,6 +100,10 @@ pry logs -f         # follow logging.file, or the last start's stderr (pry logs 
 pry open            # dashboard in the browser (also: logs, artifacts, config, repo; --print for the path)
 pry serve           # foreground, same as pry-server
 ```
+
+<p align="center">
+  <img alt="pry CLI: the bare pry overview and pry status with pid, uptime, URLs and connected views" src="assets/console-preview.jpg" width="100%">
+</p>
 
 Every command takes `--config <file>` and `--json`.
 
