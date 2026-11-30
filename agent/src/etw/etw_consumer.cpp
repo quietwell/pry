@@ -35,6 +35,8 @@ namespace {
 
 constexpr uint32_t kMinCapacity = 128;
 constexpr uint32_t kMaxCapacity = 1u << 20;  // 1 MiB rows upper bound
+// Per-blob byte cap before base64 capture (binary payloads, e.g. HTTP bodies).
+static constexpr size_t kMaxBlobCaptureBytes = 8192;
 
 uint32_t RoundUpPow2(uint32_t v)
 {
@@ -87,6 +89,39 @@ std::string FormatInt(int64_t v)
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%lld", (long long)v);
     return buf;
+}
+
+// Standard-alphabet base64 (RFC 4648, '=' padded). No existing encoder
+// in the agent tree, so this stays local to the ETW decoder.
+std::string Base64Encode(const uint8_t* data, size_t n)
+{
+    static const char kAlpha[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((n + 2) / 3) * 4);
+    size_t i = 0;
+    for (; i + 2 < n; i += 3) {
+        uint32_t v = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8)
+                     | (uint32_t)data[i + 2];
+        out.push_back(kAlpha[(v >> 18) & 0x3F]);
+        out.push_back(kAlpha[(v >> 12) & 0x3F]);
+        out.push_back(kAlpha[(v >> 6) & 0x3F]);
+        out.push_back(kAlpha[v & 0x3F]);
+    }
+    size_t rem = n - i;
+    if (rem == 1) {
+        uint32_t v = (uint32_t)data[i] << 16;
+        out.push_back(kAlpha[(v >> 18) & 0x3F]);
+        out.push_back(kAlpha[(v >> 12) & 0x3F]);
+        out += "==";
+    } else if (rem == 2) {
+        uint32_t v = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8);
+        out.push_back(kAlpha[(v >> 18) & 0x3F]);
+        out.push_back(kAlpha[(v >> 12) & 0x3F]);
+        out.push_back(kAlpha[(v >> 6) & 0x3F]);
+        out.push_back('=');
+    }
+    return out;
 }
 
 // Minimal TDH decoder: name + value pairs. Non-fatal — any property
@@ -166,6 +201,14 @@ void DecodeProperties(EVENT_RECORD* rec, std::map<std::string, std::string>* out
             case TDH_INTYPE_GUID: {
                 if (prop_size >= sizeof(GUID))
                     val = GuidToString(*(GUID*)d);
+                break;
+            }
+            case TDH_INTYPE_BINARY: {
+                size_t take = std::min<size_t>(prop_size, kMaxBlobCaptureBytes);
+                val = Base64Encode(d, take);
+                if (take < prop_size) {
+                    out->emplace(name + "_truncated", "1");
+                }
                 break;
             }
             default: {
