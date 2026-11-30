@@ -1,0 +1,78 @@
+name: driver_candidates
+description: |
+  Enumerate every driver candidate on the target — currently loaded kernel
+  modules, SCM-registered driver services (running or not), and raw .sys
+  files sitting on disk with no service at all — then filter by imported
+  kernel APIs associated with BYOVD-class primitives (physical-memory
+  mapping, arbitrary kernel R/W, additional-driver loading, callback
+  registration, raw I/O ports, PFN-independent "stealth" allocation).
+
+  This is an import-table heuristic over UNKNOWN drivers, not a lookup
+  against a known-vulnerable-driver database — no such list is vendored
+  here on purpose. A hit means "this driver imports an API a vulnerable
+  driver would need", never "this driver is vulnerable" — treat matches as
+  a shortlist for bin_manage(action='irp_surface'|'ioctl_surface'), not a
+  verdict.
+
+  Three enumeration sources are unioned by basename so a driver shows up
+  whether it is running, merely registered, or just a dropped file with no
+  service pointing at it yet (the last case is the classic BYOVD staging
+  pattern — it is deliberately NOT filtered out just because it isn't
+  "running").
+
+  Import extraction is PE-header parsing only (no disassembly, no
+  xref/reachability resolution — that heavier pass already exists as
+  pry.analysis.driver.driver_surface/ioctl_surface for the few candidates
+  this shortlists). A candidate with an on-disk copy is downloaded and
+  parsed directly. A loaded module with NO on-disk copy at all is itself
+  flagged (loaded_no_disk_image) and, up to max_dump_fallback times,
+  reconstructed from live kernel memory the same way the moddump plugin
+  does, so a stealthy/manually-mapped driver isn't skipped just because
+  there is nothing on disk to read.
+
+  Entirely read-only from the target's perspective.
+target: kernel
+timeout_s: 300
+params:
+  extra_scan_dirs:
+    type: list
+    default: []
+    description: additional directories to sweep for .sys files beyond C:\Windows\System32\drivers
+  recursive_extra_dirs:
+    type: bool
+    default: false
+    description: recurse into extra_scan_dirs (the canonical drivers dir is always scanned flat)
+  suspect_imports:
+    type: list
+    default: []
+    description: >
+      ad hoc import names to flag regardless of class membership, e.g.
+      ["MmAllocateIndependentPages", "ZwLoadDriver"] — case-insensitive,
+      exact match against the import table. Use this to hunt for one
+      specific API you suspect without waiting on a catalog update.
+  suspect_classes:
+    type: list
+    default: ["physical-mem", "kernel-rw", "loader", "callback", "io-port", "stealth-alloc"]
+    description: >
+      which built-in primitive classes to include — see
+      pry.analysis.driver.KERNEL_PRIMITIVES plus this plugin's own
+      stealth-alloc addition (MmAllocateIndependentPages and kin).
+      process/registry/security exist in the catalog but are excluded by
+      default (lower severity, noisier). Pass [] to disable the built-in
+      catalog entirely and hunt only via suspect_imports.
+  hits_only:
+    type: bool
+    default: false
+    description: drop candidates with zero matched imports AND zero provenance flags from the output (totals still count everyone)
+  min_severity:
+    type: int
+    default: 0
+    description: drop matched imports below this severity (0-3); never hides provenance-only flags like loaded_no_disk_image
+  max_dump_fallback:
+    type: int
+    default: 10
+    description: cap on live-memory-dump attempts for loaded modules with no on-disk copy — each is a full kernel image read
+  include_microsoft:
+    type: bool
+    default: false
+    description: include canonical-path drivers with no hits/flags in the output (default off — same convention as driver_hygiene)
