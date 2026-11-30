@@ -249,8 +249,25 @@ async def run_plugin(cfg: Any, session: Any, ledger: Any, session_id: str, name:
     fd, result_file = tempfile.mkstemp(prefix="pry_plugin_",
                                        suffix=".json")
     os.close(fd)
+    views = _view_descriptors(session)
+    # Plugins are written against bare 'kernel'/'user' view names
+    # (PrySDK.mem.view('kernel'), the PRIMARY_VIEW default, ...) — the
+    # project predates '<machine>.<kind>'-qualified view keys. Alias the
+    # caller's resolved kernel/user views (by focus, or the only connected
+    # machine) under those bare names so every existing plugin keeps
+    # working once more than one machine can be registered. The qualified
+    # entries stay too, for a plugin that wants to be machine-explicit.
+    for _kind in ("kernel", "user"):
+        if _kind in views:
+            continue
+        try:
+            _resolved = session.resolve_view_name(_kind)
+        except Exception:
+            continue
+        if _resolved in views:
+            views[_kind] = views[_resolved]
     payload = {
-        "views": _view_descriptors(session),
+        "views": views,
         "nt_build": nt_build,
         # (an in-memory ledger has db_path=None — never hand the runner
         # the literal path "None")
