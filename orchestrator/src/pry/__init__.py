@@ -5,4 +5,4 @@ from importlib.metadata import PackageNotFoundError, version
 try:
     __version__ = version("pry")
 except PackageNotFoundError:  # running from a source tree without an install
-    __version__ = "0.0.1+unknown"
+    __version__ = "0.0.2+unknown"

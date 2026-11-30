@@ -386,7 +386,7 @@ class GhidraLifecycleMixin:
             await self._call("initialize", {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "pry-orchestrator", "version": "0.0.1"},
+                "clientInfo": {"name": "pry-orchestrator", "version": "0.0.2"},
             }, timeout=30)
         except GhidraBridgeError as exc:
             stderr = await self._stderr_tail()

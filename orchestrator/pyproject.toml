@@ -1,6 +1,6 @@
 [project]
 name = "pry"
-version = "0.0.1"
+version = "0.0.2"
 description = "AI-driven security assessment orchestrator: MCP server, agent link, IDA bridge, shared cross-agent knowledge base"
 requires-python = ">=3.12"
 dependencies = [
