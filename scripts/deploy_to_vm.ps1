@@ -10,7 +10,8 @@ param(
 
 # Deploy the pry payload to a Windows lab VM: export + import the driver
 # test-signing cert, enable testsigning (optional), copy agent/driver/mapper/
-# exerciser/umagent, install the agent + umagent services.
+# exerciser/umagent (+ pry_tlscap.dll, the capture DLL tls_manage injects;
+# it must sit next to pry_umagent.exe), install the agent + umagent services.
 # Snapshot the VM first — the driver has no guaranteed unload path; binary
 # updates may require a reboot.
 
@@ -21,6 +22,7 @@ $build = Join-Path $root "build"
 $files = @(
     "$build\agent\Release\pry_agent.exe",
     "$build\umagent\Release\pry_umagent.exe",
+    "$build\umagent\Release\pry_tlscap.dll",
     "$build\mapper\Release\mapper.exe",
     "$build\tools\Release\drv_exerciser.exe",
     "$build\driver\Release\pry_driver.sys"

@@ -41,7 +41,8 @@ Two independent failure modes were reported:
 On the target, elevated, payload dir as CWD:
 
 ```powershell
-# copy agent/umagent/mapper/driver next to the script, import certs,
+# copy agent/umagent/mapper/driver (and pry_tlscap.dll, the TLS-capture
+# DLL, next to pry_umagent.exe) next to the script, import certs,
 # create PryAgent + PryUmagent (auto start, restart-on-failure,
 # --log <dir>\pry_agent.log, firewall profile=any), start them.
 .\install_agent_service.ps1 -Token <long-random-string>

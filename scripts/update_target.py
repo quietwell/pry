@@ -20,6 +20,7 @@ before anything is swapped; a mismatch aborts that component.
 
   orchestrator/.venv/Scripts/python.exe scripts/update_target.py --component all
   orchestrator/.venv/Scripts/python.exe scripts/update_target.py --component driver
+  orchestrator/.venv/Scripts/python.exe scripts/update_target.py --component tlscap   # capture DLL alone
   orchestrator/.venv/Scripts/python.exe scripts/update_target.py --clean
 """
 
@@ -57,11 +58,21 @@ COMPONENTS = {
         "exe": REMOTE_DIR + r"\pry_driver.sys",
         "src": "build/driver/Release/pry_driver.sys",
     },
+    # Sidecar of umagent, not a service: the capture DLL tls_manage injects
+    # into target processes. Pushed automatically before every umagent swap
+    # (the two share the comm/tlscap_abi.h ring layout and must match);
+    # `--component tlscap` pushes it alone.
+    "tlscap": {
+        "exe": REMOTE_DIR + r"\pry_tlscap.dll",
+        "src": "build/umagent/Release/pry_tlscap.dll",
+        "sidecar": True,
+    },
 }
 
 # --clean: everything in C:\pry not in this set is quarantined to prev\<ts>\
 KEEP = {
     "pry_agent.exe", "pry_agent.new", "pry_umagent.exe", "pry_umagent.new",
+    "pry_tlscap.dll", "pry_tlscap.dll.new",
     "pry_driver.sys", "pry_driver.sys.new", "drv_exerciser.exe", "mapper.exe",
     "install_agent_service.ps1", "INSTALL.txt", "Start_PRY.bat",
     "PryTestSigning.cer",
@@ -138,6 +149,55 @@ async def wait_down(host: str, port: int, token: str, timeout_s: float = 30.0) -
             return True
         await asyncio.sleep(1)
     return False
+
+
+async def push_sidecar(c: AgentClient, comp: dict, src: Path) -> int:
+    """Stage, verify and promote a plain file next to the service binaries
+    (pry_tlscap.dll). No service bounce: the DLL is only mapped into
+    *target* processes, never into the umagent. A copy that a hooked target
+    still has mapped cannot be overwritten, but it CAN be renamed, so the
+    live file is moved to .old and the verified .new takes its name. Targets
+    already hooked keep the old image until they unload it."""
+    exe = comp["exe"]
+    staged = exe + ".new"
+    old = exe + ".old"
+    local_sha = local_sha256(src)
+
+    if await remote_sha(c, exe) == local_sha:
+        print(f"==> {src.name} already current on target (sha={local_sha[:16]}...)")
+        return 0
+
+    print(f"==> upload {src.name} -> {staged}")
+    up = await c.file_upload(str(src), staged)
+    print(f"    {up.get('bytes_written')} bytes sha={local_sha[:16]}...")
+    if not upload_verified(up, local_sha, staged)             or await remote_sha(c, staged) != local_sha:
+        print(f"FAIL: staged {staged} does not match the local build — "
+              "not promoting")
+        await c.run_shell(f'del /q "{staged}" 2>nul', "cmd", "", 10000)
+        return 1
+
+    had_live = bool(await remote_sha(c, exe))
+    if had_live:
+        await c.run_shell(f'del /q "{old}" 2>nul', "cmd", "", 10000)
+        if not await _shell_ok(c, f'move /y "{exe}" "{old}"',
+                               f"move of the live {src.name} aside"):
+            await c.run_shell(f'del /q "{staged}" 2>nul', "cmd", "", 10000)
+            return 1
+    if not await _shell_ok(c, f'move /y "{staged}" "{exe}"',
+                           f"promotion of {staged}"):
+        if had_live:
+            await _shell_ok(c, f'move /y "{old}" "{exe}"', "restore")
+        return 1
+    if await remote_sha(c, exe) != local_sha:
+        print(f"FAIL: on-disk {exe} != uploaded build")
+        if had_live:
+            await _shell_ok(c, f'move /y "{old}" "{exe}"', "restore")
+        return 1
+    if had_live:
+        # best effort: a hooked target may still have the old image mapped
+        await c.run_shell(f'del /q "{old}" 2>nul', "cmd", "", 10000)
+    print(f"UPDATE OK: {src.name} -> {exe}")
+    return 0
 
 
 async def swap_service(host: str, port: int, token: str, comp: dict, src: Path,
@@ -467,7 +527,9 @@ async def main() -> int:
     uport = cfg.get("targets", {}).get("user", {}).get("port", 50075)
     expect_sha = local_git_sha()
 
-    comps = list(COMPONENTS) if args.component == "all" else [args.component]
+    # "all" = the services + driver; the tlscap sidecar rides along with umagent
+    comps = ([n for n, v in COMPONENTS.items() if not v.get("sidecar")]
+             if args.component == "all" else [args.component])
     if args.src and len(comps) != 1:
         ap.error("--src requires a single --component")
 
@@ -485,6 +547,20 @@ async def main() -> int:
             if name == "driver":
                 rc |= await swap_driver(c, src)
                 continue
+            if comp.get("sidecar"):
+                rc |= await push_sidecar(c, comp, src)
+                continue
+            if name == "umagent":
+                # ship the capture DLL first so the new umagent never runs
+                # against a stale pry_tlscap.dll (ring-layout version skew)
+                side = COMPONENTS["tlscap"]
+                side_src = ROOT / side["src"]
+                if args.src or not side_src.is_file():
+                    print(f"note: {side_src.name} not pushed "
+                          f"({'--src given' if args.src else 'no local build'}); "
+                          "tls_manage needs a matching pry_tlscap.dll on the target")
+                else:
+                    rc |= await push_sidecar(c, side, side_src)
             # umagent is bounced through the kernel agent's SelfUpdate; its own
             # gRPC has no Exec/Files surface. agent updates bounce through itself.
             owner_port = port
