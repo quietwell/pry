@@ -150,7 +150,7 @@ Useful cold-start / post-flap probes (no connected view required):
   destructive and permission-gated (`mcp__pry__*: ask`). Never work
   around a pending approval.
 
-## Tool index (32 MCP tools, all `action`-style)
+## Tool index (33 MCP tools, all `action`-style)
 
 Connect, drive, and triage:
 
@@ -188,6 +188,9 @@ Memory, processes, and kernel structure:
   kill (kill gated by `security.allow_kill_connection`).
 - `svc_manage` — SCM services + drivers, read-only: list/get/dependencies/
   drivers.
+- `tls_manage` — observe-only TLS plaintext capture (umagent only): install/
+  remove (ACTUATORS, gated by `security.allow_tls_capture`), list, stream, and
+  http (reassembled request/response pairs; `as_har=True` for HAR 1.2).
 - `reg_manage` — remote registry get/set/enum/delete (wow64_32,
   create_subkey, recursive, impersonate).
 

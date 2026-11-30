@@ -191,6 +191,8 @@ class SecurityConfig:
     # connection. Off by default; flip on in the lab config only after
     # confirming the target VM is one you may disrupt.
     allow_kill_connection: bool = False
+    # tls_manage install/remove — writes a detour into another process; lab-only, off by default.
+    allow_tls_capture: bool = False
     # gate on dump_manage.create_kernel_dump
     # (NtSystemDebugControl(SysDbgGetLiveKernelDump)).
     allow_live_kernel_dump: bool = False

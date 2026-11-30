@@ -53,6 +53,12 @@ class EventsKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     EVENTS_THREAD_EXIT: _ClassVar[EventsKind]
     EVENTS_KIND_BP_HIT: _ClassVar[EventsKind]
 
+class TlsHookMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    TLS_HOOK_OBSERVE: _ClassVar[TlsHookMode]
+    TLS_HOOK_SPOOF: _ClassVar[TlsHookMode]
+    TLS_HOOK_BLOCK: _ClassVar[TlsHookMode]
+
 class ScanDiskSpillMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     SCAN_SPILL_AUTO: _ClassVar[ScanDiskSpillMode]
@@ -82,6 +88,9 @@ EVENTS_IMAGE_LOAD: EventsKind
 EVENTS_THREAD_CREATE: EventsKind
 EVENTS_THREAD_EXIT: EventsKind
 EVENTS_KIND_BP_HIT: EventsKind
+TLS_HOOK_OBSERVE: TlsHookMode
+TLS_HOOK_SPOOF: TlsHookMode
+TLS_HOOK_BLOCK: TlsHookMode
 SCAN_SPILL_AUTO: ScanDiskSpillMode
 SCAN_SPILL_RAM_ONLY: ScanDiskSpillMode
 
@@ -4599,6 +4608,116 @@ class NetKillResponse(_message.Message):
     status: OpStatus
     killed: bool
     def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., killed: _Optional[bool] = ...) -> None: ...
+
+class TlsHookInstallRequest(_message.Message):
+    __slots__ = ("pid", "pack", "target_symbol", "target_va", "mode", "max_capture_bytes")
+    PID_FIELD_NUMBER: _ClassVar[int]
+    PACK_FIELD_NUMBER: _ClassVar[int]
+    TARGET_SYMBOL_FIELD_NUMBER: _ClassVar[int]
+    TARGET_VA_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    MAX_CAPTURE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    pid: int
+    pack: str
+    target_symbol: str
+    target_va: int
+    mode: TlsHookMode
+    max_capture_bytes: int
+    def __init__(self, pid: _Optional[int] = ..., pack: _Optional[str] = ..., target_symbol: _Optional[str] = ..., target_va: _Optional[int] = ..., mode: _Optional[_Union[TlsHookMode, str]] = ..., max_capture_bytes: _Optional[int] = ...) -> None: ...
+
+class TlsHookInstallResponse(_message.Message):
+    __slots__ = ("status", "hook_id", "resolved_va", "resolved_symbol")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    HOOK_ID_FIELD_NUMBER: _ClassVar[int]
+    RESOLVED_VA_FIELD_NUMBER: _ClassVar[int]
+    RESOLVED_SYMBOL_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    hook_id: int
+    resolved_va: int
+    resolved_symbol: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., hook_id: _Optional[int] = ..., resolved_va: _Optional[int] = ..., resolved_symbol: _Optional[str] = ...) -> None: ...
+
+class TlsHookRemoveRequest(_message.Message):
+    __slots__ = ("hook_id",)
+    HOOK_ID_FIELD_NUMBER: _ClassVar[int]
+    hook_id: int
+    def __init__(self, hook_id: _Optional[int] = ...) -> None: ...
+
+class TlsHookListRequest(_message.Message):
+    __slots__ = ("pid",)
+    PID_FIELD_NUMBER: _ClassVar[int]
+    pid: int
+    def __init__(self, pid: _Optional[int] = ...) -> None: ...
+
+class TlsHookEntry(_message.Message):
+    __slots__ = ("hook_id", "pid", "va", "symbol", "pack", "mode", "captures", "active")
+    HOOK_ID_FIELD_NUMBER: _ClassVar[int]
+    PID_FIELD_NUMBER: _ClassVar[int]
+    VA_FIELD_NUMBER: _ClassVar[int]
+    SYMBOL_FIELD_NUMBER: _ClassVar[int]
+    PACK_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    CAPTURES_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_FIELD_NUMBER: _ClassVar[int]
+    hook_id: int
+    pid: int
+    va: int
+    symbol: str
+    pack: str
+    mode: str
+    captures: int
+    active: bool
+    def __init__(self, hook_id: _Optional[int] = ..., pid: _Optional[int] = ..., va: _Optional[int] = ..., symbol: _Optional[str] = ..., pack: _Optional[str] = ..., mode: _Optional[str] = ..., captures: _Optional[int] = ..., active: _Optional[bool] = ...) -> None: ...
+
+class TlsHookListResponse(_message.Message):
+    __slots__ = ("status", "hooks")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    HOOKS_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    hooks: _containers.RepeatedCompositeFieldContainer[TlsHookEntry]
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., hooks: _Optional[_Iterable[_Union[TlsHookEntry, _Mapping]]] = ...) -> None: ...
+
+class TlsCapturePollRequest(_message.Message):
+    __slots__ = ("hook_id", "since_seq", "limit")
+    HOOK_ID_FIELD_NUMBER: _ClassVar[int]
+    SINCE_SEQ_FIELD_NUMBER: _ClassVar[int]
+    LIMIT_FIELD_NUMBER: _ClassVar[int]
+    hook_id: int
+    since_seq: int
+    limit: int
+    def __init__(self, hook_id: _Optional[int] = ..., since_seq: _Optional[int] = ..., limit: _Optional[int] = ...) -> None: ...
+
+class TlsCaptureRecord(_message.Message):
+    __slots__ = ("seq", "hook_id", "pid", "tid", "direction", "byte_len", "captured", "truncated")
+    SEQ_FIELD_NUMBER: _ClassVar[int]
+    HOOK_ID_FIELD_NUMBER: _ClassVar[int]
+    PID_FIELD_NUMBER: _ClassVar[int]
+    TID_FIELD_NUMBER: _ClassVar[int]
+    DIRECTION_FIELD_NUMBER: _ClassVar[int]
+    BYTE_LEN_FIELD_NUMBER: _ClassVar[int]
+    CAPTURED_FIELD_NUMBER: _ClassVar[int]
+    TRUNCATED_FIELD_NUMBER: _ClassVar[int]
+    seq: int
+    hook_id: int
+    pid: int
+    tid: int
+    direction: str
+    byte_len: int
+    captured: bytes
+    truncated: bool
+    def __init__(self, seq: _Optional[int] = ..., hook_id: _Optional[int] = ..., pid: _Optional[int] = ..., tid: _Optional[int] = ..., direction: _Optional[str] = ..., byte_len: _Optional[int] = ..., captured: _Optional[bytes] = ..., truncated: _Optional[bool] = ...) -> None: ...
+
+class TlsCapturePollResponse(_message.Message):
+    __slots__ = ("status", "records", "last_seq", "dropped")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    RECORDS_FIELD_NUMBER: _ClassVar[int]
+    LAST_SEQ_FIELD_NUMBER: _ClassVar[int]
+    DROPPED_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    records: _containers.RepeatedCompositeFieldContainer[TlsCaptureRecord]
+    last_seq: int
+    dropped: int
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., records: _Optional[_Iterable[_Union[TlsCaptureRecord, _Mapping]]] = ..., last_seq: _Optional[int] = ..., dropped: _Optional[int] = ...) -> None: ...
 
 class SvcTriggerAction(_message.Message):
     __slots__ = ("type", "subtype", "action", "data_items")

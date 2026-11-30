@@ -921,6 +921,8 @@ void RegisterServices(grpc::ServerBuilder& builder, const Config& cfg)
     RegisterThreadInspectService(builder, cfg);
     // desktop input injection (SendInput-backed Click / Type / Key).
     RegisterInputService(builder, cfg);
+    // TLS plaintext capture (observe-only; pry_tlscap.dll injection).
+    RegisterTlsInspectService(builder, cfg);
 }
 
 } // namespace um

@@ -63,6 +63,8 @@ _ENUM_TOOLS: dict[str, tuple[str, str]] = {
     # net_manage + svc_manage (umagent-only).
     "net_manage": ("pry.mcp.tools.net", "NET_ACTIONS"),
     "svc_manage": ("pry.mcp.tools.svc", "SVC_ACTIONS"),
+    # tls_manage (umagent-only, observe-only).
+    "tls_manage": ("pry.mcp.tools.tls", "TLS_ACTIONS"),
     # Taxonomy split out of target_manage — machine-registry CRUD
     # (machines_*) and the SI #21 self-protection surface (selfprot_*).
     "machines_manage": ("pry.mcp.tools.machines", "MACHINES_ACTIONS"),

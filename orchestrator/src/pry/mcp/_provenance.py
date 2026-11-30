@@ -383,7 +383,15 @@ _TABLE: dict[str, dict[str, str]] = {
     "net_manage": {
         "actions": _TRUSTED,
         "list": _TARGET, "interfaces": _TARGET,
-        "stats": _TARGET, "kill": _TARGET,
+        "stats": _TARGET, "trace": _TARGET, "kill": _TARGET,
+    },
+    # tls_manage (umagent-only, observe-only). Every data verb returns
+    # plaintext captured from another process (request / response bodies),
+    # so each is target-authored; install / remove echo the target's answer.
+    "tls_manage": {
+        "actions": _TRUSTED,
+        "install": _TARGET, "remove": _TARGET,
+        "list": _TARGET, "stream": _TARGET, "http": _TARGET,
     },
     # svc_manage (umagent-only, read-only).
     # SCM-sourced rows carry target-authored display names, image paths,

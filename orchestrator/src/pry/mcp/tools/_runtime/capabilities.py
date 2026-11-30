@@ -581,6 +581,33 @@ _bulk([
 ])
 
 
+# ---- tls_manage (Part 2a: observe-only TLS plaintext capture) -------------
+
+_bulk([
+    Capability(tool="tls_manage", action="install", domain="network", object="tls_hook",
+               views=_USER_ONLY,
+               mutating=True, gate="allow_tls_capture",
+               required=("pid",),
+               help="observe-only TLS plaintext hook (pack= or target=); ACTUATOR"),
+    Capability(tool="tls_manage", action="remove", domain="network", object="tls_hook",
+               views=_USER_ONLY,
+               mutating=True, gate="allow_tls_capture",
+               required=("hook_id",),
+               help="remove one TLS hook; ACTUATOR"),
+    Capability(tool="tls_manage", action="list", domain="network", object="tls_hook",
+               views=_USER_ONLY,
+               help="installed TLS hooks with capture counters"),
+    Capability(tool="tls_manage", action="stream", domain="network", object="tls_hook",
+               views=_USER_ONLY,
+               help="drain captured TLS plaintext records since since_seq"),
+    Capability(tool="tls_manage", action="http", domain="network", object="tls_hook",
+               views=_USER_ONLY,
+               help="reassemble captured plaintext into HTTP pairs (as_har for HAR 1.2)"),
+    Capability(tool="tls_manage", action="actions", domain="network", object="tls_hook",
+               help="per-verb discovery"),
+])
+
+
 # ---- dump_manage (slice 03 Feature 5 extension) ---------------------------
 
 _bulk([

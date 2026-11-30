@@ -298,6 +298,14 @@ class Session(SessionConnectMixin, SessionBootMonitorMixin,
                 " refused; set security.allow_kill_connection=true to"
                 " enable SetTcpEntry(DELETE_TCB)"
             )
+        # Observe-only TLS capture writes a detour into another process.
+        if (tool == "tls_manage" and action in ("install", "remove")
+                and not getattr(self.cfg.security, "allow_tls_capture", False)):
+            raise PermissionError(
+                f"allow_tls_capture=false: tls_manage(action={action!r})"
+                " refused; set security.allow_tls_capture=true to enable"
+                " observe-only TLS capture"
+            )
         # Memory scanner wave 3 P4 (AccessTrace): the watchhw driver arms
         # the DR via the int1 hook (PatchGuard-sensitive). Refuse
         # access_trace_start with driver='watchhw' (or driver='auto'

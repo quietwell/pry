@@ -373,7 +373,8 @@
         "interfaces",
         "kill",
         "list",
-        "stats"
+        "stats",
+        "trace"
       ],
       "alias_of": null,
       "readonly": false,
@@ -547,6 +548,19 @@
       "alias_of": null,
       "readonly": true,
       "tool": "thread_manage"
+    },
+    {
+      "actions": [
+        "actions",
+        "http",
+        "install",
+        "list",
+        "remove",
+        "stream"
+      ],
+      "alias_of": null,
+      "readonly": false,
+      "tool": "tls_manage"
     },
     {
       "actions": [

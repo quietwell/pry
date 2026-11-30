@@ -7200,6 +7200,207 @@ class Network:
             _registered_method=True)
 
 
+class TlsInspectStub:
+    """Missing associated documentation comment in .proto file."""
+
+    def __init__(self, channel):
+        """Constructor.
+
+        Args:
+            channel: A grpc.Channel.
+        """
+        self.Install = channel.unary_unary(
+                '/pry.TlsInspect/Install',
+                request_serializer=pry__pb2.TlsHookInstallRequest.SerializeToString,
+                response_deserializer=pry__pb2.TlsHookInstallResponse.FromString,
+                _registered_method=True)
+        self.Remove = channel.unary_unary(
+                '/pry.TlsInspect/Remove',
+                request_serializer=pry__pb2.TlsHookRemoveRequest.SerializeToString,
+                response_deserializer=pry__pb2.OpStatus.FromString,
+                _registered_method=True)
+        self.List = channel.unary_unary(
+                '/pry.TlsInspect/List',
+                request_serializer=pry__pb2.TlsHookListRequest.SerializeToString,
+                response_deserializer=pry__pb2.TlsHookListResponse.FromString,
+                _registered_method=True)
+        self.Poll = channel.unary_unary(
+                '/pry.TlsInspect/Poll',
+                request_serializer=pry__pb2.TlsCapturePollRequest.SerializeToString,
+                response_deserializer=pry__pb2.TlsCapturePollResponse.FromString,
+                _registered_method=True)
+
+
+class TlsInspectServicer:
+    """Missing associated documentation comment in .proto file."""
+
+    def Install(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def Remove(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def List(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def Poll(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+
+def add_TlsInspectServicer_to_server(servicer, server):
+    rpc_method_handlers = {
+            'Install': grpc.unary_unary_rpc_method_handler(
+                    servicer.Install,
+                    request_deserializer=pry__pb2.TlsHookInstallRequest.FromString,
+                    response_serializer=pry__pb2.TlsHookInstallResponse.SerializeToString,
+            ),
+            'Remove': grpc.unary_unary_rpc_method_handler(
+                    servicer.Remove,
+                    request_deserializer=pry__pb2.TlsHookRemoveRequest.FromString,
+                    response_serializer=pry__pb2.OpStatus.SerializeToString,
+            ),
+            'List': grpc.unary_unary_rpc_method_handler(
+                    servicer.List,
+                    request_deserializer=pry__pb2.TlsHookListRequest.FromString,
+                    response_serializer=pry__pb2.TlsHookListResponse.SerializeToString,
+            ),
+            'Poll': grpc.unary_unary_rpc_method_handler(
+                    servicer.Poll,
+                    request_deserializer=pry__pb2.TlsCapturePollRequest.FromString,
+                    response_serializer=pry__pb2.TlsCapturePollResponse.SerializeToString,
+            ),
+    }
+    generic_handler = grpc.method_handlers_generic_handler(
+            'pry.TlsInspect', rpc_method_handlers)
+    server.add_generic_rpc_handlers((generic_handler,))
+    server.add_registered_method_handlers('pry.TlsInspect', rpc_method_handlers)
+
+
+ # This class is part of an EXPERIMENTAL API.
+class TlsInspect:
+    """Missing associated documentation comment in .proto file."""
+
+    @staticmethod
+    def Install(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pry.TlsInspect/Install',
+            pry__pb2.TlsHookInstallRequest.SerializeToString,
+            pry__pb2.TlsHookInstallResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Remove(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pry.TlsInspect/Remove',
+            pry__pb2.TlsHookRemoveRequest.SerializeToString,
+            pry__pb2.OpStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def List(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pry.TlsInspect/List',
+            pry__pb2.TlsHookListRequest.SerializeToString,
+            pry__pb2.TlsHookListResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Poll(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pry.TlsInspect/Poll',
+            pry__pb2.TlsCapturePollRequest.SerializeToString,
+            pry__pb2.TlsCapturePollResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+
 class ServicesStub:
     """Missing associated documentation comment in .proto file."""
 

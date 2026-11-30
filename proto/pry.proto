@@ -3399,6 +3399,78 @@ service Network {
   rpc Kill(NetKillRequest) returns (NetKillResponse);
 }
 
+// ---- Part 2a: TLS plaintext-capture interface (observe-only) ----
+// Standalone service — the TLS hook engine lives in the umagent/agent
+// and is driven by tls_manage. Only TLS_HOOK_OBSERVE is implemented;
+// SPOOF and BLOCK are reserved wire values that the agent must refuse.
+enum TlsHookMode {
+  TLS_HOOK_OBSERVE = 0;   // only observe is implemented
+  TLS_HOOK_SPOOF   = 1;   // reserved, not implemented
+  TLS_HOOK_BLOCK   = 2;   // reserved, not implemented
+}
+
+message TlsHookInstallRequest {
+  uint32 pid = 1;
+  string pack = 2;             // 'schannel' | 'openssl' | 'nss' | '' for explicit target
+  string target_symbol = 3;    // 'module!export', optional when target_va set
+  uint64 target_va = 4;        // explicit absolute VA, optional
+  TlsHookMode mode = 5;        // only OBSERVE honored
+  uint32 max_capture_bytes = 6; // per-record cap, 0 => agent default
+}
+message TlsHookInstallResponse {
+  OpStatus status = 1;
+  uint32 hook_id = 2;
+  uint64 resolved_va = 3;
+  string resolved_symbol = 4;
+}
+
+message TlsHookRemoveRequest { uint32 hook_id = 1; }
+
+message TlsHookListRequest { uint32 pid = 1; } // 0 => all
+message TlsHookEntry {
+  uint32 hook_id = 1;
+  uint32 pid = 2;
+  uint64 va = 3;
+  string symbol = 4;
+  string pack = 5;
+  string mode = 6;
+  uint64 captures = 7;
+  bool active = 8;
+}
+message TlsHookListResponse {
+  OpStatus status = 1;
+  repeated TlsHookEntry hooks = 2;
+}
+
+message TlsCapturePollRequest {
+  uint32 hook_id = 1;   // 0 => all hooks
+  uint64 since_seq = 2;
+  uint32 limit = 3;
+}
+message TlsCaptureRecord {
+  uint64 seq = 1;
+  uint32 hook_id = 2;
+  uint32 pid = 3;
+  uint32 tid = 4;
+  string direction = 5; // 'read' (inbound/decrypted) | 'write' (outbound/pre-encrypt)
+  uint32 byte_len = 6;  // original plaintext length
+  bytes captured = 7;   // up to max_capture_bytes
+  bool truncated = 8;
+}
+message TlsCapturePollResponse {
+  OpStatus status = 1;
+  repeated TlsCaptureRecord records = 2;
+  uint64 last_seq = 3;
+  uint64 dropped = 4;
+}
+
+service TlsInspect {
+  rpc Install(TlsHookInstallRequest) returns (TlsHookInstallResponse);
+  rpc Remove (TlsHookRemoveRequest)  returns (OpStatus);
+  rpc List   (TlsHookListRequest)    returns (TlsHookListResponse);
+  rpc Poll   (TlsCapturePollRequest) returns (TlsCapturePollResponse);
+}
+
 
 // ---------------------------------------------------------- SI slice 02 ----
 // Service / driver inventory (umagent-only, read-only this cycle).

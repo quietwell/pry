@@ -23,6 +23,8 @@
 #include "src/grpc/abi_gate.hpp"
 #include "src/host/wide_len.hpp"
 #include "src/scan/scan_ids.hpp"
+// TLS capture ring decode, shared with the umagent (header-only).
+#include "../../umagent/src/tls_ring_decode.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -494,6 +496,125 @@ void TestWideCharsInByteBuffer()
     CHECK(WideCharsInByteBuffer(nullptr, 16) == 0);
 }
 
+// TLS capture ring decode (umagent/src/tls_ring_decode.hpp) over a local
+// buffer shaped like the ring. fill()/push() mirror tlscap_push in
+// umagent/tlscap/tlscap.cpp without the interlocked ops: reserve the index
+// through write_index, fill the record, publish seq last.
+void TestTlsRingDecode()
+{
+    using namespace um::tls;
+    constexpr uint32_t kSlots = 8;
+    constexpr uint32_t kCapBytes = 16;
+    const uint32_t hdr_size = (uint32_t)align8(sizeof(PryTlscapRingHeader));
+    const uint32_t stride = (uint32_t)align8(offsetof(PryTlscapRecord, payload) + kCapBytes);
+    std::vector<uint8_t> ring(hdr_size + (size_t)kSlots * stride, 0);
+
+    auto* hdr = reinterpret_cast<PryTlscapRingHeader*>(ring.data());
+    hdr->magic = PRY_TLSCAP_RING_MAGIC;
+    hdr->version = PRY_TLSCAP_VERSION;
+    hdr->header_size = hdr_size;
+    hdr->record_stride = stride;
+    hdr->capacity = kSlots;
+    hdr->cap_bytes = kCapBytes;
+
+    auto fill = [&](uint64_t idx, uint32_t dir, uint32_t pack, const char* data, uint32_t len) {
+        uint8_t* base = ring.data() + hdr->header_size + idx * hdr->record_stride;
+        auto* rec = reinterpret_cast<PryTlscapRecord*>(base);
+        const uint32_t cap = hdr->cap_bytes;
+        const uint32_t take = len < cap ? len : cap;
+        rec->tid = 4242;
+        rec->direction = dir;
+        rec->byte_len = len;
+        rec->pack = pack;
+        rec->flags = (len > cap) ? PRY_TLSCAP_FLAG_TRUNCATED : 0;
+        rec->reserved = 0;
+        memcpy(base + offsetof(PryTlscapRecord, payload), data, take);
+        rec->seq = idx + 1;   // published last
+    };
+    auto push = [&](uint32_t dir, uint32_t pack, const char* data, uint32_t len) {
+        const uint64_t idx = hdr->write_index;
+        hdr->write_index = idx + 1;
+        if (idx >= hdr->capacity) {
+            hdr->dropped = hdr->dropped + 1;
+            return;
+        }
+        fill(idx, dir, pack, data, len);
+    };
+    auto as_str = [](const std::vector<uint8_t>& v) { return std::string(v.begin(), v.end()); };
+
+    // Slots 0..2 committed.
+    push(PRY_TLSCAP_DIR_OUT, PRY_TLSCAP_PACK_SCHANNEL, "GET / HTTP/1.1", 14);
+    const std::string big(40, 'x');
+    push(PRY_TLSCAP_DIR_IN, PRY_TLSCAP_PACK_OPENSSL, big.data(), 40);
+    push(PRY_TLSCAP_DIR_IN, PRY_TLSCAP_PACK_OPENSSL, "pong", 4);
+    // Slot 3 reserved by a producer that has not published yet.
+    hdr->write_index = 4;
+
+    std::vector<DecodedRecord> recs;
+    RingDecodeResult res;
+    std::string err;
+
+    CHECK(decode_ring(ring.data(), ring.size(), 0, 0, &recs, &res, &err));
+    CHECK(recs.size() == 3);
+    CHECK(res.count == 4);
+    CHECK(res.dropped == 0);
+    CHECK(res.next_index == 3);   // stops before the unpublished slot
+    if (recs.size() == 3) {
+        CHECK(recs[0].seq == 1 && recs[0].index == 0);
+        CHECK(recs[0].direction == PRY_TLSCAP_DIR_OUT);
+        CHECK(recs[0].pack == PRY_TLSCAP_PACK_SCHANNEL);
+        CHECK(recs[0].byte_len == 14 && !recs[0].truncated());
+        CHECK(as_str(recs[0].captured) == "GET / HTTP/1.1");
+        CHECK(recs[1].seq == 2 && recs[1].direction == PRY_TLSCAP_DIR_IN);
+        CHECK(recs[1].pack == PRY_TLSCAP_PACK_OPENSSL);
+        CHECK(recs[1].byte_len == 40 && recs[1].truncated());
+        CHECK(recs[1].captured.size() == kCapBytes);
+        CHECK(as_str(recs[1].captured) == std::string(kCapBytes, 'x'));
+        CHECK(recs[2].seq == 3 && recs[2].tid == 4242);
+        CHECK(as_str(recs[2].captured) == "pong");
+    }
+
+    // since_seq is a slot cursor: 2 returns only slot 2.
+    recs.clear();
+    CHECK(decode_ring(ring.data(), ring.size(), 2, 0, &recs, &res, &err));
+    CHECK(recs.size() == 1 && recs[0].index == 2 && res.next_index == 3);
+
+    // limit caps the batch and the cursor advances by what was returned.
+    recs.clear();
+    CHECK(decode_ring(ring.data(), ring.size(), 0, 1, &recs, &res, &err));
+    CHECK(recs.size() == 1 && res.next_index == 1);
+
+    // Publishing the held slot releases the cursor past it.
+    fill(3, PRY_TLSCAP_DIR_OUT, PRY_TLSCAP_PACK_SCHANNEL, "ping", 4);
+    for (uint32_t i = 4; i < kSlots; ++i) {
+        push(PRY_TLSCAP_DIR_OUT, PRY_TLSCAP_PACK_OPENSSL, "abcd", 4);
+    }
+    // Two more reservations past capacity are dropped and counted.
+    push(PRY_TLSCAP_DIR_OUT, PRY_TLSCAP_PACK_OPENSSL, "late", 4);
+    push(PRY_TLSCAP_DIR_OUT, PRY_TLSCAP_PACK_OPENSSL, "late", 4);
+
+    recs.clear();
+    CHECK(decode_ring(ring.data(), ring.size(), 0, 0, &recs, &res, &err));
+    CHECK(recs.size() == kSlots);
+    CHECK(res.count == kSlots);
+    CHECK(res.dropped == 2);
+    CHECK(res.next_index == kSlots);
+    if (recs.size() == kSlots) {
+        CHECK(recs[3].seq == 4 && as_str(recs[3].captured) == "ping");
+        CHECK(recs[7].seq == 8);
+    }
+
+    // Cursor at the end: nothing new, cursor unchanged.
+    recs.clear();
+    CHECK(decode_ring(ring.data(), ring.size(), kSlots, 0, &recs, &res, &err));
+    CHECK(recs.empty() && res.next_index == kSlots);
+
+    // A corrupt magic is rejected rather than decoded.
+    hdr->magic ^= 1u;
+    CHECK(!decode_ring(ring.data(), ring.size(), 0, 0, &recs, &res, &err));
+    hdr->magic ^= 1u;
+}
+
 } // namespace
 
 int main()
@@ -508,6 +629,7 @@ int main()
     TestQuoteArgRoundTrip();
     TestAbiGateList();
     TestWideCharsInByteBuffer();
+    TestTlsRingDecode();
     std::printf("pry_unit_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

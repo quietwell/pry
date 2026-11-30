@@ -70,6 +70,7 @@ _TOOL_ACTIONS: dict[str, tuple[str, str] | None] = {
     "script_manage": ("pry.mcp.tools.scripts", "SCRIPT_ACTIONS"),
     "selfprot_manage": ("pry.mcp.tools.selfprot", "SELFPROT_ACTIONS"),
     "svc_manage": ("pry.mcp.tools.svc", "SVC_ACTIONS"),
+    "tls_manage": ("pry.mcp.tools.tls", "TLS_ACTIONS"),
     "symbols_manage": ("pry.mcp.tools.symbols", "SYMBOL_ACTIONS"),
     "target_manage": ("pry.mcp.tools.target", "TARGET_ACTIONS"),
     "thread_manage": ("pry.mcp.tools.thread", "THREAD_ACTIONS"),
@@ -149,6 +150,8 @@ TOOL_PURPOSE: dict[str, str] = {
         "Token / privilege / SID viewer + mutators: view / lookup_sid / well_known_sids / logon_sessions / enable_privilege / disable_privilege / remove_privilege / set_integrity_level / set_virtualization / impersonate / stop_impersonate / modify_default_dacl. Mutators gated by `security.allow_token_adjust`.",
     'net_manage':
         "Network inspection, .user view only: list / interfaces / stats / kill. `kill` gated by `security.allow_kill_connection`.",
+    'tls_manage':
+        "Observe-only TLS plaintext capture, umagent only: install / remove (ACTUATORS, gated by security.allow_tls_capture) / list / stream / http (HTTP pairs, as_har for HAR 1.2).",
     'svc_manage':
         "SCM services + drivers, read-only: list / get / dependencies (service=) / drivers. Row `kind='service'|'driver'`.",
 }

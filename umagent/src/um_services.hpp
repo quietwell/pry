@@ -74,6 +74,10 @@ void RegisterThreadInspectService(grpc::ServerBuilder& builder, const Config& cf
 // token is checked here.
 void RegisterInputService(grpc::ServerBuilder& builder, const Config& cfg);
 
+// TLS plaintext capture (observe-only) registered from services_tls.cpp.
+// Injects pry_tlscap.dll and drives it via tls_inject.cpp.
+void RegisterTlsInspectService(grpc::ServerBuilder& builder, const Config& cfg);
+
 void RegisterServices(grpc::ServerBuilder& builder, const Config& cfg);
 
 } // namespace um

@@ -9,16 +9,22 @@ Umagent-only: the SI netlist.c surface is a pure IPHLPAPI call, and
 ``kill`` is an ACTUATOR: double-gated by
 ``security.allow_kill_connection`` (default false) + the standard
 ``_check_actuator_trust`` path via the capability registry.
+
+``trace`` is a convenience over the ETW session verbs (start / pull /
+stop) for DNS queries, per-PID connections and plaintext HTTP bodies.
+It is ETW-based (driver-free) and umagent-only like the rest of this tool.
 """
 
 from __future__ import annotations
+
+import base64
 
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 from .._coverage import coverage as _coverage
 
 
-NET_ACTIONS = ["list", "interfaces", "stats", "kill", "actions"]
+NET_ACTIONS = ["list", "interfaces", "stats", "trace", "kill", "actions"]
 
 
 _NET_ACTION_HELP = {
@@ -44,6 +50,15 @@ _NET_ACTION_HELP = {
         "key_args": "families, protos",
         "example": "net_manage(action='stats', protos=['tcp'])",
     },
+    "trace": {
+        "one_liner": ("ETW-based network trace (umagent only): start / pull "
+                      "/ stop a private ETW session over DNS, per-PID "
+                      "connections and plaintext HTTP bodies"),
+        "key_args": ("trace_op, trace_session, bundles, since_seq, "
+                     "pid, limit"),
+        "example": ("net_manage(action='trace', trace_op='start', "
+                    "bundles=['dns','http'])"),
+    },
     "kill": {
         "one_liner": ("SetTcpEntry(MIB_TCP_STATE_DELETE_TCB) — ACTUATOR, "
                       "gated by security.allow_kill_connection"),
@@ -54,6 +69,17 @@ _NET_ACTION_HELP = {
 }
 
 
+# ETW provider bundles for the trace verb. Friendly names resolve through
+# agent/src/etw/etw_registry.cpp; manifest providers need on-target
+# verification (event_manage etw_providers).
+_NET_TRACE_BUNDLES = {
+    "dns":  ["dns_client"],
+    "net":  ["kernel_network"],
+    "http": ["wininet", "wininet_capture", "webio", "winhttp"],
+}
+_NET_TRACE_DEFAULT_SESSION = "pry-net-trace"
+
+
 # States that _apply_rows uses for simple server-side filtering before
 # the envelope's filter engine runs. Any TCP state the agent returns is
 # a plain string; this is just a case-folded containment set.
@@ -62,6 +88,37 @@ _TCP_STATE_NAMES = {
     "ESTABLISHED", "FIN_WAIT_1", "FIN_WAIT_2", "CLOSE_WAIT",
     "CLOSING", "LAST_ACK", "TIME_WAIT", "DELETE_TCB",
 }
+
+
+def _net_trace_row(e: dict) -> dict:
+    """Best-effort projection of one ETW event dict into a trace row.
+
+    Never raises on missing keys: absent fields come back as 0 / ''. A
+    body field is base64-decoded when it really is base64; otherwise the
+    raw text is kept."""
+    f = e.get("fields") or {}
+    body = ""
+    for k in ("Payload", "Data", "Body"):   # best-effort body field names
+        if k in f:
+            try:
+                body = base64.b64decode(f[k], validate=True).decode(
+                    "latin-1", "replace")
+            except Exception:
+                body = f[k]
+            break
+    return {
+        "seq": int(e.get("seq", 0) or 0),
+        "ts_100ns": int(e.get("ts_100ns", 0) or 0),
+        "pid": int(e.get("pid", 0) or 0),
+        "kind": e.get("kind", ""),
+        "event_id": int(e.get("event_id", 0) or 0),
+        # common normalized columns, best-effort:
+        "query": f.get("QueryName", "") or f.get("Name", ""),
+        "remote": f.get("RemoteAddress", "") or f.get("DestinationAddress", ""),
+        "url": f.get("URL", "") or f.get("Url", ""),
+        "body": body,
+        "fields": f,
+    }
 
 
 def _is_kernel_name(name: str) -> bool:
@@ -129,6 +186,10 @@ def register(mcp, ctx: Context) -> None:
                          filter: str = "",
                          summary: bool = False,
                          verbosity: str = "normal",
+                         trace_op: str = "pull",
+                         trace_session: str = "",
+                         since_seq: int = 0,
+                         bundles: list[str] | None = None,
                          name: str = "") -> str:
         """Network inventory + actuator. ``list`` returns TCP+UDP (v4+v6)
         snapshot rows with PID / process / service-tag / optional
@@ -244,6 +305,42 @@ def register(mcp, ctx: Context) -> None:
                 )
                 env["coverage"] = _coverage("enumeration", "complete")
                 return env
+
+            if action == "trace":
+                session = trace_session or _NET_TRACE_DEFAULT_SESSION
+                op = (trace_op or "pull").lower()
+                sel = bundles or ["dns", "net", "http"]
+                providers = []
+                for b in sel:
+                    providers.extend(_NET_TRACE_BUNDLES.get(b, []))
+                providers = list(dict.fromkeys(providers))
+                if op == "start":
+                    res = await c.etw_start(session, providers)
+                    return _j(res)
+                if op == "stop":
+                    res = await c.etw_stop(session)
+                    return _j(res)
+                if op == "pull":
+                    res = await c.etw_tail(session, since_seq=int(since_seq),
+                                           limit=int(limit or 64))
+                    if not res.get("ok"):
+                        return _j(res)
+                    rows = [_net_trace_row(e) for e in res.get("events", [])]
+                    if int(pid or 0):
+                        rows = [r for r in rows if r.get("pid") == int(pid)]
+                    env = _list_envelope(
+                        rows, tool="net_manage", action="trace",
+                        limit=limit, offset=offset, cursor=cursor,
+                        fields=fields or (), filter=filter, summary=summary,
+                        global_cap=ctx.cfg.mcp_max_items(),
+                        extras={"last_seq": int(res.get("last_seq", 0)),
+                                "dropped": int(res.get("dropped", 0)),
+                                "session": session},
+                    )
+                    env["coverage"] = _coverage("event-window", "complete")
+                    return env
+                return _j({"ok": False, "kind": "bad_arg",
+                           "error": "trace: trace_op must be start|pull|stop"})
 
             if action == "kill":
                 # Orchestrator-side primary gate. _check_actuator_trust

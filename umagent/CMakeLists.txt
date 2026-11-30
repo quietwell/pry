@@ -71,6 +71,11 @@ set(PRY_UMAGENT_SOURCES
     # Key). umagent-only; see services_input.cpp for the session-guard +
     # trust rationale.
     src/services_input.cpp
+    # TLS plaintext capture (observe-only). tls_inject.cpp drives
+    # pry_tlscap.dll (target 'pry_tlscap' below); services_tls.cpp is the
+    # TlsInspect gRPC surface.
+    src/tls_inject.cpp
+    src/services_tls.cpp
     # vendored
     # GetProcessMitigationPolicy decoder shared with the agent.
     ../agent/src/host/mitigations.cpp
@@ -152,3 +157,17 @@ target_link_libraries(pry_umagent PRIVATE
     # ntdll.dll's VS_FIXEDFILEINFO via GetFileVersionInfo* for the
     # umagent-visible ntdll build tag.
     version)
+
+# TLS capture DLL, injected into target processes by tls_inject.cpp. It
+# hooks EncryptMessage/DecryptMessage (SChannel) and SSL_read/SSL_write
+# (OpenSSL) with MinHook. Static CRT (inherited from the top-level
+# CMAKE_MSVC_RUNTIME_LIBRARY = MultiThreaded) so it loads into arbitrary
+# targets without a CRT dependency. Output lands next to pry_umagent.exe,
+# which locates it at runtime.
+find_package(minhook CONFIG REQUIRED)
+add_library(pry_tlscap SHARED tlscap/tlscap.cpp)
+target_include_directories(pry_tlscap PRIVATE ${CMAKE_SOURCE_DIR}/comm)
+target_link_libraries(pry_tlscap PRIVATE minhook::minhook secur32)
+target_compile_definitions(pry_tlscap PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX SECURITY_WIN32)
+target_compile_options(pry_tlscap PRIVATE /Z7)
+set_target_properties(pry_tlscap PROPERTIES OUTPUT_NAME "pry_tlscap")

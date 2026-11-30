@@ -34,6 +34,7 @@ from .pointer_map import PointerMapMixin  # v17: Wave 2 — PointerMap + Dissect
 # Appended at the end of the import block so parallel slices land cleanly.
 from .mitigations import MitigationsMixin
 from .net import NetMixin
+from .tls import TlsMixin
 from .svc import SvcMixin
 from .thread_inspect import ThreadInspectMixin
 from .token import TokenMixin
@@ -67,7 +68,7 @@ def coerce_int64_fields(msg: Any, d: dict[str, Any]) -> dict[str, Any]:
     return d
 
 
-class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, HostMixin, DeviceMixin, CpuMixin, EtwMixin, HandleOpsMixin, MitigationsMixin, NetMixin, SvcMixin, ThreadInspectMixin, TokenMixin, InputMixin, ScanMixin, PointerMapMixin):
+class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, HostMixin, DeviceMixin, CpuMixin, EtwMixin, HandleOpsMixin, MitigationsMixin, NetMixin, TlsMixin, SvcMixin, ThreadInspectMixin, TokenMixin, InputMixin, ScanMixin, PointerMapMixin):
     _RING_CAP = 64
 
     def __init__(self, host: str, port: int, token: str, timeout_ms: int = 10000,
@@ -111,6 +112,9 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
         # net_manage + svc_manage (umagent-only). None
         # until connect() wires them against a Network / Services stub.
         self.network = None
+        # TlsInspect stub (observe-only TLS plaintext capture). None on older
+        # agents; the tls_manage MCP tool surfaces 'agent_version' cleanly.
+        self.tls = None
         self.services = None
         # ThreadInspect stub (opt-in thread columns).
         self.thread_inspect = None
@@ -342,6 +346,9 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
         # kind='bad_arg' before this is dereferenced.
         self.network = (pbg.NetworkStub(self._channel)
                         if hasattr(pbg, "NetworkStub") else None)
+        # tls_manage (umagent-only, observe-only). Absent on older agents.
+        self.tls = (pbg.TlsInspectStub(self._channel)
+                    if hasattr(pbg, "TlsInspectStub") else None)
         # svc_manage (umagent-only).
         # EnumServicesStatusExW + trigger/SID/launch-protected decoders;
         # read-only this cycle. net_manage shares the umagent-only
