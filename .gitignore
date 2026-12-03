@@ -82,3 +82,4 @@ docs/read_sid.cpp
 # Orchestrator-side lab output (findings DB, spills, dumped vendor drivers).
 orchestrator/artifacts/
 docs/plans/
+docs/specs/
