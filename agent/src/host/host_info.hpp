@@ -58,6 +58,11 @@ struct HostInfo {
     SecurityFlag secureboot;
     SecurityFlag kernel_debugger;
     SecurityFlag vbs_enabled;
+    // VBS/HVCI *running* state (pry-mcp-fixes #10b) — WMI
+    // Win32_DeviceGuard, source "wmi" on success. The registry-backed
+    // vbs_enabled/hvci flags above are "configured" only.
+    SecurityFlag vbs_running;
+    SecurityFlag hvci_running;
     SecurityFlag credential_guard;
     SecurityFlag driver_blocklist_on;
     SecurityFlag lsa_protected;
@@ -76,6 +81,15 @@ struct HostInfo {
     uint64_t phys_mem_bytes = 0;
     std::string hypervisor_vendor;
     bool is_vm = false;
+    // Refined classification (pry-mcp-fixes #10b) — "vm" | "bare_metal" |
+    // "bare_metal_hyperv_root" | "unknown", see ClassifyVirtualization.
+    // is_vm above is kept for older consumers and is true only for "vm",
+    // so a Hyper-V HOST (which sees its own root hypervisor) is no longer
+    // tagged as a VM.
+    std::string virtualization;
+    // SMBIOS identity (HKLM\HARDWARE\DESCRIPTION\System\BIOS).
+    std::string system_manufacturer;   // SystemManufacturer
+    std::string system_model;          // SystemProductName
 
     // Uptime
     uint64_t pc_uptime_ms = 0;       // GetTickCount64 at collection time
@@ -103,6 +117,68 @@ struct HostInfo {
     };
     std::vector<AdapterRow> ipv4;
 };
+
+// Pure virtualization classifier (pry-mcp-fixes #10b) — no OS calls, so
+// agent/tests/unit_tests.cpp pins the behavior directly.
+//   hypervisor_vendor        — CPUID leaf 0x40000000 vendor string; "" when
+//                              CPUID.1:ECX bit 31 (hypervisor present) is
+//                              clear or the leaf is absent.
+//   hyperv_create_partitions — CPUID leaf 0x40000003 EBX bit 0
+//                              (CreatePartitions). Set on the Hyper-V ROOT
+//                              partition (it may create child partitions),
+//                              clear in a Hyper-V guest.
+//   smbios_manufacturer      — HKLM\HARDWARE\DESCRIPTION\System\BIOS
+//                              SystemManufacturer
+//   smbios_product           — the same key's SystemProductName
+// Returns "vm" | "bare_metal" | "bare_metal_hyperv_root" | "unknown".
+inline std::string ClassifyVirtualization(const std::string& hypervisor_vendor,
+                                          bool hyperv_create_partitions,
+                                          const std::string& smbios_manufacturer,
+                                          const std::string& smbios_product)
+{
+    // The Hyper-V root partition also sees "Microsoft Hv"; the
+    // CreatePartitions right is what tells the host apart from a guest.
+    if (hypervisor_vendor == "Microsoft Hv") {
+        return hyperv_create_partitions ? "bare_metal_hyperv_root" : "vm";
+    }
+    if (!hypervisor_vendor.empty()) {
+        // Any other advertised hypervisor vendor means we are somebody's
+        // guest (VMwareVMware, KVMKVMKVM, VBoxVBoxVBox, ...).
+        return "vm";
+    }
+    // No CPUID hypervisor. SMBIOS strings are the fallback — some
+    // hypervisors hide the CPUID bit but not the firmware identity.
+    auto lower = [](const std::string& s) {
+        std::string out = s;
+        for (char& c : out) {
+            if (c >= 'A' && c <= 'Z') {
+                c = (char)(c - 'A' + 'a');
+            }
+        }
+        return out;
+    };
+    const std::string man = lower(smbios_manufacturer);
+    const std::string prod = lower(smbios_product);
+    auto has = [](const std::string& hay, const char* needle) {
+        return hay.find(needle) != std::string::npos;
+    };
+    const bool vm_string =
+        has(man, "vmware") || has(prod, "vmware") ||
+        has(man, "qemu") || has(prod, "qemu") ||
+        has(man, "virtualbox") || has(prod, "virtualbox") ||
+        (has(man, "microsoft corporation") && has(prod, "virtual machine")) ||
+        has(man, "xen") || has(prod, "xen") ||
+        has(man, "kvm") || has(prod, "kvm") ||
+        has(man, "parallels") || has(prod, "parallels");
+    if (vm_string) {
+        return "vm";
+    }
+    if (!man.empty() || !prod.empty()) {
+        // Firmware identity present and physical-looking.
+        return "bare_metal";
+    }
+    return "unknown";
+}
 
 // Populate `out` with everything the collector can answer without the
 // driver's help. Never throws; every failure lands in probe_errors instead.

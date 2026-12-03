@@ -261,6 +261,9 @@ def register(mcp, ctx: Context) -> None:
                      decode: Any = None,
                      reads: list[dict] | None = None,
                      include_ascii: bool = False,
+                     # --- read hashing (digest instead of hex) ---
+                     hash: str = "",
+                     compare_hash: str = "",
                      # --- VA -> PA -> physical read shortcut ---
                      from_va: int | str = 0,
                      resolve_physical: bool = False,
@@ -509,6 +512,7 @@ def register(mcp, ctx: Context) -> None:
                     allow_fault=allow_fault, allow_mmio=allow_mmio,
                     partial=partial, timeout_s=timeout_s, offset=offset,
                     kernel_lookup=_kernel_lookup,
+                    hash=hash, compare_hash=compare_hash,
                 )
             if action == "follow_chain":
                 return await _mem_pointer.handle_follow_chain(

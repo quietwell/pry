@@ -53,6 +53,7 @@ from ._runtime import (  # noqa: F401 — re-exported for compatibility
 
 from . import connect as _connect
 from . import driver as _driver
+from . import health as _health
 from . import machines as _machines
 from . import peers as _peers
 from . import power as _power
@@ -103,7 +104,12 @@ TARGET_ACTIONS = ["connect", "disconnect", "reconnect", "use",
                   # mode name (``shutdown`` / ``poweroff`` / ``logoff``
                   # / ``reboot_abort``) without a mode= kwarg detour.
                   "reboot", "shutdown", "poweroff", "logoff",
-                  "reboot_abort"]
+                  "reboot_abort",
+                  # fix-13: crash/health watch for long runs —
+                  # new_boot/agent_restart, unreachable/reachable,
+                  # new crash dumps and System events 41/1001/6008.
+                  "health_watch_start", "health_watch_poll",
+                  "health_watch_stop", "health_wait"]
 
 _TARGET_ACTION_HELP = {
     "actions": {"one_liner": "this list — per-verb help",
@@ -156,13 +162,33 @@ _TARGET_ACTION_HELP = {
                           "samples=16)"},
     "driver_load": {"one_liner": "load pry_driver.sys on the target "
                                  "(destructive, permission-gated)",
-                    "key_args": "method",
+                    "key_args": "method ('service' via SCM | 'manual_map' "
+                                "via driver_mapper.exe - the mapped image "
+                                "is resident until reboot)",
                     "example": "target_manage(action='driver_load')"},
     "driver_unload": {"one_liner": "unload the driver (destructive, "
                                    "permission-gated)",
-                      "key_args": "none",
+                      "key_args": "none (a manually mapped driver answers "
+                                  "kind=mapped_resident - reboot required)",
                       "example": "target_manage(action='driver_unload')"},
-    "sysinfo": {"one_liner": "OS/build/arch summary from the agent",
+    "sysinfo": {"one_liner": "flat OS/build + security posture from the "
+                             "agent — every field has a sibling "
+                             "<field>_source ('driver'|'api'|'wmi'|"
+                             "'registry'|'default'|'unknown'): os, "
+                             "build, ubr, build_full, testsigning, "
+                             "secureboot, hvci_running, vbs_configured, "
+                             "vbs_running, kernel_debugger, patchguard "
+                             "('armed'|'disabled_by_kd'|'unknown'), "
+                             "kva_shadow, hypervisor_present, "
+                             "hypervisor_vendor, virtualization "
+                             "('vm'|'bare_metal'|"
+                             "'bare_metal_hyperv_root'|'unknown'), "
+                             "system_manufacturer, system_model, "
+                             "driver_state, driver_present, "
+                             "agent_uptime_ms. Unknown provenance is "
+                             "null + 'unknown', never a proto default. "
+                             "patchguard_expected is a deprecated "
+                             "alias of patchguard == 'armed'",
                 "key_args": "name",
                 "example": "target_manage(action='sysinfo')"},
     "host_info": {"one_liner": "host hardware/security-product inventory",
@@ -267,6 +293,44 @@ _TARGET_ACTION_HELP = {
                                    "with delay_s>0",
                      "key_args": "none",
                      "example": "target_manage(action='reboot_abort')"},
+    "health_watch_start": {"one_liner": "watch a view for reboots, agent "
+                                        "restarts, unreachable windows, "
+                                        "new crash dumps "
+                                        "(C:\\Windows\\Minidump + "
+                                        "MEMORY.DMP) and System events "
+                                        "41/1001/6008 — one background "
+                                        "task per watch, events in a "
+                                        "bounded ring",
+                           "key_args": "name, interval_s (30 default), "
+                                       "check_event_log, check_dumps",
+                           "example": "target_manage(action="
+                                      "'health_watch_start', "
+                                      "name='lab2.kernel', "
+                                      "interval_s=30)"},
+    "health_watch_poll": {"one_liner": "read a health watch's events "
+                                       "since a seq (plus "
+                                       "quiet_since_s, polls, "
+                                       "last_error)",
+                          "key_args": "watch_id, since_seq",
+                          "example": "target_manage(action="
+                                     "'health_watch_poll', "
+                                     "watch_id='h000001')"},
+    "health_watch_stop": {"one_liner": "stop a health watch (it also "
+                                       "stops when its view "
+                                       "disconnects)",
+                          "key_args": "watch_id",
+                          "example": "target_manage(action="
+                                     "'health_watch_stop', "
+                                     "watch_id='h000001')"},
+    "health_wait": {"one_liner": "block until the view's health watch "
+                                 "records any event (keep timeout_s <= "
+                                 "55 — the MCP host's own request "
+                                 "deadline kills longer calls; loop "
+                                 "instead); {changed: false} at the "
+                                 "timeout",
+                    "key_args": "name, timeout_s",
+                    "example": "target_manage(action='health_wait', "
+                               "name='lab2.kernel', timeout_s=50)"},
 }
 
 
@@ -313,8 +377,10 @@ def register(mcp, ctx: Context) -> None:
                             # PR#2 T1.1c: wait_agent-only — require
                             # driver_state=='loaded' before resolving.
                             strict: bool = False,
-                            # PR#2 T1.1c: wait_agent poll cadence.
-                            interval_s: float = 1.0,
+                            # PR#2 T1.1c: poll cadence. 0 = per-action
+                            # default (wait_agent: 1 s,
+                            # health_watch_start: 30 s).
+                            interval_s: float = 0.0,
                             # PR#2 T2.1: compact-by-default connect
                             # response. verbose=True returns the exact
                             # pre-T2.1 dict byte-for-byte.
@@ -345,7 +411,18 @@ def register(mcp, ctx: Context) -> None:
                             wait: bool = True,
                             recover: bool = True,
                             wait_timeout_s: float = 0.0,
-                            resume_token: str = "") -> str:
+                            resume_token: str = "",
+                            # fix-13: health-watch verbs.
+                            # watch_id: health_watch_poll/stop selector
+                            #           (minted by health_watch_start).
+                            # since_seq: health_watch_poll ring cursor.
+                            # check_event_log / check_dumps:
+                            #           health_watch_start detector
+                            #           toggles.
+                            watch_id: str = "",
+                            since_seq: int = 0,
+                            check_event_log: bool = True,
+                            check_dumps: bool = True) -> str:
         """All views are '<machine>.<view>'; 'use' sets your per-chat current machine.
         Connect/disconnect target views (kernel agent + usermode umagent), status,
         driver load/unload, and kernel-vs-usermode memory parity runs.
@@ -468,6 +545,20 @@ def register(mcp, ctx: Context) -> None:
                     wait=wait, recover=recover,
                     wait_timeout_s=wait_timeout_s,
                     resume_token=resume_token)
+            if action == "health_watch_start":
+                return await _health.do_health_watch_start(
+                    ctx, name=name, interval_s=interval_s,
+                    check_event_log=check_event_log,
+                    check_dumps=check_dumps)
+            if action == "health_watch_poll":
+                return await _health.do_health_watch_poll(
+                    ctx, watch_id=watch_id, since_seq=since_seq)
+            if action == "health_watch_stop":
+                return await _health.do_health_watch_stop(
+                    ctx, watch_id=watch_id)
+            if action == "health_wait":
+                return await _health.do_health_wait(
+                    ctx, name=name, timeout_s=timeout_s)
             return _unknown_action("target_manage", action, TARGET_ACTIONS, _TARGET_ACTION_HELP)
 
         return await _guard(ctx, "target_manage", action, args, run)

@@ -346,6 +346,20 @@ KNOWN_KINDS: frozenset[str] = frozenset({
     # thread_inspect_failed: any other ThreadInspect error text.
     "wave_3_pending", "no_driver", "no_thread", "no_teb",
     "wct_timeout", "thread_inspect_failed",
+
+    # ------ crash/health watch (target_manage health_*) ------
+    # Event-kind slugs the health watch writes into its event ring
+    # (new_boot / agent_restart / unreachable ride the existing
+    # boot-notice vocabulary). no_watch: poll/stop/wait got an unknown
+    # watch_id.
+    "new_dump", "eventlog", "reachable",
+    "no_watch",
+
+    # ------ exec timeout shaping (run_cmd/run_powershell/run_exe) ------
+    "timed_out",   # child exceeded timeout_ms and was killed; output partial
+
+    # ------ file_manage upload parent creation ------
+    "parent_missing",  # legacy agent: upload target's parent dir absent
 })
 
 

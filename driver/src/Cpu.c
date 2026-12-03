@@ -222,11 +222,11 @@ NTSTATUS PryHandleCpuidReadImpl(_In_ const PRY_CPUID_IN* In,
     return (wrote < ncores) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
 
-// --------------------------- WDF dispatch glue ---------------------------
+// --------------------------- dispatch glue ------------------------------
 // Returns bytes written to the output buffer. On input/output buffer
 // failure, writes the NTSTATUS to *Status and returns 0.
 
-SIZE_T PryHandleMsrRead(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleMsrRead(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_MSR_READ_IN in;
     PVOID inBuf, outBuf;
@@ -266,7 +266,7 @@ SIZE_T PryHandleMsrRead(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_MSR_READ_HDR) + (SIZE_T)count * sizeof(PRY_MSR_VALUE);
 }
 
-SIZE_T PryHandleCpuidRead(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleCpuidRead(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_CPUID_IN in;
     PVOID inBuf, outBuf;

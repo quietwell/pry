@@ -17,14 +17,20 @@ _MEMORY_ACTION_HELP = {
                           "decode='u64[4]' primitives or decode="
                           "{'type':'_EPROCESS','module':...} named "
                           "type (dt is the shortcut for that). "
+                          "hash='sha256'|'sha1'|'md5' returns the "
+                          "digest of the bytes read instead of the "
+                          "hex; compare_hash=<hex digest> implies the "
+                          "algorithm from the digest length and adds "
+                          "hash_match. "
                           "space='physical' default-denies out-of-RAM "
                           "with kind='mmio_blocked' — pass "
                           "allow_mmio=True to opt in (WARNING: PCI "
                           "MMIO can wedge the driver)",
              "key_args": "pid, address, size, space, decode, reads, "
-                         "allow_mmio",
-             "example": "memory_manage(action='read', pid=1234, "
-                        "address='0x7ff60000', size=64)"},
+                         "allow_mmio, hash, compare_hash",
+             "example": "memory_manage(action='read', "
+                        "address='…', size=1320, space='kernel', "
+                        "compare_hash='99e6a8cb…')"},
     "follow_chain": {"one_liner": "pointer-chain chase — walk "
                                   "address+offsets[0], deref, add "
                                   "offsets[1], ... reports every hop "

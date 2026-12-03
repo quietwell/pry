@@ -8,7 +8,7 @@
 // IOCTLs. The ObRegisterCallbacks state lives in SelfProt.c; this TU is
 // pure request/response marshalling + logging.
 
-SIZE_T PryHandleSelfProtConfig(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleSelfProtConfig(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_SELFPROT_CONFIG_IN in;
     PVOID inBuf;
@@ -39,7 +39,7 @@ SIZE_T PryHandleSelfProtConfig(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_SELFPROT_CONFIG_OUT);
 }
 
-SIZE_T PryHandleSelfProtStatus(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleSelfProtStatus(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PVOID outBuf;
     SIZE_T outLen;

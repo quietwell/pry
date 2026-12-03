@@ -4,7 +4,7 @@
 // v8: watchdog. Arm/Kick/Disarm are point ops; List is variable-length. Every
 // handler runs at PASSIVE_LEVEL and does not itself hold the watchdog table
 // spinlock — PryWatchdogXxx does the locking.
-SIZE_T PryHandleWatchdogArm(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleWatchdogArm(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_WDG_ARM_IN in;
     PVOID out;
@@ -27,7 +27,7 @@ SIZE_T PryHandleWatchdogArm(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(result);
 }
 
-SIZE_T PryHandleWatchdogKick(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleWatchdogKick(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_WDG_KICK_IN in;
     PVOID out;
@@ -50,7 +50,7 @@ SIZE_T PryHandleWatchdogKick(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(result);
 }
 
-SIZE_T PryHandleWatchdogDisarm(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleWatchdogDisarm(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_WDG_DISARM_IN in;
     PVOID out;
@@ -68,7 +68,7 @@ SIZE_T PryHandleWatchdogDisarm(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(result);
 }
 
-SIZE_T PryHandleWatchdogList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleWatchdogList(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PVOID buf;
     SIZE_T len;

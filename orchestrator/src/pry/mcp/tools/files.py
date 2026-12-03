@@ -10,6 +10,8 @@ Every symbol the closure closes over is re-exported by ``.common`` —
 
 from __future__ import annotations
 
+import ntpath
+
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 from .follow import (  # noqa: F401 — file_manage closure calls these directly
@@ -137,8 +139,10 @@ _FILE_ACTION_HELP = {
     "actions": {"one_liner": "this list — per-verb help",
                 "key_args": "none",
                 "example": "file_manage(action='actions')"},
-    "upload": {"one_liner": "local file -> remote path on the target",
-               "key_args": "local_path, remote_path",
+    "upload": {"one_liner": "local file -> remote path on the target "
+                            "(create_parents=false refuses to create "
+                            "missing parent folders)",
+               "key_args": "local_path, remote_path, create_parents",
                "example": "file_manage(action='upload', "
                           "local_path='x.exe', "
                           "remote_path='C:\\\\Temp\\\\x.exe')"},
@@ -233,6 +237,12 @@ def register(mcp, ctx: Context) -> None:
     @mcp.tool(annotations=READONLY_FALSE, output_schema=None)
     async def file_manage(action: Annotated[str, Field(json_schema_extra={"enum": FILE_ACTIONS})],
                           local_path: str = "", remote_path: str = "",
+                          # fix #8 (upload): create missing parent folders
+                          # of remote_path before the agent opens its temp
+                          # file. Old agents ignore the wire field; the tool
+                          # maps their opaque "cannot open temp file" error
+                          # to kind=parent_missing when the parent is gone.
+                          create_parents: bool = True,
                           module: str = "", pid: int = 0, path: str = "",
                           recursive: bool = False, no_trash: bool = False,
                           side: str = "", decode: Any = "",
@@ -426,7 +436,8 @@ def register(mcp, ctx: Context) -> None:
                  or (action == "read" and (side or "").lower() == "orchestrator")
                  else ctx.session.require_client(name))
             if action == "upload":
-                res = await c.file_upload(local_path, remote_path)
+                res = await c.file_upload(local_path, remote_path,
+                                          create_parents=create_parents)
                 # strip default-case noise from the upload ack.
                 # ``error: ""`` on success is uninformative; ``local_sha256``
                 # duplicates ``sha256`` when the upload succeeded (which is
@@ -439,6 +450,26 @@ def register(mcp, ctx: Context) -> None:
                     remote = res.get("sha256")
                     if local and remote and local == remote:
                         res.pop("local_sha256", None)
+                    # fix #8: old agents ignore create_parents and fail
+                    # with the opaque "cannot open temp file ...". When the
+                    # parent folder is the problem, say so and how to fix
+                    # it instead of leaving the caller guessing.
+                    if (res.get("ok") is False
+                            and "cannot open temp file"
+                                    in str(res.get("error") or "")):
+                        parent = ntpath.dirname(remote_path)
+                        if parent:
+                            try:
+                                await c.file_list_dir(parent)
+                            except Exception:  # noqa: BLE001 — any failure
+                                # here means the parent is not listable, so
+                                # the missing-folder diagnosis is the best
+                                # next step either way.
+                                res["kind"] = "parent_missing"
+                                res["hint"] = (
+                                    "create it first, e.g. "
+                                    "exec_manage(run_cmd, "
+                                    f"command='mkdir {parent}')")
                 return _j(res)
             if action == "download":
                 if recursive:

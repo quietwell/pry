@@ -3,12 +3,51 @@ project(pry_agent CXX)
 
 find_package(Protobuf CONFIG REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
+# proc_trace M2a store: SQLite from the repo's vcpkg triplet
+# (vcpkg install sqlite3:x64-windows-static-release).
+find_package(unofficial-sqlite3 CONFIG REQUIRED)
+
+# proc_trace M2a: gRPC-free trace store + query engine (agent/src/trace/).
+# Compiled into pry_agent and into the pry_trace_tests executable below.
+set(PRY_TRACE_SOURCES
+    src/trace/trace_ops.cpp
+    src/trace/trace_match.cpp
+    src/trace/path_norm.cpp
+    src/trace/trace_profile.cpp
+    src/trace/trace_store.cpp
+    src/trace/trace_query.cpp
+    src/trace/trace_decode.cpp
+    src/trace/trace_store_payload.cpp
+    # proc_trace M7 — syscall tier: names, presets and decode plans (pure), SSN map from PE stubs (pure).
+    src/trace/trace_syscall.cpp
+    src/trace/trace_syscall_ssnmap.cpp)
+
+# proc_trace M2c — class decoders. One file per driver class under src/trace/dec/, each
+# self-registering with PRY_TRACE_REGISTER_DECODER. The glob re-runs at configure time
+# (CONFIGURE_DEPENDS), so a new decoder file needs no CMake edit. The files are compiled
+# straight into each executable (no static library), so their registrars are always linked;
+# pry_trace_decode_tests checks that every decoder file is linked.
+file(GLOB PRY_TRACE_DECODER_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/trace/dec/*.cpp)
+list(APPEND PRY_TRACE_SOURCES ${PRY_TRACE_DECODER_SOURCES})
+
+# proc_trace M2b — session manager, driver seam, record decoder and enrichment.
+# Needs the comm/ ABI headers (pry_abi.h) and BCrypt, so it is kept out of
+# PRY_TRACE_SOURCES; the agent and pry_trace_service_tests compile it.
+set(PRY_TRACE_SVC_SOURCES
+    src/trace/trace_records.cpp
+    src/trace/trace_enrich.cpp
+    src/trace/trace_session_mgr.cpp
+    # proc_trace M7 — ETW trigger (system logger seam and the Windows calls), the syscall source manager.
+    src/trace/trace_syscall_etw.cpp
+    src/trace/trace_syscall_etw_win.cpp
+    src/trace/trace_syscall_source.cpp)
 
 set(PRY_AGENT_SOURCES
     src/main.cpp
     src/breadcrumb.cpp
     src/config.cpp
     src/driver_mgr.cpp
+    src/driver_svc.cpp
     src/exec.cpp
     src/files.cpp
     src/listen_watch.cpp
@@ -114,7 +153,14 @@ set(PRY_AGENT_SOURCES
     src/host/token_mutate.cpp
     src/host/token_lsa.cpp
     # target_manage.reboot — reliable InitiateShutdownW wrapper.
-    src/host/system_power.cpp)
+    src/host/system_power.cpp
+    # proc_trace M2a — target-side store and query engine (no gRPC here).
+    ${PRY_TRACE_SOURCES}
+    # proc_trace M2b — session manager, the real driver seam and the Trace service.
+    ${PRY_TRACE_SVC_SOURCES}
+    src/trace/trace_driver_comm.cpp
+    src/grpc/services_trace.cpp
+    src/grpc/services_trace_register.cpp)
 
 add_executable(pry_agent ${PRY_AGENT_SOURCES})
 add_dependencies(pry_agent pry_proto_gen pry_build_version)
@@ -175,18 +221,26 @@ target_link_libraries(pry_agent PRIVATE
     # StartTrace / EnableTraceEx2 / ProcessTrace surface is in
     # advapi32 (already linked above). tdh.lib ships with the Windows
     # SDK — no vcpkg dependency.
-    tdh)
+    tdh
+    # proc_trace M2a: SQLite store (vcpkg sqlite3:x64-windows-static-release)
+    unofficial::sqlite3::sqlite3)
 
 # ---- C++ unit tests (no framework; registered with ctest) ----------------
 # Host-only: real in-process gRPC server on 127.0.0.1 for the auth
 # processor, plus pure helpers from comm/ and agent/src/. Never touches the
-# driver. Run: ctest --test-dir build -C Release --output-on-failure
-add_executable(pry_unit_tests tests/unit_tests.cpp)
-add_dependencies(pry_unit_tests pry_proto_gen)
+# driver. src/exec.cpp is linked for the fix14 timeout-kill test (it spawns
+# a real child — no driver involved); src/driver_svc.cpp for the unload
+# tests, src/driver_mgr.cpp for the mapper `symbols`-directory convention
+# (MapperSymbolPathArgs). Run:
+# ctest --test-dir build -C Release --output-on-failure
+add_executable(pry_unit_tests tests/unit_tests.cpp src/exec.cpp src/driver_svc.cpp
+    src/driver_mgr.cpp)
+add_dependencies(pry_unit_tests pry_proto_gen pry_build_version)
 target_include_directories(pry_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/..
     ${PRY_PROTO_GEN_DIR}
+    ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_SOURCE_DIR}/comm
     "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
 target_compile_definitions(pry_unit_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
@@ -194,3 +248,99 @@ target_compile_options(pry_unit_tests PRIVATE /Z7)
 target_link_libraries(pry_unit_tests PRIVATE pry_comm pry_proto gRPC::grpc++ protobuf::libprotobuf ws2_32 shell32)
 add_test(NAME pry_unit_tests COMMAND pry_unit_tests)
 set_tests_properties(pry_unit_tests PROPERTIES TIMEOUT 120)
+
+# ---- proc_trace M2a store/query tests (gRPC-free, no driver) --------------
+# Default run is fast. The 5M-event performance run is opt-in: pry_trace_tests --perf
+add_executable(pry_trace_tests tests/trace_store_tests.cpp ${PRY_TRACE_SOURCES})
+target_include_directories(pry_trace_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/comm)
+target_compile_definitions(pry_trace_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
+    PRY_TRACE_ABI_HEADER="${CMAKE_SOURCE_DIR}/comm/abi/trace.h"
+    PRY_TRACE_OPS_HEADER="${CMAKE_CURRENT_SOURCE_DIR}/src/trace/trace_ops.hpp")
+target_compile_options(pry_trace_tests PRIVATE /Z7 /bigobj)
+target_link_libraries(pry_trace_tests PRIVATE unofficial::sqlite3::sqlite3 advapi32)
+add_test(NAME pry_trace_tests COMMAND pry_trace_tests)
+set_tests_properties(pry_trace_tests PROPERTIES TIMEOUT 300)
+
+# ---- proc_trace M2b session manager + Trace service tests (no driver) ----------
+# FakeTraceDriver serves scripted records built from comm/abi/trace.h. The
+# in-process gRPC test serves the real TraceService on 127.0.0.1 and calls it with
+# a generated stub. Never loads a driver and never touches a lab machine.
+add_executable(pry_trace_service_tests tests/trace_service_tests.cpp
+    ${PRY_TRACE_SOURCES} ${PRY_TRACE_SVC_SOURCES} src/grpc/services_trace.cpp)
+add_dependencies(pry_trace_service_tests pry_proto_gen)
+target_include_directories(pry_trace_service_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${PRY_PROTO_GEN_DIR}
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/comm
+    "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
+target_compile_definitions(pry_trace_service_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(pry_trace_service_tests PRIVATE /Z7 /bigobj)
+target_link_libraries(pry_trace_service_tests PRIVATE pry_proto gRPC::grpc++ protobuf::libprotobuf
+    unofficial::sqlite3::sqlite3 advapi32 bcrypt shell32 ws2_32)
+add_test(NAME pry_trace_service_tests COMMAND pry_trace_service_tests)
+set_tests_properties(pry_trace_service_tests PROPERTIES TIMEOUT 300)
+
+# ---- proc_trace M2c class-decoder registry, fallback, fuzz and linkage (no driver) ----
+# PRY_TRACE_DEC_DIR lets the linkage test scan the decoder sources.
+add_executable(pry_trace_decode_tests tests/trace_decode_tests.cpp
+    ${PRY_TRACE_SOURCES} ${PRY_TRACE_SVC_SOURCES})
+target_include_directories(pry_trace_decode_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/comm)
+target_compile_definitions(pry_trace_decode_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
+    PRY_TRACE_DEC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/trace/dec")
+target_compile_options(pry_trace_decode_tests PRIVATE /Z7 /bigobj)
+target_link_libraries(pry_trace_decode_tests PRIVATE unofficial::sqlite3::sqlite3 advapi32 bcrypt shell32 ws2_32)
+add_test(NAME pry_trace_decode_tests COMMAND pry_trace_decode_tests)
+set_tests_properties(pry_trace_decode_tests PROPERTIES TIMEOUT 300)
+
+# ---- proc_trace M5 FILE decoder, payload blobs, reconstruction, capture linkage (no driver) ----
+add_executable(pry_trace_file_tests tests/trace_file_tests.cpp ${PRY_TRACE_SOURCES} ${PRY_TRACE_SVC_SOURCES})
+target_include_directories(pry_trace_file_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/comm)
+target_compile_definitions(pry_trace_file_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(pry_trace_file_tests PRIVATE /Z7 /bigobj)
+target_link_libraries(pry_trace_file_tests PRIVATE unofficial::sqlite3::sqlite3 advapi32 bcrypt shell32 ws2_32)
+add_test(NAME pry_trace_file_tests COMMAND pry_trace_file_tests)
+set_tests_properties(pry_trace_file_tests PROPERTIES TIMEOUT 300)
+
+# ---- proc_trace M6 HANDLE / OBJECT decoders and access-mask table (no driver) ----
+# dec_handle.cpp is part of PRY_TRACE_SOURCES (decoder glob above), so this target links it.
+add_executable(pry_trace_handle_tests tests/trace_handle_tests.cpp ${PRY_TRACE_SOURCES} ${PRY_TRACE_SVC_SOURCES})
+target_include_directories(pry_trace_handle_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/comm)
+target_compile_definitions(pry_trace_handle_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(pry_trace_handle_tests PRIVATE /Z7 /bigobj)
+target_link_libraries(pry_trace_handle_tests PRIVATE unofficial::sqlite3::sqlite3 advapi32 bcrypt shell32 ws2_32)
+add_test(NAME pry_trace_handle_tests COMMAND pry_trace_handle_tests)
+set_tests_properties(pry_trace_handle_tests PROPERTIES TIMEOUT 300)
+
+# ---- proc_trace M4 REG class decoder and op names (no driver) ----
+add_executable(pry_trace_reg_tests tests/trace_reg_tests.cpp
+    ${PRY_TRACE_SOURCES} ${PRY_TRACE_SVC_SOURCES})
+target_include_directories(pry_trace_reg_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/comm)
+target_compile_definitions(pry_trace_reg_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(pry_trace_reg_tests PRIVATE /Z7 /bigobj)
+target_link_libraries(pry_trace_reg_tests PRIVATE unofficial::sqlite3::sqlite3 advapi32 bcrypt shell32 ws2_32)
+add_test(NAME pry_trace_reg_tests COMMAND pry_trace_reg_tests)
+set_tests_properties(pry_trace_reg_tests PROPERTIES TIMEOUT 300)
+
+# ---- proc_trace M7 syscall tier: policy, SSN map, ETW trigger, source manager, decoder, session (no driver, no ETW) ----
+# FakeTraceDriver and FakeEtwSystemLogger stand in for the driver and the system logger; ntdll and win32u are
+# synthetic PE images built by the test.
+add_executable(pry_trace_syscall_tests tests/trace_syscall_tests.cpp
+    ${PRY_TRACE_SOURCES} ${PRY_TRACE_SVC_SOURCES})
+target_include_directories(pry_trace_syscall_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/comm)
+target_compile_definitions(pry_trace_syscall_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(pry_trace_syscall_tests PRIVATE /Z7 /bigobj)
+target_link_libraries(pry_trace_syscall_tests PRIVATE unofficial::sqlite3::sqlite3 advapi32 bcrypt shell32 ws2_32)
+add_test(NAME pry_trace_syscall_tests COMMAND pry_trace_syscall_tests)
+set_tests_properties(pry_trace_syscall_tests PROPERTIES TIMEOUT 300)

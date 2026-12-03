@@ -3,7 +3,7 @@
 
 #define PRY_MAX_TRANSFER_BYTES (64ull * 1024 * 1024)
 
-NTSTATUS PryHandleMemRead(_In_ WDFREQUEST Request, _In_ BOOLEAN Kernel, _In_ BOOLEAN Physical, _Out_ SIZE_T* Info)
+NTSTATUS PryHandleMemRead(_In_ PRY_REQ Request, _In_ BOOLEAN Kernel, _In_ BOOLEAN Physical, _Out_ SIZE_T* Info)
 {
     NTSTATUS st;
     PRY_MEM_REQ req;
@@ -74,7 +74,7 @@ NTSTATUS PryHandleMemRead(_In_ WDFREQUEST Request, _In_ BOOLEAN Kernel, _In_ BOO
     return st;
 }
 
-NTSTATUS PryHandleMemWrite(_In_ WDFREQUEST Request, _In_ BOOLEAN Kernel, _In_ BOOLEAN Physical, _Out_ SIZE_T* Info)
+NTSTATUS PryHandleMemWrite(_In_ PRY_REQ Request, _In_ BOOLEAN Kernel, _In_ BOOLEAN Physical, _Out_ SIZE_T* Info)
 {
     NTSTATUS st;
     PRY_MEM_REQ req;
@@ -176,7 +176,7 @@ NTSTATUS PryHandleMemWrite(_In_ WDFREQUEST Request, _In_ BOOLEAN Kernel, _In_ BO
     return st;
 }
 
-NTSTATUS PryInOut(_In_ WDFREQUEST Request, _In_ SIZE_T InSize, _In_ SIZE_T OutSize,
+NTSTATUS PryInOut(_In_ PRY_REQ Request, _In_ SIZE_T InSize, _In_ SIZE_T OutSize,
                     _Out_ PVOID* In, _Out_ PVOID* Out)
 {
     NTSTATUS st;
@@ -196,7 +196,7 @@ NTSTATUS PryInOut(_In_ WDFREQUEST Request, _In_ SIZE_T InSize, _In_ SIZE_T OutSi
     return STATUS_SUCCESS;
 }
 
-SIZE_T PryHandleAlloc(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleAlloc(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_USER_ALLOC_IN in;
     PVOID out;
@@ -215,7 +215,7 @@ SIZE_T PryHandleAlloc(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(result);
 }
 
-SIZE_T PryHandleFree(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleFree(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_USER_FREE_IN in;
     PVOID out;
@@ -233,7 +233,7 @@ SIZE_T PryHandleFree(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(result);
 }
 
-SIZE_T PryHandleProtect(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleProtect(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_USER_PROTECT_IN in;
     PVOID out;
@@ -251,7 +251,7 @@ SIZE_T PryHandleProtect(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(result);
 }
 
-SIZE_T PryHandleKmemAlloc(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleKmemAlloc(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_KMEM_ALLOC_IN in;
     PVOID out;
@@ -269,7 +269,7 @@ SIZE_T PryHandleKmemAlloc(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(result);
 }
 
-SIZE_T PryHandleKmemFree(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleKmemFree(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_KMEM_FREE_IN in;
     PVOID out;

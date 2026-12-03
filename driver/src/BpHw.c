@@ -1129,17 +1129,40 @@ VOID PryOnThreadNotify(_In_ HANDLE ProcessId, _In_ HANDLE ThreadId, _In_ BOOLEAN
     }
 }
 
-// classic (non-Ex) callback: receives the PEPROCESS instead of the pid — used
-// as a fallback because PsSetCreateThreadNotifyRoutineEx demands /INTEGRITYCHECK
-VOID PryOnThreadNotifyClassic(_In_ PEPROCESS Process, _In_ HANDLE ThreadId, _In_ BOOLEAN Create)
+// classic (non-Ex) callback -- used as a fallback because
+// PsSetCreateThreadNotifyRoutineEx demands /INTEGRITYCHECK. Registered with
+// PsSetCreateThreadNotifyRoutine, so it MUST be PCREATE_THREAD_NOTIFY_ROUTINE
+// shape: (HANDLE ProcessId, HANDLE ThreadId, BOOLEAN Create). ProcessId is a
+// process ID HANDLE, NOT a PEPROCESS -- forward it verbatim, never dereference
+// it or pass it to PsGetProcessId. The former PEPROCESS parameter was handed
+// to PsGetProcessId, which read [pid+0x1D0] (e.g. first thread event pid
+// 0x8B0) and bugchecked 0x1E on the mapped route, where this classic fallback
+// actually runs.
+//
+// compile-time callback-contract check, scoped to this one callback and
+// changing no project-wide warning state. MSVC C is SILENT on function-pointer
+// parameter-type drift (the PEPROCESS-first shape built with no diagnostic at
+// all), so the pins below elevate only the diagnostics that do fire:
+// C4028 from the definition-vs-declaration and the shape-pin redeclaration
+// (drifted parameter types, including a joint header+definition drift like the
+// one that shipped), and C4113/C4133 from the assignment to the WDK type
+// (arity or conversion drift). A signature regression now fails the build
+// instead of bugchecking a target.
+#pragma warning(push)
+#pragma warning(error: 4024 4047 4113 4133 4028)
+VOID PryOnThreadNotifyClassic(_In_ HANDLE ProcessId, _In_ HANDLE ThreadId, _In_ BOOLEAN Create)
 {
     // forward BOTH create and exit notifications, so the auto-prune of
     // dead per-thread HW BPs also runs on classic-callback builds.
-    if (!Process) {
-        return;
-    }
-    PryOnThreadNotify(PsGetProcessId(Process), ThreadId, Create);
+    PryOnThreadNotify(ProcessId, ThreadId, Create);
 }
+
+// pin 1: hold the wrapper to the WDK callback typedef
+static PCREATE_THREAD_NOTIFY_ROUTINE const PryOnThreadNotifyClassicTypeCheck =
+    PryOnThreadNotifyClassic;
+// pin 2: re-state the exact PCREATE_THREAD_NOTIFY_ROUTINE parameter shape
+VOID PryOnThreadNotifyClassic(_In_ HANDLE ProcessId, _In_ HANDLE ThreadId, _In_ BOOLEAN Create);
+#pragma warning(pop)
 
 // ---- reap breakpoint records when their process exits ----------
 // A per-pid HW record (and any SW int3 record) otherwise outlives its

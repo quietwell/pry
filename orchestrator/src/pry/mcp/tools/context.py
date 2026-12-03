@@ -58,6 +58,22 @@ class Context:
         #              "eof": bool, "reason": str, "owner": str}}
         self._follows: dict[str, dict[str, Any]] = {}
         self._follow_next: int = 1
+        # deferred run_script cleanup — a background run_script uploads
+        # its script and detaches it; the file must outlive the spawn
+        # (deleting it right after run_detached raced cmd/powershell,
+        # which hadn't opened it yet). Deleted at the first
+        # detached_status/tail/kill that observes the job finished, and
+        # swept per view / at session end otherwise.
+        # {(view, handle_id): remote script path}
+        self._script_cleanup: dict[tuple[str, str], str] = {}
+        # fix-13 crash/health watch state — one entry per
+        # target_manage(action='health_watch_start'). Same shape rule as
+        # the follows above: ids are globally unique so the map stays
+        # flat. {watch_id: {"watch_id", "view", "interval_s", "task",
+        #                   "ring" (bounded deque of event rows), "seq",
+        #                   "polls", "last_error", ...}}
+        self._health_watches: dict[str, dict[str, Any]] = {}
+        self._health_next: int = 1
         # watchdog auto-kick state — one entry per file_manage(auto_kick).
         # Same shape rule: ids are globally unique, each entry gains 'owner'.
         # {wdg_id (as str): {"task": Task, "id": int, "deadline_ms": int,
@@ -96,7 +112,8 @@ class Context:
         # was re-pointed to a new address back through the heal hook.
         for _setter, _fn in (
                 ("set_registry_provider", lambda: self._registry),
-                ("set_link_heal_hook", self._on_link_healed)):
+                ("set_link_heal_hook", self._on_link_healed),
+                ("set_view_released_hook", self._on_view_released)):
             _set = getattr(session, _setter, None)
             if callable(_set):
                 try:
@@ -186,6 +203,30 @@ class Context:
         except Exception:  # noqa: BLE001
             pass
 
+    def _on_view_released(self, name: str) -> None:
+        """The session tore down view *name*'s client (disconnect /
+        owner release / shutdown). The fix-13 health watches polling it
+        stop with it (plan §13.4)."""
+        self.stop_health_watches(name)
+
+    def stop_health_watches(self, view: str | None = None) -> list[str]:
+        """Cancel the fix-13 health-watch task(s); ``view=None`` stops
+        every watch (the orchestrator-shutdown sweep). Returns the watch
+        ids stopped; never raises."""
+        stopped: list[str] = []
+        for wid, st in list(self._health_watches.items()):
+            if view is not None and st.get("view") != view:
+                continue
+            task = st.get("task")
+            if task is not None and not task.done():
+                task.cancel()
+            st["stopped"] = True
+            st["stopped_reason"] = st.get("stopped_reason") or (
+                "view_released" if view else "shutdown")
+            self._health_watches.pop(wid, None)
+            stopped.append(wid)
+        return stopped
+
     def get_current_session_id(self, client_id: str) -> str:
         """Return the ledger session-id bound to ``client_id`` (``""`` if none).
 
@@ -203,7 +244,9 @@ class Context:
         """Invalidate orchestrator-side state orphaned by a view's
         reboot/agent-restart: log follows streaming from the old lifetime,
         watchdog auto-kicks (watchdog state lives in the driver — gone on a
-        new boot), debug attach leases, and view-scoped ownership tags.
+        new boot), debug attach leases, deferred run_script temp files
+        (their detached jobs died with the old lifetime), and view-scoped
+        ownership tags.
         Agent-side artifacts (resX spill files) are reported by the caller,
         never deleted. Returns a summary dict."""
         swept: dict[str, Any] = {"view": view, "follows": [],
@@ -231,6 +274,10 @@ class Context:
         for k in [k for k in self._attach_leases if k[0] == view]:
             self._attach_leases.pop(k, None)
             swept["attach_leases"].append(f"{k[0]}:{k[1]}")
+        try:
+            swept["script_cleanup"] = await self.sweep_script_cleanup(view)
+        except Exception:  # noqa: BLE001 — sweep is best-effort
+            pass
         if self.ownership is not None:
             try:
                 for cat in await self.ownership.categories():
@@ -240,6 +287,32 @@ class Context:
             except Exception:  # noqa: BLE001 — sweep is best-effort
                 pass
         return swept
+
+    async def sweep_script_cleanup(self, view: str | None = None) -> list[str]:
+        """Best-effort deletion of uploaded ``run_script`` temp files whose
+        detached job never got a finishing ``detached_status``/
+        ``detached_tail``/``detached_kill``.
+
+        With *view*, only that view's entries (its detached jobs died with
+        the reboot/agent-restart that triggered the sweep). Without, every
+        remaining entry — the session-shutdown path. Never raises; returns
+        the deleted remote paths."""
+        from .exec_ import _cleanup_script
+        removed: list[str] = []
+        for key in [k for k in self._script_cleanup
+                    if view is None or k[0] == view]:
+            path = self._script_cleanup.pop(key, None)
+            if not path:
+                continue
+            c = self.session.clients.get(key[0])
+            if c is None:  # view gone — nothing can delete the file
+                continue
+            try:
+                await _cleanup_script(c, path)
+                removed.append(path)
+            except Exception:  # noqa: BLE001 — sweep is best-effort
+                pass
+        return removed
 
     def _pump_view(self, view: str | None) -> str:
         return view or self.session.primary

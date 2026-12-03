@@ -91,9 +91,28 @@ def _tls_gate_refused() -> dict:
 def _is_kernel_name(name: str) -> bool:
     """``.kernel`` suffix on ``name=`` means "pin to the driver view".
     tls_manage is umagent-only — reject explicit kernel pins with a
-    clear hint."""
+    clear hint (see ``_kernel_pin_can_route`` for the fix-05 escape)."""
     n = (name or "").strip().lower()
     return n.endswith(".kernel") or n == "kernel"
+
+
+def _kernel_pin_can_route(ctx, name: str) -> bool:
+    """Fix-05 follow-up: an explicit ``.kernel`` pin is let through when
+    the targeted view's linked sibling (its ``AgentClient.fallback`` —
+    the same-machine ``.user`` view) is connected and routing.auto_fallback
+    is on. The call then reaches the client-level UNIMPLEMENTED fallback
+    and the envelope reports ``routed_via``; when either condition fails
+    the umagent-only refusal stands."""
+    try:
+        c = ctx.session.clients.get(ctx.session.resolve_view_name(name))
+        if c is None or getattr(c, "fallback", None) is None:
+            return False
+        if not bool(getattr(c, "auto_fallback", True)):
+            return False
+        return bool(getattr(getattr(ctx.cfg, "routing", None),
+                            "auto_fallback", True))
+    except Exception:  # noqa: BLE001 — a guard must never crash the call
+        return False
 
 
 def _tls_int(v: object) -> int:
@@ -437,8 +456,13 @@ def register(mcp, ctx: Context) -> None:
                                         TLS_ACTIONS, _TLS_ACTION_HELP)
             if action == "actions":
                 return _actions_help("tls_manage", _TLS_ACTION_HELP)
-            # umagent-only enforcement, same shape as net_manage.
-            if _is_kernel_name(name):
+            # umagent-only enforcement, same shape as net_manage —
+            # including the fix-05 escape: a routable explicit .kernel
+            # pin is dispatched so the client-level UNIMPLEMENTED
+            # fallback can reroute it (the envelope reports routed_via).
+            route_pin = _is_kernel_name(name) and \
+                _kernel_pin_can_route(ctx, name)
+            if _is_kernel_name(name) and not route_pin:
                 return _j({
                     "ok": False, "kind": "bad_arg",
                     "error": ("tls_manage is umagent-only — TLS hooks are "
@@ -453,7 +477,9 @@ def register(mcp, ctx: Context) -> None:
                 resolved = ctx.session.resolve_view_name(name)
             except Exception:
                 resolved = name
-            if _is_kernel_name(resolved):
+            # fix-05: a routable explicit .kernel pin (route_pin) passes
+            # through — bare / .user names keep this refusal.
+            if _is_kernel_name(resolved) and not route_pin:
                 return _j({
                     "ok": False, "kind": "no_target",
                     "error": ("tls_manage: no .user view connected on "

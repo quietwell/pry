@@ -1,7 +1,7 @@
 #include "PryDriver.h"
 #include "dispatch_internal.h"
 
-SIZE_T PryHandleProcessList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleProcessList(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PVOID buf;
     SIZE_T len;
@@ -28,7 +28,7 @@ SIZE_T PryHandleProcessList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_PROC_LIST_HDR) + (SIZE_T)count * sizeof(PRY_PROC_ENTRY);
 }
 
-SIZE_T PryHandleModules(_In_ WDFREQUEST Request, _In_ BOOLEAN Kernel, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleModules(_In_ PRY_REQ Request, _In_ BOOLEAN Kernel, _Out_ NTSTATUS* Status)
 {
     PRY_MODULES_IN in;
     PVOID out;
@@ -48,7 +48,7 @@ SIZE_T PryHandleModules(_In_ WDFREQUEST Request, _In_ BOOLEAN Kernel, _Out_ NTST
     {
         PVOID buf;
         SIZE_T len;
-        if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(PRY_MODULES_HDR), &buf, &len))) {
+        if (NT_SUCCESS(PryOutput(Request, sizeof(PRY_MODULES_HDR), &buf, &len))) {
             capacity = (UINT32)((len - sizeof(PRY_MODULES_HDR)) / sizeof(PRY_MODULE_ENTRY));
         }
     }
@@ -67,7 +67,7 @@ SIZE_T PryHandleModules(_In_ WDFREQUEST Request, _In_ BOOLEAN Kernel, _Out_ NTST
     return sizeof(PRY_MODULES_HDR) + (SIZE_T)count * sizeof(PRY_MODULE_ENTRY);
 }
 
-SIZE_T PryHandleVadList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleVadList(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_VAD_IN in;
     PVOID out;
@@ -86,7 +86,7 @@ SIZE_T PryHandleVadList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     {
         PVOID buf;
         SIZE_T len;
-        if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(PRY_VAD_HDR), &buf, &len))) {
+        if (NT_SUCCESS(PryOutput(Request, sizeof(PRY_VAD_HDR), &buf, &len))) {
             capacity = (UINT32)((len - sizeof(PRY_VAD_HDR)) / sizeof(PRY_VAD_ENTRY));
         }
     }
@@ -100,7 +100,7 @@ SIZE_T PryHandleVadList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_VAD_HDR) + (SIZE_T)count * sizeof(PRY_VAD_ENTRY);
 }
 
-SIZE_T PryHandleHandleList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleHandleList(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_HANDLE_IN in;
     PVOID out;
@@ -119,7 +119,7 @@ SIZE_T PryHandleHandleList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     {
         PVOID buf;
         SIZE_T len;
-        if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(PRY_HANDLE_HDR), &buf, &len))) {
+        if (NT_SUCCESS(PryOutput(Request, sizeof(PRY_HANDLE_HDR), &buf, &len))) {
             capacity = (UINT32)((len - sizeof(PRY_HANDLE_HDR)) / sizeof(PRY_HANDLE_ENTRY));
         }
     }
@@ -133,7 +133,7 @@ SIZE_T PryHandleHandleList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_HANDLE_HDR) + (SIZE_T)count * sizeof(PRY_HANDLE_ENTRY);
 }
 
-SIZE_T PryHandleCtxGet(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleCtxGet(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_CTX_HDR_IN in;
     PVOID out;
@@ -152,7 +152,7 @@ SIZE_T PryHandleCtxGet(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_CTX_HDR_OUT);
 }
 
-SIZE_T PryHandleCtxSet(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleCtxSet(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_CTX_HDR_IN in;
     PVOID inBuf, out;
@@ -188,7 +188,7 @@ SIZE_T PryHandleCtxSet(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
 // All three are METHOD_BUFFERED one-shots: fetch IN+OUT, delegate to the
 // Handles.c helper, forward Status. SelfProtEnterCall in Dispatcher.c
 // already brackets us so the ObCallback pre-op never strips our own opens.
-SIZE_T PryHandleHandleDup(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleHandleDup(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_HANDLE_DUP_IN in;
     PVOID out;
@@ -204,7 +204,7 @@ SIZE_T PryHandleHandleDup(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_HANDLE_DUP_OUT);
 }
 
-SIZE_T PryHandleHandleCloseRemote(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleHandleCloseRemote(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_HANDLE_CLOSE_IN in;
     PVOID out;
@@ -220,7 +220,7 @@ SIZE_T PryHandleHandleCloseRemote(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Statu
     return sizeof(PRY_HANDLE_CLOSE_OUT);
 }
 
-SIZE_T PryHandleHandleCompare(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleHandleCompare(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_HANDLE_CMP_IN in;
     PVOID out;
@@ -239,7 +239,7 @@ SIZE_T PryHandleHandleCompare(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
 // ---- SI #9 stack-walk dispatcher ------------------------------------------
 // METHOD_OUT_DIRECT since the frame array is variable-length; the IN block
 // still travels in the ordinary system buffer.
-SIZE_T PryHandleThreadStackWalk(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleThreadStackWalk(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_STACKWALK_IN in;
     PVOID inBuf;
@@ -275,8 +275,8 @@ SIZE_T PryHandleThreadStackWalk(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
 // block travels in the system buffer; the HDR + trailers live in the
 // MDL'd output. PryThreadWaitInfo owns the full fill (header + optional
 // trailers) and reports total bytes written so the dispatcher can forward
-// the right length to WdfRequestCompleteWithInformation.
-SIZE_T PryHandleThreadWaitInfo(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+// the right length as the IRP's IoStatus.Information.
+SIZE_T PryHandleThreadWaitInfo(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_WAIT_INFO_IN in;
     PVOID inBuf;
@@ -306,7 +306,7 @@ SIZE_T PryHandleThreadWaitInfo(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
 // METHOD_OUT_DIRECT: rows are variable-length (0..PRY_IRP_LIST_MAX
 // entries). IN block carries the TID + MaxEntries cap in the system
 // buffer; the HDR + packed row trailer live in the MDL'd output.
-SIZE_T PryHandleThreadIrpList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleThreadIrpList(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_IRP_LIST_IN in;
     PVOID inBuf;

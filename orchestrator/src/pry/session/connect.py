@@ -449,6 +449,10 @@ class SessionConnectMixin:
         change = self.note_boot_identity(key, status)
         if change:
             status["boot_change"] = change
+        # Fix-05 item 2: a freshly stored view may complete a kernel/user
+        # pair — link the two so the RPC wrapper can reroute UNIMPLEMENTED
+        # calls between them.
+        self._link_view_fallbacks()
         return status
 
     def drop_view_ref(self, name: str, owner: str) -> bool:
@@ -464,6 +468,40 @@ class SessionConnectMixin:
         if refs[owner] <= 0:
             refs.pop(owner, None)
         return True
+
+    def set_view_released_hook(self, fn) -> None:
+        """Register ``fn(view_name)`` to run when a view's client is
+        actually torn down (disconnect / owner release). The Context uses
+        it to stop per-view background work (fix-13 health watches);
+        duck-typed like ``set_link_heal_hook`` so stub sessions without
+        it keep working."""
+        self._view_released_hook = fn
+
+    def _fire_view_released(self, name: str) -> None:
+        hook = getattr(self, "_view_released_hook", None)
+        if hook is None:
+            return
+        try:
+            hook(name)
+        except Exception:  # noqa: BLE001 — teardown hook is best-effort
+            pass
+
+    def _link_view_fallbacks(self) -> None:
+        """Fix-05 item 2: cross-link each connected '<machine>.kernel' /
+        '<machine>.user' pair so the RPC wrapper can transparently
+        reroute an UNIMPLEMENTED call to the sibling view that serves it
+        (and stamp every client with its view key). Recomputed from
+        ``self.clients`` — a disconnected or replaced view loses its
+        pairing on both sides automatically."""
+        for key, client in self.clients.items():
+            client.view_name = key
+            client.fallback = None
+        for machine in {self.machine_of(k) for k in self.clients}:
+            kern = self.clients.get(f"{machine}.kernel")
+            user = self.clients.get(f"{machine}.user")
+            if kern is not None and user is not None:
+                kern.fallback = user
+                user.fallback = kern
 
     async def disconnect(self, name: str | None = None,
                          owner: str | None = None) -> dict[str, Any]:
@@ -488,9 +526,13 @@ class SessionConnectMixin:
                 self.refs.pop(n, None)
                 self.stop_boot_monitor(n)
                 self.stop_link_watch(n)
+                self._fire_view_released(n)
                 if client is not None:
+                    client.fallback = None
                     await client.close()
             self._repoint_primary()
+            # Fix-05 item 2: a closed view breaks its kernel/user pair.
+            self._link_view_fallbacks()
             return {"ok": True, "disconnected": names}
         targets = [name] if name else list(self.clients)
         closed: list[str] = []
@@ -509,12 +551,16 @@ class SessionConnectMixin:
                 self.refs.pop(n, None)
                 self.stop_boot_monitor(n)
                 self.stop_link_watch(n)
+                self._fire_view_released(n)
                 if client is not None:
+                    client.fallback = None
                     await client.close()
                 closed.append(n)
             else:
                 partial.append(n)
         self._repoint_primary()
+        # Fix-05 item 2: a closed view breaks its kernel/user pair.
+        self._link_view_fallbacks()
         return {"ok": True, "disconnected": closed, "partial_release": partial}
 
     def _repoint_primary(self) -> None:
@@ -547,8 +593,12 @@ class SessionConnectMixin:
                 self.refs.pop(n, None)
                 self.stop_boot_monitor(n)
                 self.stop_link_watch(n)
+                self._fire_view_released(n)
                 if client is not None:
+                    client.fallback = None
                     await client.close()
                 released.append(n)
         self._repoint_primary()
+        # Fix-05 item 2: a closed view breaks its kernel/user pair.
+        self._link_view_fallbacks()
         return released

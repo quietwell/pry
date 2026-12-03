@@ -85,6 +85,15 @@ def safe_basename(name: str, default: str = "file.bin") -> str:
     return base[:200]
 
 
+def listing_leaf(name: str) -> str:
+    """The file name of a directory-listing entry.
+
+    The agent's ListDir names every entry by its full path (the directory joined with the file
+    name), so a listing name joined onto the directory again repeats the directory. This is the
+    last segment under Windows rules and nothing else is changed."""
+    return PureWindowsPath(str(name or "").replace("/", "\\")).name
+
+
 def note_artifact(path: str | Path, sha256: str, size: int = -1,
                   mtime: float = -1.0) -> None:
     """Record ``path -> sha256`` in the process index (thread-safe).

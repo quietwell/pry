@@ -3,9 +3,11 @@
 ``whoami``.
 
 ``status`` carries the degraded-view warn banner (``PRY_DEGRADED_WARN_MS``)
-and the pry-driver health probe. ``host_info`` wraps every security
-pair in the confidence envelope shape (`{value, confidence, source}`)
-callers already know from ``sysinfo``.
+and the pry-driver health probe. ``sysinfo`` is flat: every field has a
+sibling ``<field>_source`` and unknown provenance reads back as null —
+never a ``{value, confidence, source}`` wrapper (finalize collapses those
+at the default verbosity). ``host_info`` keeps the grouped payload where
+each security pair stays a ``{value, source}`` pair.
 """
 
 from __future__ import annotations
@@ -433,26 +435,194 @@ async def do_status(ctx, *, name: str, fast_fail: bool,
 
 
 async def do_sysinfo(ctx, *, name: str) -> str:
+    # Flat, honest posture summary (plan pry-mcp-fixes #10a). Every
+    # field carries a sibling ``<field>_source`` ("driver" | "api" |
+    # "wmi" | "registry" | "default" | "unknown") instead of the old
+    # {value, confidence, note} wrappers — finalize()'s
+    # _collapse_flag_wrappers silently stripped those wrappers at the
+    # default verbosity, leaving bare (and driver-absent-misleading)
+    # booleans on the wire. A value whose source is unknown is emitted
+    # as null with ``<field>_source: "unknown"`` — never a proto
+    # default. The security booleans come from the host_info pairs
+    # only: StatusResponse's flags are exactly the driver-absent proto
+    # defaults this rewrite exists to stop trusting.
     view = ctx.session.resolve_view_name(name)
-    s = await ctx.session.require_client(view).status()
-    driver_present = str(s.get("driver_state", "")).upper() in (
-        "DRIVER_SERVICE", "DRIVER_MANUAL_MAPPED", "SERVICE", "MANUAL_MAPPED")
-    def _honest(v):
-        if driver_present:
-            return v
-        return {"value": v, "confidence": "driver-absent-default",
-                "note": "load the driver before trusting this field"}
-    return _j({
-        "ok": True,
-        "driver_present": driver_present,
-        "os": s.get("os_version"),
-        "build": s.get("os_build"),
-        "testsigning": _honest(s.get("testsigning")),
-        "hvci": _honest(s.get("hvci")),
-        "driver_state": s.get("driver_state"),
-        "patchguard_expected": _honest(s.get("patchguard_expected")),
-        "agent_uptime_ms": s.get("agent_uptime_ms"),
-    })
+    client = ctx.session.require_client(view)
+    st_res, hi_res = await asyncio.gather(
+        client.status(),
+        client.host_info(include_security_products=False,
+                         include_hardware=True),
+        return_exceptions=True)
+    if isinstance(st_res, BaseException):
+        # Status failing means the channel itself is gone — there is
+        # nothing honest to report from either half.
+        raise st_res
+    s = st_res
+    hi_ok = (not isinstance(hi_res, BaseException)
+             and isinstance(hi_res, dict) and bool(hi_res.get("ok")))
+    hi = hi_res if hi_ok else {}
+    sec = hi.get("security") or {}
+    osr = hi.get("os") or {}
+    hw = hi.get("hardware") or {}
+
+    def _pair(p):
+        # host_info security probes arrive as {value, source} pairs. A
+        # pair whose source is "unknown" is a proto default, not a
+        # measurement, so it reads back as unknown.
+        if isinstance(p, dict) and "value" in p:
+            src = str(p.get("source") or "unknown")
+            if src == "unknown":
+                return None, "unknown"
+            return p.get("value"), src
+        return None, "unknown"
+
+    out: dict[str, Any] = {}
+
+    # ---- OS / build block -------------------------------------------------
+    if s.get("os_version"):
+        out["os"], out["os_source"] = s["os_version"], "api"
+    elif osr.get("product_name"):
+        out["os"], out["os_source"] = osr["product_name"], "registry"
+    else:
+        out["os"], out["os_source"] = None, "unknown"
+    build_val = s.get("os_build") or osr.get("build_major") or None
+    out["build"] = build_val
+    out["build_source"] = "api" if build_val is not None else "unknown"
+    full = str(osr.get("full_build_string") or "")
+    ubr_val = osr.get("build_ubr")
+    if isinstance(ubr_val, int) and ubr_val:
+        out["ubr"], out["ubr_source"] = ubr_val, "registry"
+    elif hi_ok and "." in full and full.rsplit(".", 1)[1].isdigit():
+        out["ubr"], out["ubr_source"] = int(full.rsplit(".", 1)[1]), "registry"
+    else:
+        # build_ubr 0 is indistinguishable from "never read" on the
+        # wire — report unknown rather than a fake 0.
+        out["ubr"], out["ubr_source"] = None, "unknown"
+    out["build_full"] = full or None
+    if out["build_full"] and out["ubr"] is not None:
+        out["build_full_source"] = "registry"
+    elif out["build_full"]:
+        out["build_full_source"] = "api"
+    else:
+        out["build_full_source"] = "unknown"
+
+    # ---- security posture -------------------------------------------------
+    for out_key, sec_key in (("testsigning", "testsigning"),
+                             ("secureboot", "secureboot"),
+                             ("kernel_debugger", "kernel_debugger"),
+                             ("kva_shadow", "kva_shadow"),
+                             ("vbs_configured", "vbs_enabled")):
+        val, src = _pair(sec.get(sec_key))
+        out[out_key] = val
+        out[f"{out_key}_source"] = src
+    # VBS/HVCI *running* state is a 10b WMI probe. Read it defensively:
+    # an absent field is unknown — never false.
+    for out_key in ("hvci_running", "vbs_running"):
+        val, src = _pair(sec.get(out_key))
+        out[out_key] = val
+        out[f"{out_key}_source"] = src
+
+    # ---- patchguard -------------------------------------------------------
+    # "armed" | "disabled_by_kd" | "unknown", from the agent's
+    # patchguard_state heuristic and the kernel-debugger probe.
+    kd = out["kernel_debugger"]
+    if kd is not None:
+        kd = bool(kd)
+    pg_state = str(sec.get("patchguard_state") or "").strip().lower()
+    if kd is True or pg_state == "kd_disables_pg":
+        out["patchguard"] = "disabled_by_kd"
+        out["patchguard_source"] = (
+            out["kernel_debugger_source"] if kd is not None else "unknown")
+    elif kd is False:
+        out["patchguard"] = "armed"
+        out["patchguard_source"] = out["kernel_debugger_source"]
+    else:
+        # No trustworthy kernel-debugger evidence. The agent's
+        # "expected" verdict is computed from that same flag, so with
+        # the probe unknown the verdict is unknown — never "armed"
+        # from a default.
+        out["patchguard"] = "unknown"
+        out["patchguard_source"] = "unknown"
+
+    # ---- hypervisor / virtualization --------------------------------------
+    vendor = str(hw.get("hypervisor_vendor") or "")
+    if hi_ok:
+        out["hypervisor_vendor"] = vendor
+        out["hypervisor_vendor_source"] = "api"
+        out["hypervisor_present"] = bool(vendor)
+        out["hypervisor_present_source"] = "api"
+    else:
+        out["hypervisor_vendor"] = None
+        out["hypervisor_vendor_source"] = "unknown"
+        out["hypervisor_present"] = None
+        out["hypervisor_present_source"] = "unknown"
+    virt_refined = str(hw.get("virtualization") or "")
+    is_vm = hw.get("is_vm")
+    if virt_refined:
+        # 10b classifier (CPUID + SMBIOS) supersedes today's is_vm.
+        out["virtualization"] = virt_refined
+        out["virtualization_source"] = "api"
+    elif isinstance(is_vm, bool):
+        out["virtualization"] = "vm" if is_vm else "bare_metal"
+        out["virtualization_source"] = "api"
+    else:
+        out["virtualization"] = "unknown"
+        out["virtualization_source"] = "unknown"
+
+    # ---- SMBIOS identity (10b registry read) ------------------------------
+    for out_key, hw_key in (("system_manufacturer", "system_manufacturer"),
+                            ("system_model", "system_model")):
+        val = hw.get(hw_key)
+        if isinstance(val, str) and val:
+            out[out_key] = val
+            out[f"{out_key}_source"] = "registry"
+        else:
+            out[out_key] = None
+            out[f"{out_key}_source"] = "unknown"
+
+    # ---- driver / uptime --------------------------------------------------
+    drv = s.get("driver_state")
+    if drv:
+        out["driver_state"] = drv
+        out["driver_state_source"] = "api"
+        out["driver_present"] = str(drv).upper() in (
+            "DRIVER_SERVICE", "DRIVER_MANUAL_MAPPED", "SERVICE",
+            "MANUAL_MAPPED")
+        out["driver_present_source"] = "api"
+    else:
+        out["driver_state"] = None
+        out["driver_state_source"] = "unknown"
+        out["driver_present"] = None
+        out["driver_present_source"] = "unknown"
+    up = s.get("agent_uptime_ms")
+    out["agent_uptime_ms"] = up if isinstance(up, int) else None
+    out["agent_uptime_ms_source"] = "api" if isinstance(up, int) else "unknown"
+
+    # ---- deprecated alias (one release) ----------------------------------
+    # `patchguard_expected` reads as patchguard == "armed" where the
+    # verdict is known; where it is unknown the alias is null with the
+    # rest of the unknowns — never a bare false.
+    out["patchguard_expected"] = (
+        out["patchguard"] == "armed" if out["patchguard"] != "unknown" else None)
+    # Item 12a: seed the per-view security-posture cache
+    # (session/sysinfo_cache.py) with what this round-trip just measured —
+    # memory_manage va_translate's VBS/SLAT caveat reuses it. Only a real
+    # host_info answer seeds it: a failed probe must not freeze "unknown"
+    # into the cache. Duck-typed so stub sessions keep working.
+    if hi_ok:
+        note_posture = getattr(ctx.session, "note_sysinfo_posture", None)
+        if note_posture is not None:
+            try:
+                from ....session.sysinfo_cache import security_posture
+                note_posture(view, security_posture(hi))
+            except Exception:  # noqa: BLE001 — cache seeding is best-effort
+                pass
+    warns = [
+        "deprecated: patchguard_expected is a one-release alias for "
+        "patchguard == 'armed' and will be removed next release — use "
+        "patchguard ('armed' | 'disabled_by_kd' | 'unknown')",
+    ]
+    return _j({"ok": True, **out, "warnings": warns})
 
 
 async def do_host_info(ctx, *, name: str,
@@ -461,9 +631,10 @@ async def do_host_info(ctx, *, name: str,
     # v8: broad target-machine fingerprint. Grouped payload with
     # identity / os / security / hardware / uptime, and each
     # posture bit is a {value, source} pair — we lift that into
-    # the confidence-envelope shape callers already know from
-    # sysinfo. Older agents come back with a clean ok:false so
-    # the LLM sees a real gap instead of a fabricated default.
+    # the confidence-envelope shape ({value, confidence, source}).
+    # (sysinfo is flat now — see do_sysinfo.) Older agents come back
+    # with a clean ok:false so the LLM sees a real gap instead of a
+    # fabricated default.
     view = ctx.session.resolve_view_name(name)
     client = ctx.session.require_client(view)
     raw = await client.host_info(

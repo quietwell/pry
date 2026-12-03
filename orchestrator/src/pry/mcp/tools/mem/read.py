@@ -8,6 +8,7 @@ scatter the "which path am I on" validation.
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 from ..._coverage import coverage as _coverage
@@ -20,6 +21,36 @@ from ._common import (
     _looks_mmio_guard,
 )
 
+# hash=: digest algorithm for read; compare_hash=<hex digest> implies
+# the algorithm from the digest length when hash= was not given.
+_HASH_BY_DIGEST_LEN = {64: "sha256", 40: "sha1", 32: "md5"}
+_HASH_ALGOS = ("sha256", "sha1", "md5")
+
+
+def _apply_hash(payload: dict, data: bytes, algo: str, compare: str) -> None:
+    """Replace the raw bytes with a digest (plan fix #6).
+
+    ``algo`` is '' | 'sha256' | 'sha1' | 'md5'; ``compare`` is a hex
+    digest matched case-insensitively, implying ``algo`` from its own
+    length when the caller did not pick one. The digest covers exactly
+    the bytes in ``data`` — what the read actually returned, even when
+    short. Drops ``hex``/``ascii`` so a hash-only read is small;
+    ``values``/``layout`` from ``decode=`` stay untouched.
+    """
+    if not algo and not compare:
+        return
+    algo = (algo or _HASH_BY_DIGEST_LEN.get(len(compare), "")).lower()
+    if not algo:
+        raise ValueError(
+            f"compare_hash length {len(compare)} matches no digest "
+            "algorithm (use 64/40/32 hex chars, or pass hash=)")
+    payload[algo] = hashlib.new(algo, data).hexdigest()
+    if compare:
+        payload["hash_match"] = payload[algo] == compare.lower()
+    payload.pop("hex", None)
+    payload.pop("ascii", None)
+    payload["hashed_bytes"] = len(data)
+
 
 async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
                       space: str, decode: Any, reads: list[dict] | None,
@@ -28,7 +59,8 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
                       include_ascii: bool, allow_fault: bool,
                       allow_mmio: bool, partial: bool,
                       timeout_s: float, offset: int,
-                      kernel_lookup: bool) -> str:
+                      kernel_lookup: bool,
+                      hash: str = "", compare_hash: str = "") -> str:
     # `offset` used to be a silent no-op on read
     # (the read branch never referenced it while `apply_page_opts`
     # consumed it for list actions). A caller migrating from a
@@ -44,6 +76,26 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
                              "shifted read."),
                    "hint": f"add offset to address before calling: "
                            f"address = base + 0x{offset:X}"})
+    # hash=/compare_hash= (plan fix #6): validate once here so every
+    # return path below can hand the values to `_apply_hash`
+    # unconditionally. compare_hash with no hash= picks the algorithm
+    # from the digest length (64 -> sha256, 40 -> sha1, 32 -> md5).
+    if hash:
+        hash = hash.lower()
+        if hash not in _HASH_ALGOS:
+            return _j({"ok": False, "kind": "invalid_parameter",
+                       "error": ("read: hash must be one of "
+                                 "'sha256', 'sha1', 'md5' (or empty)"),
+                       "hint": "hash='sha256' to get just a digest"})
+    if compare_hash and not hash and \
+            len(compare_hash) not in _HASH_BY_DIGEST_LEN:
+        return _j({"ok": False, "kind": "invalid_parameter",
+                   "error": (f"read: compare_hash has length "
+                             f"{len(compare_hash)}, which matches no "
+                             "digest algorithm; pass hash=<algo> or a "
+                             "64/40/32-hex-char digest"),
+                   "hint": "compare_hash='<64 hex chars>' implies "
+                           "hash='sha256'"})
     # batch mode — a list of {va, size, decode?} dicts.
     # Every row runs independently; a single failed row appears as
     # {address, error, size:0} and the rest of the batch still
@@ -89,6 +141,14 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
                             row["truncated"] = True
                         if decoded.get("remainder_hex"):
                             row["remainder_hex"] = decoded["remainder_hex"]
+                # each row gets its own digest; a per-row hash= /
+                # compare_hash= overrides the top-level one. An invalid
+                # per-row value raises into the salvage handler below
+                # and only that row errors.
+                _apply_hash(row, row_data,
+                            spec["hash"] if "hash" in spec else hash,
+                            (spec["compare_hash"]
+                             if "compare_hash" in spec else compare_hash))
                 results.append(row)
             except Exception as exc:  # noqa: BLE001 - per-row salvage: one bad va must not sink the batch
                 addr_hint = ""
@@ -190,6 +250,7 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
                 payload["truncated"] = True
         if include_ascii or not decode:
             payload["ascii"] = _ascii(data)
+        _apply_hash(payload, data, hash, compare_hash)
         payload["coverage"] = _coverage("mem-read", "complete")
         return _j(payload)
     n = size or 64
@@ -219,14 +280,17 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
         data = await c.mem_read_all(pid, addr, n, space,
                                      allow_fault=allow_fault,
                                      timeout=timeout_s or None)
-        return _j({"address": hex(addr), "size": len(data),
-                   "hex": data.hex(), "ascii": _ascii(data),
-                   "stream": True,
-                   "coverage": _coverage(
-                       "mem-read",
-                       "complete" if len(data) >= n else "partial",
-                       *(["read_failed_mid_buffer"]
-                         if len(data) < n else []))})
+        payload: dict[str, Any] = {
+            "address": hex(addr), "size": len(data),
+            "hex": data.hex(), "ascii": _ascii(data),
+            "stream": True,
+            "coverage": _coverage(
+                "mem-read",
+                "complete" if len(data) >= n else "partial",
+                *(["read_failed_mid_buffer"]
+                  if len(data) < n else []))}
+        _apply_hash(payload, data, hash, compare_hash)
+        return _j(payload)
     if partial:
         # v6 kernel PARTIAL: caller wants the valid prefix
         # + the offset of the first hole. Surface both.
@@ -236,17 +300,20 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
                                 timeout=timeout_s or None)
         data, meta = got
         hole = int(meta.get("read_bytes", len(data))) < n
-        return _j({"address": hex(addr), "size": len(data),
-                   "requested": n,
-                   "hex": data.hex(), "ascii": _ascii(data),
-                   "partial": True,
-                   "read_bytes": meta.get("read_bytes", len(data)),
-                   "first_bad_offset": meta.get("first_bad_offset", 0),
-                   "coverage": _coverage(
-                       "mem-read",
-                       "partial" if hole else "complete",
-                       *(["read_failed_mid_buffer"] if hole
-                         else []))})
+        payload: dict[str, Any] = {
+            "address": hex(addr), "size": len(data),
+            "requested": n,
+            "hex": data.hex(), "ascii": _ascii(data),
+            "partial": True,
+            "read_bytes": meta.get("read_bytes", len(data)),
+            "first_bad_offset": meta.get("first_bad_offset", 0),
+            "coverage": _coverage(
+                "mem-read",
+                "partial" if hole else "complete",
+                *(["read_failed_mid_buffer"] if hole
+                  else []))}
+        _apply_hash(payload, data, hash, compare_hash)
+        return _j(payload)
     try:
         # vNEXT T3.1 (PR#5): allow_mmio opts the physical read
         # out of the default-deny guard. want_meta=True surfaces
@@ -353,6 +420,7 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
             payload["remainder_hex"] = decoded["remainder_hex"]
     if include_ascii or not decode:
         payload["ascii"] = _ascii(data)
+    _apply_hash(payload, data, hash, compare_hash)
     payload["coverage"] = _coverage(
         "mem-read", "complete" if len(data) >= n else "partial",
         *(["read_failed_mid_buffer"] if len(data) < n else []))

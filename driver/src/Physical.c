@@ -107,6 +107,25 @@ BOOLEAN PryPhysRead64(_In_ UINT64 Pa, _Out_ UINT64* Value)
     return NT_SUCCESS(st) && done == 8;
 }
 
+// Item 12b: shared per-walk effective-permission assembly for PryWalkVaEx /
+// PryTranslateVaEx's EffFlags out-param (item 12b): bit0 W is the ANDed
+// R/W (bit 1) across every walked level, bit1 U/S the ANDed user bit
+// (bit 2), bit2 NX the OR of NX (bit 63) across every walked level, and
+// bit3 G (bit 8) / bit4 D (bit 6) / bit5 A (bit 5) come from the LEAF
+// descriptor only.
+static UINT32 PryVaEffFlags(_In_ UINT64 Rw, _In_ UINT64 Us, _In_ UINT64 Nx,
+                            _In_ UINT64 Leaf)
+{
+    UINT32 f = 0;
+    if (Rw & 2) f |= 0x1u;
+    if (Us & 4) f |= 0x2u;
+    if (Nx) f |= 0x4u;
+    if (Leaf & 0x100u) f |= 0x8u;  // G
+    if (Leaf & 0x40u) f |= 0x10u;  // D
+    if (Leaf & 0x20u) f |= 0x20u;  // A
+    return f;
+}
+
 // v12: the raw four-level walk under a caller-chosen CR3. Physical reads
 // only (MmCopyMemory / MmMapIoSpaceEx) — safe from PASSIVE regardless of
 // whose tables are being walked, and the only piece shared by translate,
@@ -114,14 +133,17 @@ BOOLEAN PryPhysRead64(_In_ UINT64 Pa, _Out_ UINT64* Value)
 // LeafEntry reports the descriptor that maps VA (PTE for 4 KiB, PDE/PDPTE
 // for large pages) with one adjustment: bit1 (RW) is the EFFECTIVE write
 // bit — present iff every walked level granted write. Other leaf bits are
-// the descriptor verbatim.
+// the descriptor verbatim. EffFlags reports the effective page
+// permissions (see PryVaEffFlags above).
 BOOLEAN PryWalkVaEx(_In_ UINT64 Va, _In_ UINT64 Cr3,
                       _Out_ UINT64* PhysicalAddress, _Out_ UINT64* LeafEntry,
-                      _Out_ UINT32* PageSizeShift)
+                      _Out_ UINT32* PageSizeShift, _Out_opt_ UINT32* EffFlags)
 {
     UINT64 pml4;
     UINT64 pml4e, pdpte, pde, pte;
     UINT64 rw = 2; // ANDed across levels; survives into LeafEntry bit1
+    UINT64 us = 4; // ANDed across levels (bit 2); EffFlags bit1
+    UINT64 nx = 0; // ORed across levels (bit 63); EffFlags bit2
 
     *PhysicalAddress = 0;
     if (LeafEntry) {
@@ -129,6 +151,9 @@ BOOLEAN PryWalkVaEx(_In_ UINT64 Va, _In_ UINT64 Cr3,
     }
     if (PageSizeShift) {
         *PageSizeShift = 0;
+    }
+    if (EffFlags) {
+        *EffFlags = 0;
     }
     pml4 = Cr3 & 0x000FFFFFFFFFF000ull;
     if (!pml4) {
@@ -138,10 +163,14 @@ BOOLEAN PryWalkVaEx(_In_ UINT64 Va, _In_ UINT64 Cr3,
         return FALSE;
     }
     rw &= pml4e;
+    us &= pml4e;
+    nx |= pml4e & (1ull << 63);
     if (!PryPhysRead64((pml4e & 0x000FFFFFFFFFF000ull) + ((Va >> 30) & 0x1FF) * 8, &pdpte) || !(pdpte & 1)) {
         return FALSE;
     }
     rw &= pdpte;
+    us &= pdpte;
+    nx |= pdpte & (1ull << 63);
     if (pdpte & 0x80) { // 1 GiB page
         *PhysicalAddress = (pdpte & 0x000FFFFFC0000000ull) + (Va & 0x3FFFFFFFull);
         if (PageSizeShift) {
@@ -150,12 +179,17 @@ BOOLEAN PryWalkVaEx(_In_ UINT64 Va, _In_ UINT64 Cr3,
         if (LeafEntry) {
             *LeafEntry = (pdpte & ~2ull) | (rw & 2);
         }
+        if (EffFlags) {
+            *EffFlags = PryVaEffFlags(rw, us, nx, pdpte);
+        }
         return TRUE;
     }
     if (!PryPhysRead64((pdpte & 0x000FFFFFFFFFF000ull) + ((Va >> 21) & 0x1FF) * 8, &pde) || !(pde & 1)) {
         return FALSE;
     }
     rw &= pde;
+    us &= pde;
+    nx |= pde & (1ull << 63);
     if (pde & 0x80) { // 2 MiB page
         *PhysicalAddress = (pde & 0x000FFFFFFFE00000ull) + (Va & 0x1FFFFFull);
         if (PageSizeShift) {
@@ -164,18 +198,26 @@ BOOLEAN PryWalkVaEx(_In_ UINT64 Va, _In_ UINT64 Cr3,
         if (LeafEntry) {
             *LeafEntry = (pde & ~2ull) | (rw & 2);
         }
+        if (EffFlags) {
+            *EffFlags = PryVaEffFlags(rw, us, nx, pde);
+        }
         return TRUE;
     }
     if (!PryPhysRead64((pde & 0x000FFFFFFFFFF000ull) + ((Va >> 12) & 0x1FF) * 8, &pte) || !(pte & 1)) {
         return FALSE;
     }
     rw &= pte;
+    us &= pte;
+    nx |= pte & (1ull << 63);
     *PhysicalAddress = (pte & 0x000FFFFFFFFFF000ull) + (Va & 0xFFFull);
     if (PageSizeShift) {
         *PageSizeShift = 12;
     }
     if (LeafEntry) {
         *LeafEntry = (pte & ~2ull) | (rw & 2);
+    }
+    if (EffFlags) {
+        *EffFlags = PryVaEffFlags(rw, us, nx, pte);
     }
     return TRUE;
 }
@@ -189,7 +231,9 @@ BOOLEAN PryWalkVaEx(_In_ UINT64 Va, _In_ UINT64 Cr3,
 BOOLEAN PryTranslateVaEx(_In_ UINT64 Va, _In_ UINT64 Cr3, _In_ UINT64 Pid,
                            _Out_ UINT64* PhysicalAddress,
                            _Out_opt_ UINT32* PageSizeShift,
-                           _Out_opt_ UINT64* UsedCr3)
+                           _Out_opt_ UINT64* UsedCr3,
+                           _Out_opt_ UINT64* LeafEntry,
+                           _Out_opt_ UINT32* EffFlags)
 {
     UINT64 effCr3 = 0;
 
@@ -199,6 +243,12 @@ BOOLEAN PryTranslateVaEx(_In_ UINT64 Va, _In_ UINT64 Cr3, _In_ UINT64 Pid,
     }
     if (UsedCr3) {
         *UsedCr3 = 0;
+    }
+    if (LeafEntry) {
+        *LeafEntry = 0;
+    }
+    if (EffFlags) {
+        *EffFlags = 0;
     }
 
     if (Cr3) {
@@ -232,12 +282,12 @@ BOOLEAN PryTranslateVaEx(_In_ UINT64 Va, _In_ UINT64 Cr3, _In_ UINT64 Pid,
     if (UsedCr3) {
         *UsedCr3 = effCr3;
     }
-    return PryWalkVaEx(Va, effCr3, PhysicalAddress, NULL, PageSizeShift);
+    return PryWalkVaEx(Va, effCr3, PhysicalAddress, LeafEntry, PageSizeShift, EffFlags);
 }
 
 BOOLEAN PryTranslateVa(_In_ UINT64 Va, _Out_ UINT64* PhysicalAddress)
 {
-    return PryTranslateVaEx(Va, 0, 0, PhysicalAddress, NULL, NULL);
+    return PryTranslateVaEx(Va, 0, 0, PhysicalAddress, NULL, NULL, NULL, NULL);
 }
 
 // One-page read via MmCopyMemory(MM_COPY_MEMORY_PHYSICAL). Documented and

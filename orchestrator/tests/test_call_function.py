@@ -176,7 +176,9 @@ async def test_call_user_happy_path(tmp_path, monkeypatch):
         "address": "0x7FFB0000", "call_args": ["1", "0x22"], "timeout_ms": 5000})
     assert body["ok"] is True, body
     assert body["status"] == "completed"
-    assert body["return_value"] == 0x1234
+    # return_value is an address on this surface — hex-stringified by
+    # HEX_ADDRESS_KEYS (fix plan §2.3).
+    assert body["return_value"] == "0x1234"
     assert body["return_value_hex"] == "0x1234"
 
     req = fake.calls[-1]
@@ -240,7 +242,7 @@ async def test_call_timeout_passthrough(tmp_path, monkeypatch):
     assert body["ok"] is True, body
     assert body["status"] == "timeout"
     assert body["thread_tid"] == 77
-    assert body["stub_va"] == 0x3000
+    assert body["stub_va"] == "0x3000"
     assert "free" in body["hint"]
 
 

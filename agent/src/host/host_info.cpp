@@ -35,6 +35,11 @@
 #include <winternl.h>
 #include <intrin.h>
 
+// COM/WMI for the Win32_DeviceGuard running-state probe (VBS/HVCI).
+#include <objbase.h>
+#include <oleauto.h>
+#include <Wbemidl.h>
+
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -44,6 +49,9 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "wbemuuid.lib")
 
 namespace pry::host {
 
@@ -431,30 +439,132 @@ void ProbeSecureBoot(HostInfo& out)
                                std::to_string(err));
 }
 
-void ProbeKernelDebugger(HostInfo& out)
+// ---------------------------------------------------------------- WMI ----
+// Minimal one-shot COM/WMI read of
+// root\Microsoft\Windows\DeviceGuard: Win32_DeviceGuard — the
+// authoritative source for the VBS/HVCI *running* state (the DeviceGuard
+// registry keys only say "configured"). No ATL/_bstr_t; every failure
+// leaves the corresponding "seen" bit clear so the caller reports
+// source "unknown" instead of guessing.
+struct DeviceGuardState {
+    bool vbs_status_seen = false;   // VirtualizationBasedSecurityStatus read
+    bool vbs_running = false;       // ... == 2
+    bool hvci_seen = false;         // SecurityServicesRunning read
+    bool hvci_running = false;      // ... contains 2
+};
+
+DeviceGuardState WmiQueryDeviceGuard()
 {
-    auto fn = NtQSIFn();
-    if (fn == nullptr) {
-        return;
+    DeviceGuardState out;
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool co_inited = (hr == S_OK || hr == S_FALSE);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+        return out;
     }
-    KDBG k{};
-    ULONG ret = 0;
-    NTSTATUS st = fn((ULONG)SI_SystemKernelDebuggerInformation, &k, sizeof(k), &ret);
-    if (NT_SUCCESS(st)) {
-        out.kernel_debugger.value = (k.KernelDebuggerEnabled && !k.KernelDebuggerNotPresent);
-        out.kernel_debugger.source = "api";
-    } else {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "0x%08lx", (unsigned long)st);
-        out.probe_errors.push_back(std::string("kernel_debugger: ") + buf);
+    struct CoUninitGuard {
+        bool armed;
+        ~CoUninitGuard()
+        {
+            if (armed) {
+                CoUninitialize();
+            }
+        }
+    } co_guard{co_inited};
+
+    // Per-process COM security; RPC_E_TOO_LATE (someone already set it,
+    // or COM raced us) is fine to ignore.
+    (void)CoInitializeSecurity(nullptr, -1, nullptr, nullptr,
+                               RPC_C_AUTHN_LEVEL_DEFAULT,
+                               RPC_C_IMP_LEVEL_IMPERSONATE,
+                               nullptr, EOAC_NONE, nullptr);
+
+    IWbemLocator* locator = nullptr;
+    hr = CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+                          IID_IWbemLocator, (void**)&locator);
+    if (FAILED(hr) || locator == nullptr) {
+        return out;
     }
+    IWbemServices* svc = nullptr;
+    wchar_t ns[] = L"ROOT\\Microsoft\\Windows\\DeviceGuard";  // BSTR in-params
+    hr = locator->ConnectServer(ns,
+                                nullptr, nullptr, nullptr, 0, nullptr,
+                                nullptr, &svc);
+    locator->Release();
+    if (FAILED(hr) || svc == nullptr) {
+        return out;
+    }
+    hr = CoSetProxyBlanket(svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+                           RPC_C_AUTHN_LEVEL_CALL,
+                           RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+    if (FAILED(hr)) {
+        svc->Release();
+        return out;
+    }
+    IEnumWbemClassObject* en = nullptr;
+    wchar_t wql[] = L"WQL";  // BSTR in-params
+    wchar_t query[] =
+        L"SELECT VirtualizationBasedSecurityStatus, "
+        L"SecurityServicesRunning FROM Win32_DeviceGuard";
+    hr = svc->ExecQuery(wql, query,
+                        WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                        nullptr, &en);
+    if (FAILED(hr) || en == nullptr) {
+        svc->Release();
+        return out;
+    }
+    IWbemClassObject* obj = nullptr;
+    ULONG got = 0;
+    hr = en->Next(WBEM_INFINITE, 1, &obj, &got);
+    en->Release();
+    if (FAILED(hr) || got == 0 || obj == nullptr) {
+        svc->Release();
+        return out;
+    }
+
+    VARIANT vt{};
+    if (SUCCEEDED(obj->Get(L"VirtualizationBasedSecurityStatus", 0, &vt,
+                           nullptr, nullptr))) {
+        if (vt.vt == VT_I4 || vt.vt == VT_UI4) {
+            const uint32_t vbs_status = (vt.vt == VT_I4) ? (uint32_t)vt.lVal
+                                                         : (uint32_t)vt.ulVal;
+            out.vbs_status_seen = true;
+            out.vbs_running = (vbs_status == 2);  // 2 == running
+        }
+        VariantClear(&vt);
+    }
+    vt = VARIANT{};
+    if (SUCCEEDED(obj->Get(L"SecurityServicesRunning", 0, &vt,
+                           nullptr, nullptr))) {
+        // NULL/empty array = nothing running. Element value 2 == HVCI
+        // (Hypervisor-enforced Code Integrity).
+        out.hvci_seen = true;
+        if (vt.vt == (VT_ARRAY | VT_I4) || vt.vt == (VT_ARRAY | VT_UI4)) {
+            SAFEARRAY* sa = vt.parray;
+            LONG lo = 0;
+            LONG hi = -1;
+            if (sa != nullptr &&
+                SUCCEEDED(SafeArrayGetLBound(sa, 1, &lo)) &&
+                SUCCEEDED(SafeArrayGetUBound(sa, 1, &hi))) {
+                for (LONG i = lo; i <= hi; ++i) {
+                    long elem = 0;
+                    if (SUCCEEDED(SafeArrayGetElement(sa, &i, &elem)) &&
+                        elem == 2) {
+                        out.hvci_running = true;
+                    }
+                }
+            }
+        }
+        VariantClear(&vt);
+    }
+    obj->Release();
+    svc->Release();
+    return out;
 }
 
 void ProbeVbsAndCredGuard(HostInfo& out)
 {
-    // Registry-only probe. WMI (Win32_DeviceGuard) is authoritative but
-    // heavy and can stall on a busy target; we keep the collector fast and
-    // note "registry" confidence so the LLM knows.
+    // Registry probes first — cheap and never stall, but they only say
+    // "configured" (pry-mcp-fixes #10b adds the WMI RUNNING state below).
     static constexpr const wchar_t* kDgHvci =
         L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\"
         L"HypervisorEnforcedCodeIntegrity";
@@ -481,6 +591,25 @@ void ProbeVbsAndCredGuard(HostInfo& out)
             out.hvci.value = enabled != 0;
             out.hvci.source = "registry";
         }
+    }
+
+    // RUNNING state via WMI Win32_DeviceGuard. WMI can stall on a busy
+    // target, so it is best-effort: a failed read leaves the flag at
+    // source "unknown" and lands in probe_errors — never a guessed false.
+    DeviceGuardState dg = WmiQueryDeviceGuard();
+    if (dg.vbs_status_seen) {
+        out.vbs_running.value = dg.vbs_running;
+        out.vbs_running.source = "wmi";
+    } else {
+        out.probe_errors.push_back(
+            "vbs_running: Win32_DeviceGuard query failed");
+    }
+    if (dg.hvci_seen) {
+        out.hvci_running.value = dg.hvci_running;
+        out.hvci_running.source = "wmi";
+    } else {
+        out.probe_errors.push_back(
+            "hvci_running: Win32_DeviceGuard query failed");
     }
 }
 
@@ -552,18 +681,6 @@ void ProbeKvaShadow(HostInfo& out)
     std::snprintf(buf, sizeof(buf), "kva_shadow: NtQSI(196) failed 0x%08lx",
                   (unsigned long)st);
     out.probe_errors.push_back(buf);
-}
-
-void ProbePatchGuard(HostInfo& out)
-{
-    // We can only say "expected" or "disabled by kd". A live PG probe
-    // isn't safe from userland — this is a heuristic based on the boot
-    // configuration flags.
-    if (out.kernel_debugger.value) {
-        out.patchguard_state = "kd_disables_pg";
-    } else {
-        out.patchguard_state = "expected";
-    }
 }
 
 // -------------------------------------------------------------- hardware ----
@@ -660,7 +777,30 @@ void ProbeHardware(HostInfo& out)
     }
 
     out.hypervisor_vendor = HypervisorVendor();
-    out.is_vm = !out.hypervisor_vendor.empty();
+    // CPUID leaf 0x40000003 EBX bit 0 (CreatePartitions) — only the
+    // Microsoft hypervisor family defines the leaf, so read it there.
+    // The Hyper-V ROOT partition holds the right; a guest does not.
+    bool create_partitions = false;
+    if (out.hypervisor_vendor == "Microsoft Hv") {
+        int r[4] = {0, 0, 0, 0};
+        __cpuid(r, 0x40000003);
+        create_partitions = ((uint32_t)r[1] & 1u) != 0;
+    }
+    // SMBIOS identity from the firmware cache the kernel copies into the
+    // registry on every boot (same strings Win32_ComputerSystem reports).
+    static constexpr const wchar_t* kBios =
+        L"HARDWARE\\DESCRIPTION\\System\\BIOS";
+    RegReadString(HKEY_LOCAL_MACHINE, kBios, L"SystemManufacturer",
+                  out.system_manufacturer);
+    RegReadString(HKEY_LOCAL_MACHINE, kBios, L"SystemProductName",
+                  out.system_model);
+    out.virtualization = ClassifyVirtualization(
+        out.hypervisor_vendor, create_partitions,
+        out.system_manufacturer, out.system_model);
+    // is_vm kept for pre-10b consumers, now derived from the refined
+    // classification so a Hyper-V HOST is no longer tagged as a VM just
+    // because it sees its own root hypervisor.
+    out.is_vm = (out.virtualization == "vm");
 }
 
 // ---------------------------------------------------------------- uptime ----
@@ -729,6 +869,46 @@ void ProbeSecurityProducts(HostInfo& out)
 }
 
 } // namespace
+
+// Kernel-debugger + PatchGuard heuristic, exported (pry::host::detail,
+// as declared in host_info.hpp) so the Status gRPC handler can fill
+// patchguard_state / patchguard_expected with the exact same probe
+// host_info uses (pry-mcp-fixes #10). Shares the anonymous-namespace
+// helpers above.
+namespace detail {
+
+void ProbeKernelDebugger(HostInfo& out)
+{
+    auto fn = NtQSIFn();
+    if (fn == nullptr) {
+        return;
+    }
+    KDBG k{};
+    ULONG ret = 0;
+    NTSTATUS st = fn((ULONG)SI_SystemKernelDebuggerInformation, &k, sizeof(k), &ret);
+    if (NT_SUCCESS(st)) {
+        out.kernel_debugger.value = (k.KernelDebuggerEnabled && !k.KernelDebuggerNotPresent);
+        out.kernel_debugger.source = "api";
+    } else {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "0x%08lx", (unsigned long)st);
+        out.probe_errors.push_back(std::string("kernel_debugger: ") + buf);
+    }
+}
+
+void ProbePatchGuard(HostInfo& out)
+{
+    // We can only say "expected" or "disabled by kd". A live PG probe
+    // isn't safe from userland — this is a heuristic based on the boot
+    // configuration flags.
+    if (out.kernel_debugger.value) {
+        out.patchguard_state = "kd_disables_pg";
+    } else {
+        out.patchguard_state = "expected";
+    }
+}
+
+} // namespace detail
 
 // enumerate IPv4 unicast addresses via GetAdaptersAddresses.
 // One row per address; adapter down + loopback are skipped. mac is
@@ -834,7 +1014,7 @@ void Collect(bool include_security_products, bool include_hardware,
         ProbeSecureBoot(out);
     }
     if (out.kernel_debugger.source == "unknown") {
-        ProbeKernelDebugger(out);
+        detail::ProbeKernelDebugger(out);
     }
 
     ProbeVbsAndCredGuard(out);
@@ -842,7 +1022,7 @@ void Collect(bool include_security_products, bool include_hardware,
     ProbeLsaProtected(out);
     ProbeCpuFeatures(out);
     ProbeKvaShadow(out);
-    ProbePatchGuard(out);
+    detail::ProbePatchGuard(out);
     // Uptimes always fill; PC/agent uptime never fails, and service
     // uptime is best-effort.
     ProbeUptimes(out, agent_uptime_ms);

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from ...symbols import ensure_pdb, resolve_rvas
 
@@ -21,7 +22,9 @@ class SymbolsApi:
     def ensure_pdb(self, binary_path: str) -> Path:
         return ensure_pdb(binary_path, self._cache_dir, self._allow_download, self._servers)
 
-    def resolve(self, binary_path: str, names: list[str]) -> dict[str, int]:
-        """name -> RVA. Names absent from the PDB are simply missing."""
+    def resolve(self, binary_path: str, names: list[str]) -> dict[str, Any]:
+        """name -> RVA. Names absent from the PDB are simply missing.
+        The map also carries a reserved ``symbol_source`` key
+        ("pdb" | "export" | "none")."""
         return resolve_rvas(binary_path, names, self._cache_dir, self._allow_download,
                             self._servers)

@@ -542,7 +542,9 @@ async def handle_read_qwords(ctx, c, *, pid: int, addr: int,
                "size": len(data),
                "hex": data.hex(),
                "values": decoded["values"],
-               "values_hex": [f"0x{v:016X}"
+               # values are exact hex strings now; values_hex keeps the
+               # fixed-width uppercase form for eyeballing.
+               "values_hex": [f"0x{int(v, 0):016X}"
                               for v in decoded["values"]],
                "layout": decoded["layout"],
                "truncated": decoded["truncated"]})

@@ -100,9 +100,14 @@ def _format_msr_rows(msr_addr: int, rows: list[dict[str, Any]]
             # untouched so callers can branch on `kind`.
             out.append(r)
             continue
+        # MSR values are u64 wire data — emit the exact hex string
+        # (JSON doubles mangle the top bits) plus a `value_int` mirror
+        # for arithmetic; finalize strips the mirror at normal verbosity.
+        v = int(r.get("value", 0))
         entry = {
             "core": int(r.get("core", 0)),
-            "value": int(r.get("value", 0)),
+            "value": f"0x{v:x}",
+            "value_int": v,
             "nt_status": int(r.get("nt_status", 0)),
         }
         if name:

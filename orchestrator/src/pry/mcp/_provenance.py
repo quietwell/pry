@@ -71,6 +71,10 @@ _TABLE: dict[str, dict[str, str]] = {
         "rediscover": _TARGET,     # probes target endpoints
         # PR#2 T1.1c
         "wait_agent": _TARGET,     # cold-start endpoint discovery
+        # Crash/health watch (health_*): event rows quote target-side
+        # wevtutil output, dump names and timestamps — over-mark target.
+        "health_watch_start": _TARGET, "health_watch_poll": _TARGET,
+        "health_watch_stop": _TARGET, "health_wait": _TARGET,
         # The machine registry
         # (`machines_*`) and the SI #21 self-protection verbs
         # (`selfprot_*`) live in their own dispatchers. See the
@@ -392,6 +396,31 @@ _TABLE: dict[str, dict[str, str]] = {
         "actions": _TRUSTED,
         "install": _TARGET, "remove": _TARGET,
         "list": _TARGET, "stream": _TARGET, "http": _TARGET,
+    },
+    # mitm_manage: captured flows are target-authored (the traffic of the
+    # intercepted VM); control verbs echo the target script's answer.
+    "mitm_manage": {
+        "actions": _TRUSTED,
+        "start": _TARGET, "stop": _TARGET, "renew": _TARGET,
+        "status": _TARGET, "audit": _TARGET, "purge": _TARGET,
+        "flows": _TARGET, "flow": _TARGET, "har": _TARGET,
+    },
+    # trace_manage (proc_trace). Captured process, thread, image, file and
+    # registry activity and payload bytes are target-authored, and so is what
+    # start answers from the target. diff_profile reads session events, so it
+    # is target-derived too. The lifecycle, listing and profile-store verbs answer
+    # from orchestrator-side session state (server-authored).
+    "trace_manage": {
+        "actions": _TRUSTED,
+        "start": _TARGET,
+        "stop": _TRUSTED, "status": _TRUSTED, "list": _TRUSTED,
+        "purge": _TRUSTED, "audit": _TRUSTED,
+        "profile_create": _TRUSTED, "profile_list": _TRUSTED,
+        "profile_delete": _TRUSTED,
+        "events": _TARGET, "event": _TARGET, "tree": _TARGET,
+        "summary": _TARGET, "timeline": _TARGET, "find": _TARGET,
+        "tail": _TARGET, "export": _TARGET, "payload": _TARGET,
+        "file_reconstruct": _TARGET, "diff_profile": _TARGET,
     },
     # svc_manage (umagent-only, read-only).
     # SCM-sourced rows carry target-authored display names, image paths,

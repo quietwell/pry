@@ -55,11 +55,11 @@ typedef struct _PRY_SELFPROT_STATE {
 
 static PRY_SELFPROT_STATE PrySp;
 
-// Per-dispatcher-thread reentry guard. The sequential queue serialises
-// IOCTLs; this depth lets a nested handle acquisition during one of our
-// IOCTL handlers short-circuit the strip. It's a plain counter — the KMDF
-// sequential queue guarantees one dispatcher thread at a time, so no
-// per-thread TLS is required for the first cut.
+// Per-dispatcher-thread reentry guard. Dispatch is serialised (the
+// dispatch lock in Device.c); this depth lets a nested handle acquisition
+// during one of our IOCTL handlers short-circuit the strip. It's a plain
+// counter — serialised dispatch means one dispatcher thread at a time, so
+// no per-thread TLS is required for the first cut.
 static volatile LONG PrySpOwnDepth;
 
 VOID PrySelfProtEnterCall(VOID)

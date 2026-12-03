@@ -48,6 +48,23 @@ process_manage(action="kill", pid=<pid>)
 target_manage(action="driver_unload")                            # or reboot the VM
 ```
 
+## 1a. Optional manual-map smoke
+
+Use this when the service/test-signing path is unsuitable. It needs HVCI off, `C:\pry\driver_helper.sys`, and the PDB matching the target's running ntoskrnl under `C:\pry\symbols`. Validate symbols without loading anything first:
+
+```powershell
+C:\pry\driver_mapper.exe --check-symbols --symbol-path C:\pry\symbols --log C:\pry\driver_mapper_symbols.log
+```
+
+Then unload the service driver and map once:
+
+```python
+target_manage(action="driver_unload")
+target_manage(action="driver_load", method="manual_map")
+```
+
+Success requires `DRIVER_MANUAL_MAPPED`, the expected ABI, and `PRY_FLAG_MANUAL_MAPPED`. The helper is removed after mapping; the mapped image and its registered function table remain until reboot. `driver_unload` deliberately answers `mapped_resident`. Persistent mapper evidence is appended to `C:\pry\driver_mapper.log`, including entry status and function-table state.
+
 ## 2. Pass criteria
 
 - verify_roundtrip exit 0 (full IOCTL matrix incl. procs, mods, kalloc)
@@ -56,7 +73,7 @@ target_manage(action="driver_unload")                            # or reboot the
 - upload → exec → download hash matches (`file_manage hash`)
 - dump_module produces a file whose `idb_open` succeeds and `decompile` returns output
 - findings ledger holds the recorded finding with evidence; report renders both formats
-- `npx @modelcontextprotocol/inspector` lists the 31 pry tools (`target_manage(action='tool_index')` prints the same map with a one-liner per tool)
+- `npx @modelcontextprotocol/inspector` lists the 35 pry tools (`target_manage(action='tool_index')` prints the same map with a one-liner per tool)
 - driver op log at `C:\Users\Public\Desktop\pry_kernel.log` shows each IOCTL
 
 ## 3. Failure triage
@@ -64,8 +81,8 @@ target_manage(action="driver_unload")                            # or reboot the
 | Symptom | Likely cause |
 |---|---|
 | driver gate ping fails | driver not loaded / not admin / TESTSIGNING off / cert not in target Root store |
-| manual map refused | HVCI on (check `target_manage sysinfo`), disable VBS on the VM |
-| APC remote call not queued | thread not alertable — use a fresh parked thread (mapper does) or kernel-mode flag |
+| manual map refused | HVCI on (check `target_manage sysinfo`), disable VBS on the VM; `driver_helper.sys` or the matching ntoskrnl PDB missing; running-kernel identity mismatch; or a driver already loaded. Check `C:\pry\driver_mapper.log`; run `driver_mapper.exe --check-symbols --symbol-path C:\pry\symbols` for the non-invasive symbol check |
+| APC remote call not queued | thread not alertable — use a fresh parked thread (or kernel-mode flag) |
 | dump fails IDA load | module dump taken mid-write; re-dump at a bp where the image is quiescent |
 | dbgeng symbols missing | set `_NT_SYMBOL_PATH` (config: `artifacts.pdb_cache`) |
 | `ida_manage open` times out on a 100 MB+ binary | use `open_async` + `open_status` — first idalib analysis can outrun the MCP request deadline; the shim keeps working after the client gives up. For hand-driven analysis pass `run_auto_analysis=false` in `args_json` and use `create_function(address)` + `exec_idapython` on the interesting eas, then run `auto_wait`. |

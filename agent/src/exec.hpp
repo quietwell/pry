@@ -18,6 +18,14 @@ struct RunResult {
     std::vector<BYTE> out;
     std::vector<BYTE> err;
     bool timedOut = false;
+    // fix14: PIDs still alive in the job object after a timeout/cancel
+    // kill — TerminateJobObject is a request, not a receipt (a child
+    // blocked in a kernel wait, or protected, can outlive it). Only
+    // meaningful when survivorsKnown is set: an empty survivors vector
+    // with survivorsKnown false means "nobody looked", not "nothing
+    // survived" (e.g. the job could not be assigned or queried).
+    std::vector<uint32_t> survivors;
+    bool survivorsKnown = false;
 };
 
 class ExecMgr;

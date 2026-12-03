@@ -608,6 +608,47 @@ _bulk([
 ])
 
 
+# ---- mitm_manage (system-root-trust HTTPS interception, kernel view) ------
+# start/renew are gated by allow_mitm (+ lab trust, no force: checked in the
+# tool). stop/purge are cleanup verbs: deliberately NOT gated by allow_mitm so
+# switching the flag off can never strand a machine with a trusted root.
+
+_bulk([
+    Capability(tool="mitm_manage", action="start", domain="network", object="mitm_session",
+               views=_KERNEL_ONLY,
+               mutating=True, gate="allow_mitm",
+               help="arm HTTPS interception with a temporary system-root CA; ACTUATOR (lab trust, no force)"),
+    Capability(tool="mitm_manage", action="renew", domain="network", object="mitm_session",
+               views=_KERNEL_ONLY,
+               mutating=True, gate="allow_mitm",
+               required=("ttl_s",),
+               help="extend the session TTL (never past the CA notAfter); ACTUATOR"),
+    Capability(tool="mitm_manage", action="stop", domain="network", object="mitm_session",
+               views=_KERNEL_ONLY,
+               mutating=True, gate="min_trust_actuator",
+               help="tear down the session and verify the target is clean (never gated by allow_mitm)"),
+    Capability(tool="mitm_manage", action="purge", domain="network", object="mitm_session",
+               views=_KERNEL_ONLY,
+               mutating=True, gate="min_trust_actuator",
+               help="sweep every PRY-MITM-* artifact on the target by name (never gated by allow_mitm)"),
+    Capability(tool="mitm_manage", action="status", domain="network", object="mitm_session",
+               views=_KERNEL_ONLY,
+               help="session state, remaining TTL, live target verification"),
+    Capability(tool="mitm_manage", action="audit", domain="network", object="mitm_session",
+               views=_KERNEL_ONLY,
+               help="residue report on the target (purge=true also sweeps)"),
+    Capability(tool="mitm_manage", action="flows", domain="network", object="mitm_flow",
+               help="captured flows, redacted by default (reveal=[...] is logged)"),
+    Capability(tool="mitm_manage", action="flow", domain="network", object="mitm_flow",
+               required=("id",),
+               help="one captured flow with headers/bodies, redacted by default"),
+    Capability(tool="mitm_manage", action="har", domain="network", object="mitm_flow",
+               help="HAR 1.2 export of captured flows, redacted by default"),
+    Capability(tool="mitm_manage", action="actions", domain="network", object="mitm_session",
+               help="per-verb discovery"),
+])
+
+
 # ---- dump_manage (slice 03 Feature 5 extension) ---------------------------
 
 _bulk([

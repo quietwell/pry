@@ -8,18 +8,28 @@ restart, port-check, auto-rollback on failure.
 
 driver: upload the new build as pry_driver.sys.new and verify its sha256
 against the local build BEFORE touching the live driver -> driver_unload ->
-back the live .sys up to prev\\pry_driver.<ts>.sys -> promote the staged
-file -> verify the on-disk sha -> driver_load. If driver_load fails the
-backup is restored and reloaded (rollback). If unload fails the driver is
-still resident: the verified .sys.new stays staged (exit 2) — NOTHING
-promotes it at reboot; reboot the target and re-run this script, which
-promotes the staged file before loading (and says so).
+back the live .sys up to prev\\pry_driver.<ts>.sys and verify the backup
+against the pre-swap sha -> promote the staged file -> verify the on-disk
+sha -> driver_load. An unproven backup aborts before anything is promoted.
+If driver_load fails the backup is restored, verified and reloaded
+(rollback). If unload fails the driver is still resident: the verified
+.sys.new stays staged (exit 2) — NOTHING promotes it at reboot; reboot the
+target and re-run this script, which promotes the staged file before
+loading (and says so).
+
+driver_mapper: upload the new build as driver_mapper.exe.new, verify its
+sha256 against the local build, then promote it in place (the live exe is
+renamed to .old first, so a locked image is never overwritten). Plain
+file swap only — no service bounce, no driver load/unload, no reboot.
+The operator-supplied driver_helper.sys next to it is NOT a component and
+is never touched.
 
 Every component's upload is verified (bytes + sha256 vs the local build)
 before anything is swapped; a mismatch aborts that component.
 
   orchestrator/.venv/Scripts/python.exe scripts/update_target.py --component all
   orchestrator/.venv/Scripts/python.exe scripts/update_target.py --component driver
+  orchestrator/.venv/Scripts/python.exe scripts/update_target.py --component driver_mapper   # loader alone
   orchestrator/.venv/Scripts/python.exe scripts/update_target.py --component tlscap   # capture DLL alone
   orchestrator/.venv/Scripts/python.exe scripts/update_target.py --clean
 """
@@ -57,6 +67,10 @@ COMPONENTS = {
     "driver": {
         "exe": REMOTE_DIR + r"\pry_driver.sys",
         "src": "build/driver/Release/pry_driver.sys",
+        # NOTE: if the driver is currently MANUAL-MAPPED (see PING
+        # PRY_FLAG_MANUAL_MAPPED) the resident image cannot be replaced
+        # until reboot - the file swap here only takes effect on the next
+        # service load or boot.
     },
     # Sidecar of umagent, not a service: the capture DLL tls_manage injects
     # into target processes. Pushed automatically before every umagent swap
@@ -67,13 +81,24 @@ COMPONENTS = {
         "src": "build/umagent/Release/pry_tlscap.dll",
         "sidecar": True,
     },
+    # Standalone manual-map loader (driver_mapper/): a plain file, not a
+    # service — pushed with the same verified staged swap as the tlscap
+    # sidecar (upload -> sha256 -> promote). No driver load/unload and no
+    # service bounce; the operator-supplied driver_helper.sys beside it is
+    # deliberately NOT a component and is never touched by this script.
+    "driver_mapper": {
+        "exe": REMOTE_DIR + r"\driver_mapper.exe",
+        "src": "build/driver_mapper/Release/driver_mapper.exe",
+        "plain_file": True,
+    },
 }
 
 # --clean: everything in C:\pry not in this set is quarantined to prev\<ts>\
 KEEP = {
     "pry_agent.exe", "pry_agent.new", "pry_umagent.exe", "pry_umagent.new",
     "pry_tlscap.dll", "pry_tlscap.dll.new",
-    "pry_driver.sys", "pry_driver.sys.new", "drv_exerciser.exe", "mapper.exe",
+    "pry_driver.sys", "pry_driver.sys.new", "drv_exerciser.exe",
+    "driver_mapper.exe", "driver_mapper.exe.new", "driver_helper.sys",
     "install_agent_service.ps1", "INSTALL.txt", "Start_PRY.bat",
     "PryTestSigning.cer",
     "watch", "prev", ".pry_trash",
@@ -153,11 +178,13 @@ async def wait_down(host: str, port: int, token: str, timeout_s: float = 30.0) -
 
 async def push_sidecar(c: AgentClient, comp: dict, src: Path) -> int:
     """Stage, verify and promote a plain file next to the service binaries
-    (pry_tlscap.dll). No service bounce: the DLL is only mapped into
-    *target* processes, never into the umagent. A copy that a hooked target
-    still has mapped cannot be overwritten, but it CAN be renamed, so the
-    live file is moved to .old and the verified .new takes its name. Targets
-    already hooked keep the old image until they unload it."""
+    (pry_tlscap.dll, driver_mapper.exe). No service bounce, no driver
+    load/unload: the DLL is only mapped into *target* processes, never
+    into the umagent, and the mapper is a plain cold-loader exe. A copy
+    that a hooked target still has mapped cannot be overwritten, but it
+    CAN be renamed, so the live file is moved to .old and the verified
+    .new takes its name. Targets already hooked keep the old image until
+    they unload it."""
     exe = comp["exe"]
     staged = exe + ".new"
     old = exe + ".old"
@@ -331,10 +358,23 @@ async def swap_service(host: str, port: int, token: str, comp: dict, src: Path,
 _DRIVER_LOADED = ("DRIVER_SERVICE", "DRIVER_MANUAL_MAPPED")
 
 
+def _shell_output(r: dict) -> str:
+    """Combined text of a shell/exerciser result in any result shape.
+
+    ``run_shell`` merges both streams into ``output``; ``run_exe`` and older
+    callers split them into ``stdout``/``stderr``. Read every shape so error
+    text and textual FAIL detection are not blind (exit-code checks are the
+    primary gate and stay untouched).
+    """
+    out = str(r.get("output") or "")
+    tail = (str(r.get("stdout") or "") + str(r.get("stderr") or ""))
+    return out if not tail or tail in out else out + tail
+
+
 async def _shell_ok(c: AgentClient, cmd: str, what: str) -> bool:
     r = await c.run_shell(cmd, "cmd", "", 15000)
     if r.get("exit_code") != 0:
-        print(f"    {what} failed: {((r.get('stderr') or '') + (r.get('stdout') or '')).strip()[:200]}")
+        print(f"    {what} failed: {_shell_output(r).strip()[:200]}")
         return False
     return True
 
@@ -379,15 +419,32 @@ async def swap_driver(c: AgentClient, src: Path) -> int:
                   "script (it promotes the staged file before loading)")
             return 2
 
-    # 3. back up the live .sys, promote the staged one, verify on disk
+    # 3. back up the live .sys and PROVE the backup against the pre-swap sha,
+    #    then promote the staged one, verify on disk. The backup is the only
+    #    rollback point — nothing promotes before it is proven.
     ts = int(time.time())
     backup = f"{REMOTE_DIR}\\prev\\pry_driver.{ts}.sys"
-    had_live = bool(await remote_sha(c, exe))
-    if had_live and not await _shell_ok(
-            c, f'if not exist "{REMOTE_DIR}\\prev" mkdir "{REMOTE_DIR}\\prev" & '
-               f'move /y "{exe}" "{backup}"', "backup of the live driver"):
-        print("FAIL: could not back up the live driver — not swapping")
-        return 1
+    live_sha = await remote_sha(c, exe)
+    had_live = bool(live_sha)
+    if had_live:
+        # separate calls on purpose: `if not exist ... mkdir ... & move ...`
+        # parses the `& move` as part of the IF's THEN clause — when prev\
+        # already exists the backup move silently never runs while ERRORLEVEL
+        # stays 0 and the update proceeds with no rollback point.
+        if not await _shell_ok(
+                c, f'if not exist "{REMOTE_DIR}\\prev" mkdir "{REMOTE_DIR}\\prev"',
+                "creation of the prev dir") \
+                or not await _shell_ok(c, f'move /y "{exe}" "{backup}"',
+                                      "backup of the live driver"):
+            print("FAIL: could not back up the live driver — not swapping")
+            return 1
+        if await remote_sha(c, backup) != live_sha:
+            print(f"FAIL: backup {backup} missing or not byte-identical to "
+                  "the live driver — not swapping")
+            if not await remote_sha(c, exe):
+                # the move took the live .sys away — put what we have back
+                await _shell_ok(c, f'move /y "{backup}" "{exe}"', "restore")
+            return 1
     if not await _shell_ok(c, f'move /y "{staged}" "{exe}"', "promote"):
         if had_live:
             await _shell_ok(c, f'move /y "{backup}" "{exe}"', "restore")
@@ -395,7 +452,7 @@ async def swap_driver(c: AgentClient, src: Path) -> int:
         return 1
     if await remote_sha(c, exe) != local_sha:
         print(f"FAIL: on-disk {exe} sha != local build after promote")
-        return await _rollback_driver(c, exe, backup, had_live)
+        return await _rollback_driver(c, exe, backup, had_live, live_sha)
     print(f"==> promoted {staged} -> {exe}"
           + (f" (previous build kept at {backup})" if had_live else ""))
 
@@ -404,13 +461,13 @@ async def swap_driver(c: AgentClient, src: Path) -> int:
     r = await c.driver_load(method="service")
     if not r.get("ok"):
         print(f"FAIL: driver_load: {r.get('error')}")
-        return await _rollback_driver(c, exe, backup, had_live)
+        return await _rollback_driver(c, exe, backup, had_live, live_sha)
     st = await c.status()
     ds, dv = st.get("driver_state"), st.get("driver_version")
     print(f"==> driver_state={ds} driver_version={dv}")
     if ds not in _DRIVER_LOADED:
         print("FAIL: driver not loaded after swap")
-        return await _rollback_driver(c, exe, backup, had_live)
+        return await _rollback_driver(c, exe, backup, had_live, live_sha)
     if st.get("driver_abi_version") and st.get("driver_abi_ok") is False:
         print(f"WARN: driver ABI v{st.get('driver_abi_version')} != agent "
               f"ABI v{st.get('agent_abi_version')} — rebuild/redeploy the "
@@ -418,7 +475,7 @@ async def swap_driver(c: AgentClient, src: Path) -> int:
     # in-place smoke: the exerciser exercises the same IOCTL surface the
     # orchestrator will use — catches a broken .sys before we call it good
     r = await c.run_shell("drv_exerciser.exe ping", "cmd", REMOTE_DIR, 20000)
-    out = (r.get("stdout") or "") + (r.get("stderr") or "")
+    out = _shell_output(r)
     if r.get("exit_code") != 0 or "FAIL" in out.upper():
         print(f"FAIL: drv_exerciser ping: {out.strip()[:200]}")
         return 1
@@ -427,8 +484,10 @@ async def swap_driver(c: AgentClient, src: Path) -> int:
 
 
 async def _rollback_driver(c: AgentClient, exe: str, backup: str,
-                           had_live: bool) -> int:
-    """Put the previous driver build back and reload it."""
+                           had_live: bool, backup_sha: str = "") -> int:
+    """Put the previous driver build back and reload it. ``backup_sha`` is the
+    pre-swap sha the backup was proven against — the restored file is checked
+    against it before the reload."""
     if not had_live:
         print("    no previous driver build to roll back to")
         return 1
@@ -444,6 +503,10 @@ async def _rollback_driver(c: AgentClient, exe: str, backup: str,
     if not await _shell_ok(c, f'copy /y "{backup}" "{exe}"', "restore"):
         print(f"FAIL: rollback could not restore {backup} — the target has "
               "no driver file; copy it back by hand")
+        return 1
+    if backup_sha and await remote_sha(c, exe) != backup_sha:
+        print(f"FAIL: restored {exe} is not the backed-up build — copy "
+              f"{backup} back by hand")
         return 1
     r = await c.driver_load(method="service")
     st = await c.status()
@@ -469,7 +532,7 @@ async def sweep(c: AgentClient) -> int:
         if r.get("exit_code") == 0:
             moved.append(base)
         else:
-            print(f"    could not move {base}: {(r.get('stderr') or '').strip()}")
+            print(f"    could not move {base}: {_shell_output(r).strip()}")
     print(f"==> quarantined {len(moved)} files -> {dest}")
     for m in moved:
         print(f"    {m}")
@@ -527,7 +590,8 @@ async def main() -> int:
     uport = cfg.get("targets", {}).get("user", {}).get("port", 50075)
     expect_sha = local_git_sha()
 
-    # "all" = the services + driver; the tlscap sidecar rides along with umagent
+    # "all" = the services + driver + driver_mapper; the tlscap sidecar rides
+    # along with umagent
     comps = ([n for n, v in COMPONENTS.items() if not v.get("sidecar")]
              if args.component == "all" else [args.component])
     if args.src and len(comps) != 1:
@@ -547,7 +611,7 @@ async def main() -> int:
             if name == "driver":
                 rc |= await swap_driver(c, src)
                 continue
-            if comp.get("sidecar"):
+            if comp.get("sidecar") or comp.get("plain_file"):
                 rc |= await push_sidecar(c, comp, src)
                 continue
             if name == "umagent":

@@ -23,6 +23,9 @@ message OpStatus {
 enum DriverState {
   DRIVER_ABSENT = 0;
   DRIVER_SERVICE = 1;
+  // Manual map (driver_mapper.exe): no SCM service; reported from the
+  // driver's PRY_FLAG_MANUAL_MAPPED PING flag. Resident until reboot -
+  // DriverUnload answers kind="mapped_resident" instead of stopping SCM.
   DRIVER_MANUAL_MAPPED = 2;
 }
 
@@ -113,6 +116,11 @@ message StatusResponse {
   uint32 driver_abi_version = 19;
   uint32 agent_abi_version = 20;
   bool driver_abi_ok = 21;
+  // pry-mcp-fixes #10b: PatchGuard heuristic from the same
+  // kernel-debugger probe HostInfo uses ("expected" | "kd_disables_pg" |
+  // "unknown"). Filled in both the driver-loaded and driver-absent
+  // branches; empty on agents that predate the field.
+  string patchguard_state = 22;
 }
 
 // Unauthenticated identity probe. The ONLY
@@ -145,11 +153,17 @@ message AdapterInfo {
 message DriverLoadRequest {
   enum Method {
     SERVICE = 0;      // test-signed service via SCM (NtLoadDriver path)
-    MANUAL_MAP = 1;   // custom mapper exe; HVCI must be off
+    // Cold map via the standalone driver_mapper.exe: the image's
+    // (NULL, NULL) entry builds \Driver\PryDrv itself (dual-mode driver
+    // entry). The mapped image is resident until reboot. HVCI must be off.
+    MANUAL_MAP = 1;
   }
   Method method = 1;
-  string image_path = 2;   // default: agent install dir pry_driver.sys
-  string mapper_path = 3;  // manual map only, default: agent dir mapper.exe
+  // Reserved; ignored by the agent. The agent always maps its configured
+  // driver image (agent --driver, default: agent dir pry_driver.sys) and
+  // launches its configured mapper - arbitrary image paths are refused.
+  string image_path = 2;
+  string mapper_path = 3;
 }
 message DriverUnloadRequest {
   bool delete_service = 1; // service path: stop + delete (reboot fallback documented)
@@ -296,6 +310,25 @@ message HostInfoResponse {
   // compares these to its last-known endpoint to detect NIC flaps and
   // feeds the rediscover candidate list.
   repeated AdapterInfo ipv4 = 95;
+
+  // ---- pry-mcp-fixes #10b: VBS/HVCI *running* state + virtualization
+  // classification. Same bool + <name>_source pair convention as the
+  // posture block above; "wmi" marks the Win32_DeviceGuard query
+  // (the registry pair above is "configured" only). Pre-10b agents leave
+  // the source empty — the orchestrator reads that as "unknown", never
+  // false.
+  bool vbs_running           = 96;
+  string vbs_running_source  = 97;
+  bool hvci_running          = 98;
+  string hvci_running_source = 99;
+  // "vm" | "bare_metal" | "bare_metal_hyperv_root" | "unknown" —
+  // CPUID hypervisor vendor + leaf 0x40000003 CreatePartitions bit +
+  // SMBIOS strings. Empty on pre-10b agents.
+  string virtualization      = 100;
+  // SMBIOS identity from HKLM\HARDWARE\DESCRIPTION\System\BIOS
+  // (SystemManufacturer / SystemProductName). Empty on pre-10b agents.
+  string system_manufacturer = 101;
+  string system_model        = 102;
 }
 
 // ------------------------- Static IPv4 pin ----
@@ -948,6 +981,20 @@ message VaTranslateResponse {
   bool present = 3;             // page mapped under the walked CR3
   uint64 cr3 = 4;               // CR3 the walk actually used (v12; 0 pre-v12)
   uint32 page_size_shift = 5;   // 12 (4 KiB), 21 (2 MiB), 30 (1 GiB); 0 unknown
+  // Item 12a (v13-tail): effective page permissions from the driver's
+  // page-table walk (PRY_VA_TRANSLATE_OUT's LeafEntry/EffFlags tail).
+  // flags_valid gates every field below: false means the reply predates
+  // the tail (old driver) or the page is not present — read the bools as
+  // unknown then, never as false. Old agents leave all of this at the
+  // proto defaults, which reads the same way.
+  uint64 leaf_entry = 6;        // raw leaf PTE/PDE/PDPTE; bit1 = effective R/W
+  bool flags_valid = 7;         // false: old driver or not present
+  bool writable = 8;            // EffFlags bit0: R/W ANDed across levels
+  bool user = 9;                // EffFlags bit1: U/S ANDed across levels
+  bool nx = 10;                 // EffFlags bit2: NX ORed across levels
+  bool global = 11;             // EffFlags bit3: leaf G (bit 8)
+  bool dirty = 12;              // EffFlags bit4: leaf D (bit 6)
+  bool accessed = 13;           // EffFlags bit5: leaf A (bit 5)
 }
 
 // v12: per-CPU IDT dump. The driver __sidt's each requested processor and
@@ -1686,6 +1733,10 @@ service Breakpoints {
 message UploadHeader {
   string path = 1;
   uint64 size = 2;
+  // fix #8: create missing parent folders of `path` before the temp open.
+  // Old agents ignore this field (proto3 default false) and old clients
+  // omit it — only ever append, never renumber.
+  bool create_parents = 3;
 }
 message UploadChunk {
   oneof payload {
@@ -1861,6 +1912,22 @@ message RunExeResponse {
   // v7: true when the agent had to kill the child on timeout. stdout_data
   // / stderr_data still carry whatever flushed before the kill.
   bool killed = 6;
+  // fix14: PIDs still alive in the job object after a timeout kill —
+  // TerminateJobObject is a request, not a receipt (a child blocked in a
+  // kernel wait, or protected, can outlive it). Valid only while
+  // survivors_known is set; an old agent leaves both unset and that must
+  // read as "unknown", never as "no survivors".
+  repeated uint32 survivor_pids = 7;
+  // fix14 presence sentinel. proto3 `repeated` carries no presence, so an
+  // empty survivor_pids cannot distinguish "old agent omitted the field"
+  // from "the kill was complete". This scalar is `optional` (proto3
+  // explicit presence) and gates the list: set = the agent enumerated the
+  // job and survivor_pids is authoritative; unset = unknown. Same
+  // presence story as RunShellResponse's timed_out/killed below — the
+  // implicit-presence style (RunExeResponse.timed_out/killed above) can
+  // not tell "old agent omitted" from "false", which is why the new
+  // scalars are `optional`.
+  optional bool survivors_known = 8;
 }
 
 message RunShellRequest {
@@ -1880,6 +1947,23 @@ message RunShellResponse {
   OpStatus status = 1;
   uint32 exit_code = 2;
   bytes output = 3;
+  // fix14: an agent-side timeout kill used to be indistinguishable from a
+  // normal exit 1 (this message had no timeout report at all). These two
+  // are `optional` (proto3 explicit presence) on purpose: an
+  // implicit-presence bool cannot tell "old agent omitted the field" from
+  // "false", and a missing field must read as UNKNOWN, never as "didn't
+  // time out". A current agent always sets both; a pre-fix agent leaves
+  // both unset and the orchestrator falls back to its elapsed-time
+  // heuristic (see plan §14).
+  optional bool timed_out = 4;
+  optional bool killed = 5;
+  // fix14: PIDs still alive in the job object after the kill — see
+  // RunExeResponse.survivor_pids. Repeated carries no presence of its
+  // own, so validity is gated on survivors_known below.
+  repeated uint32 survivor_pids = 6;
+  // fix14 presence sentinel for survivor_pids, same contract as
+  // RunExeResponse.survivors_known.
+  optional bool survivors_known = 7;
 }
 
 message StartShellRequest {
@@ -4183,4 +4267,464 @@ service DissectService {
   // multi-instance compare. Gated on
   // StatusResponse.dissect_version >= 2.
   rpc Compare (DissectCompareRequest) returns (DissectCompareResponse);
+}
+
+// ============================================================================
+// proc_trace - process trace service (see docs/specs/PROC_TRACE.md).
+//
+// Observe-only tracing of process and image activity (thread, file, registry,
+// handle, object and syscall classes follow in later milestones) for target
+// processes chosen by image glob, explicit pid, or follow-children from a
+// matched root. The kernel driver (PRY_FUNC_TRACE_* IOCTLs, ABI 0x8D0-0x8DF)
+// tracks the processes and emits records into one NonPaged byte ring; the agent
+// drains that ring into a per-session SQLite store on the target, under
+// C:/ProgramData/pry/trace/<session_id>/ with a SYSTEM-only ACL.
+//
+// Lifecycle: Start, then Heartbeat within every lease, then Stop. A session
+// whose lease lapses is stopped by the agent with reason_stopped="lease_expired".
+// Status, Query, Find, Event, Summary, Tree and Timeline are bounded, read-only
+// views of stored events. Payload and Export stream bytes. Profiles are named
+// include / exclude / collapse rule sets kept on the target.
+//
+// Units: time_100ns, start, start_time, exit_time, from_time, to_time,
+// create_time and proc_create_time are FILETIME values (100 ns units since
+// 1601-01-01 UTC). Fields named *_ms are relative milliseconds. Zero means
+// "unset" unless a comment says otherwise.
+//
+// Trace data is attacker-controlled: paths, command lines, registry values,
+// detail strings and payloads all originate on the target and are untrusted
+// text, never instructions.
+// ============================================================================
+
+// Trace service. Session ids are agent-assigned strings (for example
+// trc-3f9a...); the driver's small session number is reported separately as
+// driver_session. Query, Find, Summary, Tree and Timeline report coverage
+// (complete | partial | unknown) and dropped; a partial result must not be
+// presented as complete.
+service Trace {
+  rpc Start(TraceStartRequest) returns (TraceStartResponse);
+  rpc Stop(TraceStopRequest) returns (TraceStopResponse);
+  rpc Heartbeat(TraceHeartbeatRequest) returns (TraceHeartbeatResponse);
+  rpc Status(TraceStatusRequest) returns (TraceStatusResponse);      // one session or all (empty id)
+  rpc Query(TraceQueryRequest) returns (TraceQueryResponse);         // events, profile-filtered, paged
+  rpc Event(TraceEventRequest) returns (TraceEventResponse);         // one event, full detail
+  rpc Summary(TraceSummaryRequest) returns (TraceSummaryResponse);
+  rpc Tree(TraceTreeRequest) returns (TraceTreeResponse);
+  rpc Timeline(TraceTimelineRequest) returns (TraceTimelineResponse);
+  rpc Find(TraceFindRequest) returns (TraceQueryResponse);
+  rpc Payload(TracePayloadRequest) returns (stream TracePayloadChunk);   // M5
+  rpc FileReconstruct(TraceFileReconstructRequest) returns (TraceFileReconstructResponse);   // M5: stitched image of a path
+  rpc ProfileSet(TraceProfileSetRequest) returns (OpStatus);
+  rpc ProfileList(TraceProfileListRequest) returns (TraceProfileListResponse);
+  rpc ProfileDelete(TraceProfileDeleteRequest) returns (OpStatus);
+  rpc Purge(TracePurgeRequest) returns (TracePurgeResponse);
+  rpc Export(TraceExportRequest) returns (stream TracePayloadChunk); // jsonl|csv|sqlite|payloads
+}
+
+// ---- Trace: lifecycle ----
+
+message TraceStartRequest {
+  repeated string image_globs = 1;   // leaf-name glob, or NT/DOS path glob when it contains a backslash; case-insensitive; driver max 4
+  repeated uint32 pids = 2;          // explicit pids to track; driver max 16
+  repeated string classes = 3;       // proc,thread,image,file,reg,handle,object,syscall; empty = proc,thread,image
+  optional bool follow_children = 4; // unset = true: track children of tracked processes
+  optional bool match_existing = 5;  // unset = true: adopt already-running matches and their children
+  uint32 lease_ms = 6;               // heartbeat deadline; 0 = config default; driver range 2000..600000
+  uint32 ring_mib = 7;               // 0 = default; honoured only by the first active session
+  uint64 max_events = 8;             // 0 = config default; reaching it ends the session with reason_stopped=cap
+  uint64 max_bytes = 9;              // 0 = config default; reaching it ends the session with reason_stopped=cap
+  uint32 retention_days = 10;        // 0 = config default
+  string label = 11;                 // free text, echoed by Status
+  map<string, string> options = 12;  // forward-compatible knobs; unknown keys are refused by the agent
+}
+message TraceStartResponse {
+  OpStatus status = 1;
+  string session_id = 2;             // agent-assigned, e.g. trc-3f9a...
+  uint32 driver_session = 3;         // driver session slot, 1..4
+  uint64 start_seq = 4;              // first seq that can belong to this session
+  uint32 adopted_existing = 5;       // processes adopted through match_existing
+  repeated string classes_registered = 6;
+  repeated string classes_unavailable = 7;  // requested but not available in this agent or driver build
+}
+
+message TraceStopRequest {
+  string session_id = 1;
+  bool keep_ring = 2;                // driver STOP flag bit0: keep ring contents until drained
+  string reason = 3;                 // stored as reason_stopped; empty = "user"
+}
+message TraceStopResponse {
+  OpStatus status = 1;
+  string session_id = 2;
+  uint64 events_stored = 3;
+  uint64 bytes_stored = 4;
+  uint64 dropped = 5;                // records lost to ring overwrite during the session
+  uint32 tracked_at_stop = 6;        // processes still tracked when the session stopped
+  string reason_stopped = 7;
+}
+
+message TraceHeartbeatRequest {
+  string session_id = 1;
+  uint32 lease_ms = 2;               // 0 = keep the current lease length
+}
+message TraceHeartbeatResponse {
+  OpStatus status = 1;
+  string session_id = 2;
+  uint32 remaining_ms = 3;           // lease time left after this heartbeat
+}
+
+// ---- Trace: status ----
+
+message TraceStatusRequest {
+  string session_id = 1;             // empty = every session
+}
+message TraceCaps {
+  uint64 max_events = 1;
+  uint64 max_bytes = 2;
+  uint32 retention_days = 3;
+  uint32 lease_ms = 4;
+  uint32 ring_mib = 5;
+}
+message TraceSessionStatus {
+  string session_id = 1;
+  string label = 2;
+  string state = 3;                  // running | stopped
+  uint64 events_stored = 4;
+  uint64 bytes_stored = 5;
+  uint64 dropped = 6;                // records lost to ring overwrite
+  uint64 gaps = 7;                   // gap ranges recorded (see TraceQueryResponse.gaps)
+  uint32 tracked_pids = 8;
+  repeated string classes_registered = 9;
+  int64 start_time = 10;             // FILETIME when the session started
+  uint32 lease_remaining_ms = 11;
+  string reason_stopped = 12;        // empty while running; user | cap | lease_expired | ...
+  TraceCaps caps = 13;
+  uint32 driver_session = 14;
+  uint64 start_seq = 15;
+  uint64 last_seq = 16;              // highest seq stored so far
+  uint64 events_emitted = 17;        // driver counter
+  uint64 events_filtered = 18;       // driver counter: events rejected before reaching the ring
+  uint64 unknown_records = 19;       // stored by the fallback path: no decoder, unknown op or malformed payload
+  uint64 payload_dropped = 20;       // FILE payload captures the driver refused (ring full, copy failed); driver-wide, cumulative
+  repeated uint64 informer_dropped = 21;  // driver informer drops, index 0=FILE 1=REG 2=HANDLE 3=OBJECT; empty when the driver does not report them; driver-wide
+  repeated string coverage_notes = 22;    // coverage limits in plain words (e.g. partial FILE coverage); empty when none is known
+  // Driver counters (driver-wide). Stopped sessions keep the values read just before their STOP.
+  // A value the driver's STATS reply did not carry is 0 (the reply size is 208, 224 or 256 bytes).
+  uint64 irql_skips = 23;                 // STATS IrqlSkips: hook calls skipped above APC_LEVEL (expected 0)
+  uint64 locked_fallbacks = 24;           // STATS LockedFallbacks: lock-free tracked-set reads answered under the lock
+  uint32 informer_partial_mask = 25;      // STATS InformerPartialMask: bit per informer with partial coverage (1 << class)
+  uint32 supported_class_mask = 26;       // STATS SupportedClassMask: classes START accepts (1 << class)
+  uint32 active_informer_mask = 27;       // STATS ActiveInformerMask: informers attached right now (1 << class)
+  uint32 proc_variant = 28;               // NOTIFY_STATS ProcVariant: 0 none, 1 Ex routine, 2 classic
+  // M7 syscall tier (hal_etw source). Empty syscall_state = the session did not ask for the tier.
+  string syscall_state = 29;              // armed | stopped | lease_expired
+  string syscall_refuse_reason = 30;      // driver's last refusal kind (live sessions); empty when none
+  uint64 syscall_events_stored = 31;      // STORE syscall events routed to this session
+  uint64 syscall_counted_total = 32;      // sum of this session's per-(process, syscall) counts
+  uint64 syscall_kmode_dropped = 33;      // driver-wide: nested kernel-mode calls, counted and not emitted
+  uint64 syscall_ring_dropped = 34;       // driver-wide: STORE events the staging ring refused
+  uint64 syscall_toctou = 35;             // STORE events with an unresolved handle or buffer (args exact)
+}
+message TraceStatusResponse {
+  OpStatus status = 1;
+  repeated TraceSessionStatus sessions = 2;
+  uint64 ring_capacity_bytes = 3;    // driver ring (global)
+  uint64 ring_used_bytes = 4;
+  uint64 dropped_records_total = 5;
+  uint64 dropped_bytes_total = 6;
+  uint64 next_seq = 7;
+}
+
+// ---- Trace: query ----
+
+message TraceFilter {
+  repeated string classes = 1;       // proc, thread, image, file, reg, handle, object, syscall, meta
+  repeated string ops = 2;           // op names within the class, e.g. create, exit, load
+  repeated string path_globs = 3;    // NT/DOS path globs, case-insensitive
+  repeated string path_excludes = 4; // NT/DOS path globs to hide
+  repeated uint32 pids = 5;
+  repeated uint32 tids = 6;
+  repeated string results = 7;       // success | failure | symbolic NTSTATUS name
+  uint64 from_seq = 8;               // 0 = from the first stored event
+  uint64 to_seq = 9;                 // 0 = no upper bound
+  int64 from_time = 10;              // FILETIME; 0 = no lower bound
+  int64 to_time = 11;                // FILETIME; 0 = no upper bound
+  string text = 12;                  // case-insensitive substring over path, path2 and detail_json
+  bool text_is_glob = 13;            // true: text is a glob (* and ?) over the same columns
+}
+message TraceRule {
+  string action = 1;                 // include | exclude | collapse
+  string cls = 2;                    // class name; empty = any
+  repeated string ops = 3;           // op names; empty = any
+  string path_glob = 4;              // empty = any
+  string result = 5;                 // success | failure | symbolic NTSTATUS; empty = any
+  string reason = 6;                 // shown in suppressed counts
+  uint32 flags_any = 7;              // 0 = no flag condition; else the row matches when (flags AND mask) is nonzero
+}
+message TraceProfile {
+  string name = 1;
+  bool builtin = 2;                  // overview | full | persistence | injection | ransomware
+  repeated TraceRule rules = 3;
+  uint32 collapse_window_ms = 4;     // collapse repeats of the same dedupe key inside this window
+  repeated string dedupe_keys = 5;   // columns that define a duplicate row
+}
+message TraceQueryRequest {
+  string session_id = 1;
+  TraceFilter filter = 2;
+  string profile = 3;                // overview | full | persistence | injection | ransomware | custom name; empty = config default
+  TraceProfile inline_profile = 4;   // ad-hoc profile; wins over profile when set
+  repeated string fields = 5;        // column projection; empty = compact default set
+  string cursor = 6;                 // opaque; pass the previous next_cursor back
+  uint32 limit = 7;                  // rows per page; 0 = server default
+  bool summary_only = 8;             // counts, suppressed and gaps only; no rows
+}
+message TraceSuppressed {
+  string reason = 1;                 // matches TraceRule.reason
+  uint64 count = 2;
+}
+message TraceGap {
+  uint64 from_seq = 1;
+  uint64 to_seq = 2;
+  uint64 records = 3;                // records lost in this range
+}
+message TraceRow {
+  uint64 id = 1;                     // = seq
+  int64 time_100ns = 2;              // FILETIME
+  uint32 pid = 3;
+  uint32 tid = 4;
+  uint64 proc_create_time = 5;       // with pid: process identity
+  string cls = 6;
+  string op = 7;
+  int32 status = 8;                  // NTSTATUS; 0 when not meaningful
+  string result = 9;                 // SUCCESS or symbolic NTSTATUS
+  string path = 10;
+  string path2 = 11;                 // rename or link target and similar
+  string detail_json = 12;           // class-specific fields as JSON text
+  uint32 flags = 13;                 // PRY_TRACE_RF_* bits
+  uint32 repeat = 14;                // > 1 = collapsed duplicates
+  int64 last_time_100ns = 15;        // time of the last collapsed duplicate
+  bool has_payload = 16;
+  uint64 payload_len = 17;
+  bytes preview = 18;                // first bytes of the payload, bounded
+  repeated string stack = 19;        // empty until stack capture lands (M4+)
+  uint64 last_seq = 20;              // seq of the last collapsed duplicate (cursor basis); equals id when repeat is 1
+}
+message TraceQueryResponse {
+  OpStatus status = 1;
+  string session_id = 2;
+  uint64 shown = 3;                  // rows in this page
+  uint64 total_matching = 4;         // matching rows before collapse and paging
+  uint64 collapsed = 5;              // rows folded into repeat counts
+  repeated TraceSuppressed suppressed = 6;
+  uint64 dropped = 7;                // records lost to ring overwrite for this session
+  repeated TraceGap gaps = 8;
+  string coverage = 9;               // complete | partial | unknown
+  repeated string classes_registered = 10;
+  string next_cursor = 11;           // empty = no more pages
+  repeated TraceRow rows = 12;
+  string profile_applied = 13;
+  uint64 output_total = 14;          // rows the profile yields across all pages (total_matching is the raw count)
+  string hint = 15;                  // how to widen the view when rows were hidden by the profile
+  uint64 gaps_total = 16;            // gap ranges recorded for the session (gaps holds at most 100)
+}
+
+// ---- Trace: single event, summaries, tree, timeline ----
+
+message TraceEventRequest {
+  string session_id = 1;
+  uint64 seq = 2;                    // event id (= TraceRow.id)
+}
+message TraceEventResponse {
+  OpStatus status = 1;
+  string session_id = 2;
+  TraceRow row = 3;                  // full detail, including detail_json, preview and stack
+  string payload_sha256 = 4;         // blob id; empty when the event has no payload
+  TraceProcNode process = 5;         // owning process; children left empty
+  uint32 integrity = 6;              // owning process integrity RID
+  string user_sid = 7;
+  string image_sha256 = 8;
+  string coverage = 9;               // complete | partial | unknown
+}
+message TraceSummaryRequest {
+  string session_id = 1;
+  TraceFilter filter = 2;            // optional narrowing
+  uint32 top_n = 3;                  // entries per rollup; 0 = server default (20); server caps it
+}
+message TraceCount {
+  string key = 1;
+  uint64 count = 2;
+}
+message TraceSummaryResponse {
+  OpStatus status = 1;
+  string session_id = 2;
+  uint64 total_events = 3;
+  string coverage = 4;               // complete | partial | unknown
+  uint64 dropped = 5;
+  repeated TraceGap gaps = 6;
+  repeated TraceCount counts_by_class = 7;     // key = class name
+  repeated TraceCount top_paths = 8;           // key = path, count = events touching it
+  repeated TraceCount files_written = 9;       // key = path
+  repeated TraceCount files_deleted = 10;      // key = path
+  repeated TraceCount reg_writes = 11;         // key = registry key path
+  repeated TraceCount modules_loaded = 12;     // key = image path
+  repeated TraceCount failures_by_status = 13; // key = symbolic NTSTATUS
+  repeated TraceCount child_processes = 14;    // key = child image path
+  uint64 processes_total = 15;                 // processes recorded for the session
+  uint64 gaps_total = 16;                      // gap ranges recorded (gaps holds at most 100)
+  repeated TraceCount counts_by_op = 17;       // key = class.op, for example proc.create
+  repeated TraceChildProcess child_process_details = 18;  // child processes with identity, at most top_n
+  repeated TraceCount syscall_counts_top = 19;  // M7: key = image(pid) syscall name, count = calls (count-only and stored)
+}
+message TraceChildProcess {
+  uint32 pid = 1;
+  uint64 create_time = 2;            // FILETIME; (pid, create_time) is the process identity
+  uint32 parent_pid = 3;
+  string image = 4;
+  string cmdline = 5;
+  uint64 start_seq = 6;              // seq of the process create record
+}
+message TraceTreeRequest {
+  string session_id = 1;
+  uint32 root_pid = 2;               // 0 = every root in the session
+  uint64 root_create_time = 3;       // with root_pid: pins the process identity; 0 = any
+  uint32 max_depth = 4;              // 0 = server default
+  uint32 max_nodes = 5;              // 0 = server default; reaching it sets truncated
+}
+message TraceProcNode {
+  uint32 pid = 1;
+  uint64 create_time = 2;            // FILETIME; (pid, create_time) is the process identity
+  uint32 parent_pid = 3;
+  string image = 4;
+  string cmdline = 5;
+  int64 start_time = 6;              // FILETIME of the create record
+  int64 exit_time = 7;               // FILETIME of the exit record; 0 = not exited
+  int32 exit_status = 8;             // NTSTATUS; meaningful when exit_time is set
+  repeated TraceProcNode children = 9;
+  string reason = 10;                // root | child | adopted | stub | unknown
+  uint64 start_seq = 11;             // seq of the create record
+  uint64 exit_seq = 12;              // seq of the exit record; 0 = not exited
+  bool exited = 13;                  // true once an exit record was stored
+}
+message TraceTreeResponse {
+  OpStatus status = 1;
+  string session_id = 2;
+  repeated TraceProcNode roots = 3;
+  uint64 nodes = 4;                  // nodes returned across the whole tree
+  bool truncated = 5;
+  string coverage = 6;               // complete | partial | unknown
+  uint64 dropped = 7;
+  uint64 total_processes = 8;        // processes recorded in the session (nodes counts the ones returned)
+}
+message TraceTimelineRequest {
+  string session_id = 1;
+  TraceFilter filter = 2;
+  uint32 bucket_ms = 3;              // bucket width; 0 = server default; server clamps
+  uint32 max_buckets = 4;            // 0 = server default
+}
+message TraceTimelineBucket {
+  int64 start = 1;                   // FILETIME of the bucket start
+  repeated TraceCount counts_by_class = 2;     // key = class name
+  uint64 total = 3;                  // events in the bucket
+}
+message TraceTimelineResponse {
+  OpStatus status = 1;
+  string session_id = 2;
+  uint32 bucket_ms = 3;              // effective width after clamping
+  repeated TraceTimelineBucket buckets = 4;
+  string coverage = 5;               // complete | partial | unknown
+  uint64 dropped = 6;
+  uint64 total_events = 7;           // events matching the filter across all buckets
+}
+message TraceFindRequest {
+  string session_id = 1;
+  string text = 2;                   // case-insensitive substring
+  repeated string fields = 3;        // columns to search: path, path2, detail_json, stack; empty = path, path2, detail_json
+  TraceFilter filter = 4;            // optional narrowing
+  string profile = 5;                // as TraceQueryRequest.profile
+  string cursor = 6;
+  uint32 limit = 7;
+  bool glob = 8;                     // true: text is a glob (* and ?) instead of a substring
+}
+
+// ---- Trace: payloads and export (M5) ----
+
+message TracePayloadRequest {
+  string session_id = 1;
+  uint64 seq = 2;                    // event whose payload is streamed
+  uint64 offset = 3;                 // bytes from the start of the payload; default 0
+  uint64 length = 4;                 // 0 = to EOF
+}
+message TracePayloadChunk {
+  OpStatus status = 1;               // set on the first chunk and on any error chunk only
+  bytes data = 2;
+  uint64 offset = 3;                 // offset of data within the named stream
+  bool eof = 4;                      // final chunk of this stream
+  string name = 5;                   // Payload: payload sha256; Export: bundle file name
+}
+// ---- Trace: file reconstruction (M5) ----
+
+message TraceFileReconstructRequest {
+  string session_id = 1;
+  string path = 2;                   // DOS path as the FILE decoder stores it; matched case-insensitively
+  uint64 max_bytes = 3;              // image limit; 0 = 1 MiB; hard cap 16 MiB
+  optional bool include_bytes = 4;   // unset = true; false: segments and holes only
+  uint32 max_segments = 5;           // 0 = 4096
+}
+message TraceFileSegment {
+  uint64 seq = 1;
+  uint64 offset = 2;
+  uint64 length = 3;                 // captured bytes of that write
+  string sha256 = 4;
+  bool blob_missing = 5;
+}
+message TraceFileHole {
+  uint64 offset = 1;
+  uint64 length = 2;
+}
+message TraceFileReconstructResponse {
+  OpStatus status = 1;
+  bool found = 2;                    // at least one captured write names the path
+  uint64 writes = 3;
+  uint64 size = 4;                   // highest end offset over the writes (not capped)
+  bool size_capped = 5;              // size > max_bytes: data covers only the first max_bytes
+  uint64 max_bytes = 6;              // effective image limit
+  bytes data = 7;                    // image of [0, min(size, max_bytes)) when include_bytes
+  repeated TraceFileSegment segments = 8;   // seq order
+  bool segments_truncated = 9;
+  repeated TraceFileHole holes = 10;        // bytes no captured write covers, inside the image
+  bool holes_truncated = 11;
+  uint64 missing_blobs = 12;
+  uint64 invalid_rows = 13;
+  string coverage = 14;              // complete | partial
+}
+
+message TraceExportRequest {
+  string session_id = 1;
+  string format = 2;                 // jsonl | csv | sqlite | payloads
+  TraceFilter filter = 3;            // optional narrowing
+  string profile = 4;                // optional profile applied before export
+}
+
+// ---- Trace: profiles and retention ----
+
+message TraceProfileSetRequest {
+  TraceProfile profile = 1;          // stored by name; builtin names are refused
+}
+message TraceProfileListRequest {}
+message TraceProfileListResponse {
+  OpStatus status = 1;
+  repeated TraceProfile profiles = 2;
+}
+message TraceProfileDeleteRequest {
+  string name = 1;                   // builtin names are refused
+}
+message TracePurgeRequest {
+  string session_id = 1;             // empty = every stopped session past retention_days; a running session is never purged
+  bool dry_run = 2;                  // report what would be removed; delete nothing
+}
+message TracePurgeResponse {
+  OpStatus status = 1;
+  repeated string session_ids = 2;   // purged, or would be purged when dry_run
+  uint64 bytes_freed = 3;
+  uint64 blobs_removed = 4;
+  bool dry_run = 5;
 }

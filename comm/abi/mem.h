@@ -299,6 +299,19 @@ typedef struct _PRY_VA_TRANSLATE_OUT {
                           // mapped VA; 0 on failure or a v11 driver
     UINT64 PhysicalAddress;
     UINT64 Cr3;           // v12: CR3 the walk actually ran under
+    // ---- tail growth below; NO PRY_ABI_VERSION bump needed ----
+    // Pure tail growth, exactly as the v12 fields above: the handler copies
+    // min(outLen, sizeof(result)) (PryHandleVaTranslate in
+    // driver/src/dispatch_kernel.c), so a 24-byte caller still gets the
+    // legacy reply; and an old driver replies at most 24 bytes, so a new
+    // caller sees the tail absent — comm's Driver::VaTranslateEx gates the
+    // tail fields on ret >= sizeof(out) and reports 0 for them. The 24-byte
+    // legacy prefix (Status/PageSizeShift/PhysicalAddress/Cr3) keeps its
+    // offsets forever. ("v13-tail" is the fix-plan label for this growth;
+    // PRY_ABI_VERSION itself does not move.)
+    UINT64 LeafEntry;      // v13-tail: raw leaf PTE/PDE/PDPTE with bit1 = effective R/W
+    UINT32 EffFlags;       // v13-tail: bit0 W (AND), bit1 U/S (AND), bit2 NX (OR), bit3 G, bit4 D, bit5 A
+    UINT32 Reserved2;
 } PRY_VA_TRANSLATE_OUT, *PPRY_VA_TRANSLATE_OUT;
 
 #ifdef __cplusplus

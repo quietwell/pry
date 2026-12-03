@@ -45,6 +45,14 @@ codegen = [
     "unicorn>=2.0",
     "speakeasy-emulator>=1.5.9",
 ]
+mitm = [
+    # Engine for mitm_manage (HTTPS interception). pry owns lifecycle,
+    # gating and the tool; mitmdump only does the proxying. Optional:
+    # core pry never imports it.
+    "mitmproxy>=11.0",
+    # CA minting (pry.mitm.ca); also a mitmproxy dependency.
+    "cryptography>=42",
+]
 ghidra = [
     # Backend env for ghidra_manage — pyghidra drives the headless JVM;
     # needs GHIDRA_INSTALL_DIR + a JDK at runtime. The ghidra/idalib

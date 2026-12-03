@@ -258,8 +258,9 @@ async def test_pr1_t26_run_exe_auto_retry_on_timeout(tmp_path, monkeypatch):
 
 
 async def test_pr1_t26_run_exe_no_retry_by_default(tmp_path, monkeypatch):
-    """A plain timed_out response WITHOUT the opt-in flag is returned
-    as-is, carrying the hint — one agent call only."""
+    """A plain timed_out response WITHOUT the opt-in flag is not re-run —
+    one agent call only. fix14 shapes it into kind="timed_out" (ok=false,
+    partial_output) instead of the old as-is result + hint."""
     ctx, server = await _build_ctx_and_server(tmp_path, monkeypatch)
     await _call(server, "target_manage", {"action": "connect"})
     fake = ctx.session.require_client()
@@ -267,8 +268,10 @@ async def test_pr1_t26_run_exe_no_retry_by_default(tmp_path, monkeypatch):
 
     body = await _call(server, "exec_manage",
                         {"action": "run_exe", "exe": "whoami.exe"})
-    # Not an orchestrator-level failure; the agent-side timeout propagates
-    # as timed_out=True on an ok envelope.
+    # fix14: the agent-side timeout is an error envelope now — the
+    # partial output stays, renamed partial_output.
+    assert body.get("ok") is False
+    assert body.get("kind") == "timed_out"
     assert body.get("timed_out") is True
     assert body.get("auto_retried") is None
     assert len(fake.run_exe_calls) == 1

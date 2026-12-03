@@ -44,6 +44,8 @@ AgentConfig AgentConfig::FromArgs(int argc, char** argv)
             c.mapperPath = WideArg(next().c_str());
         } else if (a == "--allow-delete") {
             c.allowDelete = true;
+        } else if (a == "--allow-hal-etw") {
+            c.allowHalEtw = true;
         } else if (a == "--no-driver-ops") {
             c.allowDriverLoad = false;
             c.allowDriverUnload = false;
@@ -82,7 +84,7 @@ AgentConfig AgentConfig::FromArgs(int argc, char** argv)
         c.driverPath = ExeDir() + L"\\pry_driver.sys";
     }
     if (c.mapperPath.empty()) {
-        c.mapperPath = ExeDir() + L"\\mapper.exe";
+        c.mapperPath = ExeDir() + L"\\driver_mapper.exe";
     }
     if (c.trashDir.empty()) {
         c.trashDir = ExeDir() + L"\\.pry_trash";

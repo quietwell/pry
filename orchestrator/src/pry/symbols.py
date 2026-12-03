@@ -193,6 +193,52 @@ def read_pdb_info(path: str | Path) -> PdbInfo:
     raise SymbolError(f"no RSDS CodeView entry in {path}")
 
 
+def _size_of_image(binary_path: str | Path) -> int:
+    """PE optional-header ``SizeOfImage`` (same offset for PE32/PE32+).
+
+    Used to give the PDB the image's size when it is loaded as a module
+    (see :meth:`DbgHelp._load_pdb`). Reuses the header walk of
+    :func:`read_pdb_info`."""
+    data = Path(binary_path).read_bytes()
+    if data[:2] != b"MZ":
+        raise SymbolError(f"not a PE image: {binary_path}")
+    e_lfanew = _u32(data, 0x3C)
+    if data[e_lfanew : e_lfanew + 4] != b"PE\0\0":
+        raise SymbolError(f"bad PE signature: {binary_path}")
+    opt = e_lfanew + 24
+    magic = _u16(data, opt)
+    if magic not in (0x10B, 0x20B):
+        raise SymbolError(f"unknown optional header magic {magic:#x}")
+    size = _u32(data, opt + 56)  # SizeOfImage
+    if not size:
+        raise SymbolError(
+            f"PE optional header SizeOfImage is 0: {binary_path}")
+    return size
+
+
+def _image_base(binary_path: str | Path) -> int:
+    """PE optional-header ``ImageBase`` (8 bytes on PE32+, 4 on PE32).
+
+    The PDB is loaded AS a module at this base — the image's own base —
+    so every returned RVA is 0-relative and matches the PE layout (fix
+    plan §1; see :meth:`DbgHelp._load_pdb`). 0 is legal (a fully
+    relocatable image) and the loader then falls back to a fixed
+    deterministic base. Reuses the header walk of :func:`read_pdb_info`."""
+    data = Path(binary_path).read_bytes()
+    if data[:2] != b"MZ":
+        raise SymbolError(f"not a PE image: {binary_path}")
+    e_lfanew = _u32(data, 0x3C)
+    if data[e_lfanew : e_lfanew + 4] != b"PE\0\0":
+        raise SymbolError(f"bad PE signature: {binary_path}")
+    opt = e_lfanew + 24
+    magic = _u16(data, opt)
+    if magic == 0x20B:  # PE32+
+        return int.from_bytes(data[opt + 24 : opt + 32], "little")
+    if magic == 0x10B:  # PE32
+        return _u32(data, opt + 28)
+    raise SymbolError(f"unknown optional header magic {magic:#x}")
+
+
 # ------------------------------------------------------------ cache + fetch ----
 
 def ensure_pdb(binary_path: str | Path, cache_dir: str | Path = "",
@@ -370,6 +416,58 @@ class _SYMBOL_INFOW(ctypes.Structure):
     ]
 
 
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_byte * 8),
+    ]
+
+
+# IMAGEHLP_MODULEW64 (dbghelp.h) — field order per the spike diagnosis
+# script (plan Appendix A). SymType: 0 none, 1 coff, 2 cv, 3 pdb,
+# 4 export, 5 deferred, 6 sym, 7 dia, 8 virtual.
+class _IMAGEHLP_MODULEW64(ctypes.Structure):
+    _fields_ = [
+        ("SizeOfStruct", ctypes.c_uint32),
+        ("BaseOfImage", ctypes.c_uint64),
+        ("ImageSize", ctypes.c_uint32),
+        ("TimeDateStamp", ctypes.c_uint32),
+        ("CheckSum", ctypes.c_uint32),
+        ("NumSyms", ctypes.c_uint32),
+        ("SymType", ctypes.c_uint32),
+        ("ModuleName", ctypes.c_wchar * 32),
+        ("ImageName", ctypes.c_wchar * 256),
+        ("LoadedImageName", ctypes.c_wchar * 256),
+        ("LoadedPdbName", ctypes.c_wchar * 256),
+        ("CVSig", ctypes.c_uint32),
+        ("CVData", ctypes.c_wchar * 780),
+        ("PdbSig", ctypes.c_uint32),
+        ("PdbSig70", _GUID),
+        ("PdbAge", ctypes.c_uint32),
+        ("PdbUnmatched", ctypes.c_int32),   # BOOL
+        ("DbgUnmatched", ctypes.c_int32),
+        ("LineNumbers", ctypes.c_int32),
+        ("GlobalSymbols", ctypes.c_int32),
+        ("TypeInfo", ctypes.c_int32),
+        ("SourceIndexed", ctypes.c_int32),
+        ("Publics", ctypes.c_int32),
+        ("MachineType", ctypes.c_uint32),
+        ("Reserved", ctypes.c_uint32),
+    ]
+
+
+# SymType -> the reported symbol_source. SymPdb/SymCv/SymDia all mean
+# "full symbols"; SymExport is the export-table-only fallback.
+_SYM_TYPE_SOURCE = {2: "pdb", 3: "pdb", 7: "pdb", 4: "export"}
+
+# Deterministic load base for images whose PE header carries no
+# ImageBase. Every load of a module targets the SAME base, so repeated
+# calls cannot drift (the old per-call scratch counter did).
+_DEFAULT_LOAD_BASE = 0x10000000
+
+
 class DbgHelp:
     """Thin process-wide dbghelp wrapper; one instance per runner."""
 
@@ -398,13 +496,16 @@ class DbgHelp:
         self._dll.SymGetTypeInfo.argtypes = [
             ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32,
             ctypes.c_int, ctypes.c_void_p]
+        self._dll.SymGetModuleInfoW64.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.POINTER(_IMAGEHLP_MODULEW64)]
+        self._dll.SymGetModuleInfoW64.restype = ctypes.c_int
         self._kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
         self._kernel32.LocalFree.argtypes = [ctypes.c_void_p]
         self._kernel32.LocalFree.restype = ctypes.c_void_p
         self._handle = ctypes.c_void_p(0x53585030)  # any unique value
         self._initialized = False
         self._search_path = ""
-        self._next_base = 0x18000000
         # DbgHelp is process-global and NOT thread-safe — every public
         # op serializes on this lock (SymInitialize once, search-path
         # mutation is process-wide).
@@ -422,46 +523,137 @@ class DbgHelp:
                 raise SymbolError(f"SymSetSearchPathW failed: {ctypes.get_last_error()}")
             self._search_path = path
 
-    def _load_module(self, binary_path: str, pdb_dir: str | Path) -> int:
-        """Set the search path and map ``binary_path`` at a fresh scratch
-        base. Caller must hold ``_lock``; returns the base to pass back
-        to ``_unload_module``."""
-        self._set_search_path(str(pdb_dir))
-        base = self._next_base
-        self._next_base += 0x1000000
+    def _load_module(self, binary_path: str, pdb_dir: str | Path,
+                     image_base: int = 0) -> int:
+        """Set the search path and map ``binary_path`` at the image's own
+        base. Caller must hold ``_lock``; returns the base dbghelp
+        actually used — pass THAT back to ``_unload_module`` and compute
+        every RVA against it. Kept as the export-only fallback used when
+        no PDB is reachable (``ensure_pdb`` raised) — dbghelp then serves
+        just the image's export table."""
+        return self._load_locked(binary_path, str(pdb_dir), image_base, 0)
+
+    def _load_locked(self, image_path: str, search_path: str,
+                     image_base: int, image_size: int) -> int:
+        """SymLoadModuleExW at a STABLE, per-image base, returning the
+        base dbghelp actually used.
+
+        The base is the image's PE ``ImageBase`` (or
+        ``_DEFAULT_LOAD_BASE`` when that is 0), never a per-call scratch
+        value: dbghelp keeps one module slot per image and rebases it to
+        the newest requested base, so scratch bases make
+        ``Address - <my base>`` drift by the scratch step whenever any
+        other load lands between this load and the query. With a stable
+        base every load converges on the same value and the math is
+        deterministic. Caller must hold ``_lock``."""
+        self._set_search_path(search_path)
+        base = image_base or _DEFAULT_LOAD_BASE
         loaded = self._dll.SymLoadModuleExW(
-            self._handle, None, str(binary_path), None, base, 0, None, 0)
+            self._handle, None, str(image_path), None, base, image_size,
+            None, 0)
         if not loaded:
+            # A module already resident exactly at `base` (a leaked or
+            # foreign load sharing the session) makes SymLoadModuleExW
+            # fail; reuse it instead of raising — same module, same base.
+            if self._module_at_locked(base):
+                return base
             raise SymbolError(
-                f"SymLoadModuleExW({binary_path}) failed: "
+                f"SymLoadModuleExW({image_path}) failed: "
                 f"{ctypes.get_last_error()}")
-        return base
+        return int(loaded)
+
+    def _module_at_locked(self, base: int) -> bool:
+        """True when a module sits exactly at ``base``. Caller must hold
+        ``_lock``."""
+        info = _IMAGEHLP_MODULEW64()
+        info.SizeOfStruct = ctypes.sizeof(_IMAGEHLP_MODULEW64)
+        return bool(self._dll.SymGetModuleInfoW64(
+            self._handle, base, ctypes.byref(info))) and \
+            int(info.BaseOfImage) == base
+
+    def _load_pdb(self, pdb_path: str, image_size: int,
+                  image_base: int = 0) -> int:
+        """Same as :meth:`_load_module`, but the PDB file itself is passed
+        as ``ImageName``, with the image's own base as ``BaseOfDll`` and
+        its ``SizeOfImage`` as ``DllSize`` (fix plan §1 / Appendix A
+        verified method).
+
+        dbghelp cannot read the CodeView record of a pry VA-layout dump,
+        so a dump loaded as a module only ever yields exports; loading the
+        matching PDB file as the module gives full names and types.
+        ``image_size == 0`` marks the export-only fallback: the caller
+        passed the dumped image itself (``ensure_pdb`` raised), and the
+        load is exactly :meth:`_load_module`'s.
+
+        Caller must hold ``_lock``; returns the base dbghelp actually
+        used — every address computation and the ``_unload_module`` call
+        must use that value, not the requested one."""
+        if not image_size:
+            return self._load_module(pdb_path, Path(pdb_path).parent,
+                                     image_base)
+        return self._load_locked(pdb_path, str(Path(pdb_path).parent),
+                                 image_base, image_size)
+
+    def _module_info_locked(self, base: int) -> dict[str, Any]:
+        """SymGetModuleInfoW64 load-state snapshot for the mapped module.
+
+        Returns ``{symbol_source, pdb_path, type_info, num_syms}`` where
+        ``symbol_source`` is ``"pdb"`` (SymPdb/SymCv/SymDia), ``"export"``
+        (SymExport) or ``"none"``. Caller must hold ``_lock``."""
+        info = _IMAGEHLP_MODULEW64()
+        info.SizeOfStruct = ctypes.sizeof(_IMAGEHLP_MODULEW64)
+        if not self._dll.SymGetModuleInfoW64(
+                self._handle, base, ctypes.byref(info)):
+            return {"symbol_source": "none", "pdb_path": "",
+                    "type_info": False, "num_syms": 0}
+        return {
+            "symbol_source": _SYM_TYPE_SOURCE.get(int(info.SymType), "none"),
+            "pdb_path": str(info.LoadedPdbName or ""),
+            "type_info": bool(info.TypeInfo),
+            "num_syms": int(info.NumSyms),
+        }
 
     def _unload_module(self, base: int) -> None:
         self._dll.SymUnloadModule64(self._handle, base)
 
-    def resolve(self, binary_path: str, names: list[str], pdb_dir: str | Path) -> dict[str, int]:
+    def resolve(self, pdb_path: str, names: list[str],
+                image_size: int, image_base: int = 0) -> dict[str, Any]:
+        """name -> RVA for the module mapped from ``pdb_path``.
+
+        ``pdb_path`` is the cached PDB file, ``image_size`` the image's
+        SizeOfImage and ``image_base`` its PE ImageBase (the verified
+        fix), or the dumped image with ``image_size=0`` on the
+        export-only fallback. RVAs are computed against the base
+        dbghelp actually loaded at, so they are 0-relative PE RVAs. The
+        result carries a reserved ``symbol_source`` key ("pdb" | "export"
+        | "none") next to the ``name -> rva`` entries."""
         with self._lock:
-            base = self._load_module(binary_path, pdb_dir)
+            base = self._load_pdb(pdb_path, image_size, image_base)
             try:
-                out: dict[str, int] = {}
+                src = self._module_info_locked(base)["symbol_source"]
+                out: dict[str, Any] = {}
                 for name in names:
                     sym = _SYMBOL_INFOW()
                     sym.SizeOfStruct = _SYM_INFO_SIZEOF
                     sym.MaxNameLen = _MAX_SYM_NAME
                     if self._dll.SymFromNameW(self._handle, name, ctypes.byref(sym)):
                         out[name] = sym.Address - base
+                out["symbol_source"] = src
                 return out
             finally:
                 self._unload_module(base)
 
-    def lookup(self, binary_path: str, rva: int, pdb_dir: str | Path) -> dict[str, Any]:
+    def lookup(self, pdb_path: str, rva: int,
+               image_size: int, image_base: int = 0) -> dict[str, Any]:
         """VA->symbol: nearest symbol at-or-before ``rva`` plus the
-        displacement. Returns ``{found, name, rva, displacement}`` —
-        ``found`` False when no symbol covers the address."""
+        displacement. Returns ``{found, name, rva, displacement,
+        symbol_source}`` — ``found`` False when no symbol covers the
+        address. ``pdb_path``/``image_size``/``image_base`` as in
+        :meth:`resolve`."""
         with self._lock:
-            base = self._load_module(binary_path, pdb_dir)
+            base = self._load_pdb(pdb_path, image_size, image_base)
             try:
+                src = self._module_info_locked(base)["symbol_source"]
                 sym = _SYMBOL_INFOW()
                 sym.SizeOfStruct = _SYM_INFO_SIZEOF
                 sym.MaxNameLen = _MAX_SYM_NAME
@@ -470,14 +662,28 @@ class DbgHelp:
                                             ctypes.byref(disp),
                                             ctypes.byref(sym))
                 if not ok:
-                    return {"found": False, "rva": rva}
+                    return {"found": False, "rva": rva,
+                            "symbol_source": src}
                 name = sym.Name[: sym.NameLen] if sym.NameLen else ""
                 return {
                     "found": True,
                     "name": name,
                     "rva": sym.Address - base,
                     "displacement": int(disp.value),
+                    "symbol_source": src,
                 }
+            finally:
+                self._unload_module(base)
+
+    def module_info(self, pdb_path: str, image_size: int,
+                    image_base: int = 0) -> dict[str, Any]:
+        """Load-state snapshot (SymGetModuleInfoW64) for a module mapped
+        from ``pdb_path``/``image_size``/``image_base`` as in
+        :meth:`resolve`."""
+        with self._lock:
+            base = self._load_pdb(pdb_path, image_size, image_base)
+            try:
+                return self._module_info_locked(base)
             finally:
                 self._unload_module(base)
 
@@ -586,18 +792,21 @@ class DbgHelp:
                 pass
         return out
 
-    def type_layout(self, binary_path: str, type_name: str,
-                    pdb_dir: str | Path, max_depth: int = 3) -> dict[str, Any]:
+    def type_layout(self, pdb_path: str, type_name: str,
+                    image_size: int, image_base: int = 0,
+                    max_depth: int = 3) -> dict[str, Any]:
         """Walk a named type's member layout out of its PDB — no IDA.
 
         Returns ``{name, size, tag, members: [{name, offset, size,
-        type, bit_position?, bit_length?, children?}]}``. Pointer and
-        array members carry their pointee/element name; UDT members
-        recurse up to ``max_depth``.
+        type, bit_position?, bit_length?, children?}], symbol_source}``.
+        Pointer and array members carry their pointee/element name; UDT
+        members recurse up to ``max_depth``.
+        ``pdb_path``/``image_size``/``image_base`` as in :meth:`resolve`.
         """
         with self._lock:
-            base = self._load_module(binary_path, pdb_dir)
+            base = self._load_pdb(pdb_path, image_size, image_base)
             try:
+                src = self._module_info_locked(base)["symbol_source"]
                 sym = _SYMBOL_INFOW()
                 sym.SizeOfStruct = _SYM_INFO_SIZEOF
                 sym.MaxNameLen = _MAX_SYM_NAME
@@ -605,10 +814,13 @@ class DbgHelp:
                         self._handle, base, type_name, ctypes.byref(sym)):
                     return {"ok": False, "kind": "type_not_found",
                             "error": f"type {type_name!r} not in PDB for "
-                                     f"{binary_path!r}",
-                            "gle": ctypes.get_last_error()}
-                return self._walk_udt(base, sym.TypeIndex, type_name,
-                                      max_depth)
+                                     f"{pdb_path!r}",
+                            "gle": ctypes.get_last_error(),
+                            "symbol_source": src}
+                res = self._walk_udt(base, sym.TypeIndex, type_name,
+                                     max_depth)
+                res["symbol_source"] = src
+                return res
             finally:
                 self._unload_module(base)
 
@@ -705,22 +917,52 @@ def _dbghelp() -> DbgHelp:
     return _instance
 
 
+def _module_source(binary_path: str | Path, cache_dir: str | Path = "",
+                   allow_download: bool = True,
+                   servers: list[str] | None = None) -> tuple[str, int, int]:
+    """(module path, SizeOfImage, ImageBase) for a :class:`DbgHelp` load.
+
+    Normal path: the cached PDB file is loaded AS the module — dbghelp
+    cannot read the CodeView record of a pry VA-layout dump, but a PDB
+    mapped at the image's own base with the image's ``SizeOfImage``
+    resolves names and types with 0-relative PE RVAs. Fallback, only when
+    ``ensure_pdb`` raises (no PDB reachable): the dumped image itself
+    with ``image_size=0``, which :meth:`DbgHelp._load_module` serves from
+    the export table only."""
+    try:
+        base = _image_base(binary_path)
+    except SymbolError:
+        base = 0
+    try:
+        pdb = ensure_pdb(binary_path, cache_dir, allow_download, servers)
+    except SymbolError:
+        return str(binary_path), 0, base
+    return str(pdb), _size_of_image(binary_path), base
+
+
 def resolve_rvas(binary_path: str | Path, names: list[str], cache_dir: str | Path = "",
                  allow_download: bool = True,
-                 servers: list[str] | None = None) -> dict[str, int]:
-    """name -> RVA for the given binary. Missing names are simply absent."""
+                 servers: list[str] | None = None) -> dict[str, Any]:
+    """name -> RVA for the given binary. Missing names are simply absent.
+
+    The result carries a reserved ``symbol_source`` key ("pdb" |
+    "export" | "none") reporting what dbghelp actually loaded."""
     if not names:
         return {}
-    pdb = ensure_pdb(binary_path, cache_dir, allow_download, servers)
-    return _dbghelp().resolve(str(binary_path), names, str(pdb.parent))
+    module, size, base = _module_source(binary_path, cache_dir,
+                                        allow_download, servers)
+    return _dbghelp().resolve(module, names, size, base)
 
 
 def lookup_rva(binary_path: str | Path, rva: int, cache_dir: str | Path = "",
                allow_download: bool = True,
                servers: list[str] | None = None) -> dict[str, Any]:
-    """RVA -> nearest symbol + displacement (SymFromAddrW)."""
-    pdb = ensure_pdb(binary_path, cache_dir, allow_download, servers)
-    return _dbghelp().lookup(str(binary_path), rva, str(pdb.parent))
+    """RVA -> nearest symbol + displacement (SymFromAddrW).
+
+    The result carries ``symbol_source`` like :func:`resolve_rvas`."""
+    module, size, base = _module_source(binary_path, cache_dir,
+                                        allow_download, servers)
+    return _dbghelp().lookup(module, rva, size, base)
 
 
 def type_layout(binary_path: str | Path, type_name: str,
@@ -729,7 +971,27 @@ def type_layout(binary_path: str | Path, type_name: str,
                 max_depth: int = 3) -> dict[str, Any]:
     """Named-type member layout straight from the PDB — no IDA needed.
     Public MSDL PDBs carry kernel type info, so this works on ntoskrnl
-    et al. without a cached dump_layout."""
-    pdb = ensure_pdb(binary_path, cache_dir, allow_download, servers)
-    return _dbghelp().type_layout(str(binary_path), type_name,
-                                  str(pdb.parent), max_depth=max_depth)
+    et al. without a cached dump_layout. The result carries
+    ``symbol_source`` like :func:`resolve_rvas`."""
+    module, size, base = _module_source(binary_path, cache_dir,
+                                        allow_download, servers)
+    return _dbghelp().type_layout(module, type_name, size, base,
+                                  max_depth=max_depth)
+
+
+def module_info(binary_path: str | Path, cache_dir: str | Path = "",
+                allow_download: bool = True,
+                servers: list[str] | None = None) -> dict[str, Any]:
+    """Load-state snapshot: ``{symbol_source, pdb_path, type_info,
+    num_syms}`` (SymGetModuleInfoW64) for the image's symbols.
+
+    Total by design: any dbghelp/load failure degrades to the
+    ``symbol_source: "none"`` state rather than raising, so ``info``
+    reporting never fails on a load hiccup."""
+    try:
+        module, size, base = _module_source(binary_path, cache_dir,
+                                            allow_download, servers)
+        return _dbghelp().module_info(module, size, base)
+    except SymbolError:
+        return {"symbol_source": "none", "pdb_path": "",
+                "type_info": False, "num_syms": 0}

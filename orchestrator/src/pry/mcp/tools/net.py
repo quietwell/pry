@@ -124,9 +124,28 @@ def _net_trace_row(e: dict) -> dict:
 def _is_kernel_name(name: str) -> bool:
     """``.kernel`` suffix on ``name=`` means "pin to the driver view".
     net_manage is umagent-only — reject explicit kernel pins with a
-    clear hint."""
+    clear hint (see ``_kernel_pin_can_route`` for the fix-05 escape)."""
     n = (name or "").strip().lower()
     return n.endswith(".kernel") or n == "kernel"
+
+
+def _kernel_pin_can_route(ctx, name: str) -> bool:
+    """Fix-05 follow-up: an explicit ``.kernel`` pin is let through when
+    the targeted view's linked sibling (its ``AgentClient.fallback`` —
+    the same-machine ``.user`` view) is connected and routing.auto_fallback
+    is on. The call then reaches the client-level UNIMPLEMENTED fallback
+    and the envelope reports ``routed_via``; when either condition fails
+    the umagent-only refusal stands."""
+    try:
+        c = ctx.session.clients.get(ctx.session.resolve_view_name(name))
+        if c is None or getattr(c, "fallback", None) is None:
+            return False
+        if not bool(getattr(c, "auto_fallback", True)):
+            return False
+        return bool(getattr(getattr(ctx.cfg, "routing", None),
+                            "auto_fallback", True))
+    except Exception:  # noqa: BLE001 — a guard must never crash the call
+        return False
 
 
 def _list_row(r: dict, *, verbosity: str) -> dict:
@@ -207,9 +226,15 @@ def register(mcp, ctx: Context) -> None:
             if action == "actions":
                 return _actions_help("net_manage", _NET_ACTION_HELP)
             # .user-only enforcement. Explicit .kernel pin fails fast
-            # with a clear hint; an empty name resolves to the focus
-            # machine's default view below.
-            if _is_kernel_name(name):
+            # with a clear hint — unless the machine's .user view is
+            # connected and routing.auto_fallback is on, in which case
+            # the call is dispatched and the client-level UNIMPLEMENTED
+            # fallback reroutes it (the envelope reports routed_via).
+            # An empty name resolves to the focus machine's default
+            # view below.
+            route_pin = _is_kernel_name(name) and \
+                _kernel_pin_can_route(ctx, name)
+            if _is_kernel_name(name) and not route_pin:
                 return _j({
                     "ok": False, "kind": "bad_arg",
                     "error": ("net_manage is umagent-only — IPHLPAPI + "
@@ -223,11 +248,13 @@ def register(mcp, ctx: Context) -> None:
             # Resolve the view; if it still ends in .kernel after
             # focus resolution (defaulted machine with no .user), we
             # want the same error rather than a surprise agent call.
+            # fix-05: a routable explicit .kernel pin (route_pin) passes
+            # through — bare / .user names keep this refusal.
             try:
                 resolved = ctx.session.resolve_view_name(name)
             except Exception:
                 resolved = name
-            if _is_kernel_name(resolved):
+            if _is_kernel_name(resolved) and not route_pin:
                 return _j({
                     "ok": False, "kind": "no_target",
                     "error": ("net_manage: no .user view connected on "

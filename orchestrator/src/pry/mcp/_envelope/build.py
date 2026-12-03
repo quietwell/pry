@@ -12,6 +12,7 @@ import re
 from typing import Any, Iterable
 
 from .._error_enrich import enrich_error
+from .._hex_addresses import protect_big_ints
 
 from .opts import EnvelopeOpts, resolve_kind
 from .render import (
@@ -320,6 +321,9 @@ def finalize(env: dict, *, opts: EnvelopeOpts | None = None) -> dict:
         "compact".
       * `_flag` wrappers ({value, source, note?}) around booleans — collapsed
         to the value unless verbosity="full".
+      * ints past 2**53 - 1 — rendered as exact hex strings with a
+        `summary.big_ints_hexified` count (JSON doubles lose them); this
+        pass also runs at verbosity="raw".
 
     Text-line collapse applies to select list actions — a row of
     ``{addr, bytes, mnemonic, op_str}`` becomes ``"0x1234  90 90 90  nop"``.
@@ -336,6 +340,15 @@ def finalize(env: dict, *, opts: EnvelopeOpts | None = None) -> dict:
         opts = EnvelopeOpts()
 
     if opts.verbosity == "raw":
+        # raw skips every strip/collapse, but it must still be wire-safe:
+        # JSON clients parse numbers as IEEE doubles, so anything past
+        # 2**53 goes out as an exact hex string here too.
+        protected, big_n = protect_big_ints(env)
+        if big_n:
+            # finalize mutates in place (emit ignores the return).
+            env.clear()
+            env.update(protected)
+            env.setdefault("summary", {})["big_ints_hexified"] = big_n
         return env
 
     data = env.get("data")
@@ -368,6 +381,15 @@ def finalize(env: dict, *, opts: EnvelopeOpts | None = None) -> dict:
         # still return the structured rows for programmatic callers.
         if opts.verbosity in ("compact", "normal"):
             _apply_compact_transform(env)
+
+    # Wire-safety net (fix plan §2): every int past 2**53 - 1 becomes an
+    # exact hex string — applied right before size_bytes so the count
+    # lands in the summary and the measured size matches the wire.
+    protected, big_n = protect_big_ints(env)
+    if big_n:
+        env.clear()
+        env.update(protected)
+        env.setdefault("summary", {})["big_ints_hexified"] = big_n
 
     try:
         size = len(json.dumps(env, default=str))

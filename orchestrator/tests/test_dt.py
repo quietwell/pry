@@ -159,7 +159,9 @@ async def test_dt_decodes_named_type(tmp_path, monkeypatch) -> None:
     assert body["type"] == "_TEST_STRUCT"
     assert body["layout_source"] == "dbghelp"
     vals = body["values"]
-    assert vals["Foo"] == 0x1122334455667788
+    # 0x1122334455667788 > 2**53 — the envelope hex-stringifies it so a
+    # JSON client cannot silently round it (fix plan §2).
+    assert vals["Foo"] == "0x1122334455667788"
     assert vals["Bar"] == 0xDEADBEEF
     # Same payload shape as read decode= — hex + layout + values.
     assert body["hex"] == struct.pack("<QI", 0x1122334455667788,

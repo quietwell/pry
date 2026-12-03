@@ -10,6 +10,8 @@ Every symbol the closure closes over is re-exported by ``.common`` —
 
 from __future__ import annotations
 
+import time as _time
+
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 from .follow import (  # noqa: F401 — file_manage closure calls these directly
@@ -167,6 +169,72 @@ def _effective_timeout_ms(timeout_ms: int, timeout_s: float) -> int:
     return int(min(timeout_s * 1000, _EXEC_TIMEOUT_MS_CEILING_MS))
 
 
+def _run_outer_deadline(timeout_s: float, eff_ms: int) -> float:
+    """Outer orchestrator deadline for a sync run_* call (fix14).
+
+    The outer deadline must never fire in the same breath as the agent's
+    own ``timeout_ms`` kill: the agent's partial-output reply has to WIN
+    that race or the run reports ``deadline_exceeded`` and the captured
+    output is lost. When both budgets are given and the outer one reaches
+    the agent-side kill (today they can even be equal — e.g.
+    ``timeout_ms=120000`` with ``timeout_s=120``, or a derived
+    ``_effective_timeout_ms`` landing exactly on ``timeout_s``), the outer
+    deadline stretches to ``timeout_ms / 1000 + 5`` s. A deliberately
+    SHORTER ``timeout_s`` (a caller bounding the call well below the child
+    window) still bounds the call as-is."""
+    if not timeout_s or timeout_s <= 0:
+        return 0.0  # no outer deadline (the wire timeout still applies)
+    if eff_ms and timeout_s * 1000.0 >= eff_ms:
+        return max(float(timeout_s), eff_ms / 1000.0 + 5.0)
+    return float(timeout_s)
+
+
+def _sync_run_result(action: str, r: Any, eff_ms: int,
+                     elapsed_s: float) -> Any:
+    """fix14 response shaping for a foreground run_* result.
+
+    A run the agent had to kill on timeout is an ERROR
+    (``kind="timed_out"``), not a normal ``exit_code=1`` result: the
+    partial output stays but is renamed ``partial_output`` so it can't be
+    mistaken for the child's complete output. Pre-fix agents report no
+    ``timed_out`` field at all (proto3 presence maps it to None) — for
+    those an exit 1 that consumed (almost) the whole timeout only earns a
+    warning, because nothing better is available."""
+    if not isinstance(r, dict):
+        return r
+    if r.get("timed_out"):
+        out: dict[str, Any] = {
+            "ok": False, "kind": "timed_out",
+            "error": (f"{action}: child exceeded timeout_ms={eff_ms} "
+                      "and was killed; output is partial"),
+        }
+        if "output" in r:
+            out["partial_output"] = r.pop("output")
+        elif "stdout" in r:
+            # run_exe / run_script shape: keep the stream split, all of it
+            # explicitly partial.
+            out["partial_output"] = r.pop("stdout")
+            if "stderr" in r:
+                out["partial_stderr"] = r.pop("stderr")
+        survivors = r.pop("survivor_pids", None) or []
+        out.update({k: v for k, v in r.items() if v is not None})
+        if survivors:
+            out["survivors"] = list(survivors)
+            out["hint"] = ("processes outlived the kill (blocked in the "
+                           "kernel or protected): inspect with "
+                           "process_manage(get, pid=…)/thread_manage("
+                           "list, pid=…)")
+        return out
+    if (r.get("timed_out") is None and r.get("exit_code") == 1
+            and eff_ms and elapsed_s >= eff_ms / 1000.0 - 1.0):
+        # Old agent (no timed_out on run_cmd/run_powershell): an exit 1
+        # that burned the whole timeout looks exactly like the kill the
+        # agent just performed but cannot report.
+        r.setdefault("warnings", []).append(
+            f"may have timed out (agent predates timed_out on {action})")
+    return r
+
+
 # module-level so the lazy action-enum annotation resolves.
 # Retired duplicates of process_manage verbs (which also guard pid=0).
 _EXEC_MOVED: dict[str, tuple[str, str]] = {
@@ -201,6 +269,24 @@ async def _cleanup_script(c, remote_full: str) -> None:
             await c.file_delete(remote_full, no_trash=False)
         except Exception:  # noqa: BLE001
             pass
+
+
+async def _maybe_cleanup_script(ctx, c, view: str, handle_id: str,
+                                *, finished: bool) -> None:
+    """Deferred run_script cleanup (see ``Context._script_cleanup``).
+
+    A background ``run_script`` keeps its uploaded script on the target
+    until the detached job has finished — deleting it right after
+    ``run_detached`` raced cmd/powershell, which hadn't opened the file
+    yet. The finishing observation is a ``detached_status``/
+    ``detached_tail`` reporting ``running == False`` or any
+    ``detached_kill``; whatever remains is swept per view / at session
+    end."""
+    if not finished:
+        return
+    remote_full = ctx._script_cleanup.pop((view, handle_id), None)
+    if remote_full:
+        await _cleanup_script(c, remote_full)
 
 
 def register(mcp, ctx: Context) -> None:
@@ -464,10 +550,11 @@ def register(mcp, ctx: Context) -> None:
                 # timeout_ms alone used to see the orchestrator wait N
                 # seconds while the agent killed the child at 30s.
                 _eff_ms = _effective_timeout_ms(timeout_ms, timeout_s)
+                _t0 = _time.monotonic()
                 try:
                     r = await _exec_deadline(
                         c.run_exe(exe, args_list, workdir, _eff_ms),
-                        timeout_s)
+                        _run_outer_deadline(timeout_s, _eff_ms))
                 except asyncio.TimeoutError:
                     return _deadline_err(action, timeout_s,
                                          _RUN_DEADLINE_HINT)
@@ -486,7 +573,7 @@ def register(mcp, ctx: Context) -> None:
                     try:
                         r = await _exec_deadline(
                             c.run_exe(exe, args_list, workdir, retry_ms),
-                            timeout_s)
+                            _run_outer_deadline(timeout_s, retry_ms))
                         r["auto_retried"] = {"first_timeout_ms": _eff_ms,
                                              "retry_timeout_ms": retry_ms}
                     except asyncio.TimeoutError:
@@ -495,13 +582,12 @@ def register(mcp, ctx: Context) -> None:
                     except Exception as exc:
                         return _j({"ok": False, **_enrich_error(
                             "exec_manage", "run_exe", str(exc))})
-                if r.get("timed_out"):
-                    r["hint"] = ("agent enforced timeout_ms; if the child "
-                                 "wedged the target, prefer run_detached "
-                                 "next time — it survives child hangs; "
-                                 "or pass auto_retry_on_timeout=true to "
-                                 "re-run once at 2x the ceiling")
-                return _j(r)
+                    _eff_ms = retry_ms  # the timeout that produced r
+                # fix14: a run the agent killed on timeout is an error
+                # (kind="timed_out", partial_output), not a plain result
+                # with a hint bolted on.
+                return _j(_sync_run_result("run_exe", r, _eff_ms,
+                                           _time.monotonic() - _t0))
             if action == "run_script":
                 # first-class upload-and-run. Blessed path
                 # for anything non-trivial (nested-cmd quoting breaks on
@@ -558,6 +644,7 @@ def register(mcp, ctx: Context) -> None:
                 spawn_args = shell_args_map.get(eff_shell, [remote_full]) \
                     + list(args_list or [])
                 result: dict[str, Any]
+                _t0 = _time.monotonic()
                 try:
                     if background:
                         cmdline = f'"{shell_exe}"' + "".join(
@@ -569,20 +656,45 @@ def register(mcp, ctx: Context) -> None:
                         _eff_ms = _effective_timeout_ms(timeout_ms, timeout_s)
                         result = await _exec_deadline(
                             c.run_exe(shell_exe, spawn_args, workdir, _eff_ms),
-                            timeout_s)
+                            _run_outer_deadline(timeout_s, _eff_ms))
                 except Exception as exc:
-                    await _cleanup_script(c, remote_full)
+                    if background:
+                        # No handle to key on, and the spawn may still
+                        # have succeeded — don't race the child; park the
+                        # path for the session-end sweep instead.
+                        ctx._script_cleanup[(view, "")] = remote_full
+                    else:
+                        await _cleanup_script(c, remote_full)
                     return _j({"ok": False, **_enrich_error(
                         "exec_manage", "run_script", str(exc))})
-                # Best-effort cleanup of the remote script file.
-                await _cleanup_script(c, remote_full)
+                if background:
+                    # run_detached returns at SPAWN — cmd/powershell may
+                    # not have opened the script yet, so deleting it here
+                    # raced the child and it found no file. Keep the
+                    # script until the detached job is observed finished
+                    # (detached_status/tail/kill); what never gets that
+                    # far is swept per view / at session end.
+                    hid = result.get("handle_id") \
+                        if isinstance(result, dict) else None
+                    ctx._script_cleanup[(view, str(hid or ""))] = remote_full
+                else:
+                    # Best-effort cleanup of the remote script file.
+                    await _cleanup_script(c, remote_full)
+                    # fix14: foreground runs report agent-side kills as
+                    # kind="timed_out" (run_script runs through run_exe).
+                    result = _sync_run_result(
+                        "run_script", result, _eff_ms,
+                        _time.monotonic() - _t0)
                 out = dict(result) if isinstance(result, dict) else {"result": result}
                 out["ok"] = out.get("ok", True)
                 out.setdefault("uploaded", remote_full)
                 out["shell"] = eff_shell
-                out["hint"] = ("run_script is the blessed path for non-trivial "
-                                "scripts. For anything that can hang, pass "
-                                "background=true and poll detached_status.")
+                if background:
+                    out["script_kept_until_exit"] = True
+                out.setdefault("hint", ("run_script is the blessed path for "
+                                        "non-trivial scripts. For anything "
+                                        "that can hang, pass background=true "
+                                        "and poll detached_status."))
                 return _j(out)
             if action == "run_powershell":
                 # script_b64 was decoded into the run_script path above —
@@ -629,52 +741,65 @@ def register(mcp, ctx: Context) -> None:
                             bool(preserve_clixml)
                 except (TypeError, ValueError):
                     pass
+                _t0 = _time.monotonic()
                 try:
-                    return _j(await _exec_deadline(
+                    r = await _exec_deadline(
                         c.run_shell(command, "powershell", workdir,
                                     _eff_ms, **_run_shell_kwargs),
-                        timeout_s))
+                        _run_outer_deadline(timeout_s, _eff_ms))
+                    return _j(_sync_run_result("run_powershell", r, _eff_ms,
+                                               _time.monotonic() - _t0))
                 except asyncio.TimeoutError:
                     # T2.6 (PR#1): auto-retry only fires on the outer
-                    # orchestrator deadline — RunShellResponse has no
-                    # `timed_out` field so an agent-side kill reads as
-                    # exit_code != 0 and is indistinguishable from a
-                    # normal non-zero exit. run_exe surfaces timed_out
-                    # cleanly and retries from the proto field.
+                    # orchestrator deadline — run_exe surfaces timed_out
+                    # cleanly and retries from the proto field; run_shell's
+                    # agent-side kills are surfaced by _sync_run_result
+                    # (fix14) but do not re-run.
                     if auto_retry_on_timeout and timeout_s and timeout_s > 0:
+                        _retry_ms = min(_eff_ms * 2,
+                                        _EXEC_TIMEOUT_MS_CEILING_MS)
                         try:
                             r = await _exec_deadline(
                                 c.run_shell(command, "powershell", workdir,
-                                            min(_eff_ms * 2,
-                                                _EXEC_TIMEOUT_MS_CEILING_MS),
+                                            _retry_ms,
                                             **_run_shell_kwargs),
-                                timeout_s * 2)
+                                _run_outer_deadline(timeout_s * 2,
+                                                    _retry_ms))
                             if isinstance(r, dict):
                                 r["auto_retried"] = {
                                     "first_timeout_s": timeout_s}
-                            return _j(r)
+                            return _j(_sync_run_result(
+                                "run_powershell", r, _retry_ms,
+                                _time.monotonic() - _t0))
                         except asyncio.TimeoutError:
                             pass
                     return _deadline_err(action, timeout_s,
                                          _RUN_DEADLINE_HINT)
             if action == "run_cmd":
                 _eff_ms = _effective_timeout_ms(timeout_ms, timeout_s)
+                _t0 = _time.monotonic()
                 try:
-                    return _j(await _exec_deadline(
+                    r = await _exec_deadline(
                         c.run_shell(command, "cmd", workdir, _eff_ms),
-                        timeout_s))
+                        _run_outer_deadline(timeout_s, _eff_ms))
+                    return _j(_sync_run_result("run_cmd", r, _eff_ms,
+                                               _time.monotonic() - _t0))
                 except asyncio.TimeoutError:
                     if auto_retry_on_timeout and timeout_s and timeout_s > 0:
+                        _retry_ms = min(_eff_ms * 2,
+                                        _EXEC_TIMEOUT_MS_CEILING_MS)
                         try:
                             r = await _exec_deadline(
                                 c.run_shell(command, "cmd", workdir,
-                                            min(_eff_ms * 2,
-                                                _EXEC_TIMEOUT_MS_CEILING_MS)),
-                                timeout_s * 2)
+                                            _retry_ms),
+                                _run_outer_deadline(timeout_s * 2,
+                                                    _retry_ms))
                             if isinstance(r, dict):
                                 r["auto_retried"] = {
                                     "first_timeout_s": timeout_s}
-                            return _j(r)
+                            return _j(_sync_run_result(
+                                "run_cmd", r, _retry_ms,
+                                _time.monotonic() - _t0))
                         except asyncio.TimeoutError:
                             pass
                     return _deadline_err(action, timeout_s,
@@ -922,14 +1047,51 @@ def register(mcp, ctx: Context) -> None:
                                     "with the owner",
                         })
                 if action == "detached_status":
-                    return _j(await c.detached_status(handle_id))
+                    r = await c.detached_status(handle_id)
+                    await _maybe_cleanup_script(
+                        ctx, c, view, handle_id,
+                        finished=not r.get("running"))
+                    return _j(r)
                 if action == "detached_tail":
-                    return _j(await c.detached_tail(handle_id, tail_bytes))
+                    # one poll must suffice: detached_status first — the
+                    # stream paths decide merged-tail handling below and
+                    # `running` drives the deferred run_script cleanup.
+                    st = await c.detached_status(handle_id)
+                    so = str(st.get("stdout_path") or "")
+                    se = str(st.get("stderr_path") or "")
+                    merged = bool(so) and so.lower() == se.lower()
+                    t = await c.detached_tail(handle_id, tail_bytes,
+                                              stderr_too=not merged)
+                    await _maybe_cleanup_script(
+                        ctx, c, view, handle_id,
+                        finished=not st.get("running"))
+                    out: dict[str, Any] = {
+                        "running": st.get("running"),
+                        "exit_code": st.get("exit_code"),
+                        "pid": st.get("pid"),
+                    }
+                    if merged:
+                        # log_path merged stdout+stderr into one file —
+                        # the old code returned the same bytes twice
+                        # (stdout_tail + an identical stderr_tail). One
+                        # copy, and say the streams are merged.
+                        out.update({
+                            "ok": True,
+                            "tail": t.get("stdout_tail"),
+                            "total": t.get("stdout_total"),
+                            "merged_streams": True,
+                            "log_path": so,
+                        })
+                    else:
+                        out.update(t)
+                    return _j(out)
                 # detached_kill
                 r = await c.detached_kill(handle_id)
                 if isinstance(r, dict) and r.get("ok") and ctx.ownership is not None:
                     await ctx.ownership.release(
                         f"exec_detached:{view}", handle_id)
+                await _maybe_cleanup_script(ctx, c, view, handle_id,
+                                            finished=True)
                 return _j(r)
             return _unknown_action("exec_manage", action, EXEC_ACTIONS, _EXEC_ACTION_HELP)
 

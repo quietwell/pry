@@ -4,8 +4,10 @@
 #include "pry.grpc.pb.h"
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include "services.hpp"
+#include "upload_temp.hpp"
 #include "../common.h"
 #include "../dump/dumper.hpp"
 #include "../files.hpp"
@@ -13,7 +15,6 @@
 #include "../exec/detached.hpp"
 
 #include <filesystem>
-#include <fstream>
 
 namespace pry {
 
@@ -41,16 +42,16 @@ public:
         bool haveHeader = false;
         Sha256 sha;
         std::string hashErr;
-        std::ofstream out;
+        HANDLE out = INVALID_HANDLE_VALUE;
         std::wstring tmp;
         struct TmpGuard {
-            std::ofstream& out;
+            HANDLE& out;
             std::wstring& tmp;
             bool armed = true;
             ~TmpGuard()
             {
                 if (!armed || tmp.empty()) return;
-                if (out.is_open()) out.close();
+                if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
                 DeleteFileW(tmp.c_str());
             }
         } guard{out, tmp};
@@ -77,10 +78,23 @@ public:
                 if (!sha.Begin(&hashErr)) {
                     return refuse(hashErr);
                 }
-                tmp = path + L".pry_tmp";
-                out.open(tmp, std::ios::binary | std::ios::trunc);
-                if (!out) {
-                    return refuse("cannot open temp file for write");
+                // fix #8: create_parents=true makes the upload land under a
+                // fresh folder tree; the temp open goes through CreateFileW
+                // so a refusal can name the path and the Win32 error.
+                {
+                    UploadTempOpen opened =
+                        OpenUploadTemp(path, chunk.header().create_parents());
+                    if (opened.handle == INVALID_HANDLE_VALUE) {
+                        if (opened.stage && std::strcmp(opened.stage, "parent") == 0) {
+                            return refuse("cannot create parent directory '" +
+                                          WideToUtf8(opened.parent) + "': " +
+                                          Win32ErrorString("CreateDirectory", opened.gle));
+                        }
+                        return refuse("cannot open temp file '" + WideToUtf8(opened.tmp) +
+                                      "' for write: " + Win32ErrorString("CreateFile", opened.gle));
+                    }
+                    tmp = std::move(opened.tmp);
+                    out = opened.handle;
                 }
                 break;
             case UploadChunk::kData:
@@ -91,10 +105,14 @@ public:
                     return refuse("upload longer than the header size (" + std::to_string(total) +
                                   " bytes); target left unchanged");
                 }
-                out.write(chunk.data().data(), (std::streamsize)chunk.data().size());
-                if (!out) {
-                    return refuse("write to temp file failed after " + std::to_string(written) +
-                                  " bytes (disk full?); target left unchanged");
+                {
+                    DWORD nw = 0;
+                    if (!WriteFile(out, chunk.data().data(),
+                                   (DWORD)chunk.data().size(), &nw, nullptr) ||
+                        nw != (DWORD)chunk.data().size()) {
+                        return refuse("write to temp file failed after " + std::to_string(written) +
+                                      " bytes (disk full?); target left unchanged");
+                    }
                 }
                 sha.Update(chunk.data().data(), chunk.data().size());
                 written += chunk.data().size();
@@ -113,9 +131,12 @@ public:
         if (!haveHeader) {
             return refuse("no upload header received");
         }
-        out.flush();
-        out.close();
-        if (out.fail()) {
+        bool closeOk = FlushFileBuffers(out) != 0;
+        if (!CloseHandle(out)) {
+            closeOk = false;
+        }
+        out = INVALID_HANDLE_VALUE;
+        if (!closeOk) {
             return refuse("flush/close of temp file failed; target left unchanged");
         }
         if (written != total) {

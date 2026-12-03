@@ -55,6 +55,8 @@ security:
   allow_kill_connection: false    # net_manage kill (slice 02)
   allow_live_kernel_dump: false   # dump_manage create_kernel_dump (slice 03 Feature 5)
   allow_token_adjust: false       # token_manage mutators (slice 01)
+  allow_trace: false              # trace_manage start (proc_trace); also needs allow_event_stream
+  allow_event_stream: false       # trace start registers kernel notify callbacks; cleanup verbs are never gated
   max_transfer_mb: 512
   max_mem_read_mb: 8
   # machine-trust gate for actuator verbs (ioctl send,
@@ -149,6 +151,14 @@ logging:
   level: "INFO"
   file: "pry.log"
 
+routing:
+  # Cross-view rerouting: when a call aimed at one view of a connected
+  # '<machine>.kernel' / '<machine>.user' pair answers UNIMPLEMENTED —
+  # the sibling agent serves that RPC — it is transparently retried on
+  # the sibling view and the response reports the detour in `routed_via`
+  # plus a warning. Set false to keep the bare error + hint.
+  auto_fallback: true
+
 # reconstruct_manage (reconstruct-and-verify; docs/RECONSTRUCT.md). All keys
 # optional; compiles also need security.allow_host_compile: true.
 reconstruct:
@@ -160,6 +170,40 @@ reconstruct:
   link_timeout_s: 30
   default_cases: 256             # verify: seeded random cases when cases= is omitted
   max_insns: 5000000             # per-run instruction cap
+
+# --- trace_manage (proc_trace: Procmon-class tracing of a lab VM) ------------
+# Sessions need security.allow_trace AND security.allow_event_stream (both off
+# by default) and a machine with trust 'lab'; stop/purge/audit are never gated.
+trace:
+  max_sessions: 4                       # concurrent sessions per machine (the driver holds 4)
+  max_events: 5000000                   # stored events per session; reaching it ends the session (reason 'cap')
+  max_session_bytes: 2147483648         # stored bytes per session (2 GiB)
+  hard_max_session_bytes: 17179869184   # ceiling for a session's max_bytes= request (16 GiB)
+  max_payload_bytes: 1048576            # per captured payload and per captured file write (1 MiB)
+  hard_max_payload_bytes: 67108864      # ceiling for a payload size request and for file_reconstruct images (64 MiB)
+  retention_days: 7                     # stored sessions on the target are purged after this
+  lease_ms: 30000                       # heartbeat deadline; the orchestrator heartbeats every third of it
+  ring_mib: 16                          # driver trace ring in MiB; the first active session sets it
+  default_profile: overview             # profile used when a call names none
+  allow_reveal: true                    # false refuses reveal=[...] (see docs/TRACE.md, Redaction and reveal)
+  # syscall=… with source hal_etw (M7, experimental, lab-only): the ETW+PMC
+  # HalPrivateDispatchTable hook. OFF by default. When on, every start that asks
+  # for the syscall class still needs accept_cost=true in syscall=, VBS/HVCI off
+  # and no kernel debugger — and while such a session runs, EVERY syscall of
+  # EVERY process on the machine pays about +240 ns per syscall, system-wide
+  # (measured on 26200.9457 with VBS off: +235 ns single-thread, +250 ns with 6
+  # threads, for an untracked process). The feature writes a kernel
+  # dispatch-table slot; treat it as lab-only and read docs/TRACE.md first.
+  allow_hal_etw: false
+  # Windows builds ("major.ubr") the hal_etw source may run on. The orchestrator
+  # checks the target's host info before start and the agent checks again; any
+  # other build refuses with kind build_not_allowlisted. 26200.9457 is listed: it
+  # passed the 2-minute soak and the spike soak. A longer PatchGuard soak is still
+  # recommended before wider use (see docs/specs/PROC_TRACE.md, Status / outcomes).
+  # The driver self-calibrates offsets,
+  # but calibration cannot prove PatchGuard tolerance — that is why the list is
+  # pinned, not discovered.
+  syscall_build_allowlist: ["26200.9457"]
 
 # --- Multi-agent lease / ownership layer (all keys optional) -----------------
 # These sections tune the caller-side client pool and the lease arbitrator

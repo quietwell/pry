@@ -199,4 +199,4 @@ async def test_b_1c_walk_list_with_decode(tmp_path, monkeypatch) -> None:
     assert body["ok"] is not False
     # Each node's decode.values[0] equals its own base VA per the fixture.
     values = [n.get("values", [None])[0] for n in body["nodes"]]
-    assert values == [0x1000, 0x2000]
+    assert values == ["0x1000", "0x2000"]

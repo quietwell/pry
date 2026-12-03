@@ -35,10 +35,15 @@ inline bool IsDriverBackedMethod(std::string_view path)
         }
     }
     // driver-only Memory methods
+    // proc_trace M1: only the RPCs that drive the trace IOCTLs. Query, Event,
+    // Summary, Tree, Timeline, Find, Payload, Export, Status, the profile RPCs
+    // and Purge read or manage stored sessions and must keep working without a
+    // matching driver.
     constexpr std::string_view kMethods[] = {
         "/pry.Memory/VadList",  "/pry.Memory/HandleList",  "/pry.Memory/PhysicalRanges",
         "/pry.Memory/PoolScan", "/pry.Memory/VaTranslate", "/pry.Memory/IdtList",
         "/pry.Memory/ObjEnum",
+        "/pry.Trace/Start",     "/pry.Trace/Stop",         "/pry.Trace/Heartbeat",
     };
     for (auto m : kMethods) {
         if (path == m) {

@@ -111,7 +111,7 @@ class StatusRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class StatusResponse(_message.Message):
-    __slots__ = ("status", "agent_version", "os_version", "os_build", "testsigning", "hvci", "secureboot", "driver_state", "driver_version", "patchguard_expected", "agent_uptime_ms", "boot_epoch_ms", "agent_instance_id", "ipv4", "scan_service_version", "pointer_map_version", "dissect_version", "memory_heap_attrib_version", "driver_abi_version", "agent_abi_version", "driver_abi_ok")
+    __slots__ = ("status", "agent_version", "os_version", "os_build", "testsigning", "hvci", "secureboot", "driver_state", "driver_version", "patchguard_expected", "agent_uptime_ms", "boot_epoch_ms", "agent_instance_id", "ipv4", "scan_service_version", "pointer_map_version", "dissect_version", "memory_heap_attrib_version", "driver_abi_version", "agent_abi_version", "driver_abi_ok", "patchguard_state")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     AGENT_VERSION_FIELD_NUMBER: _ClassVar[int]
     OS_VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -133,6 +133,7 @@ class StatusResponse(_message.Message):
     DRIVER_ABI_VERSION_FIELD_NUMBER: _ClassVar[int]
     AGENT_ABI_VERSION_FIELD_NUMBER: _ClassVar[int]
     DRIVER_ABI_OK_FIELD_NUMBER: _ClassVar[int]
+    PATCHGUARD_STATE_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     agent_version: str
     os_version: str
@@ -154,7 +155,8 @@ class StatusResponse(_message.Message):
     driver_abi_version: int
     agent_abi_version: int
     driver_abi_ok: bool
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., agent_version: _Optional[str] = ..., os_version: _Optional[str] = ..., os_build: _Optional[int] = ..., testsigning: _Optional[bool] = ..., hvci: _Optional[bool] = ..., secureboot: _Optional[bool] = ..., driver_state: _Optional[_Union[DriverState, str]] = ..., driver_version: _Optional[str] = ..., patchguard_expected: _Optional[bool] = ..., agent_uptime_ms: _Optional[int] = ..., boot_epoch_ms: _Optional[int] = ..., agent_instance_id: _Optional[str] = ..., ipv4: _Optional[_Iterable[_Union[AdapterInfo, _Mapping]]] = ..., scan_service_version: _Optional[int] = ..., pointer_map_version: _Optional[int] = ..., dissect_version: _Optional[int] = ..., memory_heap_attrib_version: _Optional[int] = ..., driver_abi_version: _Optional[int] = ..., agent_abi_version: _Optional[int] = ..., driver_abi_ok: _Optional[bool] = ...) -> None: ...
+    patchguard_state: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., agent_version: _Optional[str] = ..., os_version: _Optional[str] = ..., os_build: _Optional[int] = ..., testsigning: _Optional[bool] = ..., hvci: _Optional[bool] = ..., secureboot: _Optional[bool] = ..., driver_state: _Optional[_Union[DriverState, str]] = ..., driver_version: _Optional[str] = ..., patchguard_expected: _Optional[bool] = ..., agent_uptime_ms: _Optional[int] = ..., boot_epoch_ms: _Optional[int] = ..., agent_instance_id: _Optional[str] = ..., ipv4: _Optional[_Iterable[_Union[AdapterInfo, _Mapping]]] = ..., scan_service_version: _Optional[int] = ..., pointer_map_version: _Optional[int] = ..., dissect_version: _Optional[int] = ..., memory_heap_attrib_version: _Optional[int] = ..., driver_abi_version: _Optional[int] = ..., agent_abi_version: _Optional[int] = ..., driver_abi_ok: _Optional[bool] = ..., patchguard_state: _Optional[str] = ...) -> None: ...
 
 class IdentifyRequest(_message.Message):
     __slots__ = ()
@@ -289,7 +291,7 @@ class SecurityProduct(_message.Message):
     def __init__(self, name: _Optional[str] = ..., state: _Optional[str] = ..., version: _Optional[str] = ..., kind: _Optional[str] = ...) -> None: ...
 
 class HostInfoResponse(_message.Message):
-    __slots__ = ("status", "computer_name", "dns_hostname", "domain", "logged_on_user", "agent_run_as", "is_elevated", "product_name", "edition_id", "display_version", "release_id", "build_major", "build_ubr", "full_build_string", "install_date", "boot_time", "timezone", "arch", "testsigning", "testsigning_source", "hvci", "hvci_source", "secureboot", "secureboot_source", "kernel_debugger", "kernel_debugger_source", "vbs_enabled", "vbs_source", "credential_guard", "credential_guard_source", "driver_blocklist_on", "driver_blocklist_source", "lsa_protected", "lsa_protected_source", "smep", "smap", "cet_shstk", "patchguard_state", "kva_shadow", "kva_shadow_source", "cpu_brand", "cpu_cores", "cpu_logical", "phys_mem_bytes", "hypervisor_vendor", "is_vm", "pc_uptime_ms", "agent_uptime_ms", "service_uptime_ms", "security_products", "probe_errors", "ipv4")
+    __slots__ = ("status", "computer_name", "dns_hostname", "domain", "logged_on_user", "agent_run_as", "is_elevated", "product_name", "edition_id", "display_version", "release_id", "build_major", "build_ubr", "full_build_string", "install_date", "boot_time", "timezone", "arch", "testsigning", "testsigning_source", "hvci", "hvci_source", "secureboot", "secureboot_source", "kernel_debugger", "kernel_debugger_source", "vbs_enabled", "vbs_source", "credential_guard", "credential_guard_source", "driver_blocklist_on", "driver_blocklist_source", "lsa_protected", "lsa_protected_source", "smep", "smap", "cet_shstk", "patchguard_state", "kva_shadow", "kva_shadow_source", "cpu_brand", "cpu_cores", "cpu_logical", "phys_mem_bytes", "hypervisor_vendor", "is_vm", "pc_uptime_ms", "agent_uptime_ms", "service_uptime_ms", "security_products", "probe_errors", "ipv4", "vbs_running", "vbs_running_source", "hvci_running", "hvci_running_source", "virtualization", "system_manufacturer", "system_model")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     COMPUTER_NAME_FIELD_NUMBER: _ClassVar[int]
     DNS_HOSTNAME_FIELD_NUMBER: _ClassVar[int]
@@ -342,6 +344,13 @@ class HostInfoResponse(_message.Message):
     SECURITY_PRODUCTS_FIELD_NUMBER: _ClassVar[int]
     PROBE_ERRORS_FIELD_NUMBER: _ClassVar[int]
     IPV4_FIELD_NUMBER: _ClassVar[int]
+    VBS_RUNNING_FIELD_NUMBER: _ClassVar[int]
+    VBS_RUNNING_SOURCE_FIELD_NUMBER: _ClassVar[int]
+    HVCI_RUNNING_FIELD_NUMBER: _ClassVar[int]
+    HVCI_RUNNING_SOURCE_FIELD_NUMBER: _ClassVar[int]
+    VIRTUALIZATION_FIELD_NUMBER: _ClassVar[int]
+    SYSTEM_MANUFACTURER_FIELD_NUMBER: _ClassVar[int]
+    SYSTEM_MODEL_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     computer_name: str
     dns_hostname: str
@@ -394,7 +403,14 @@ class HostInfoResponse(_message.Message):
     security_products: _containers.RepeatedCompositeFieldContainer[SecurityProduct]
     probe_errors: _containers.RepeatedScalarFieldContainer[str]
     ipv4: _containers.RepeatedCompositeFieldContainer[AdapterInfo]
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., computer_name: _Optional[str] = ..., dns_hostname: _Optional[str] = ..., domain: _Optional[str] = ..., logged_on_user: _Optional[str] = ..., agent_run_as: _Optional[str] = ..., is_elevated: _Optional[bool] = ..., product_name: _Optional[str] = ..., edition_id: _Optional[str] = ..., display_version: _Optional[str] = ..., release_id: _Optional[str] = ..., build_major: _Optional[int] = ..., build_ubr: _Optional[int] = ..., full_build_string: _Optional[str] = ..., install_date: _Optional[str] = ..., boot_time: _Optional[str] = ..., timezone: _Optional[str] = ..., arch: _Optional[str] = ..., testsigning: _Optional[bool] = ..., testsigning_source: _Optional[str] = ..., hvci: _Optional[bool] = ..., hvci_source: _Optional[str] = ..., secureboot: _Optional[bool] = ..., secureboot_source: _Optional[str] = ..., kernel_debugger: _Optional[bool] = ..., kernel_debugger_source: _Optional[str] = ..., vbs_enabled: _Optional[bool] = ..., vbs_source: _Optional[str] = ..., credential_guard: _Optional[bool] = ..., credential_guard_source: _Optional[str] = ..., driver_blocklist_on: _Optional[bool] = ..., driver_blocklist_source: _Optional[str] = ..., lsa_protected: _Optional[bool] = ..., lsa_protected_source: _Optional[str] = ..., smep: _Optional[bool] = ..., smap: _Optional[bool] = ..., cet_shstk: _Optional[bool] = ..., patchguard_state: _Optional[str] = ..., kva_shadow: _Optional[bool] = ..., kva_shadow_source: _Optional[str] = ..., cpu_brand: _Optional[str] = ..., cpu_cores: _Optional[int] = ..., cpu_logical: _Optional[int] = ..., phys_mem_bytes: _Optional[int] = ..., hypervisor_vendor: _Optional[str] = ..., is_vm: _Optional[bool] = ..., pc_uptime_ms: _Optional[int] = ..., agent_uptime_ms: _Optional[int] = ..., service_uptime_ms: _Optional[int] = ..., security_products: _Optional[_Iterable[_Union[SecurityProduct, _Mapping]]] = ..., probe_errors: _Optional[_Iterable[str]] = ..., ipv4: _Optional[_Iterable[_Union[AdapterInfo, _Mapping]]] = ...) -> None: ...
+    vbs_running: bool
+    vbs_running_source: str
+    hvci_running: bool
+    hvci_running_source: str
+    virtualization: str
+    system_manufacturer: str
+    system_model: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., computer_name: _Optional[str] = ..., dns_hostname: _Optional[str] = ..., domain: _Optional[str] = ..., logged_on_user: _Optional[str] = ..., agent_run_as: _Optional[str] = ..., is_elevated: _Optional[bool] = ..., product_name: _Optional[str] = ..., edition_id: _Optional[str] = ..., display_version: _Optional[str] = ..., release_id: _Optional[str] = ..., build_major: _Optional[int] = ..., build_ubr: _Optional[int] = ..., full_build_string: _Optional[str] = ..., install_date: _Optional[str] = ..., boot_time: _Optional[str] = ..., timezone: _Optional[str] = ..., arch: _Optional[str] = ..., testsigning: _Optional[bool] = ..., testsigning_source: _Optional[str] = ..., hvci: _Optional[bool] = ..., hvci_source: _Optional[str] = ..., secureboot: _Optional[bool] = ..., secureboot_source: _Optional[str] = ..., kernel_debugger: _Optional[bool] = ..., kernel_debugger_source: _Optional[str] = ..., vbs_enabled: _Optional[bool] = ..., vbs_source: _Optional[str] = ..., credential_guard: _Optional[bool] = ..., credential_guard_source: _Optional[str] = ..., driver_blocklist_on: _Optional[bool] = ..., driver_blocklist_source: _Optional[str] = ..., lsa_protected: _Optional[bool] = ..., lsa_protected_source: _Optional[str] = ..., smep: _Optional[bool] = ..., smap: _Optional[bool] = ..., cet_shstk: _Optional[bool] = ..., patchguard_state: _Optional[str] = ..., kva_shadow: _Optional[bool] = ..., kva_shadow_source: _Optional[str] = ..., cpu_brand: _Optional[str] = ..., cpu_cores: _Optional[int] = ..., cpu_logical: _Optional[int] = ..., phys_mem_bytes: _Optional[int] = ..., hypervisor_vendor: _Optional[str] = ..., is_vm: _Optional[bool] = ..., pc_uptime_ms: _Optional[int] = ..., agent_uptime_ms: _Optional[int] = ..., service_uptime_ms: _Optional[int] = ..., security_products: _Optional[_Iterable[_Union[SecurityProduct, _Mapping]]] = ..., probe_errors: _Optional[_Iterable[str]] = ..., ipv4: _Optional[_Iterable[_Union[AdapterInfo, _Mapping]]] = ..., vbs_running: _Optional[bool] = ..., vbs_running_source: _Optional[str] = ..., hvci_running: _Optional[bool] = ..., hvci_running_source: _Optional[str] = ..., virtualization: _Optional[str] = ..., system_manufacturer: _Optional[str] = ..., system_model: _Optional[str] = ...) -> None: ...
 
 class NetPinStatusRequest(_message.Message):
     __slots__ = ()
@@ -1285,18 +1301,33 @@ class VaTranslateRequest(_message.Message):
     def __init__(self, space: _Optional[_Union[MemSpace, str]] = ..., pid: _Optional[int] = ..., va: _Optional[int] = ..., cr3: _Optional[int] = ...) -> None: ...
 
 class VaTranslateResponse(_message.Message):
-    __slots__ = ("status", "pa", "present", "cr3", "page_size_shift")
+    __slots__ = ("status", "pa", "present", "cr3", "page_size_shift", "leaf_entry", "flags_valid", "writable", "user", "nx", "dirty", "accessed")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     PA_FIELD_NUMBER: _ClassVar[int]
     PRESENT_FIELD_NUMBER: _ClassVar[int]
     CR3_FIELD_NUMBER: _ClassVar[int]
     PAGE_SIZE_SHIFT_FIELD_NUMBER: _ClassVar[int]
+    LEAF_ENTRY_FIELD_NUMBER: _ClassVar[int]
+    FLAGS_VALID_FIELD_NUMBER: _ClassVar[int]
+    WRITABLE_FIELD_NUMBER: _ClassVar[int]
+    USER_FIELD_NUMBER: _ClassVar[int]
+    NX_FIELD_NUMBER: _ClassVar[int]
+    GLOBAL_FIELD_NUMBER: _ClassVar[int]
+    DIRTY_FIELD_NUMBER: _ClassVar[int]
+    ACCESSED_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     pa: int
     present: bool
     cr3: int
     page_size_shift: int
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., pa: _Optional[int] = ..., present: _Optional[bool] = ..., cr3: _Optional[int] = ..., page_size_shift: _Optional[int] = ...) -> None: ...
+    leaf_entry: int
+    flags_valid: bool
+    writable: bool
+    user: bool
+    nx: bool
+    dirty: bool
+    accessed: bool
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., pa: _Optional[int] = ..., present: _Optional[bool] = ..., cr3: _Optional[int] = ..., page_size_shift: _Optional[int] = ..., leaf_entry: _Optional[int] = ..., flags_valid: _Optional[bool] = ..., writable: _Optional[bool] = ..., user: _Optional[bool] = ..., nx: _Optional[bool] = ..., dirty: _Optional[bool] = ..., accessed: _Optional[bool] = ..., **kwargs) -> None: ...
 
 class IdtListRequest(_message.Message):
     __slots__ = ("all_cpus",)
@@ -2188,12 +2219,14 @@ class BpSetEnabledRequest(_message.Message):
     def __init__(self, bp_id: _Optional[int] = ..., enabled: _Optional[bool] = ...) -> None: ...
 
 class UploadHeader(_message.Message):
-    __slots__ = ("path", "size")
+    __slots__ = ("path", "size", "create_parents")
     PATH_FIELD_NUMBER: _ClassVar[int]
     SIZE_FIELD_NUMBER: _ClassVar[int]
+    CREATE_PARENTS_FIELD_NUMBER: _ClassVar[int]
     path: str
     size: int
-    def __init__(self, path: _Optional[str] = ..., size: _Optional[int] = ...) -> None: ...
+    create_parents: bool
+    def __init__(self, path: _Optional[str] = ..., size: _Optional[int] = ..., create_parents: _Optional[bool] = ...) -> None: ...
 
 class UploadChunk(_message.Message):
     __slots__ = ("header", "data")
@@ -2420,20 +2453,24 @@ class RunExeRequest(_message.Message):
     def __init__(self, exe: _Optional[str] = ..., args: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., timeout_ms: _Optional[int] = ..., hidden_window: _Optional[bool] = ...) -> None: ...
 
 class RunExeResponse(_message.Message):
-    __slots__ = ("status", "exit_code", "stdout_data", "stderr_data", "timed_out", "killed")
+    __slots__ = ("status", "exit_code", "stdout_data", "stderr_data", "timed_out", "killed", "survivor_pids", "survivors_known")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     EXIT_CODE_FIELD_NUMBER: _ClassVar[int]
     STDOUT_DATA_FIELD_NUMBER: _ClassVar[int]
     STDERR_DATA_FIELD_NUMBER: _ClassVar[int]
     TIMED_OUT_FIELD_NUMBER: _ClassVar[int]
     KILLED_FIELD_NUMBER: _ClassVar[int]
+    SURVIVOR_PIDS_FIELD_NUMBER: _ClassVar[int]
+    SURVIVORS_KNOWN_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     exit_code: int
     stdout_data: bytes
     stderr_data: bytes
     timed_out: int
     killed: bool
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., exit_code: _Optional[int] = ..., stdout_data: _Optional[bytes] = ..., stderr_data: _Optional[bytes] = ..., timed_out: _Optional[int] = ..., killed: _Optional[bool] = ...) -> None: ...
+    survivor_pids: _containers.RepeatedScalarFieldContainer[int]
+    survivors_known: bool
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., exit_code: _Optional[int] = ..., stdout_data: _Optional[bytes] = ..., stderr_data: _Optional[bytes] = ..., timed_out: _Optional[int] = ..., killed: _Optional[bool] = ..., survivor_pids: _Optional[_Iterable[int]] = ..., survivors_known: _Optional[bool] = ...) -> None: ...
 
 class RunShellRequest(_message.Message):
     __slots__ = ("shell", "command", "working_dir", "timeout_ms", "encoded_command")
@@ -2450,14 +2487,22 @@ class RunShellRequest(_message.Message):
     def __init__(self, shell: _Optional[_Union[ShellKind, str]] = ..., command: _Optional[str] = ..., working_dir: _Optional[str] = ..., timeout_ms: _Optional[int] = ..., encoded_command: _Optional[str] = ...) -> None: ...
 
 class RunShellResponse(_message.Message):
-    __slots__ = ("status", "exit_code", "output")
+    __slots__ = ("status", "exit_code", "output", "timed_out", "killed", "survivor_pids", "survivors_known")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     EXIT_CODE_FIELD_NUMBER: _ClassVar[int]
     OUTPUT_FIELD_NUMBER: _ClassVar[int]
+    TIMED_OUT_FIELD_NUMBER: _ClassVar[int]
+    KILLED_FIELD_NUMBER: _ClassVar[int]
+    SURVIVOR_PIDS_FIELD_NUMBER: _ClassVar[int]
+    SURVIVORS_KNOWN_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     exit_code: int
     output: bytes
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., exit_code: _Optional[int] = ..., output: _Optional[bytes] = ...) -> None: ...
+    timed_out: bool
+    killed: bool
+    survivor_pids: _containers.RepeatedScalarFieldContainer[int]
+    survivors_known: bool
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., exit_code: _Optional[int] = ..., output: _Optional[bytes] = ..., timed_out: _Optional[bool] = ..., killed: _Optional[bool] = ..., survivor_pids: _Optional[_Iterable[int]] = ..., survivors_known: _Optional[bool] = ...) -> None: ...
 
 class StartShellRequest(_message.Message):
     __slots__ = ("shell", "working_dir")
@@ -5722,3 +5767,776 @@ class DissectCompareResponse(_message.Message):
     n_instances: int
     n_offsets: int
     def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., offsets: _Optional[_Iterable[_Union[DissectOffsetClass, _Mapping]]] = ..., per_instance: _Optional[_Iterable[_Union[DissectInstanceSlots, _Mapping]]] = ..., n_instances: _Optional[int] = ..., n_offsets: _Optional[int] = ...) -> None: ...
+
+class TraceStartRequest(_message.Message):
+    __slots__ = ("image_globs", "pids", "classes", "follow_children", "match_existing", "lease_ms", "ring_mib", "max_events", "max_bytes", "retention_days", "label", "options")
+    class OptionsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    IMAGE_GLOBS_FIELD_NUMBER: _ClassVar[int]
+    PIDS_FIELD_NUMBER: _ClassVar[int]
+    CLASSES_FIELD_NUMBER: _ClassVar[int]
+    FOLLOW_CHILDREN_FIELD_NUMBER: _ClassVar[int]
+    MATCH_EXISTING_FIELD_NUMBER: _ClassVar[int]
+    LEASE_MS_FIELD_NUMBER: _ClassVar[int]
+    RING_MIB_FIELD_NUMBER: _ClassVar[int]
+    MAX_EVENTS_FIELD_NUMBER: _ClassVar[int]
+    MAX_BYTES_FIELD_NUMBER: _ClassVar[int]
+    RETENTION_DAYS_FIELD_NUMBER: _ClassVar[int]
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    OPTIONS_FIELD_NUMBER: _ClassVar[int]
+    image_globs: _containers.RepeatedScalarFieldContainer[str]
+    pids: _containers.RepeatedScalarFieldContainer[int]
+    classes: _containers.RepeatedScalarFieldContainer[str]
+    follow_children: bool
+    match_existing: bool
+    lease_ms: int
+    ring_mib: int
+    max_events: int
+    max_bytes: int
+    retention_days: int
+    label: str
+    options: _containers.ScalarMap[str, str]
+    def __init__(self, image_globs: _Optional[_Iterable[str]] = ..., pids: _Optional[_Iterable[int]] = ..., classes: _Optional[_Iterable[str]] = ..., follow_children: _Optional[bool] = ..., match_existing: _Optional[bool] = ..., lease_ms: _Optional[int] = ..., ring_mib: _Optional[int] = ..., max_events: _Optional[int] = ..., max_bytes: _Optional[int] = ..., retention_days: _Optional[int] = ..., label: _Optional[str] = ..., options: _Optional[_Mapping[str, str]] = ...) -> None: ...
+
+class TraceStartResponse(_message.Message):
+    __slots__ = ("status", "session_id", "driver_session", "start_seq", "adopted_existing", "classes_registered", "classes_unavailable")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    DRIVER_SESSION_FIELD_NUMBER: _ClassVar[int]
+    START_SEQ_FIELD_NUMBER: _ClassVar[int]
+    ADOPTED_EXISTING_FIELD_NUMBER: _ClassVar[int]
+    CLASSES_REGISTERED_FIELD_NUMBER: _ClassVar[int]
+    CLASSES_UNAVAILABLE_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    session_id: str
+    driver_session: int
+    start_seq: int
+    adopted_existing: int
+    classes_registered: _containers.RepeatedScalarFieldContainer[str]
+    classes_unavailable: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., session_id: _Optional[str] = ..., driver_session: _Optional[int] = ..., start_seq: _Optional[int] = ..., adopted_existing: _Optional[int] = ..., classes_registered: _Optional[_Iterable[str]] = ..., classes_unavailable: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class TraceStopRequest(_message.Message):
+    __slots__ = ("session_id", "keep_ring", "reason")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    KEEP_RING_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    keep_ring: bool
+    reason: str
+    def __init__(self, session_id: _Optional[str] = ..., keep_ring: _Optional[bool] = ..., reason: _Optional[str] = ...) -> None: ...
+
+class TraceStopResponse(_message.Message):
+    __slots__ = ("status", "session_id", "events_stored", "bytes_stored", "dropped", "tracked_at_stop", "reason_stopped")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    EVENTS_STORED_FIELD_NUMBER: _ClassVar[int]
+    BYTES_STORED_FIELD_NUMBER: _ClassVar[int]
+    DROPPED_FIELD_NUMBER: _ClassVar[int]
+    TRACKED_AT_STOP_FIELD_NUMBER: _ClassVar[int]
+    REASON_STOPPED_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    session_id: str
+    events_stored: int
+    bytes_stored: int
+    dropped: int
+    tracked_at_stop: int
+    reason_stopped: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., session_id: _Optional[str] = ..., events_stored: _Optional[int] = ..., bytes_stored: _Optional[int] = ..., dropped: _Optional[int] = ..., tracked_at_stop: _Optional[int] = ..., reason_stopped: _Optional[str] = ...) -> None: ...
+
+class TraceHeartbeatRequest(_message.Message):
+    __slots__ = ("session_id", "lease_ms")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    LEASE_MS_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    lease_ms: int
+    def __init__(self, session_id: _Optional[str] = ..., lease_ms: _Optional[int] = ...) -> None: ...
+
+class TraceHeartbeatResponse(_message.Message):
+    __slots__ = ("status", "session_id", "remaining_ms")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    REMAINING_MS_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    session_id: str
+    remaining_ms: int
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., session_id: _Optional[str] = ..., remaining_ms: _Optional[int] = ...) -> None: ...
+
+class TraceStatusRequest(_message.Message):
+    __slots__ = ("session_id",)
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    def __init__(self, session_id: _Optional[str] = ...) -> None: ...
+
+class TraceCaps(_message.Message):
+    __slots__ = ("max_events", "max_bytes", "retention_days", "lease_ms", "ring_mib")
+    MAX_EVENTS_FIELD_NUMBER: _ClassVar[int]
+    MAX_BYTES_FIELD_NUMBER: _ClassVar[int]
+    RETENTION_DAYS_FIELD_NUMBER: _ClassVar[int]
+    LEASE_MS_FIELD_NUMBER: _ClassVar[int]
+    RING_MIB_FIELD_NUMBER: _ClassVar[int]
+    max_events: int
+    max_bytes: int
+    retention_days: int
+    lease_ms: int
+    ring_mib: int
+    def __init__(self, max_events: _Optional[int] = ..., max_bytes: _Optional[int] = ..., retention_days: _Optional[int] = ..., lease_ms: _Optional[int] = ..., ring_mib: _Optional[int] = ...) -> None: ...
+
+class TraceSessionStatus(_message.Message):
+    __slots__ = ("session_id", "label", "state", "events_stored", "bytes_stored", "dropped", "gaps", "tracked_pids", "classes_registered", "start_time", "lease_remaining_ms", "reason_stopped", "caps", "driver_session", "start_seq", "last_seq", "events_emitted", "events_filtered", "unknown_records", "payload_dropped", "informer_dropped", "coverage_notes", "irql_skips", "locked_fallbacks", "informer_partial_mask", "supported_class_mask", "active_informer_mask", "proc_variant", "syscall_state", "syscall_refuse_reason", "syscall_events_stored", "syscall_counted_total", "syscall_kmode_dropped", "syscall_ring_dropped", "syscall_toctou")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    STATE_FIELD_NUMBER: _ClassVar[int]
+    EVENTS_STORED_FIELD_NUMBER: _ClassVar[int]
+    BYTES_STORED_FIELD_NUMBER: _ClassVar[int]
+    DROPPED_FIELD_NUMBER: _ClassVar[int]
+    GAPS_FIELD_NUMBER: _ClassVar[int]
+    TRACKED_PIDS_FIELD_NUMBER: _ClassVar[int]
+    CLASSES_REGISTERED_FIELD_NUMBER: _ClassVar[int]
+    START_TIME_FIELD_NUMBER: _ClassVar[int]
+    LEASE_REMAINING_MS_FIELD_NUMBER: _ClassVar[int]
+    REASON_STOPPED_FIELD_NUMBER: _ClassVar[int]
+    CAPS_FIELD_NUMBER: _ClassVar[int]
+    DRIVER_SESSION_FIELD_NUMBER: _ClassVar[int]
+    START_SEQ_FIELD_NUMBER: _ClassVar[int]
+    LAST_SEQ_FIELD_NUMBER: _ClassVar[int]
+    EVENTS_EMITTED_FIELD_NUMBER: _ClassVar[int]
+    EVENTS_FILTERED_FIELD_NUMBER: _ClassVar[int]
+    UNKNOWN_RECORDS_FIELD_NUMBER: _ClassVar[int]
+    PAYLOAD_DROPPED_FIELD_NUMBER: _ClassVar[int]
+    INFORMER_DROPPED_FIELD_NUMBER: _ClassVar[int]
+    COVERAGE_NOTES_FIELD_NUMBER: _ClassVar[int]
+    IRQL_SKIPS_FIELD_NUMBER: _ClassVar[int]
+    LOCKED_FALLBACKS_FIELD_NUMBER: _ClassVar[int]
+    INFORMER_PARTIAL_MASK_FIELD_NUMBER: _ClassVar[int]
+    SUPPORTED_CLASS_MASK_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_INFORMER_MASK_FIELD_NUMBER: _ClassVar[int]
+    PROC_VARIANT_FIELD_NUMBER: _ClassVar[int]
+    SYSCALL_STATE_FIELD_NUMBER: _ClassVar[int]
+    SYSCALL_REFUSE_REASON_FIELD_NUMBER: _ClassVar[int]
+    SYSCALL_EVENTS_STORED_FIELD_NUMBER: _ClassVar[int]
+    SYSCALL_COUNTED_TOTAL_FIELD_NUMBER: _ClassVar[int]
+    SYSCALL_KMODE_DROPPED_FIELD_NUMBER: _ClassVar[int]
+    SYSCALL_RING_DROPPED_FIELD_NUMBER: _ClassVar[int]
+    SYSCALL_TOCTOU_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    label: str
+    state: str
+    events_stored: int
+    bytes_stored: int
+    dropped: int
+    gaps: int
+    tracked_pids: int
+    classes_registered: _containers.RepeatedScalarFieldContainer[str]
+    start_time: int
+    lease_remaining_ms: int
+    reason_stopped: str
+    caps: TraceCaps
+    driver_session: int
+    start_seq: int
+    last_seq: int
+    events_emitted: int
+    events_filtered: int
+    unknown_records: int
+    payload_dropped: int
+    informer_dropped: _containers.RepeatedScalarFieldContainer[int]
+    coverage_notes: _containers.RepeatedScalarFieldContainer[str]
+    irql_skips: int
+    locked_fallbacks: int
+    informer_partial_mask: int
+    supported_class_mask: int
+    active_informer_mask: int
+    proc_variant: int
+    syscall_state: str
+    syscall_refuse_reason: str
+    syscall_events_stored: int
+    syscall_counted_total: int
+    syscall_kmode_dropped: int
+    syscall_ring_dropped: int
+    syscall_toctou: int
+    def __init__(self, session_id: _Optional[str] = ..., label: _Optional[str] = ..., state: _Optional[str] = ..., events_stored: _Optional[int] = ..., bytes_stored: _Optional[int] = ..., dropped: _Optional[int] = ..., gaps: _Optional[int] = ..., tracked_pids: _Optional[int] = ..., classes_registered: _Optional[_Iterable[str]] = ..., start_time: _Optional[int] = ..., lease_remaining_ms: _Optional[int] = ..., reason_stopped: _Optional[str] = ..., caps: _Optional[_Union[TraceCaps, _Mapping]] = ..., driver_session: _Optional[int] = ..., start_seq: _Optional[int] = ..., last_seq: _Optional[int] = ..., events_emitted: _Optional[int] = ..., events_filtered: _Optional[int] = ..., unknown_records: _Optional[int] = ..., payload_dropped: _Optional[int] = ..., informer_dropped: _Optional[_Iterable[int]] = ..., coverage_notes: _Optional[_Iterable[str]] = ..., irql_skips: _Optional[int] = ..., locked_fallbacks: _Optional[int] = ..., informer_partial_mask: _Optional[int] = ..., supported_class_mask: _Optional[int] = ..., active_informer_mask: _Optional[int] = ..., proc_variant: _Optional[int] = ..., syscall_state: _Optional[str] = ..., syscall_refuse_reason: _Optional[str] = ..., syscall_events_stored: _Optional[int] = ..., syscall_counted_total: _Optional[int] = ..., syscall_kmode_dropped: _Optional[int] = ..., syscall_ring_dropped: _Optional[int] = ..., syscall_toctou: _Optional[int] = ...) -> None: ...
+
+class TraceStatusResponse(_message.Message):
+    __slots__ = ("status", "sessions", "ring_capacity_bytes", "ring_used_bytes", "dropped_records_total", "dropped_bytes_total", "next_seq")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    SESSIONS_FIELD_NUMBER: _ClassVar[int]
+    RING_CAPACITY_BYTES_FIELD_NUMBER: _ClassVar[int]
+    RING_USED_BYTES_FIELD_NUMBER: _ClassVar[int]
+    DROPPED_RECORDS_TOTAL_FIELD_NUMBER: _ClassVar[int]
+    DROPPED_BYTES_TOTAL_FIELD_NUMBER: _ClassVar[int]
+    NEXT_SEQ_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    sessions: _containers.RepeatedCompositeFieldContainer[TraceSessionStatus]
+    ring_capacity_bytes: int
+    ring_used_bytes: int
+    dropped_records_total: int
+    dropped_bytes_total: int
+    next_seq: int
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., sessions: _Optional[_Iterable[_Union[TraceSessionStatus, _Mapping]]] = ..., ring_capacity_bytes: _Optional[int] = ..., ring_used_bytes: _Optional[int] = ..., dropped_records_total: _Optional[int] = ..., dropped_bytes_total: _Optional[int] = ..., next_seq: _Optional[int] = ...) -> None: ...
+
+class TraceFilter(_message.Message):
+    __slots__ = ("classes", "ops", "path_globs", "path_excludes", "pids", "tids", "results", "from_seq", "to_seq", "from_time", "to_time", "text", "text_is_glob")
+    CLASSES_FIELD_NUMBER: _ClassVar[int]
+    OPS_FIELD_NUMBER: _ClassVar[int]
+    PATH_GLOBS_FIELD_NUMBER: _ClassVar[int]
+    PATH_EXCLUDES_FIELD_NUMBER: _ClassVar[int]
+    PIDS_FIELD_NUMBER: _ClassVar[int]
+    TIDS_FIELD_NUMBER: _ClassVar[int]
+    RESULTS_FIELD_NUMBER: _ClassVar[int]
+    FROM_SEQ_FIELD_NUMBER: _ClassVar[int]
+    TO_SEQ_FIELD_NUMBER: _ClassVar[int]
+    FROM_TIME_FIELD_NUMBER: _ClassVar[int]
+    TO_TIME_FIELD_NUMBER: _ClassVar[int]
+    TEXT_FIELD_NUMBER: _ClassVar[int]
+    TEXT_IS_GLOB_FIELD_NUMBER: _ClassVar[int]
+    classes: _containers.RepeatedScalarFieldContainer[str]
+    ops: _containers.RepeatedScalarFieldContainer[str]
+    path_globs: _containers.RepeatedScalarFieldContainer[str]
+    path_excludes: _containers.RepeatedScalarFieldContainer[str]
+    pids: _containers.RepeatedScalarFieldContainer[int]
+    tids: _containers.RepeatedScalarFieldContainer[int]
+    results: _containers.RepeatedScalarFieldContainer[str]
+    from_seq: int
+    to_seq: int
+    from_time: int
+    to_time: int
+    text: str
+    text_is_glob: bool
+    def __init__(self, classes: _Optional[_Iterable[str]] = ..., ops: _Optional[_Iterable[str]] = ..., path_globs: _Optional[_Iterable[str]] = ..., path_excludes: _Optional[_Iterable[str]] = ..., pids: _Optional[_Iterable[int]] = ..., tids: _Optional[_Iterable[int]] = ..., results: _Optional[_Iterable[str]] = ..., from_seq: _Optional[int] = ..., to_seq: _Optional[int] = ..., from_time: _Optional[int] = ..., to_time: _Optional[int] = ..., text: _Optional[str] = ..., text_is_glob: _Optional[bool] = ...) -> None: ...
+
+class TraceRule(_message.Message):
+    __slots__ = ("action", "cls", "ops", "path_glob", "result", "reason", "flags_any")
+    ACTION_FIELD_NUMBER: _ClassVar[int]
+    CLS_FIELD_NUMBER: _ClassVar[int]
+    OPS_FIELD_NUMBER: _ClassVar[int]
+    PATH_GLOB_FIELD_NUMBER: _ClassVar[int]
+    RESULT_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    FLAGS_ANY_FIELD_NUMBER: _ClassVar[int]
+    action: str
+    cls: str
+    ops: _containers.RepeatedScalarFieldContainer[str]
+    path_glob: str
+    result: str
+    reason: str
+    flags_any: int
+    def __init__(self, action: _Optional[str] = ..., cls: _Optional[str] = ..., ops: _Optional[_Iterable[str]] = ..., path_glob: _Optional[str] = ..., result: _Optional[str] = ..., reason: _Optional[str] = ..., flags_any: _Optional[int] = ...) -> None: ...
+
+class TraceProfile(_message.Message):
+    __slots__ = ("name", "builtin", "rules", "collapse_window_ms", "dedupe_keys")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    BUILTIN_FIELD_NUMBER: _ClassVar[int]
+    RULES_FIELD_NUMBER: _ClassVar[int]
+    COLLAPSE_WINDOW_MS_FIELD_NUMBER: _ClassVar[int]
+    DEDUPE_KEYS_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    builtin: bool
+    rules: _containers.RepeatedCompositeFieldContainer[TraceRule]
+    collapse_window_ms: int
+    dedupe_keys: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, name: _Optional[str] = ..., builtin: _Optional[bool] = ..., rules: _Optional[_Iterable[_Union[TraceRule, _Mapping]]] = ..., collapse_window_ms: _Optional[int] = ..., dedupe_keys: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class TraceQueryRequest(_message.Message):
+    __slots__ = ("session_id", "filter", "profile", "inline_profile", "fields", "cursor", "limit", "summary_only")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    FILTER_FIELD_NUMBER: _ClassVar[int]
+    PROFILE_FIELD_NUMBER: _ClassVar[int]
+    INLINE_PROFILE_FIELD_NUMBER: _ClassVar[int]
+    FIELDS_FIELD_NUMBER: _ClassVar[int]
+    CURSOR_FIELD_NUMBER: _ClassVar[int]
+    LIMIT_FIELD_NUMBER: _ClassVar[int]
+    SUMMARY_ONLY_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    filter: TraceFilter
+    profile: str
+    inline_profile: TraceProfile
+    fields: _containers.RepeatedScalarFieldContainer[str]
+    cursor: str
+    limit: int
+    summary_only: bool
+    def __init__(self, session_id: _Optional[str] = ..., filter: _Optional[_Union[TraceFilter, _Mapping]] = ..., profile: _Optional[str] = ..., inline_profile: _Optional[_Union[TraceProfile, _Mapping]] = ..., fields: _Optional[_Iterable[str]] = ..., cursor: _Optional[str] = ..., limit: _Optional[int] = ..., summary_only: _Optional[bool] = ...) -> None: ...
+
+class TraceSuppressed(_message.Message):
+    __slots__ = ("reason", "count")
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    COUNT_FIELD_NUMBER: _ClassVar[int]
+    reason: str
+    count: int
+    def __init__(self, reason: _Optional[str] = ..., count: _Optional[int] = ...) -> None: ...
+
+class TraceGap(_message.Message):
+    __slots__ = ("from_seq", "to_seq", "records")
+    FROM_SEQ_FIELD_NUMBER: _ClassVar[int]
+    TO_SEQ_FIELD_NUMBER: _ClassVar[int]
+    RECORDS_FIELD_NUMBER: _ClassVar[int]
+    from_seq: int
+    to_seq: int
+    records: int
+    def __init__(self, from_seq: _Optional[int] = ..., to_seq: _Optional[int] = ..., records: _Optional[int] = ...) -> None: ...
+
+class TraceRow(_message.Message):
+    __slots__ = ("id", "time_100ns", "pid", "tid", "proc_create_time", "cls", "op", "status", "result", "path", "path2", "detail_json", "flags", "repeat", "last_time_100ns", "has_payload", "payload_len", "preview", "stack", "last_seq")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    TIME_100NS_FIELD_NUMBER: _ClassVar[int]
+    PID_FIELD_NUMBER: _ClassVar[int]
+    TID_FIELD_NUMBER: _ClassVar[int]
+    PROC_CREATE_TIME_FIELD_NUMBER: _ClassVar[int]
+    CLS_FIELD_NUMBER: _ClassVar[int]
+    OP_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    RESULT_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    PATH2_FIELD_NUMBER: _ClassVar[int]
+    DETAIL_JSON_FIELD_NUMBER: _ClassVar[int]
+    FLAGS_FIELD_NUMBER: _ClassVar[int]
+    REPEAT_FIELD_NUMBER: _ClassVar[int]
+    LAST_TIME_100NS_FIELD_NUMBER: _ClassVar[int]
+    HAS_PAYLOAD_FIELD_NUMBER: _ClassVar[int]
+    PAYLOAD_LEN_FIELD_NUMBER: _ClassVar[int]
+    PREVIEW_FIELD_NUMBER: _ClassVar[int]
+    STACK_FIELD_NUMBER: _ClassVar[int]
+    LAST_SEQ_FIELD_NUMBER: _ClassVar[int]
+    id: int
+    time_100ns: int
+    pid: int
+    tid: int
+    proc_create_time: int
+    cls: str
+    op: str
+    status: int
+    result: str
+    path: str
+    path2: str
+    detail_json: str
+    flags: int
+    repeat: int
+    last_time_100ns: int
+    has_payload: bool
+    payload_len: int
+    preview: bytes
+    stack: _containers.RepeatedScalarFieldContainer[str]
+    last_seq: int
+    def __init__(self, id: _Optional[int] = ..., time_100ns: _Optional[int] = ..., pid: _Optional[int] = ..., tid: _Optional[int] = ..., proc_create_time: _Optional[int] = ..., cls: _Optional[str] = ..., op: _Optional[str] = ..., status: _Optional[int] = ..., result: _Optional[str] = ..., path: _Optional[str] = ..., path2: _Optional[str] = ..., detail_json: _Optional[str] = ..., flags: _Optional[int] = ..., repeat: _Optional[int] = ..., last_time_100ns: _Optional[int] = ..., has_payload: _Optional[bool] = ..., payload_len: _Optional[int] = ..., preview: _Optional[bytes] = ..., stack: _Optional[_Iterable[str]] = ..., last_seq: _Optional[int] = ...) -> None: ...
+
+class TraceQueryResponse(_message.Message):
+    __slots__ = ("status", "session_id", "shown", "total_matching", "collapsed", "suppressed", "dropped", "gaps", "coverage", "classes_registered", "next_cursor", "rows", "profile_applied", "output_total", "hint", "gaps_total")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    SHOWN_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_MATCHING_FIELD_NUMBER: _ClassVar[int]
+    COLLAPSED_FIELD_NUMBER: _ClassVar[int]
+    SUPPRESSED_FIELD_NUMBER: _ClassVar[int]
+    DROPPED_FIELD_NUMBER: _ClassVar[int]
+    GAPS_FIELD_NUMBER: _ClassVar[int]
+    COVERAGE_FIELD_NUMBER: _ClassVar[int]
+    CLASSES_REGISTERED_FIELD_NUMBER: _ClassVar[int]
+    NEXT_CURSOR_FIELD_NUMBER: _ClassVar[int]
+    ROWS_FIELD_NUMBER: _ClassVar[int]
+    PROFILE_APPLIED_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_TOTAL_FIELD_NUMBER: _ClassVar[int]
+    HINT_FIELD_NUMBER: _ClassVar[int]
+    GAPS_TOTAL_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    session_id: str
+    shown: int
+    total_matching: int
+    collapsed: int
+    suppressed: _containers.RepeatedCompositeFieldContainer[TraceSuppressed]
+    dropped: int
+    gaps: _containers.RepeatedCompositeFieldContainer[TraceGap]
+    coverage: str
+    classes_registered: _containers.RepeatedScalarFieldContainer[str]
+    next_cursor: str
+    rows: _containers.RepeatedCompositeFieldContainer[TraceRow]
+    profile_applied: str
+    output_total: int
+    hint: str
+    gaps_total: int
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., session_id: _Optional[str] = ..., shown: _Optional[int] = ..., total_matching: _Optional[int] = ..., collapsed: _Optional[int] = ..., suppressed: _Optional[_Iterable[_Union[TraceSuppressed, _Mapping]]] = ..., dropped: _Optional[int] = ..., gaps: _Optional[_Iterable[_Union[TraceGap, _Mapping]]] = ..., coverage: _Optional[str] = ..., classes_registered: _Optional[_Iterable[str]] = ..., next_cursor: _Optional[str] = ..., rows: _Optional[_Iterable[_Union[TraceRow, _Mapping]]] = ..., profile_applied: _Optional[str] = ..., output_total: _Optional[int] = ..., hint: _Optional[str] = ..., gaps_total: _Optional[int] = ...) -> None: ...
+
+class TraceEventRequest(_message.Message):
+    __slots__ = ("session_id", "seq")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    SEQ_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    seq: int
+    def __init__(self, session_id: _Optional[str] = ..., seq: _Optional[int] = ...) -> None: ...
+
+class TraceEventResponse(_message.Message):
+    __slots__ = ("status", "session_id", "row", "payload_sha256", "process", "integrity", "user_sid", "image_sha256", "coverage")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    ROW_FIELD_NUMBER: _ClassVar[int]
+    PAYLOAD_SHA256_FIELD_NUMBER: _ClassVar[int]
+    PROCESS_FIELD_NUMBER: _ClassVar[int]
+    INTEGRITY_FIELD_NUMBER: _ClassVar[int]
+    USER_SID_FIELD_NUMBER: _ClassVar[int]
+    IMAGE_SHA256_FIELD_NUMBER: _ClassVar[int]
+    COVERAGE_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    session_id: str
+    row: TraceRow
+    payload_sha256: str
+    process: TraceProcNode
+    integrity: int
+    user_sid: str
+    image_sha256: str
+    coverage: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., session_id: _Optional[str] = ..., row: _Optional[_Union[TraceRow, _Mapping]] = ..., payload_sha256: _Optional[str] = ..., process: _Optional[_Union[TraceProcNode, _Mapping]] = ..., integrity: _Optional[int] = ..., user_sid: _Optional[str] = ..., image_sha256: _Optional[str] = ..., coverage: _Optional[str] = ...) -> None: ...
+
+class TraceSummaryRequest(_message.Message):
+    __slots__ = ("session_id", "filter", "top_n")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    FILTER_FIELD_NUMBER: _ClassVar[int]
+    TOP_N_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    filter: TraceFilter
+    top_n: int
+    def __init__(self, session_id: _Optional[str] = ..., filter: _Optional[_Union[TraceFilter, _Mapping]] = ..., top_n: _Optional[int] = ...) -> None: ...
+
+class TraceCount(_message.Message):
+    __slots__ = ("key", "count")
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    COUNT_FIELD_NUMBER: _ClassVar[int]
+    key: str
+    count: int
+    def __init__(self, key: _Optional[str] = ..., count: _Optional[int] = ...) -> None: ...
+
+class TraceSummaryResponse(_message.Message):
+    __slots__ = ("status", "session_id", "total_events", "coverage", "dropped", "gaps", "counts_by_class", "top_paths", "files_written", "files_deleted", "reg_writes", "modules_loaded", "failures_by_status", "child_processes", "processes_total", "gaps_total", "counts_by_op", "child_process_details", "syscall_counts_top")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_EVENTS_FIELD_NUMBER: _ClassVar[int]
+    COVERAGE_FIELD_NUMBER: _ClassVar[int]
+    DROPPED_FIELD_NUMBER: _ClassVar[int]
+    GAPS_FIELD_NUMBER: _ClassVar[int]
+    COUNTS_BY_CLASS_FIELD_NUMBER: _ClassVar[int]
+    TOP_PATHS_FIELD_NUMBER: _ClassVar[int]
+    FILES_WRITTEN_FIELD_NUMBER: _ClassVar[int]
+    FILES_DELETED_FIELD_NUMBER: _ClassVar[int]
+    REG_WRITES_FIELD_NUMBER: _ClassVar[int]
+    MODULES_LOADED_FIELD_NUMBER: _ClassVar[int]
+    FAILURES_BY_STATUS_FIELD_NUMBER: _ClassVar[int]
+    CHILD_PROCESSES_FIELD_NUMBER: _ClassVar[int]
+    PROCESSES_TOTAL_FIELD_NUMBER: _ClassVar[int]
+    GAPS_TOTAL_FIELD_NUMBER: _ClassVar[int]
+    COUNTS_BY_OP_FIELD_NUMBER: _ClassVar[int]
+    CHILD_PROCESS_DETAILS_FIELD_NUMBER: _ClassVar[int]
+    SYSCALL_COUNTS_TOP_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    session_id: str
+    total_events: int
+    coverage: str
+    dropped: int
+    gaps: _containers.RepeatedCompositeFieldContainer[TraceGap]
+    counts_by_class: _containers.RepeatedCompositeFieldContainer[TraceCount]
+    top_paths: _containers.RepeatedCompositeFieldContainer[TraceCount]
+    files_written: _containers.RepeatedCompositeFieldContainer[TraceCount]
+    files_deleted: _containers.RepeatedCompositeFieldContainer[TraceCount]
+    reg_writes: _containers.RepeatedCompositeFieldContainer[TraceCount]
+    modules_loaded: _containers.RepeatedCompositeFieldContainer[TraceCount]
+    failures_by_status: _containers.RepeatedCompositeFieldContainer[TraceCount]
+    child_processes: _containers.RepeatedCompositeFieldContainer[TraceCount]
+    processes_total: int
+    gaps_total: int
+    counts_by_op: _containers.RepeatedCompositeFieldContainer[TraceCount]
+    child_process_details: _containers.RepeatedCompositeFieldContainer[TraceChildProcess]
+    syscall_counts_top: _containers.RepeatedCompositeFieldContainer[TraceCount]
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., session_id: _Optional[str] = ..., total_events: _Optional[int] = ..., coverage: _Optional[str] = ..., dropped: _Optional[int] = ..., gaps: _Optional[_Iterable[_Union[TraceGap, _Mapping]]] = ..., counts_by_class: _Optional[_Iterable[_Union[TraceCount, _Mapping]]] = ..., top_paths: _Optional[_Iterable[_Union[TraceCount, _Mapping]]] = ..., files_written: _Optional[_Iterable[_Union[TraceCount, _Mapping]]] = ..., files_deleted: _Optional[_Iterable[_Union[TraceCount, _Mapping]]] = ..., reg_writes: _Optional[_Iterable[_Union[TraceCount, _Mapping]]] = ..., modules_loaded: _Optional[_Iterable[_Union[TraceCount, _Mapping]]] = ..., failures_by_status: _Optional[_Iterable[_Union[TraceCount, _Mapping]]] = ..., child_processes: _Optional[_Iterable[_Union[TraceCount, _Mapping]]] = ..., processes_total: _Optional[int] = ..., gaps_total: _Optional[int] = ..., counts_by_op: _Optional[_Iterable[_Union[TraceCount, _Mapping]]] = ..., child_process_details: _Optional[_Iterable[_Union[TraceChildProcess, _Mapping]]] = ..., syscall_counts_top: _Optional[_Iterable[_Union[TraceCount, _Mapping]]] = ...) -> None: ...
+
+class TraceChildProcess(_message.Message):
+    __slots__ = ("pid", "create_time", "parent_pid", "image", "cmdline", "start_seq")
+    PID_FIELD_NUMBER: _ClassVar[int]
+    CREATE_TIME_FIELD_NUMBER: _ClassVar[int]
+    PARENT_PID_FIELD_NUMBER: _ClassVar[int]
+    IMAGE_FIELD_NUMBER: _ClassVar[int]
+    CMDLINE_FIELD_NUMBER: _ClassVar[int]
+    START_SEQ_FIELD_NUMBER: _ClassVar[int]
+    pid: int
+    create_time: int
+    parent_pid: int
+    image: str
+    cmdline: str
+    start_seq: int
+    def __init__(self, pid: _Optional[int] = ..., create_time: _Optional[int] = ..., parent_pid: _Optional[int] = ..., image: _Optional[str] = ..., cmdline: _Optional[str] = ..., start_seq: _Optional[int] = ...) -> None: ...
+
+class TraceTreeRequest(_message.Message):
+    __slots__ = ("session_id", "root_pid", "root_create_time", "max_depth", "max_nodes")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    ROOT_PID_FIELD_NUMBER: _ClassVar[int]
+    ROOT_CREATE_TIME_FIELD_NUMBER: _ClassVar[int]
+    MAX_DEPTH_FIELD_NUMBER: _ClassVar[int]
+    MAX_NODES_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    root_pid: int
+    root_create_time: int
+    max_depth: int
+    max_nodes: int
+    def __init__(self, session_id: _Optional[str] = ..., root_pid: _Optional[int] = ..., root_create_time: _Optional[int] = ..., max_depth: _Optional[int] = ..., max_nodes: _Optional[int] = ...) -> None: ...
+
+class TraceProcNode(_message.Message):
+    __slots__ = ("pid", "create_time", "parent_pid", "image", "cmdline", "start_time", "exit_time", "exit_status", "children", "reason", "start_seq", "exit_seq", "exited")
+    PID_FIELD_NUMBER: _ClassVar[int]
+    CREATE_TIME_FIELD_NUMBER: _ClassVar[int]
+    PARENT_PID_FIELD_NUMBER: _ClassVar[int]
+    IMAGE_FIELD_NUMBER: _ClassVar[int]
+    CMDLINE_FIELD_NUMBER: _ClassVar[int]
+    START_TIME_FIELD_NUMBER: _ClassVar[int]
+    EXIT_TIME_FIELD_NUMBER: _ClassVar[int]
+    EXIT_STATUS_FIELD_NUMBER: _ClassVar[int]
+    CHILDREN_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    START_SEQ_FIELD_NUMBER: _ClassVar[int]
+    EXIT_SEQ_FIELD_NUMBER: _ClassVar[int]
+    EXITED_FIELD_NUMBER: _ClassVar[int]
+    pid: int
+    create_time: int
+    parent_pid: int
+    image: str
+    cmdline: str
+    start_time: int
+    exit_time: int
+    exit_status: int
+    children: _containers.RepeatedCompositeFieldContainer[TraceProcNode]
+    reason: str
+    start_seq: int
+    exit_seq: int
+    exited: bool
+    def __init__(self, pid: _Optional[int] = ..., create_time: _Optional[int] = ..., parent_pid: _Optional[int] = ..., image: _Optional[str] = ..., cmdline: _Optional[str] = ..., start_time: _Optional[int] = ..., exit_time: _Optional[int] = ..., exit_status: _Optional[int] = ..., children: _Optional[_Iterable[_Union[TraceProcNode, _Mapping]]] = ..., reason: _Optional[str] = ..., start_seq: _Optional[int] = ..., exit_seq: _Optional[int] = ..., exited: _Optional[bool] = ...) -> None: ...
+
+class TraceTreeResponse(_message.Message):
+    __slots__ = ("status", "session_id", "roots", "nodes", "truncated", "coverage", "dropped", "total_processes")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    ROOTS_FIELD_NUMBER: _ClassVar[int]
+    NODES_FIELD_NUMBER: _ClassVar[int]
+    TRUNCATED_FIELD_NUMBER: _ClassVar[int]
+    COVERAGE_FIELD_NUMBER: _ClassVar[int]
+    DROPPED_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_PROCESSES_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    session_id: str
+    roots: _containers.RepeatedCompositeFieldContainer[TraceProcNode]
+    nodes: int
+    truncated: bool
+    coverage: str
+    dropped: int
+    total_processes: int
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., session_id: _Optional[str] = ..., roots: _Optional[_Iterable[_Union[TraceProcNode, _Mapping]]] = ..., nodes: _Optional[int] = ..., truncated: _Optional[bool] = ..., coverage: _Optional[str] = ..., dropped: _Optional[int] = ..., total_processes: _Optional[int] = ...) -> None: ...
+
+class TraceTimelineRequest(_message.Message):
+    __slots__ = ("session_id", "filter", "bucket_ms", "max_buckets")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    FILTER_FIELD_NUMBER: _ClassVar[int]
+    BUCKET_MS_FIELD_NUMBER: _ClassVar[int]
+    MAX_BUCKETS_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    filter: TraceFilter
+    bucket_ms: int
+    max_buckets: int
+    def __init__(self, session_id: _Optional[str] = ..., filter: _Optional[_Union[TraceFilter, _Mapping]] = ..., bucket_ms: _Optional[int] = ..., max_buckets: _Optional[int] = ...) -> None: ...
+
+class TraceTimelineBucket(_message.Message):
+    __slots__ = ("start", "counts_by_class", "total")
+    START_FIELD_NUMBER: _ClassVar[int]
+    COUNTS_BY_CLASS_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_FIELD_NUMBER: _ClassVar[int]
+    start: int
+    counts_by_class: _containers.RepeatedCompositeFieldContainer[TraceCount]
+    total: int
+    def __init__(self, start: _Optional[int] = ..., counts_by_class: _Optional[_Iterable[_Union[TraceCount, _Mapping]]] = ..., total: _Optional[int] = ...) -> None: ...
+
+class TraceTimelineResponse(_message.Message):
+    __slots__ = ("status", "session_id", "bucket_ms", "buckets", "coverage", "dropped", "total_events")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    BUCKET_MS_FIELD_NUMBER: _ClassVar[int]
+    BUCKETS_FIELD_NUMBER: _ClassVar[int]
+    COVERAGE_FIELD_NUMBER: _ClassVar[int]
+    DROPPED_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_EVENTS_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    session_id: str
+    bucket_ms: int
+    buckets: _containers.RepeatedCompositeFieldContainer[TraceTimelineBucket]
+    coverage: str
+    dropped: int
+    total_events: int
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., session_id: _Optional[str] = ..., bucket_ms: _Optional[int] = ..., buckets: _Optional[_Iterable[_Union[TraceTimelineBucket, _Mapping]]] = ..., coverage: _Optional[str] = ..., dropped: _Optional[int] = ..., total_events: _Optional[int] = ...) -> None: ...
+
+class TraceFindRequest(_message.Message):
+    __slots__ = ("session_id", "text", "fields", "filter", "profile", "cursor", "limit", "glob")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    TEXT_FIELD_NUMBER: _ClassVar[int]
+    FIELDS_FIELD_NUMBER: _ClassVar[int]
+    FILTER_FIELD_NUMBER: _ClassVar[int]
+    PROFILE_FIELD_NUMBER: _ClassVar[int]
+    CURSOR_FIELD_NUMBER: _ClassVar[int]
+    LIMIT_FIELD_NUMBER: _ClassVar[int]
+    GLOB_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    text: str
+    fields: _containers.RepeatedScalarFieldContainer[str]
+    filter: TraceFilter
+    profile: str
+    cursor: str
+    limit: int
+    glob: bool
+    def __init__(self, session_id: _Optional[str] = ..., text: _Optional[str] = ..., fields: _Optional[_Iterable[str]] = ..., filter: _Optional[_Union[TraceFilter, _Mapping]] = ..., profile: _Optional[str] = ..., cursor: _Optional[str] = ..., limit: _Optional[int] = ..., glob: _Optional[bool] = ...) -> None: ...
+
+class TracePayloadRequest(_message.Message):
+    __slots__ = ("session_id", "seq", "offset", "length")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    SEQ_FIELD_NUMBER: _ClassVar[int]
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    LENGTH_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    seq: int
+    offset: int
+    length: int
+    def __init__(self, session_id: _Optional[str] = ..., seq: _Optional[int] = ..., offset: _Optional[int] = ..., length: _Optional[int] = ...) -> None: ...
+
+class TracePayloadChunk(_message.Message):
+    __slots__ = ("status", "data", "offset", "eof", "name")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    EOF_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    data: bytes
+    offset: int
+    eof: bool
+    name: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., data: _Optional[bytes] = ..., offset: _Optional[int] = ..., eof: _Optional[bool] = ..., name: _Optional[str] = ...) -> None: ...
+
+class TraceFileReconstructRequest(_message.Message):
+    __slots__ = ("session_id", "path", "max_bytes", "include_bytes", "max_segments")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    MAX_BYTES_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    MAX_SEGMENTS_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    path: str
+    max_bytes: int
+    include_bytes: bool
+    max_segments: int
+    def __init__(self, session_id: _Optional[str] = ..., path: _Optional[str] = ..., max_bytes: _Optional[int] = ..., include_bytes: _Optional[bool] = ..., max_segments: _Optional[int] = ...) -> None: ...
+
+class TraceFileSegment(_message.Message):
+    __slots__ = ("seq", "offset", "length", "sha256", "blob_missing")
+    SEQ_FIELD_NUMBER: _ClassVar[int]
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    LENGTH_FIELD_NUMBER: _ClassVar[int]
+    SHA256_FIELD_NUMBER: _ClassVar[int]
+    BLOB_MISSING_FIELD_NUMBER: _ClassVar[int]
+    seq: int
+    offset: int
+    length: int
+    sha256: str
+    blob_missing: bool
+    def __init__(self, seq: _Optional[int] = ..., offset: _Optional[int] = ..., length: _Optional[int] = ..., sha256: _Optional[str] = ..., blob_missing: _Optional[bool] = ...) -> None: ...
+
+class TraceFileHole(_message.Message):
+    __slots__ = ("offset", "length")
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    LENGTH_FIELD_NUMBER: _ClassVar[int]
+    offset: int
+    length: int
+    def __init__(self, offset: _Optional[int] = ..., length: _Optional[int] = ...) -> None: ...
+
+class TraceFileReconstructResponse(_message.Message):
+    __slots__ = ("status", "found", "writes", "size", "size_capped", "max_bytes", "data", "segments", "segments_truncated", "holes", "holes_truncated", "missing_blobs", "invalid_rows", "coverage")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    FOUND_FIELD_NUMBER: _ClassVar[int]
+    WRITES_FIELD_NUMBER: _ClassVar[int]
+    SIZE_FIELD_NUMBER: _ClassVar[int]
+    SIZE_CAPPED_FIELD_NUMBER: _ClassVar[int]
+    MAX_BYTES_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    SEGMENTS_FIELD_NUMBER: _ClassVar[int]
+    SEGMENTS_TRUNCATED_FIELD_NUMBER: _ClassVar[int]
+    HOLES_FIELD_NUMBER: _ClassVar[int]
+    HOLES_TRUNCATED_FIELD_NUMBER: _ClassVar[int]
+    MISSING_BLOBS_FIELD_NUMBER: _ClassVar[int]
+    INVALID_ROWS_FIELD_NUMBER: _ClassVar[int]
+    COVERAGE_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    found: bool
+    writes: int
+    size: int
+    size_capped: bool
+    max_bytes: int
+    data: bytes
+    segments: _containers.RepeatedCompositeFieldContainer[TraceFileSegment]
+    segments_truncated: bool
+    holes: _containers.RepeatedCompositeFieldContainer[TraceFileHole]
+    holes_truncated: bool
+    missing_blobs: int
+    invalid_rows: int
+    coverage: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., found: _Optional[bool] = ..., writes: _Optional[int] = ..., size: _Optional[int] = ..., size_capped: _Optional[bool] = ..., max_bytes: _Optional[int] = ..., data: _Optional[bytes] = ..., segments: _Optional[_Iterable[_Union[TraceFileSegment, _Mapping]]] = ..., segments_truncated: _Optional[bool] = ..., holes: _Optional[_Iterable[_Union[TraceFileHole, _Mapping]]] = ..., holes_truncated: _Optional[bool] = ..., missing_blobs: _Optional[int] = ..., invalid_rows: _Optional[int] = ..., coverage: _Optional[str] = ...) -> None: ...
+
+class TraceExportRequest(_message.Message):
+    __slots__ = ("session_id", "format", "filter", "profile")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    FORMAT_FIELD_NUMBER: _ClassVar[int]
+    FILTER_FIELD_NUMBER: _ClassVar[int]
+    PROFILE_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    format: str
+    filter: TraceFilter
+    profile: str
+    def __init__(self, session_id: _Optional[str] = ..., format: _Optional[str] = ..., filter: _Optional[_Union[TraceFilter, _Mapping]] = ..., profile: _Optional[str] = ...) -> None: ...
+
+class TraceProfileSetRequest(_message.Message):
+    __slots__ = ("profile",)
+    PROFILE_FIELD_NUMBER: _ClassVar[int]
+    profile: TraceProfile
+    def __init__(self, profile: _Optional[_Union[TraceProfile, _Mapping]] = ...) -> None: ...
+
+class TraceProfileListRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class TraceProfileListResponse(_message.Message):
+    __slots__ = ("status", "profiles")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    PROFILES_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    profiles: _containers.RepeatedCompositeFieldContainer[TraceProfile]
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., profiles: _Optional[_Iterable[_Union[TraceProfile, _Mapping]]] = ...) -> None: ...
+
+class TraceProfileDeleteRequest(_message.Message):
+    __slots__ = ("name",)
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    def __init__(self, name: _Optional[str] = ...) -> None: ...
+
+class TracePurgeRequest(_message.Message):
+    __slots__ = ("session_id", "dry_run")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    DRY_RUN_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    dry_run: bool
+    def __init__(self, session_id: _Optional[str] = ..., dry_run: _Optional[bool] = ...) -> None: ...
+
+class TracePurgeResponse(_message.Message):
+    __slots__ = ("status", "session_ids", "bytes_freed", "blobs_removed", "dry_run")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    SESSION_IDS_FIELD_NUMBER: _ClassVar[int]
+    BYTES_FREED_FIELD_NUMBER: _ClassVar[int]
+    BLOBS_REMOVED_FIELD_NUMBER: _ClassVar[int]
+    DRY_RUN_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    session_ids: _containers.RepeatedScalarFieldContainer[str]
+    bytes_freed: int
+    blobs_removed: int
+    dry_run: bool
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., session_ids: _Optional[_Iterable[str]] = ..., bytes_freed: _Optional[int] = ..., blobs_removed: _Optional[int] = ..., dry_run: _Optional[bool] = ...) -> None: ...

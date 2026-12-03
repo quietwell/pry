@@ -22,13 +22,15 @@ KNOWN_TOOLS = {
     # taxonomy refactor adds ten new tools:
     "process_manage", "thread_manage", "module_manage", "object_manage",
     "kernel_manage", "memory_manage", "desktop_manage",
-    "token_manage", "net_manage", "svc_manage", "tls_manage",
+    "token_manage", "net_manage", "svc_manage", "tls_manage", "mitm_manage",
     # pre-Wave-3 taxonomy split: target_manage lost its machine registry
     # (machines_*) and its SI #21 self-protection surface (selfprot_*) to
     # their own dispatchers for discoverability.
     "machines_manage", "selfprot_manage",
     # reconstruct-and-verify slice 1
     "reconstruct_manage",
+    # proc_trace M0a scaffold (every verb registered, answers not_implemented)
+    "trace_manage",
 }
 
 

@@ -97,6 +97,9 @@ def decode_buffer(data: bytes, spec: str | list[str]) -> dict[str, Any]:
 
     Returns a dict with:
       * ``values``: list of decoded values, one per token that parsed.
+        ``u64``/``ptr`` elements are exact hex strings (wire addresses);
+        smaller ints/floats and ``i64`` stay numeric (huge ``i64``s are
+        hex-stringified at the envelope edge).
       * ``layout``: per-token ``{offset, type, size}`` records — the shape
         the LLM needs to correlate a value back to its slot.
       * ``consumed_bytes``: total bytes decoded (may be < len(data) when
@@ -140,7 +143,11 @@ def decode_buffer(data: bytes, spec: str | list[str]) -> dict[str, Any]:
                 truncated = True
                 break
             (v,) = struct.unpack_from(fmt, data, off)
-            values.append(v)
+            # u64/ptr are addresses on the wire — always emit the exact
+            # hex string (JSON doubles mangle anything past 2**53).
+            # i64 stays a decimal int unless huge; finalize's
+            # protect_big_ints hexifies those on the way out.
+            values.append(f"0x{v:x}" if tk in ("u64", "ptr") else v)
             layout.append({"offset": off, "type": tk, "size": sz})
             off += sz
         elif tk == "cstr":

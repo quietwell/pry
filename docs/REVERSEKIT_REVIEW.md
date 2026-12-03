@@ -26,7 +26,7 @@ HVCI, PatchGuard).
 | ReverseKit subsystem | File | Verdict | Notes |
 |---|---|---|---|
 | DX9/ImGui overlay + menu | `Window/`, `Menu/`, `ImGui/` | **Skip** | Pry is headless with a WS dashboard + MCP; an in-target GUI is off-model. |
-| DLL loader / injector | `ReverseKitLoader/` | **Skip** | We have `mapper.exe` (manual map) and the SCM service path; injection strategy is not a gap. |
+| DLL loader / injector | `ReverseKitLoader/` | **Skip** | We have the SCM service path (and the driver's mapped-entry route for an external loader); injection strategy is not a gap. |
 | IAT walker (`GetImportsFromIAT`) | `Imports/Imports.cpp` | **Adopt** | Pry lists modules but never surfaces IAT/EAT of a live target. |
 | Heap enumeration (Toolhelp) | `Heaps/Heaps.cpp` | **Adopt** | We expose VAD + handles but not per-heap block layout. |
 | Thread enumeration + CPU% | `Threads/Threads.cpp` | **Adopt (extend)** | Debug.GetThreads returns tid/teb/suspend_count/start_addr; adding times/CPU is trivial. |
@@ -257,6 +257,12 @@ foreign process. Config-gated:
 **SDK.** `sdk.trace.start(pid, ring_bytes=...)`,
 `.stop(session_id)`, `async for ev in .stream(session_id, from_seq=0)`.
 
+> **Status:** this section is the original proposal and was not built as written. The
+> shipped tracer is proc_trace: `trace_manage` (its verbs are listed in docs/TRACE.md),
+> gated by `security.allow_trace` and `security.allow_event_stream`, configured under
+> `trace.*`, with `sdk.trace` for `start`, `query`, `events` and `stop`. The names and
+> keys proposed above (`trace.enabled`, `trace.max_ring_bytes`, `ring_bytes=`) do not exist.
+
 **Cost.** ~3–5 days including the stub, the ring pump, symbol resolution
 reuse (`pry.symbols`), and integration tests against a
 built-in-callback-friendly target (`ping`, `notepad`). Requires HVCI to be
@@ -416,7 +422,7 @@ git history) so a future session can pick up the state.
 - No modification of the analyst's own kernel/security stack (PatchGuard,
   HVCI, DSE, Secure Boot, host AV/EDR).
 - No DX9/ImGui overlay inside targets.
-- No injector — the manual-mapper and SCM service cover our needs.
+- No injector — the SCM service path (plus the driver's mapped-entry route) covers our needs.
 - BLOCK-mode entries in the decloak pack default OFF; they are opt-in per
   scenario and each BLOCK install emits a distinct finding so it shows up
   in reports.

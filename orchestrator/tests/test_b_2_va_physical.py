@@ -223,4 +223,4 @@ async def test_b_2_va_physical_with_decode(tmp_path, monkeypatch) -> None:
         "size": 16, "decode": "u64[2]",
     })
     assert body["ok"] is not False
-    assert body["values"] == [0xAA, 0xBB]
+    assert body["values"] == ["0xaa", "0xbb"]

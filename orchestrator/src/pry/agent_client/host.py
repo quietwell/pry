@@ -22,6 +22,11 @@ class HostMixin:
         return d
 
     async def driver_load(self, method: str = "service", image_path: str = "") -> dict[str, Any]:
+        # method="manual_map" runs the standalone driver_mapper.exe cold:
+        # the agent maps its configured pry_driver.sys via the image's
+        # (NULL, NULL) entry and the mapped driver stays resident until
+        # reboot. image_path is accepted for wire compatibility but
+        # IGNORED: the agent only ever maps its configured driver image.
         req = pb.DriverLoadRequest(
             method=pb.DriverLoadRequest.MANUAL_MAP if method == "manual_map" else pb.DriverLoadRequest.SERVICE,
             image_path=image_path,
@@ -171,6 +176,15 @@ class HostMixin:
                 # false, empty source) so we surface as source='unknown'.
                 "kva_shadow": _flag(getattr(msg, "kva_shadow", False),
                                      getattr(msg, "kva_shadow_source", "") or "unknown"),
+                # VBS/HVCI *running* state (10b WMI Win32_DeviceGuard
+                # probe) — vbs_enabled above is the registry "configured"
+                # signal. Pre-10b agents leave the proto fields at their
+                # defaults (bool false, empty source): surfaced as
+                # source='unknown' so callers read unknown, never false.
+                "vbs_running": _flag(getattr(msg, "vbs_running", False),
+                                     getattr(msg, "vbs_running_source", "") or "unknown"),
+                "hvci_running": _flag(getattr(msg, "hvci_running", False),
+                                      getattr(msg, "hvci_running_source", "") or "unknown"),
             },
             "hardware": {
                 "cpu_brand": msg.cpu_brand,
@@ -179,6 +193,14 @@ class HostMixin:
                 "phys_mem_bytes": msg.phys_mem_bytes,
                 "hypervisor_vendor": msg.hypervisor_vendor,
                 "is_vm": msg.is_vm,
+                # 10b refined classification ("vm" | "bare_metal" |
+                # "bare_metal_hyperv_root" | "unknown") plus the SMBIOS
+                # identity behind it. Empty on pre-10b agents — do_sysinfo
+                # falls back to is_vm / reads unknown.
+                "virtualization": str(getattr(msg, "virtualization", "") or ""),
+                "system_manufacturer": str(
+                    getattr(msg, "system_manufacturer", "") or ""),
+                "system_model": str(getattr(msg, "system_model", "") or ""),
             },
             "uptime": {
                 "pc_uptime_ms": msg.pc_uptime_ms,

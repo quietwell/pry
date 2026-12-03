@@ -193,6 +193,34 @@ RunResult RunCommandLine(const std::wstring& cmdLine, const std::wstring& workDi
     drainOut.join();
     if (timedOut.load()) {
         res.timedOut = true;
+        // fix14: TerminateJobObject is a request, not a receipt — a child
+        // blocked in a kernel wait (or protected) can outlive the kill.
+        // Give the tree 2 s to actually die, then enumerate whatever is
+        // still assigned to the job so the caller learns the kill was
+        // incomplete (RunResult::survivors -> survivor_pids on the wire).
+        WaitForSingleObject(pi.hProcess, 2000);
+        if (inJob) {
+            // JobObjectBasicProcessIdList with room for 64 PIDs: the
+            // header's inline ProcessIdList[1] slot plus 63 more is
+            // rounded up to a 64-element tail here for simplicity —
+            // either way the query is bounded and can never overrun.
+            struct {
+                JOBOBJECT_BASIC_PROCESS_ID_LIST hdr;
+                ULONG_PTR tail[64];
+            } pids{};
+            if (QueryInformationJobObject(job, JobObjectBasicProcessIdList,
+                                          &pids, sizeof(pids), nullptr)) {
+                res.survivorsKnown = true;
+                size_t n = pids.hdr.NumberOfProcessIdsInList;
+                if (n > 65) {  // header slot + tail[64]
+                    n = 65;
+                }
+                for (size_t i = 0; i < n; ++i) {
+                    res.survivors.push_back(
+                        (uint32_t)pids.hdr.ProcessIdList[i]);
+                }
+            }
+        }
     }
     GetExitCodeProcess(pi.hProcess, &res.exitCode);
     CloseHandle(outR);

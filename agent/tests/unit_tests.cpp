@@ -19,8 +19,14 @@
 #include "grpc_auth.hpp"
 #include "pattern_scan.hpp"
 #include "pry_comm.h"
+#include "pry_comm_idle.h"
+#include "src/driver_svc.hpp"
+#include "src/driver_mgr.hpp"
+#include "src/exec.hpp"
 #include "src/exec/cmdline_quote.hpp"
 #include "src/grpc/abi_gate.hpp"
+#include "src/grpc/upload_temp.hpp"
+#include "src/host/host_info.hpp"
 #include "src/host/wide_len.hpp"
 #include "src/scan/scan_ids.hpp"
 // TLS capture ring decode, shared with the umagent (header-only).
@@ -30,8 +36,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <stdexcept>
+#include <thread>
 #include <memory>
 #include <string>
 #include <vector>
@@ -51,7 +60,7 @@ static_assert(sizeof(PRY_PHYS_RANGE_ENTRY) == 24, "phys range entry ABI");
 static_assert(sizeof(PRY_WDG_ENTRY) == 48 + PRY_WDG_MAX_LABEL, "watchdog entry ABI");
 static_assert(sizeof(PRY_MEM_WRITE_IN) == 48, "mem write ext ABI");
 static_assert(sizeof(PRY_MEM_WRITE_OUT) == 16, "mem write out ABI");
-static_assert(PRY_ABI_VERSION == 17, "agent built against ABI v17");
+static_assert(PRY_ABI_VERSION == 19, "agent built against ABI v19");
 
 namespace {
 
@@ -496,6 +505,56 @@ void TestWideCharsInByteBuffer()
     CHECK(WideCharsInByteBuffer(nullptr, 16) == 0);
 }
 
+// Virtualization classification (pry-mcp-fixes #10b) — pure:
+// CPUID vendor + CreatePartitions bit + SMBIOS strings -> verdict.
+void TestVirtualizationClassification()
+{
+    using pry::host::ClassifyVirtualization;
+
+    // Physical box: no hypervisor vendor, physical-looking SMBIOS.
+    CHECK(ClassifyVirtualization("", false, "System manufacturer",
+                                 "System Product Name") == "bare_metal");
+    // No evidence at all: unknown — never a guess.
+    CHECK(ClassifyVirtualization("", false, "", "") == "unknown");
+
+    // Hyper-V ROOT partition: vendor present + the CreatePartitions right.
+    CHECK(ClassifyVirtualization("Microsoft Hv", true, "ASUSTeK",
+                                 "System Product Name") ==
+          "bare_metal_hyperv_root");
+    // Same vendor without the right is a Hyper-V GUEST.
+    CHECK(ClassifyVirtualization("Microsoft Hv", false,
+                                 "Microsoft Corporation",
+                                 "Virtual Machine") == "vm");
+
+    // Non-Microsoft hypervisor vendors are guests whatever the SMBIOS says.
+    CHECK(ClassifyVirtualization("VMwareVMware", false, "VMware, Inc.",
+                                 "VMware Virtual Platform") == "vm");
+    CHECK(ClassifyVirtualization("KVMKVMKVM", false, "", "") == "vm");
+
+    // SMBIOS-only evidence: some hypervisors hide the CPUID bit but not
+    // the firmware strings.
+    CHECK(ClassifyVirtualization("", false, "VMware, Inc.",
+                                 "VMware7,1") == "vm");
+    CHECK(ClassifyVirtualization("", false, "QEMU",
+                                 "Standard PC (Q35 + ICH9)") == "vm");
+    CHECK(ClassifyVirtualization("", false, "innotek GmbH",
+                                 "VirtualBox") == "vm");
+    CHECK(ClassifyVirtualization("", false, "Xen", "HVM domU") == "vm");
+    CHECK(ClassifyVirtualization("", false,
+                                 "Parallels International GmbH",
+                                 "Parallels Virtual Platform") == "vm");
+    // "Microsoft Corporation" only means a VM together with the
+    // "Virtual Machine" product string — physical Microsoft-sold
+    // hardware must stay bare_metal.
+    CHECK(ClassifyVirtualization("", false, "Microsoft Corporation",
+                                 "Virtual Machine") == "vm");
+    CHECK(ClassifyVirtualization("", false, "Microsoft Corporation",
+                                 "Surface Laptop") == "bare_metal");
+    // Matching is ASCII-case-insensitive.
+    CHECK(ClassifyVirtualization("", false, "vmware, inc.",
+                                 "VMWARE VIRTUAL PLATFORM") == "vm");
+}
+
 // TLS capture ring decode (umagent/src/tls_ring_decode.hpp) over a local
 // buffer shaped like the ring. fill()/push() mirror tlscap_push in
 // umagent/tlscap/tlscap.cpp without the interlocked ops: reserve the index
@@ -615,6 +674,395 @@ void TestTlsRingDecode()
     hdr->magic ^= 1u;
 }
 
+// ------------------------------------------------------- exec timeout ----
+
+// fix14: a sync run that blows its timeout must report the kill and find
+// an empty job afterwards. RunResult::timedOut is what the Exec service
+// maps to both `timed_out` and `killed` on the wire, and survivors feeds
+// `survivor_pids`.
+void TestExecTimeoutKill()
+{
+    ULONGLONG t0 = GetTickCount64();
+    pry::RunResult r = pry::RunCommandLine(
+        L"cmd.exe /c ping -n 30 127.0.0.1", L"", 1000);
+    ULONGLONG elapsed = GetTickCount64() - t0;
+    CHECK(r.timedOut);          // -> timed_out = killed = true
+    CHECK(r.survivorsKnown);    // the job was enumerated after the kill
+    CHECK(r.survivors.empty());
+    CHECK(elapsed < 15000);     // kill + 2 s survivor grace, not 30 pings
+}
+
+// ------------------------------------------------------ upload parents ----
+
+// fix #8: Files.Upload with create_parents must land a file under a
+// non-existent nested dir under %TEMP%; with create_parents=false the temp
+// open fails with a real Win32 error instead of an opaque string. Exercises
+// the same OpenUploadTemp + MoveFileExW commit the Upload handler uses.
+void TestUploadTempOpensUnderMissingParents()
+{
+    wchar_t tmpDir[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, tmpDir);
+    CHECK(n > 0 && n < MAX_PATH);
+    ULONGLONG uniq = (GetTickCount64() << 8) ^ GetCurrentProcessId();
+    std::filesystem::path root =
+        std::filesystem::path(tmpDir) / (L"pry_fix08_" + std::to_wstring(uniq));
+    std::filesystem::path target = root / L"a" / L"b" / L"c.txt";
+    std::error_code ec;
+
+    // create_parents=false: the parent chain is missing, so the temp open
+    // fails — stage "open" with the real Win32 error, nothing created.
+    {
+        pry::UploadTempOpen r = pry::OpenUploadTemp(target.wstring(), false);
+        CHECK(r.handle == INVALID_HANDLE_VALUE);
+        CHECK(r.stage != nullptr && std::strcmp(r.stage, "open") == 0);
+        CHECK(r.gle == ERROR_PATH_NOT_FOUND || r.gle == ERROR_FILE_NOT_FOUND);
+        CHECK(!std::filesystem::exists(root, ec));
+    }
+
+    // create_parents=true: parents are created, the handle opens — write
+    // the payload and commit exactly like the handler; the file exists.
+    {
+        pry::UploadTempOpen r = pry::OpenUploadTemp(target.wstring(), true);
+        CHECK(r.handle != INVALID_HANDLE_VALUE);
+        if (r.handle != INVALID_HANDLE_VALUE) {
+            const char payload[] = "fix08";
+            DWORD written = 0;
+            CHECK(WriteFile(r.handle, payload, sizeof(payload) - 1,
+                            &written, nullptr));
+            CHECK(written == sizeof(payload) - 1);
+            CHECK(CloseHandle(r.handle));
+            CHECK(MoveFileExW(r.tmp.c_str(), target.c_str(),
+                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH));
+            CHECK(std::filesystem::exists(target, ec));
+        }
+    }
+
+    // Existing parents are accepted: a second open still succeeds.
+    {
+        pry::UploadTempOpen r = pry::OpenUploadTemp(target.wstring(), true);
+        CHECK(r.handle != INVALID_HANDLE_VALUE);
+        if (r.handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(r.handle);
+            DeleteFileW(r.tmp.c_str());
+        }
+    }
+
+    std::error_code ec2;
+    std::filesystem::remove_all(root, ec2);
+}
+
+// ------------------------------------------------ PryDrv unload (driver_svc) ----
+// (inside the file's anonymous namespace, closed by the "} // namespace" before main)
+
+// A scripted SCM. QueryState answers from `states` (the last entry repeats) and fails from
+// query index query_fail_at on. RequestStop and Delete return the scripted results. Every call
+// is logged in `calls`, and the release callback logs "release" there too, so the order of
+// handle release, stop request and delete can be asserted.
+class FakeScm final : public pry::IPryService {
+public:
+    std::vector<DWORD> states;
+    size_t query_fail_at = static_cast<size_t>(-1);
+    DWORD query_gle = ERROR_ACCESS_DENIED;
+    bool stop_ok = true;
+    DWORD stop_gle = 0;
+    bool delete_ok = true;
+    DWORD delete_gle = 0;
+    std::vector<std::string> calls;
+
+    bool QueryState(DWORD* state, DWORD* gle) override
+    {
+        const size_t i = queries_++;
+        calls.push_back("query");
+        if (i >= query_fail_at) {
+            *gle = query_gle;
+            return false;
+        }
+        *state = states.empty() ? SERVICE_STOPPED : states[std::min(i, states.size() - 1)];
+        return true;
+    }
+    bool RequestStop(DWORD* gle) override
+    {
+        calls.push_back("stop");
+        if (!stop_ok) *gle = stop_gle;
+        return stop_ok;
+    }
+    bool Delete(DWORD* gle) override
+    {
+        calls.push_back("delete");
+        if (!delete_ok) *gle = delete_gle;
+        return delete_ok;
+    }
+
+private:
+    size_t queries_ = 0;
+};
+
+struct UnloadRun {
+    std::string err;
+    std::vector<std::string> calls;
+    uint32_t sleeps = 0;
+};
+
+UnloadRun RunUnload(FakeScm& scm, const pry::UnloadOptions& opt)
+{
+    UnloadRun r;
+    uint32_t sleeps = 0;
+    r.err = pry::UnloadPryService(scm, [&scm] { scm.calls.push_back("release"); }, opt,
+                                  [&sleeps](uint32_t) { ++sleeps; });
+    r.calls = scm.calls;
+    r.sleeps = sleeps;
+    return r;
+}
+
+bool HasCall(const std::vector<std::string>& calls, const char* name)
+{
+    return std::find(calls.begin(), calls.end(), name) != calls.end();
+}
+
+void TestUnloadPryService()
+{
+    pry::UnloadOptions base;
+    base.timeout_ms = 10000;
+    base.poll_ms = 250;
+
+    // 1. Handles are released before the stop; the stop is waited out to SERVICE_STOPPED; the
+    //    service is deleted last.
+    {
+        FakeScm scm;
+        scm.states = {SERVICE_RUNNING, SERVICE_STOP_PENDING, SERVICE_STOP_PENDING, SERVICE_STOPPED};
+        const UnloadRun r = RunUnload(scm, base);
+        CHECK(r.err.empty());
+        const std::vector<std::string> want = {"release", "query", "stop", "query", "query", "query", "delete"};
+        CHECK(r.calls == want);
+        CHECK(r.sleeps == 2);
+    }
+    // 2. A stop that never completes is the typed error, names the likely cause, and the
+    //    service is not deleted. A stop that reports success is never a success by itself.
+    {
+        FakeScm scm;
+        scm.states = {SERVICE_RUNNING, SERVICE_STOP_PENDING};
+        pry::UnloadOptions opt = base;
+        opt.timeout_ms = 1000;
+        const UnloadRun r = RunUnload(scm, opt);
+        CHECK(r.err.rfind("unload_pending_handles:", 0) == 0);
+        CHECK(r.err.find("stop_pending") != std::string::npos);
+        CHECK(r.err.find("Close those clients") != std::string::npos);
+        CHECK(!HasCall(r.calls, "delete"));
+        CHECK(r.sleeps == 4);
+    }
+    // 3. ControlService answering ERROR_SERVICE_NOT_ACTIVE: the service is not running, so that
+    //    is not a refusal; the wait sees SERVICE_STOPPED.
+    {
+        FakeScm scm;
+        scm.states = {SERVICE_RUNNING, SERVICE_STOPPED};
+        scm.stop_ok = false;
+        scm.stop_gle = ERROR_SERVICE_NOT_ACTIVE;
+        const UnloadRun r = RunUnload(scm, base);
+        CHECK(r.err.empty());
+    }
+    // 4. A stop already in progress (ERROR_SERVICE_CANNOT_ACCEPT_CTRL) is waited for, not refused.
+    {
+        FakeScm scm;
+        scm.states = {SERVICE_STOP_PENDING, SERVICE_STOP_PENDING, SERVICE_STOPPED};
+        scm.stop_ok = false;
+        scm.stop_gle = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+        const UnloadRun r = RunUnload(scm, base);
+        CHECK(r.err.empty());
+        CHECK(HasCall(r.calls, "stop"));
+    }
+    // 5. A refused stop is an error of its own, not the pending-handles kind; nothing is deleted.
+    {
+        FakeScm scm;
+        scm.states = {SERVICE_RUNNING};
+        scm.stop_ok = false;
+        scm.stop_gle = ERROR_ACCESS_DENIED;
+        const UnloadRun r = RunUnload(scm, base);
+        CHECK(r.err.rfind("ControlService(PryDrv, STOP) failed:", 0) == 0);
+        CHECK(r.err.find("unload_pending_handles") == std::string::npos);
+        CHECK(!HasCall(r.calls, "delete"));
+    }
+    // 6. No service entry: the answer says so (after the handles were released).
+    {
+        FakeScm scm;
+        scm.query_fail_at = 0;
+        scm.query_gle = ERROR_SERVICE_DOES_NOT_EXIST;
+        const UnloadRun r = RunUnload(scm, base);
+        CHECK(r.err == "PryDrv service not found");
+        CHECK((r.calls == std::vector<std::string>{"release", "query"}));
+    }
+    // 7. Already stopped: no stop request, and the service is deleted.
+    {
+        FakeScm scm;
+        scm.states = {SERVICE_STOPPED};
+        const UnloadRun r = RunUnload(scm, base);
+        CHECK(r.err.empty());
+        CHECK(!HasCall(r.calls, "stop"));
+        CHECK(HasCall(r.calls, "delete"));
+    }
+    // 8. delete_service = false keeps the entry registered (the update flow reloads through it).
+    {
+        FakeScm scm;
+        scm.states = {SERVICE_STOPPED};
+        pry::UnloadOptions opt = base;
+        opt.delete_service = false;
+        const UnloadRun r = RunUnload(scm, opt);
+        CHECK(r.err.empty());
+        CHECK(!HasCall(r.calls, "delete"));
+    }
+    // 9. A refused delete is an error; "marked for deletion" is not.
+    {
+        FakeScm scm;
+        scm.states = {SERVICE_STOPPED};
+        scm.delete_ok = false;
+        scm.delete_gle = ERROR_ACCESS_DENIED;
+        const UnloadRun r = RunUnload(scm, base);
+        CHECK(r.err.rfind("DeleteService(PryDrv) failed:", 0) == 0);
+        scm.delete_gle = ERROR_SERVICE_MARKED_FOR_DELETE;
+        const UnloadRun r2 = RunUnload(scm, base);
+        CHECK(r2.err.empty());
+    }
+    // 10. A poll that fails after the stop request is an error, never a success.
+    {
+        FakeScm scm;
+        scm.states = {SERVICE_RUNNING};
+        scm.query_fail_at = 2;   // query 0: the initial state; query 1: first poll; query 2: fails
+        scm.query_gle = ERROR_ACCESS_DENIED;
+        const UnloadRun r = RunUnload(scm, base);
+        CHECK(r.err.rfind("PryDrv service query failed while stopping:", 0) == 0);
+        CHECK(!HasCall(r.calls, "delete"));
+    }
+    // 11. The state names used in the messages.
+    CHECK(pry::ServiceStateName(SERVICE_STOPPED) == "stopped");
+    CHECK(pry::ServiceStateName(SERVICE_STOP_PENDING) == "stop_pending");
+    CHECK(pry::ServiceStateName(SERVICE_RUNNING) == "running");
+    CHECK(pry::ServiceStateName(99) == "unknown(99)");
+}
+
+void TestUnloadGuardAndBudget()
+{
+    // The trace guard refuses only while a session is armed, with the typed prefix.
+    CHECK(pry::TraceActiveRefusal(0).empty());
+    const std::string refused = pry::TraceActiveRefusal(2);
+    CHECK(refused.rfind("unload_blocked_trace_active:", 0) == 0);
+    CHECK(refused.find("2 trace session(s)") != std::string::npos);
+
+    // A quick unload returns its own result and releases the busy flag.
+    {
+        auto busy = std::make_shared<std::atomic<bool>>(false);
+        const std::string r = pry::RunUnloadBounded([] { return std::string(); }, 2000, busy);
+        CHECK(r.empty());
+        CHECK(!busy->load());
+    }
+    // A work item that outlives the budget: the RPC returns "unload_timeout" inside the budget,
+    // the busy flag stays held, a second unload is refused, and the first completes in the
+    // background once it is released.
+    {
+        auto busy = std::make_shared<std::atomic<bool>>(false);
+        auto release = std::make_shared<std::atomic<bool>>(false);
+        auto finished = std::make_shared<std::atomic<bool>>(false);
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string r = pry::RunUnloadBounded(
+            [release, finished] {
+                while (!release->load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                finished->store(true);
+                return std::string("late result");
+            },
+            150, busy);
+        const auto took = std::chrono::steady_clock::now() - t0;
+        CHECK(r.rfind("unload_timeout:", 0) == 0);
+        CHECK(took < std::chrono::seconds(5));
+        CHECK(busy->load());
+        const std::string second = pry::RunUnloadBounded([] { return std::string(); }, 2000, busy);
+        CHECK(second.rfind("unload_in_progress:", 0) == 0);
+        release->store(true);
+        for (int i = 0; i < 400 && busy->load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(!busy->load());
+        CHECK(finished->load());
+        CHECK(pry::RunUnloadBounded([] { return std::string(); }, 2000, busy).empty());   // retry allowed now
+    }
+    // A work item that throws comes back as a failure, and the busy flag is released.
+    {
+        auto busy = std::make_shared<std::atomic<bool>>(false);
+        const std::string r = pry::RunUnloadBounded(
+            []() -> std::string { throw std::runtime_error("boom"); }, 2000, busy);
+        CHECK(r.rfind("driver unload failed:", 0) == 0);
+        CHECK(!busy->load());
+    }
+    // The deadlines are ordered: the stop wait ends before the RPC budget does.
+    CHECK(pry::kUnloadStopTimeoutMs < pry::kUnloadRpcBudgetMs);
+    CHECK(pry::kUnloadRpcBudgetMs <= 15000);
+}
+
+void TestIdlePolicy()
+{
+    // The idle close is one threshold for every Driver: ~2 s without a request.
+    pry::IdlePolicy p;
+    CHECK(pry::IdlePolicy::kDefaultIdleMs == 2000);
+    CHECK(p.idle_ms == 2000);
+    CHECK(!p.Due(0, 1999));
+    CHECK(p.Due(0, 2000));
+    CHECK(p.RemainingMs(0, 500) == 1500);
+    CHECK(p.RemainingMs(0, 2500) == 0);
+    // A request at 1500 ms postpones the close to 3500 ms.
+    CHECK(!p.Due(1500, 2000));
+    CHECK(!p.Due(1500, 3499));
+    CHECK(p.Due(1500, 3500));
+    CHECK(p.RemainingMs(1500, 3000) == 500);
+    // A clock that reads before the last use is not idle.
+    CHECK(!p.Due(5000, 4000));
+    CHECK(p.RemainingMs(5000, 4000) == p.idle_ms);
+    // The threshold is a parameter, not a constant of the policy logic.
+    pry::IdlePolicy fast;
+    fast.idle_ms = 100;
+    CHECK(fast.Due(10, 110));
+    CHECK(!fast.Due(10, 109));
+}
+
+// --------------------------------------------- mapper symbols dir ----
+// The `symbols`-beside-driver_mapper.exe convention (driver_mgr.cpp): a
+// `symbols` directory next to the mapper exe appends exactly
+// `--symbol-path <quoted dir>` to the mapper command; when it is absent
+// (or the mapper path has no directory component) nothing is appended
+// and the mapper keeps its env/default symbol-path behavior.
+void TestMapperSymbolPathArgs()
+{
+    wchar_t tmp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring base = std::wstring(tmp) + L"pry_mapper_symargs_" +
+                        std::to_wstring(GetCurrentProcessId());
+    RemoveDirectoryW((base + L"\\symbols").c_str()); // stale-run hygiene
+    CHECK(CreateDirectoryW(base.c_str(), nullptr) != 0);
+    const std::wstring mapper = base + L"\\driver_mapper.exe";
+    const std::wstring symDir = base + L"\\symbols";
+
+    // No symbols directory: nothing appended.
+    CHECK(pry::MapperSymbolPathArgs(mapper).empty());
+
+    // A FILE named `symbols` is not the directory.
+    {
+        HANDLE h = CreateFileW(symDir.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+        }
+        CHECK(pry::MapperSymbolPathArgs(mapper).empty());
+        DeleteFileW(symDir.c_str());
+    }
+
+    // The directory present: exactly the one quoted argument.
+    CHECK(CreateDirectoryW(symDir.c_str(), nullptr) != 0);
+    const std::wstring args = pry::MapperSymbolPathArgs(mapper);
+    CHECK(args == L" --symbol-path " + pry::QuoteArg(symDir));
+    CHECK(args.find(symDir) != std::wstring::npos);
+
+    // No directory component in the mapper path: nothing to look beside.
+    CHECK(pry::MapperSymbolPathArgs(L"driver_mapper.exe").empty());
+
+    RemoveDirectoryW(symDir.c_str());
+    RemoveDirectoryW(base.c_str());
+}
+
 } // namespace
 
 int main()
@@ -629,7 +1077,14 @@ int main()
     TestQuoteArgRoundTrip();
     TestAbiGateList();
     TestWideCharsInByteBuffer();
+    TestVirtualizationClassification();
     TestTlsRingDecode();
+    TestExecTimeoutKill();
+    TestUploadTempOpensUnderMissingParents();
+    TestUnloadPryService();
+    TestIdlePolicy();
+    TestUnloadGuardAndBudget();
+    TestMapperSymbolPathArgs();
     std::printf("pry_unit_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

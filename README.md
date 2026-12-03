@@ -31,6 +31,7 @@
 ## Features
 
 - **Live memory and process inspection** — read, write, allocate and scan user, kernel and physical memory; enumerate processes, threads, handles, tokens, modules, VADs and heaps on the target.
+- **Process tracing** — Procmon-style tracing of a lab VM: process, thread, image, file, registry and handle events with bounded, redacted queries, plus an experimental, build-pinned syscall tier (see [docs/TRACE.md](docs/TRACE.md)).
 - **User- and kernel-mode debugging** — DbgEng sessions with software and hardware breakpoints, registers, stepping and stack walks, plus kernel structure, pool and IDT reads.
 - **Static and dynamic analysis** — headless IDA and Ghidra sessions, PE and driver analysis without IDA, CPU emulation, and a reconstruct-and-verify loop that compiles a C reconstruction of a function and checks it against the original.
 - **Crash-safe lab workflow** — a wedge-to-bugcheck watchdog, post-crash forensics with minidump triage, periodic pre-crash memory snapshots, and helpers for lab boxes that reboot or change address.
@@ -47,7 +48,7 @@ Orchestrator (Python 3.12, FastAPI + FastMCP + grpcio)
    │  gRPC (unary + server-streaming), bearer token
    ▼
 Agent on the target (pry_agent.exe, C++20, service or console)
-   ├── comm/     IOCTL broker → pry_driver.sys (KMDF kernel driver)
+   ├── comm/     IOCTL broker → pry_driver.sys (WDM kernel driver)
    ├── DbgEng    user-mode debugging
    ├── Files     upload, download, hash, dump_module
    └── Exec      processes, one-shot and persistent shells
@@ -58,8 +59,8 @@ Findings — SQLite ledger and report generator; dashboard — web UI with a liv
 
 ## Requirements
 
-- **Target:** a Windows 10 or 11 x64 lab VM — snapshot it first. The driver needs administrator rights and `bcdedit /set TESTSIGNING ON` plus a reboot. Some features need HVCI/VBS off.
-- **Build host:** Windows 10/11 x64 with Visual Studio 2022 or newer (C++ tools), CMake 3.28 or newer, the Windows Driver Kit (KMDF 1.33+) for the driver, and [vcpkg](https://vcpkg.io) for gRPC (`grpc:x64-windows-static-release`). If `VCPKG_ROOT` is on an exFAT volume, point `VCPKG_DOWNLOADS` at an NTFS path — tool extraction fails on exFAT.
+- **Target:** a Windows 10 or 11 x64 lab VM — snapshot it first. The service-loaded driver needs administrator rights and `bcdedit /set TESTSIGNING ON` plus a reboot. The optional `manual_map` route uses `driver_mapper.exe` and needs HVCI/VBS off, an operator-supplied helper, and a PDB matching the target's running ntoskrnl; mapped images stay resident until reboot. See [`driver_mapper/README.md`](driver_mapper/README.md).
+- **Build host:** Windows 10/11 x64 with Visual Studio 2022 or newer (C++ tools), CMake 3.28 or newer, the Windows Driver Kit for the driver, and [vcpkg](https://vcpkg.io) for gRPC (`grpc:x64-windows-static-release`) and SQLite (`sqlite3:x64-windows-static-release`, used by the proc_trace store). If `VCPKG_ROOT` is on an exFAT volume, point `VCPKG_DOWNLOADS` at an NTFS path — tool extraction fails on exFAT.
 - **Orchestrator host** (may be the build host): [uv](https://docs.astral.sh/uv/) — it provisions Python 3.12 and the orchestrator environment.
 - **Optional:** IDA Pro 8.3+ with an activated idalib for `ida_manage`; a Ghidra install, a JDK and pyghidra for `ghidra_manage`.
 - An MCP client (Claude Desktop, Claude Code, or any other MCP-compatible client).
@@ -85,6 +86,8 @@ cd orchestrator
 uv sync --extra dev --extra codegen
 uv run pry-server --config ..\configs\local.yaml
 ```
+
+Service mode remains the default. For DSE-enabled targets, stage `driver_helper.sys` and the running kernel's matching PDB (normally `C:\pry\symbols\ntkrnlmp.pdb`), then use `driver_load(method='manual_map')`. `driver_mapper.exe --check-symbols --symbol-path C:\pry\symbols` validates symbol resolution without loading a helper or mapping anything. See [`driver_mapper/README.md`](driver_mapper/README.md) for deployment, persistent logs, cleanup, and limitations.
 
 `configs\local.yaml` is git-ignored because it holds the agent token. `scripts\install_orchestrator_service.ps1` installs the MCP host as a Windows service with automatic restart.
 
@@ -119,10 +122,10 @@ If `uv sync` fails with "Access is denied" on `pry-server.exe`, the orchestrator
 
 ```powershell
 .\scripts\build.ps1
-orchestrator\.venv\Scripts\python.exe scripts\update_target.py --component all    # or: agent | umagent | driver
+orchestrator\.venv\Scripts\python.exe scripts\update_target.py --component all    # or: agent | umagent | driver | driver_mapper
 ```
 
-Agents are replaced by a detached on-target script that stops the service, moves the old binary to `prev\`, promotes the new one, restarts, health-checks the listen port and rolls back on failure. The driver is unloaded, swapped and reloaded; if the unload fails, the new `.sys` is staged as `pry_driver.sys.new` and a reboot completes the swap. Agent and driver must always be deployed together.
+Agents are replaced by a detached on-target script that stops the service, moves the old binary to `prev\`, promotes the new one, restarts, health-checks the listen port and rolls back on failure. The driver is unloaded, swapped and reloaded; if the unload fails, the new `.sys` is staged as `pry_driver.sys.new` and a reboot completes the swap. Agent and driver must always be deployed together. `driver_mapper.exe` is replaced as a plain verified file swap — no service bounce, no driver activity — and the operator-supplied `driver_helper.sys` is never touched.
 
 ## Connecting a client
 
@@ -213,6 +216,7 @@ Consolidated manage-style tools: one tool per domain and an `action` parameter p
 | `knowledge_manage` | Shared cross-agent knowledge base: record, update, list, add_evidence, sessions, about, search (FTS), annotate, link, mark_stale, artifacts, export_json. |
 | `machines_manage` | Machine registry CRUD: register / set / unregister / list / prune. Persists machine host/ports/token + purpose/note/trust/tags in `artifacts/targets.json`; usable immediately, no restart. `trust` gates actuator verbs via `security.min_trust_actuator`; YAML-defined machines keep their config-sourced endpoints (metadata-only unless `force=true`). |
 | `memory_manage` | Memory R/W + address-space + scan/forensics surface: read / write / alloc / free / protect, vad / heaps / heap_info, pattern & value scans (scan_start + scan_*, next_scan), pointer maps / pointer scans, dissect / dissect_compare / heap_attrib, walk_list, follow_chain, leak_scan, watch, disasm / assemble. Verbs with a canonical home elsewhere answer with a `moved` pointer. |
+| `mitm_manage` | System-root-trust HTTPS interception of a lab VM, kernel view: start / renew (ACTUATORS, security.allow_mitm + machine trust 'lab', no force) / stop / purge (cleanup, never gated) / status / audit / flows / flow / har (redacted by default; reveal=[...] is logged). |
 | `module_manage` | Module inventory: list / get / imports / exports / coherency (in-memory image vs on-disk file). No mitigation data on module rows — see process_manage(action='mitigations'). |
 | `net_manage` | Network inspection, .user view only: list / interfaces / stats / kill. `kill` gated by `security.allow_kill_connection`. |
 | `object_manage` | Handles + object namespace: handles / handle_dup / handle_close / handle_compare / enum, plus the background name-find job (find / find_status / find_result / find_cancel / find_list). |
@@ -227,6 +231,7 @@ Consolidated manage-style tools: one tool per domain and an `action` parameter p
 | `thread_manage` | Thread inventory: list / get / stack (kernel+user frame walk) plus one verb per ThreadInspect column — wait / irp (kernel view) and impersonation / com / rpc / power / fiber (user view); `include_*` kwargs on `list` add the same columns to every row. |
 | `tls_manage` | Observe-only TLS plaintext capture, umagent only: install / remove (ACTUATORS, gated by security.allow_tls_capture) / list / stream / http (HTTP pairs, as_har for HAR 1.2). |
 | `token_manage` | Token / privilege / SID viewer + mutators: view / lookup_sid / well_known_sids / logon_sessions / enable_privilege / disable_privilege / remove_privilege / set_integrity_level / set_virtualization / impersonate / stop_impersonate / modify_default_dacl. Mutators gated by `security.allow_token_adjust`. |
+| `trace_manage` | Procmon-class process tracing of a lab VM, kernel view: start (ACTUATOR; security.allow_trace + security.allow_event_stream + machine trust 'lab', no force; classes= a list or 'all' (never syscall or object); capture='file_write' keeps file write bytes; syscall= a preset, a dict {profile, accept_cost, store} or the compact 'profile=injection;accept_cost=true' turns on the experimental hal_etw syscall source (trace.allow_hal_etw, accept_cost=true, build allow-list, machine-wide cost); lease heartbeats while the orchestrator runs) / stop / status / list / purge / audit (cleanup, never gated) / events / event / tree / summary / timeline / find / tail / export / payload / file_reconstruct (rebuilds a written file from its captured writes; needs capture) / profile_create / profile_list / profile_delete / diff_profile (profile= takes overview, full, or the persistence, injection, ransomware presets); bounded; redacted by default, reveal=[...] is logged. |
 | `value_manage` | Pure-compute, target-less value ops: cast, views, pack / unpack, swap, split, join, bits, err_lookup, time, guid, encode / decode, str_convert, hash, eval, constants, ioctl_decode / ioctl_encode. |
 | `watchdog_manage` | Wedge→bugcheck watchdog: arm, kick, disarm, list; auto_kick / auto_status / auto_stop keep the target alive only while the orchestrator runs. |
 <!-- tool-table:end -->
@@ -251,6 +256,8 @@ Settings live in a YAML file passed with `--config` (start from [`configs/exampl
 | `security.authorized_targets` | loopback + lab CIDR | Connections to addresses outside these CIDRs are refused before any packet is sent |
 | `security.allow_*` | mostly `false` | Gates for delete, connection kill, live kernel dump, token mutators, kernel soft-faults, host compile, remote function calls and hardware-breakpoint hooks |
 | `security.min_trust_actuator` | `untrusted` (no gating) | Machines below this trust level need `force=true` for actuator verbs |
+| `security.allow_trace`, `security.allow_event_stream` | `false` | Both needed to start a `trace_manage` session (kernel notify callbacks); cleanup verbs are never gated |
+| `trace.*` | `allow_hal_etw: false`, `syscall_build_allowlist: ['26200.9457']` | `trace_manage` caps, lease, ring and reveal settings, and the experimental syscall-tier gates; see [docs/TRACE.md](docs/TRACE.md) |
 | `mcp.bind`, `mcp.port`, `mcp.path` | `127.0.0.1`, `8765`, `/mcp` | MCP endpoint |
 | `mcp.auth_token` | unset | Optional shared secret required on every request except the agent beacon |
 | `dashboard.enabled`, `.bind`, `.port` | `true`, `127.0.0.1`, `8766` | Web dashboard |
@@ -271,7 +278,7 @@ pry runs with the privileges of the process that starts it, and the assistant ca
 - Targets are allowlist-gated by `security.authorized_targets`; a connection outside it is refused before any packet leaves the orchestrator.
 - The MCP endpoint and dashboard bind to `127.0.0.1` by default, and the agent link is bearer-token authenticated.
 - Review tool calls before approving them — most MCP clients show each call for confirmation.
-- pry writes to `artifacts/` (artifact store, findings database, spills), `reports/` and its log file; the driver keeps an operation log on the target.
+- pry writes to `artifacts/` (artifact store, findings database, spills, trace exports and payloads under `artifacts/trace/`), `reports/` and its log file; the driver keeps an operation log on the target.
 - The driver uses its own IOCTL range, `METHOD_BUFFERED` control with `OUT_DIRECT` / `IN_DIRECT` bulk transfers, pool tag `PryD`, `ExAllocatePool2`, `__try/__except` around every dereference and explicit IRQL checks. Its device is `\\.\PryDrv`, reachable by administrators and SYSTEM only. The kernel ABI is revision-checked at ping, so agent and driver must match.
 - `tools\drv_exerciser.exe` exercises every IOCTL independently, and `scripts\verify_roundtrip.ps1` runs the full matrix on the target; no gRPC verb is wired to an unexercised IOCTL.
 - Kernel `.text` int3 breakpoints are PatchGuard-unsafe, so kernel breakpoints default to DR0–3 and context operations; int3-in-kernel is for PG-defanged, test-signed lab VMs only. HVCI/VBS block some physical writes, and the agent reports their state at connect.
@@ -295,12 +302,12 @@ Project layout:
 
 ```
 proto/          pry.proto — the agent control plane (all RPCs, status envelope)
-driver/         pry_driver.sys — KMDF kernel driver (C, WDK)
+driver/         pry_driver.sys — WDM kernel driver (C, WDK)
 comm/           user-mode C++ driver communication library and the shared ABI headers
 agent/          pry_agent.exe — gRPC agent for the target (kernel-backed view)
 umagent/        pry_umagent.exe — driver-free user-mode agent
 tools/          drv_exerciser.exe — one subcommand per IOCTL (the safety gate)
-mapper/         manual-map loader (deprecated)
+driver_mapper/  driver_mapper.exe — standalone manual-map loader for pry_driver.sys
 orchestrator/   Python 3.12: MCP server, agent client, IDA/Ghidra bridges, findings, dashboard
 plugins/        built-in analysis plugins (a local scripts_user/ overlay shadows them)
 scripts/        build, deploy, install, smoke and verification scripts

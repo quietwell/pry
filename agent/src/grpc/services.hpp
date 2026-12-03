@@ -137,6 +137,10 @@ void RegisterPointerMapServiceAgent(grpc::ServerBuilder& builder,
 // the same reader + module enumerator wiring.
 void RegisterDissectServiceAgent(grpc::ServerBuilder& builder,
                                  const AgentConfig& cfg, DriverMgr& drv);
+// proc_trace M2b: pry.Trace (session lifecycle over the driver trace IOCTLs,
+// the drain pass into per-session stores, and the query surface). Start/Stop/
+// Heartbeat are ABI-gated (abi_gate.hpp); the read RPCs work without a driver.
+void RegisterTraceService(grpc::ServerBuilder& builder, const AgentConfig& cfg, DriverMgr& drv);
 
 inline void RegisterServices(grpc::ServerBuilder& builder, const AgentConfig& cfg, DriverMgr& drv,
                              ExecMgr& exec, host::NetPinMgr& netPin)
@@ -171,6 +175,8 @@ inline void RegisterServices(grpc::ServerBuilder& builder, const AgentConfig& cf
     RegisterPointerMapServiceAgent(builder, cfg, drv);
     // v17 Memory scanner wave 2: DissectService (per-slot typed decode).
     RegisterDissectServiceAgent(builder, cfg, drv);
+    // proc_trace M2b: Trace service (manager is process-wide; see services_trace_register.cpp).
+    RegisterTraceService(builder, cfg, drv);
 }
 
 // shared user-memory read: driver first, ReadProcessMemory fallback

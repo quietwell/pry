@@ -151,7 +151,7 @@ static NTSTATUS PryKernelMemWriteCr3(_In_ UINT64 Cr3, _In_ UINT64 Address,
         if ((INT64)(va << 16) >> 16 != (INT64)va) {
             return STATUS_INVALID_ADDRESS;
         }
-        if (!PryWalkVaEx(va, Cr3, &pa, &leaf, &shift) || !(leaf & 2)) {
+        if (!PryWalkVaEx(va, Cr3, &pa, &leaf, &shift, NULL) || !(leaf & 2)) {
             PryLog("KMW-CR3 dst va=%llx unmapped or read-only under cr3=%llx", va, Cr3);
             return STATUS_INVALID_ADDRESS;
         }
@@ -218,7 +218,7 @@ NTSTATUS PryKernelMemWrite(_In_ UINT64 Address, _In_ PVOID Src, _In_ SIZE_T Size
         if ((INT64)(chkVa << 16) >> 16 != (INT64)chkVa) {
             break; // non-canonical
         }
-        if (!PryWalkVaEx(chkVa, __readcr3(), &pa, &leaf, &shift) || !(leaf & 2)) {
+        if (!PryWalkVaEx(chkVa, __readcr3(), &pa, &leaf, &shift, NULL) || !(leaf & 2)) {
             break; // unmapped or not writable at every level
         }
         chkVa += step;

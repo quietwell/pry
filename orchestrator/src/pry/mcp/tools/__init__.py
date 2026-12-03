@@ -119,6 +119,8 @@ from . import memory as _memory
 from . import module as _module
 from . import net as _net
 from . import tls as _tls
+from . import mitm as _mitm
+from . import trace as _trace
 from . import object as _object
 from . import process as _process
 from . import selfprot as _selfprot
@@ -211,6 +213,8 @@ def build_server(ctx: Context) -> FastMCP:
     _module.register(mcp, ctx)
     _net.register(mcp, ctx)
     _tls.register(mcp, ctx)
+    _mitm.register(mcp, ctx)
+    _trace.register(mcp, ctx)
     _object.register(mcp, ctx)
     _process.register(mcp, ctx)
     _selfprot.register(mcp, ctx)

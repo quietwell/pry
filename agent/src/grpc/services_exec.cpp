@@ -53,6 +53,16 @@ public:
         // from "child ran to completion". ExecMgr::RunExe already terminates
         // on timeout — exit_code of 0xDEADBEEF is our own kill sentinel.
         resp->set_killed(res.timedOut);
+        // fix14: report whatever outlived the kill (see RunResult::
+        // survivors). survivors_known gates the list on the wire — when
+        // the job could not be queried the list stays unset so old-agent
+        // and "kill was complete" remain distinguishable.
+        if (res.survivorsKnown) {
+            resp->set_survivors_known(true);
+            for (uint32_t pid : res.survivors) {
+                resp->add_survivor_pids(pid);
+            }
+        }
         FillStatus(resp, res.error);
         return grpc::Status::OK;
     }
@@ -179,6 +189,20 @@ public:
         resp->set_output(res.out.data(), res.out.size());
         if (res.err.size()) {
             resp->mutable_output()->append(reinterpret_cast<const char*>(res.err.data()), res.err.size());
+        }
+        // fix14: this message used to carry no timeout report at all, so a
+        // killed-on-timeout run was indistinguishable from a normal
+        // exit 1. timed_out/killed are proto3 `optional` on the wire —
+        // always set them (even false) so "didn't time out" is explicit.
+        resp->set_timed_out(res.timedOut);
+        resp->set_killed(res.timedOut);
+        // fix14: survivors of the kill; survivors_known gates the list
+        // (see RunExeResponse.survivor_pids in pry.proto).
+        if (res.survivorsKnown) {
+            resp->set_survivors_known(true);
+            for (uint32_t pid : res.survivors) {
+                resp->add_survivor_pids(pid);
+            }
         }
         FillStatus(resp, res.error);
         return grpc::Status::OK;

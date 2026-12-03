@@ -156,8 +156,20 @@ public:
         resp->set_agent_abi_version(PRY_ABI_VERSION);
         resp->set_driver_abi_version(info.loaded ? info.ping.AbiVersion : 0);
         resp->set_driver_abi_ok(info.loaded && info.ping.AbiVersion == PRY_ABI_VERSION);
+        // PatchGuard verdict from the same kernel-debugger probe host_info
+        // uses (host_info.cpp ProbePatchGuard) — filled in both branches
+        // (pry-mcp-fixes #10b).
+        pry::host::HostInfo pg;
+        pry::host::detail::ProbeKernelDebugger(pg);
+        pry::host::detail::ProbePatchGuard(pg);
+        resp->set_patchguard_state(pg.patchguard_state);
         if (info.loaded) {
-            resp->set_driver_state(info.service ? DRIVER_SERVICE : DRIVER_MANUAL_MAPPED);
+            // PRY_FLAG_MANUAL_MAPPED is authoritative for the load route;
+            // fall back to the old inference (loaded, no SCM service) for
+            // pre-flag mapped images.
+            const bool mapped = (info.ping.Flags & PRY_FLAG_MANUAL_MAPPED) != 0;
+            resp->set_driver_state(mapped || !info.service ? DRIVER_MANUAL_MAPPED
+                                                          : DRIVER_SERVICE);
             resp->set_testsigning((info.ping.Flags & PRY_FLAG_TESTSIGNING) != 0);
             resp->set_hvci((info.ping.Flags & PRY_FLAG_HVCI) != 0);
             resp->set_driver_version(std::to_string(info.ping.VersionMajor) + "." +
@@ -183,6 +195,10 @@ public:
                 }
                 resp->set_testsigning(upper.find(L"TESTSIGNING") != std::wstring::npos);
             }
+            // Same kernel-debugger probe host_info uses — the proto
+            // default `false` claimed PatchGuard was off while it was
+            // armed (pry-mcp-fixes #10).
+            resp->set_patchguard_expected(pg.patchguard_state == "expected");
         }
         resp->set_agent_uptime_ms(AgentUptimeMs());
         resp->set_boot_epoch_ms(BootEpochMs());
@@ -259,9 +275,12 @@ public:
         }
         std::string err;
         if (req->method() == DriverLoadRequest::MANUAL_MAP) {
-            // DriverMgr picks a live user process for the parked alertable
-            // thread (System/4 has no PEB->Ldr — the old hardcode never worked)
-            err = drv_.ManualMap(0);
+            // Cold map through the standalone driver_mapper.exe: the
+            // image's (NULL, NULL) entry builds \Driver\PryDrv itself and
+            // stays resident until reboot. No target process, no APC host,
+            // and always the agent-configured image (image_path/mapper_path
+            // on the request are ignored on purpose).
+            err = drv_.ManualMap();
         } else {
             err = drv_.LoadService();
         }
@@ -284,6 +303,30 @@ public:
         if (!err.empty()) {
             resp->set_error(err);
             resp->set_errno_code(1);
+            // Typed outcome: a manually mapped driver is resident until
+            // reboot (no SCM service to stop). The prefix is the contract
+            // with DriverMgr::UnloadService.
+            if (err.rfind("mapped_resident:", 0) == 0) {
+                resp->set_kind("mapped_resident");
+            }
+            // The stop did not finish in time: something else holds the device open. Typed so the
+            // caller can tell "still held" from a refused stop. The prefix is the contract with
+            // UnloadPryService (driver_svc.cpp).
+            if (err.rfind("unload_pending_handles:", 0) == 0) {
+                resp->set_kind("unload_pending_handles");
+            }
+            // Refused while trace sessions are armed (the hooks would be torn down).
+            if (err.rfind("unload_blocked_trace_active:", 0) == 0) {
+                resp->set_kind("unload_blocked_trace_active");
+            }
+            // The unload did not finish within the RPC budget; it continues in the background.
+            if (err.rfind("unload_timeout:", 0) == 0) {
+                resp->set_kind("unload_timeout");
+            }
+            // An earlier unload is still running; a second one is refused until it settles.
+            if (err.rfind("unload_in_progress:", 0) == 0) {
+                resp->set_kind("unload_in_progress");
+            }
         }
         return grpc::Status::OK;
     }
@@ -687,6 +730,13 @@ public:
         // Kernel VA Shadow (Meltdown mitigation).
         resp->set_kva_shadow(h.kva_shadow.value);
         resp->set_kva_shadow_source(h.kva_shadow.source);
+        // VBS/HVCI *running* state (pry-mcp-fixes #10b) — the
+        // registry-backed vbs_enabled/hvci pair above is "configured"
+        // only; Win32_DeviceGuard says what is actually up.
+        resp->set_vbs_running(h.vbs_running.value);
+        resp->set_vbs_running_source(h.vbs_running.source);
+        resp->set_hvci_running(h.hvci_running.value);
+        resp->set_hvci_running_source(h.hvci_running.source);
 
         resp->set_cpu_brand(h.cpu_brand);
         resp->set_cpu_cores(h.cpu_cores);
@@ -694,6 +744,12 @@ public:
         resp->set_phys_mem_bytes(h.phys_mem_bytes);
         resp->set_hypervisor_vendor(h.hypervisor_vendor);
         resp->set_is_vm(h.is_vm);
+        // Refined virtualization classification + SMBIOS identity
+        // (pry-mcp-fixes #10b). Empty on old collectors' paths where
+        // include_hardware=false skipped the probe.
+        resp->set_virtualization(h.virtualization);
+        resp->set_system_manufacturer(h.system_manufacturer);
+        resp->set_system_model(h.system_model);
 
         resp->set_pc_uptime_ms(h.pc_uptime_ms);
         resp->set_agent_uptime_ms(h.agent_uptime_ms);

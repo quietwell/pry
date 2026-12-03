@@ -83,7 +83,6 @@ SKIP_DIR_PREFIXES: tuple[str, ...] = (
     "comm/build/",
     "tools/build/",
     "umagent/build/",
-    "mapper/build/",
 )
 
 # Directory basenames that get skipped anywhere in the tree.

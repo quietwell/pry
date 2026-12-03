@@ -77,20 +77,29 @@ _SYMBOL_ACTION_HELP = {
                "example": "symbols_manage(action='lookup', "
                           "module='ntoskrnl.exe', rva='0x40a0c0')"},
     "lookup_batch": {"one_liner": "batched VA -> nearest symbol over N "
-                                  "VAs in a single call; auto-maps each "
+                                  "VAs in a single call; maps each VA "
+                                  "itself, two forms: view= resolves each "
                                   "VA to its containing module via the "
-                                  "connected view's module list, then "
-                                  "SymFromAddrW per module (PDB opens "
-                                  "cached per module for the batch). "
-                                  "Returns {hex_va: {module, symbol, "
-                                  "displacement, confidence}}; "
-                                  "unresolved VAs (no module / no PDB "
-                                  "coverage) are reported under "
-                                  "'unresolved'.",
-                     "key_args": "vas=[int,...], view, pid, max_disp",
+                                  "connected view's module list (no "
+                                  "module= needed), or path=/module= plus "
+                                  "base= resolves all VAs against one "
+                                  "local image (records carry "
+                                  "mode:'single_image'). SymFromAddrW per "
+                                  "module (PDB opens cached per module "
+                                  "for the batch). Returns {hex_va: "
+                                  "{module, symbol, displacement, "
+                                  "confidence}}; unresolved VAs (no "
+                                  "module / no PDB coverage) are "
+                                  "reported under 'unresolved'.",
+                     "key_args": "vas=[int,...], view | (path | module) + "
+                                 "base, pid, max_disp",
                      "example": "symbols_manage(action='lookup_batch', "
                                 "vas=[0x7ff889ab1234, 0x7ff889ab5000], "
-                                "view='lab2.user', pid=1234)"},
+                                "view='lab2.user', pid=1234) — or — "
+                                "symbols_manage(action='lookup_batch', "
+                                "vas=[0xfffff800006c1840], "
+                                "path='artifacts/dumps/ntoskrnl.exe', "
+                                "base='0xfffff80000000000')"},
     "layout": {"one_liner": "named-type member layout straight from the "
                             "PDB — offsets, sizes, nested UDTs; no IDA "
                             "session needed",
@@ -138,6 +147,23 @@ def _err_sym(exc: Exception) -> dict:
     else:
         kind = "error"
     return {"ok": False, "kind": kind, "error": msg}
+
+
+# The degraded-mode warning attached to every result whose symbols came
+# from the image's export table only (no PDB reachable).
+_EXPORT_ONLY_WARNING = (
+    "symbols came from the export table only — PDB not loaded; "
+    "internal names and types are unavailable")
+
+
+def _note_symbol_source(payload: dict, src: str) -> dict:
+    """Surface ``symbol_source`` on the payload and warn when the load
+    degraded to export-only (``src == "export"``)."""
+    if src:
+        payload["symbol_source"] = src
+    if src == "export":
+        payload.setdefault("warnings", []).append(_EXPORT_ONLY_WARNING)
+    return payload
 
 
 def _resolve_image(ctx: Context, module: str, path: str) -> tuple[str, str]:
@@ -539,6 +565,132 @@ def register(mcp, ctx: Context) -> None:
                     res["build_id_note"] = build_note
                 return _j(res)
 
+            # lookup_batch maps every VA to its module/image itself and is
+            # therefore NOT image-bound — it must run before the
+            # _need_image guard below (which would demand a module= the
+            # view mode does not need).
+            if action == "lookup_batch":
+                vas_in = vas or []
+                if not isinstance(vas_in, (list, tuple)) or not vas_in:
+                    return _j({"ok": False, "kind": "invalid_parameter",
+                               "error": "lookup_batch needs vas=[int,...]"})
+                vas_norm: list[int] = []
+                for raw in vas_in:
+                    try:
+                        if isinstance(raw, str):
+                            vas_norm.append(int(raw, 0))
+                        elif isinstance(raw, bool):
+                            continue
+                        else:
+                            vas_norm.append(int(raw))
+                    except (TypeError, ValueError):
+                        continue
+                if not vas_norm:
+                    return _j({"ok": False, "kind": "invalid_parameter",
+                               "error": "lookup_batch: no vas= parsed "
+                                        "as integers"})
+                try:
+                    disp_limit = _addr(max_disp, name="max_disp") or 0x400
+                except ValueError:
+                    disp_limit = 0x400
+                # NOTE: use `_va` not `va` below — `va` is a function
+                # parameter (int|str) consumed by the `lookup` branch,
+                # and Python's scope rules make it a local-to-`run` the
+                # moment anything in `run` assigns to it, so a plain
+                # `for va` would turn the parameter into
+                # UnboundLocalError on the earlier branch.
+                if not view:
+                    # ---- single-image mode: path=/module= plus base= ----
+                    base_i = _addr(base, name="base") if base else 0
+                    if not (path or module) or not base_i:
+                        return _j({
+                            "ok": False, "kind": "invalid_parameter",
+                            "error": "lookup_batch needs vas=[…] and "
+                                     "either view=<view> (each VA mapped "
+                                     "to its live module; pid= for user "
+                                     "VAs) or path=/module= plus base= "
+                                     "(single image)"})
+                    try:
+                        img, img_name = _resolve_image(ctx, module, path)
+                    except _sym.SymbolError as exc:
+                        return _j({"ok": False, "kind": "module_not_found",
+                                   "error": str(exc)})
+                    results_si: dict[str, Any] = {}
+                    unresolved_si: list[int] = []
+                    for _va in vas_norm:
+                        rva_i = _va - base_i
+                        if rva_i < 0:
+                            unresolved_si.append(_va)
+                            continue
+                        try:
+                            hit = await asyncio.to_thread(
+                                _sym.lookup_rva, img, rva_i, pdb_dir,
+                                allow_dl, servers)
+                        except Exception:  # noqa: BLE001 - advisory symbolization
+                            unresolved_si.append(_va)
+                            continue
+                        if not hit.get("found"):
+                            unresolved_si.append(_va)
+                            continue
+                        try:
+                            disp = int(hit.get("displacement") or 0)
+                        except (TypeError, ValueError):
+                            disp = 0
+                        src = hit.get("symbol_source", "") or ""
+                        results_si[f"0x{_va:x}"] = {
+                            "module": img_name,
+                            "symbol": hit.get("name"),
+                            "displacement": disp,
+                            "confidence": (
+                                "low" if src == "export"
+                                or disp > disp_limit else "high"),
+                            "rva": rva_i,
+                            "mode": "single_image",
+                        }
+                    payload_si: dict[str, Any] = {
+                        "ok": True,
+                        "mode": "single_image",
+                        "image": img_name,
+                        "count": len(results_si),
+                        "requested": len(vas_norm),
+                        "max_disp": disp_limit,
+                        "results": results_si,
+                    }
+                    if unresolved_si:
+                        payload_si["unresolved"] = unresolved_si
+                    return _j_hex(payload_si)
+
+                # ---- view mode: each VA mapped to its live module ----
+                records = await _lookup_batch_core(
+                    ctx, view=view, pid=pid, vas=vas_norm,
+                    max_disp=disp_limit)
+                results: dict[str, Any] = {}
+                unresolved: list[int] = []
+                for _va in vas_norm:
+                    rec = records.get(_va)
+                    if rec is None:
+                        unresolved.append(_va)
+                        continue
+                    results[f"0x{_va:x}"] = {
+                        "module": rec.get("module"),
+                        "symbol": rec.get("symbol"),
+                        "displacement": int(rec.get("displacement") or 0),
+                        "confidence": rec.get("confidence") or "high",
+                        "rva": int(rec.get("rva") or 0),
+                    }
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "view": view,
+                    "pid": pid,
+                    "count": len(results),
+                    "requested": len(vas_norm),
+                    "max_disp": disp_limit,
+                    "results": results,
+                }
+                if unresolved:
+                    payload["unresolved"] = unresolved
+                return _j_hex(payload)
+
             # ---- image-bound family ----
             try:
                 img, img_name = _need_image(ctx, module, path)
@@ -551,11 +703,24 @@ def register(mcp, ctx: Context) -> None:
                     info = _sym.read_pdb_info(img)
                 except _sym.SymbolError as exc:
                     return _j(_err_sym(exc))
+                # Load-state probe (SymGetModuleInfoW64): symbol_source /
+                # pdb_path / type_info / num_syms. `info` keeps its
+                # documented no-download character — the probe only loads
+                # what is already cached (or falls back to the image's
+                # export table), so run `ensure` first for symbol_source
+                # "pdb".
+                try:
+                    state = await asyncio.to_thread(
+                        _sym.module_info, img, pdb_dir, False, servers)
+                except Exception:  # noqa: BLE001 - info must stay total
+                    state = {"symbol_source": "none", "pdb_path": "",
+                             "type_info": False, "num_syms": 0}
                 return _j({"ok": True, "image": img_name,
                            "image_path": img,
                            "pdb_name": info.name,
                            "guid": info.guid, "age": info.age,
-                           "store_rel": info.store_rel})
+                           "store_rel": info.store_rel,
+                           **state})
 
             if action == "ensure":
                 override: _sym.PdbInfo | None = None
@@ -628,6 +793,7 @@ def register(mcp, ctx: Context) -> None:
                         allow_dl, servers)
                 except _sym.SymbolError as exc:
                     return _j(_err_sym(exc))
+                src = rvas.get("symbol_source", "") or ""
                 base_i = _addr(base, name="base") if base else None
                 if base_i is None and view:
                     base_i = await _live_module_base(ctx, view,
@@ -732,6 +898,7 @@ def register(mcp, ctx: Context) -> None:
                                            "failed)" if fallback == "pattern"
                                            else ""),
                                "image": img_name,
+                               "symbol_source": src,
                                "hint": ("try fallback='pattern' with "
                                         "view='kernel' when PDBs are "
                                         "unreachable")
@@ -748,6 +915,7 @@ def register(mcp, ctx: Context) -> None:
                 else:
                     payload["hint"] = ("pass base=<module base> or "
                                        "view='kernel'|'user' to get VA too")
+                _note_symbol_source(payload, src)
                 return _j_hex(payload)
 
             if action == "lookup":
@@ -778,11 +946,16 @@ def register(mcp, ctx: Context) -> None:
                         allow_dl, servers)
                 except _sym.SymbolError as exc:
                     return _j(_err_sym(exc))
+                src = hit.get("symbol_source", "") or ""
                 if not hit.get("found"):
-                    return _j_hex({"ok": False, "kind": "symbol_not_found",
-                                   "error": f"no symbol covers rva "
-                                            f"0x{rva_i:X} in {img_name!r}",
-                                   "rva": rva_i, "image": img_name})
+                    out_nf: dict[str, Any] = {
+                        "ok": False, "kind": "symbol_not_found",
+                        "error": f"no symbol covers rva "
+                                 f"0x{rva_i:X} in {img_name!r}",
+                        "rva": rva_i, "image": img_name}
+                    if src:
+                        out_nf["symbol_source"] = src
+                    return _j_hex(out_nf)
                 out: dict[str, Any] = {"ok": True, "image": img_name,
                                        "symbol": hit["name"],
                                        "symbol_rva": hit["rva"],
@@ -809,76 +982,15 @@ def register(mcp, ctx: Context) -> None:
                         "treat the name as a guess")
                 else:
                     out["confidence"] = "high"
+                if src == "export":
+                    # Export-only fallback: the name is real but nearest-
+                    # match coverage is thin and types are unavailable.
+                    out["confidence"] = "low"
                 if base_i:
                     out["va"] = base_i + rva_i
                     out["symbol_va"] = base_i + hit["rva"]
+                _note_symbol_source(out, src)
                 return _j_hex(out)
-
-            if action == "lookup_batch":
-                vas_in = vas or []
-                if not isinstance(vas_in, (list, tuple)) or not vas_in:
-                    return _j({"ok": False, "kind": "invalid_parameter",
-                               "error": "lookup_batch needs vas=[int,...]"})
-                if not view:
-                    return _j({"ok": False, "kind": "invalid_parameter",
-                               "error": "lookup_batch needs view= to map "
-                                        "each VA to its containing module "
-                                        "(user view => pass pid=; kernel "
-                                        "view => pid may be 0)"})
-                vas_norm: list[int] = []
-                for raw in vas_in:
-                    try:
-                        if isinstance(raw, str):
-                            vas_norm.append(int(raw, 0))
-                        elif isinstance(raw, bool):
-                            continue
-                        else:
-                            vas_norm.append(int(raw))
-                    except (TypeError, ValueError):
-                        continue
-                if not vas_norm:
-                    return _j({"ok": False, "kind": "invalid_parameter",
-                               "error": "lookup_batch: no vas= parsed "
-                                        "as integers"})
-                try:
-                    disp_limit = _addr(max_disp, name="max_disp") or 0x400
-                except ValueError:
-                    disp_limit = 0x400
-                records = await _lookup_batch_core(
-                    ctx, view=view, pid=pid, vas=vas_norm,
-                    max_disp=disp_limit)
-                results: dict[str, Any] = {}
-                unresolved: list[int] = []
-                # NOTE: use `_va` not `va` — `va` is a function parameter
-                # (int|str) consumed by the `lookup` branch above, and
-                # Python's scope rules make it a local-to-`run` the moment
-                # anything in `run` assigns to it, so a plain `for va`
-                # would turn the parameter into UnboundLocalError on the
-                # earlier branch.
-                for _va in vas_norm:
-                    rec = records.get(_va)
-                    if rec is None:
-                        unresolved.append(_va)
-                        continue
-                    results[f"0x{_va:x}"] = {
-                        "module": rec.get("module"),
-                        "symbol": rec.get("symbol"),
-                        "displacement": int(rec.get("displacement") or 0),
-                        "confidence": rec.get("confidence") or "high",
-                        "rva": int(rec.get("rva") or 0),
-                    }
-                payload: dict[str, Any] = {
-                    "ok": True,
-                    "view": view,
-                    "pid": pid,
-                    "count": len(results),
-                    "requested": len(vas_norm),
-                    "max_disp": disp_limit,
-                    "results": results,
-                }
-                if unresolved:
-                    payload["unresolved"] = unresolved
-                return _j_hex(payload)
 
             if action == "layout":
                 tname = type_name or name
@@ -894,6 +1006,7 @@ def register(mcp, ctx: Context) -> None:
                     return _j(_err_sym(exc))
                 if not res.get("ok"):
                     return _j(res)
+                _note_symbol_source(res, res.get("symbol_source", "") or "")
                 return _j({"ok": True, "image": img_name, **res})
 
             return _unknown_action("symbols_manage", action, SYMBOL_ACTIONS, _SYMBOL_ACTION_HELP)

@@ -343,11 +343,11 @@ _PARAM_RATCHET: dict[str, int] = {
     # memory/debug/object were over their rows while this lint read the
     # non-existent ``inputSchema`` attribute and so checked nothing;
     # pinned at their real counts so they can only shrink from here.
-    "memory_manage": 116,    # TODO: break up (scan / pointer-map / dissect)
+    "memory_manage": 118,    # TODO: break up (scan / pointer-map / dissect); 116 -> 118 for read's hash/compare_hash
     "debug_manage": 42,      # TODO: access_trace_* could move out
     "object_manage": 31,     # TODO: one over the new-tool budget
-    "target_manage": 40,     # session + machine registry + driver verbs
-    "file_manage": 45,       # file + artifact ops
+    "target_manage": 43,     # session + machine registry + driver verbs; 40 -> 43 for the fix-13 health-watch params (watch_id, since_seq, check_event_log, check_dumps)
+    "file_manage": 46,       # file + artifact ops; 45 -> 46 for upload's create_parents
     "bin_manage": 45,        # static analysis surface
     "knowledge_manage": 40,
     "exec_manage": 50,       # process + shell + remote-call verbs

@@ -57,9 +57,54 @@ _STATUS_HINT: dict[grpc.StatusCode, str] = {
     grpc.StatusCode.PERMISSION_DENIED:
         "agent refused: permission denied",
     grpc.StatusCode.UNIMPLEMENTED:
-        "the agent on this view does not implement this RPC — use the "
-        "'<machine>.kernel' view or redeploy a current agent build",
+        "the agent on this view does not implement this RPC — a sibling "
+        "'<machine>.kernel' / '<machine>.user' view may serve it, or "
+        "redeploy a current agent build",
 }
+
+
+def rpc_label(method: str) -> str:
+    """``'/pry.Exec/RunShell'`` -> ``'Exec.RunShell'`` — the service/RPC
+    pair an UNIMPLEMENTED hint names. Odd shapes pass through unchanged."""
+    parts = (method or "").strip("/").split("/")
+    if len(parts) == 2 and parts[0] and parts[1]:
+        return f"{parts[0].split('.')[-1]}.{parts[1]}"
+    return method or ""
+
+
+def unimplemented_hint(method: str = "", *, view_name: str = "",
+                       fallback_view: str = "",
+                       fallback_tried: bool = False) -> str:
+    """UNIMPLEMENTED hint naming the service/RPC and whether the linked
+    sibling view of the same machine can serve it (fix-05 item 5)."""
+    label = rpc_label(method)
+    what = f"{label}: " if label else ""
+    if fallback_view and fallback_tried:
+        return (f"{what}neither the agent on this view nor the fallback "
+                f"view {fallback_view!r} implements it — redeploy current "
+                "agent builds on both views")
+    if fallback_view:
+        return (f"{what}the agent on this view does not implement it; a "
+                f"fallback view ({fallback_view!r}) exists but the call "
+                "was not rerouted (routing.auto_fallback is off, or this "
+                "call already targets the fallback view) — retry with "
+                f"name={fallback_view!r}")
+    return (f"{what}the agent on this view does not implement it and no "
+            "fallback view is connected — use the '<machine>.kernel' view "
+            "or redeploy a current agent build")
+
+
+def is_unimplemented(exc: BaseException) -> bool:
+    """True when *exc* carries gRPC status UNIMPLEMENTED — raw transport
+    error or the normalized :class:`AgentRpcError`. Only UNIMPLEMENTED is
+    safe to retry elsewhere: the far side executed nothing."""
+    code = getattr(exc, "code", None)
+    if callable(code):
+        try:
+            code = code()
+        except Exception:  # noqa: BLE001 — some errors lack a working .code()
+            code = None
+    return code == grpc.StatusCode.UNIMPLEMENTED
 
 #: Detail used when a call raced a channel close (link heal / reconnect
 #: re-pointing the client). Classified like UNAVAILABLE: retryable.
@@ -74,10 +119,20 @@ def _map_grpc_status(code: grpc.StatusCode | None) -> str:
     return _STATUS_KIND.get(code, "unknown")
 
 
-def _hint_for(code: grpc.StatusCode | None) -> str:
-    """One-line next-step hint for a status code, or ``""``."""
+def _hint_for(code: grpc.StatusCode | None, *, method: str = "",
+              view_name: str = "", fallback_view: str = "",
+              fallback_tried: bool = False) -> str:
+    """One-line next-step hint for a status code, or ``""``.
+
+    UNIMPLEMENTED gets a context-aware hint naming the service/RPC and
+    the fallback-view situation when the caller supplied them (fix-05
+    item 5); the static ``_STATUS_HINT`` text is the no-context shape."""
     if code is None:
         return ""
+    if code == grpc.StatusCode.UNIMPLEMENTED and (method or fallback_view):
+        return unimplemented_hint(method, view_name=view_name,
+                                  fallback_view=fallback_view,
+                                  fallback_tried=fallback_tried)
     return _STATUS_HINT.get(code, "")
 
 
@@ -159,7 +214,9 @@ def normalize_aio_errors(
     return _wrapped
 
 
-def to_agent_error(exc: BaseException) -> "AgentRpcError | BaseException":
+def to_agent_error(exc: BaseException, *, method: str = "",
+                   view_name: str = "", fallback_view: str = "",
+                   fallback_tried: bool = False) -> "AgentRpcError | BaseException":
     """Translate a gRPC transport exception into :class:`AgentRpcError`.
 
     Shared by the unary ``_call`` decorator and the streaming helper, so
@@ -167,7 +224,10 @@ def to_agent_error(exc: BaseException) -> "AgentRpcError | BaseException":
     ``grpc.aio.UsageError`` ("Channel is closed" — a call that raced a
     link-heal rebind or a reconnect) becomes a retryable UNAVAILABLE
     instead of an opaque internal error. Anything else is returned as-is.
-    """
+
+    ``method`` / ``view_name`` / ``fallback_view`` / ``fallback_tried``
+    are optional context for the UNIMPLEMENTED hint (fix-05 item 5); all
+    other codes ignore them."""
     if isinstance(exc, AgentRpcError):
         return exc
     if isinstance(exc, grpc.aio.UsageError):
@@ -179,7 +239,11 @@ def to_agent_error(exc: BaseException) -> "AgentRpcError | BaseException":
         code = exc.code()
         return AgentRpcError(kind=_map_grpc_status(code),
                              error=exc.details() or "",
-                             hint=_hint_for(code), code=code)
+                             hint=_hint_for(code, method=method,
+                                            view_name=view_name,
+                                            fallback_view=fallback_view,
+                                            fallback_tried=fallback_tried),
+                             code=code)
     if isinstance(exc, grpc.RpcError):   # sync RpcError sibling
         code = None
         try:
@@ -191,7 +255,11 @@ def to_agent_error(exc: BaseException) -> "AgentRpcError | BaseException":
         except Exception:  # noqa: BLE001
             details = str(exc)
         return AgentRpcError(kind=_map_grpc_status(code), error=details,
-                             hint=_hint_for(code), code=code)
+                             hint=_hint_for(code, method=method,
+                                            view_name=view_name,
+                                            fallback_view=fallback_view,
+                                            fallback_tried=fallback_tried),
+                             code=code)
     return exc
 
 
@@ -200,6 +268,9 @@ __all__ = [
     "CHANNEL_CLOSED_DETAIL",
     "normalize_aio_errors",
     "to_agent_error",
+    "is_unimplemented",
+    "rpc_label",
+    "unimplemented_hint",
     "_map_grpc_status",
     "_hint_for",
 ]

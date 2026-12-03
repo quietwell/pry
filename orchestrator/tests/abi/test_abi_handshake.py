@@ -22,7 +22,7 @@ if str(_ORCH_DIR) not in sys.path:
     sys.path.insert(0, str(_ORCH_DIR))
 
 
-EXPECTED_ABI = 17
+EXPECTED_ABI = 19
 
 
 def _read_version_h() -> str:
@@ -33,15 +33,15 @@ def _read_comm_cpp() -> str:
     return (_REPO_ROOT / "comm" / "pry_comm.cpp").read_text(encoding="utf-8")
 
 
-def test_abi_version_header_bumped_to_v17():
+def test_abi_version_header_bumped_to_v19():
     text = _read_version_h()
     m = re.search(r"^#define\s+PRY_ABI_VERSION\s+(\d+)\s*$",
                   text, flags=re.MULTILINE)
     assert m, "PRY_ABI_VERSION define missing in comm/abi/version.h"
     got = int(m.group(1))
     assert got == EXPECTED_ABI, (
-        f"PRY_ABI_VERSION is {got}; Memory scanner wave 2 expected "
-        f"v{EXPECTED_ABI}. Update either the define or this test.")
+        f"PRY_ABI_VERSION is {got}; expected v{EXPECTED_ABI} (proc_trace M7). "
+        f"Update either the define or this test.")
 
 
 def test_abi_static_assert_matches_header():

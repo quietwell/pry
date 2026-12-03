@@ -434,8 +434,9 @@ typedef struct _PRY_CPUID_HDR {
 //
 // Function codes 0x8E0/0x8E1 are the two free slots in the 0x8D0..0x8FF
 // range reserved by an internal plan §4 for the SI
-// adoption plan (0x8D0/0x8D1 are earmarked for callback enumeration (#5);
-// the rest of the band is unused today).
+// adoption plan. 0x8D0-0x8DF are owned by proc_trace (comm/abi/trace.h, M1 uses
+// 0x8D0-0x8D6). SI #5 callback enumeration must pick another range; it must not
+// use 0x8D0/0x8D1.
 #define PRY_FUNC_SELFPROT_CONFIG   0x8E0
 #define PRY_FUNC_SELFPROT_STATUS   0x8E1
 

@@ -4,14 +4,22 @@ param(
     [string]$Port = "50074",
     [string]$UmagentPort = "50075",
     [string]$Token = "",
+    # Optional operator-supplied NAL-class helper driver (never shipped in
+    # this repo). When set, it is deployed under the FIXED name
+    # driver_helper.sys next to driver_mapper.exe (which looks there unless
+    # --helper is passed). Omitting it does not block service-mode use —
+    # only target_manage driver_load method=manual_map needs the helper.
+    [string]$HelperPath = "",
     [switch]$EnableTestSigning,
     [switch]$NoReboot
 )
 
 # Deploy the pry payload to a Windows lab VM: export + import the driver
-# test-signing cert, enable testsigning (optional), copy agent/driver/mapper/
-# exerciser/umagent (+ pry_tlscap.dll, the capture DLL tls_manage injects;
+# test-signing cert, enable testsigning (optional), copy agent/driver/
+# driver_mapper/exerciser/umagent (+ pry_tlscap.dll, the capture DLL tls_manage injects;
 # it must sit next to pry_umagent.exe), install the agent + umagent services.
+# With -HelperPath <local.sys> the operator-supplied manual_map helper is
+# copied too, as driver_helper.sys (see the parameter comment above).
 # Snapshot the VM first — the driver has no guaranteed unload path; binary
 # updates may require a reboot.
 
@@ -23,13 +31,21 @@ $files = @(
     "$build\agent\Release\pry_agent.exe",
     "$build\umagent\Release\pry_umagent.exe",
     "$build\umagent\Release\pry_tlscap.dll",
-    "$build\mapper\Release\mapper.exe",
+    "$build\driver_mapper\Release\driver_mapper.exe",
     "$build\tools\Release\drv_exerciser.exe",
     "$build\driver\Release\pry_driver.sys"
 )
 foreach ($f in $files) {
     if (-not (Test-Path $f)) {
         throw "missing build artifact: $f (run scripts\build.ps1 first)"
+    }
+}
+
+# optional manual_map helper: validate up front so a typo'd path fails
+# before anything touches the VM
+if ($HelperPath) {
+    if (-not (Test-Path $HelperPath)) {
+        throw "helper not found: $HelperPath (pass a local .sys as -HelperPath, or omit it)"
     }
 }
 
@@ -63,6 +79,10 @@ if ($useSsh) {
         scp $f "${Computer}:${Dest}/"
     }
     scp $certFile "${Computer}:${Dest}/PryTestSigning.cer"
+    if ($HelperPath) {
+        # explicit destination name: scp would otherwise keep the source basename
+        scp $HelperPath "${Computer}:${Dest}/driver_helper.sys"
+    }
     scp (Join-Path $PSScriptRoot "install_agent_service.ps1") "${Computer}:${Dest}/"
     ssh $Computer "powershell -ExecutionPolicy Bypass -File $Dest\install_agent_service.ps1 -Port $Port -UmagentPort $UmagentPort -Token $Token"
 } else {
@@ -75,6 +95,10 @@ if ($useSsh) {
         Copy-Item -ToSession $session -Path $f -Destination $Dest -Force
     }
     Copy-Item -ToSession $session -Path $certFile -Destination "$Dest\PryTestSigning.cer" -Force
+    if ($HelperPath) {
+        # fixed destination name — never the source basename
+        Copy-Item -ToSession $session -Path $HelperPath -Destination "$Dest\driver_helper.sys" -Force
+    }
     Copy-Item -ToSession $session -Path (Join-Path $PSScriptRoot "install_agent_service.ps1") -Destination $Dest -Force
 
     if ($EnableTestSigning) {

@@ -357,6 +357,23 @@
     {
       "actions": [
         "actions",
+        "audit",
+        "flow",
+        "flows",
+        "har",
+        "purge",
+        "renew",
+        "start",
+        "status",
+        "stop"
+      ],
+      "alias_of": null,
+      "readonly": false,
+      "tool": "mitm_manage"
+    },
+    {
+      "actions": [
+        "actions",
         "coherency",
         "exports",
         "get",
@@ -502,6 +519,10 @@
         "disconnect",
         "driver_load",
         "driver_unload",
+        "health_wait",
+        "health_watch_poll",
+        "health_watch_start",
+        "health_watch_stop",
         "host_info",
         "list_peers",
         "logoff",
@@ -581,6 +602,34 @@
       "alias_of": null,
       "readonly": false,
       "tool": "token_manage"
+    },
+    {
+      "actions": [
+        "actions",
+        "audit",
+        "diff_profile",
+        "event",
+        "events",
+        "export",
+        "file_reconstruct",
+        "find",
+        "list",
+        "payload",
+        "profile_create",
+        "profile_delete",
+        "profile_list",
+        "purge",
+        "start",
+        "status",
+        "stop",
+        "summary",
+        "tail",
+        "timeline",
+        "tree"
+      ],
+      "alias_of": null,
+      "readonly": false,
+      "tool": "trace_manage"
     },
     {
       "actions": [

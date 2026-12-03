@@ -71,6 +71,8 @@ _TOOL_ACTIONS: dict[str, tuple[str, str] | None] = {
     "selfprot_manage": ("pry.mcp.tools.selfprot", "SELFPROT_ACTIONS"),
     "svc_manage": ("pry.mcp.tools.svc", "SVC_ACTIONS"),
     "tls_manage": ("pry.mcp.tools.tls", "TLS_ACTIONS"),
+    "mitm_manage": ("pry.mcp.tools.mitm", "MITM_ACTIONS"),
+    "trace_manage": ("pry.mcp.tools.trace", "TRACE_ACTIONS"),
     "symbols_manage": ("pry.mcp.tools.symbols", "SYMBOL_ACTIONS"),
     "target_manage": ("pry.mcp.tools.target", "TARGET_ACTIONS"),
     "thread_manage": ("pry.mcp.tools.thread", "THREAD_ACTIONS"),
@@ -152,6 +154,10 @@ TOOL_PURPOSE: dict[str, str] = {
         "Network inspection, .user view only: list / interfaces / stats / kill. `kill` gated by `security.allow_kill_connection`.",
     'tls_manage':
         "Observe-only TLS plaintext capture, umagent only: install / remove (ACTUATORS, gated by security.allow_tls_capture) / list / stream / http (HTTP pairs, as_har for HAR 1.2).",
+    'mitm_manage':
+        "System-root-trust HTTPS interception of a lab VM, kernel view: start / renew (ACTUATORS, security.allow_mitm + machine trust 'lab', no force) / stop / purge (cleanup, never gated) / status / audit / flows / flow / har (redacted by default; reveal=[...] is logged).",
+    'trace_manage':
+        "Procmon-class process tracing of a lab VM, kernel view: start (ACTUATOR; security.allow_trace + security.allow_event_stream + machine trust 'lab', no force; classes= a list or 'all' (never syscall or object); capture='file_write' keeps file write bytes; syscall= a preset, a dict {profile, accept_cost, store} or the compact 'profile=injection;accept_cost=true' turns on the experimental hal_etw syscall source (trace.allow_hal_etw, accept_cost=true, build allow-list, machine-wide cost); lease heartbeats while the orchestrator runs) / stop / status / list / purge / audit (cleanup, never gated) / events / event / tree / summary / timeline / find / tail / export / payload / file_reconstruct (rebuilds a written file from its captured writes; needs capture) / profile_create / profile_list / profile_delete / diff_profile (profile= takes overview, full, or the persistence, injection, ransomware presets); bounded; redacted by default, reveal=[...] is logged.",
     'svc_manage':
         "SCM services + drivers, read-only: list / get / dependencies (service=) / drivers. Row `kind='service'|'driver'`.",
 }

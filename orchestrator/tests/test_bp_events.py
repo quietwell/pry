@@ -260,7 +260,9 @@ async def test_events_returns_hit_fields_and_module(tmp_path, monkeypatch):
     assert body["ok"] is not False, body
     assert body["count"] == 1
     hit = body["hits"][0]
-    assert hit["rip"] == 0xFFFFF80012345678
+    # big ints in tool bodies are hex-stringified at the envelope edge
+    # (JSON doubles mangle them) — fix plan §2.
+    assert hit["rip"] == "0xfffff80012345678"
     assert hit["rip_hex"] == hex(0xFFFFF80012345678)
     assert hit["dr6"] == 0x2
     assert hit["bp_id"] == 7 and hit["slot"] == 1

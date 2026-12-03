@@ -125,7 +125,7 @@ async def test_b_1d_read_qwords(tmp_path, monkeypatch) -> None:
         "address": "0x1000", "count": 4,
     })
     assert body["ok"] is not False
-    assert body["values"] == [0xA1, 0xB2, 0xC3, 0xD4]
+    assert body["values"] == ["0xa1", "0xb2", "0xc3", "0xd4"]
     assert body["values_hex"] == [
         "0x00000000000000A1",
         "0x00000000000000B2",

@@ -34,10 +34,11 @@ from pry.session import Session
 
 
 def test_decode_buffer_u64_scalar() -> None:
-    """One u64 unpacks little-endian, values length 1, no remainder."""
+    """One u64 unpacks little-endian as an exact hex string, values
+    length 1, no remainder."""
     raw = struct.pack("<Q", 0xDEADBEEFCAFEBABE)
     result = decode_buffer(raw, "u64")
-    assert result["values"] == [0xDEADBEEFCAFEBABE]
+    assert result["values"] == ["0xdeadbeefcafebabe"]
     assert result["layout"] == [{"offset": 0, "type": "u64", "size": 8}]
     assert result["consumed_bytes"] == 8
     assert result["remainder_hex"] == ""
@@ -56,7 +57,7 @@ def test_decode_buffer_fill_shorthand_matches_buffer() -> None:
     """`u64[]` fills as many u64s as fit and leaves no remainder."""
     raw = struct.pack("<3Q", 0xA, 0xB, 0xC)
     result = decode_buffer(raw, "u64[]")
-    assert result["values"] == [0xA, 0xB, 0xC]
+    assert result["values"] == ["0xa", "0xb", "0xc"]
     assert result["remainder_hex"] == ""
 
 
@@ -213,7 +214,7 @@ async def test_b_1a_read_decode_u64_array(tmp_path, monkeypatch) -> None:
         "size": 24, "decode": "u64[3]",
     })
     assert body["ok"] is not False
-    assert body["values"] == [0xAAAA, 0xBBBB, 0xCCCC]
+    assert body["values"] == ["0xaaaa", "0xbbbb", "0xcccc"]
     # layout has 3 rows; offsets 0/8/16 -> 8 bytes each.
     assert [row["offset"] for row in body["layout"]] == [0, 8, 16]
     # decode set + include_ascii unset -> ascii omitted.

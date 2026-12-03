@@ -28,6 +28,14 @@ class ExecMixin:
             "stdout": msg.stdout_data.decode("utf-8", "replace"),
             "stderr": msg.stderr_data.decode("utf-8", "replace"),
             "timed_out": bool(msg.timed_out),
+            "killed": bool(msg.killed),
+            # fix14: survivor_pids is a repeated field (no presence of its
+            # own) gated on the `optional` survivors_known sentinel — an
+            # old agent leaves it unset and the list surfaces as None
+            # ("unknown"), never [] ("the kill was complete").
+            "survivor_pids": (list(msg.survivor_pids)
+                              if getattr(msg, "survivors_known", False)
+                              else None),
         }
 
     async def run_shell(self, command: str, shell: str = "cmd", workdir: str = "",
@@ -76,7 +84,22 @@ class ExecMixin:
         )
         if not msg.status.ok:
             raise RuntimeError(msg.status.error)
-        return {"exit_code": msg.exit_code, "output": msg.output.decode("utf-8", "replace")}
+        # fix14: timed_out / killed are proto3 `optional` (explicit
+        # presence) and survivor_pids is gated on the `optional`
+        # survivors_known sentinel. A pre-fix agent omits all of them —
+        # surface None ("unknown"), never False / [], so the tool layer
+        # can tell "didn't time out" from "the agent can't tell".
+        return {
+            "exit_code": msg.exit_code,
+            "output": msg.output.decode("utf-8", "replace"),
+            "timed_out": (bool(msg.timed_out)
+                          if msg.HasField("timed_out") else None),
+            "killed": (bool(msg.killed)
+                       if msg.HasField("killed") else None),
+            "survivor_pids": (list(msg.survivor_pids)
+                              if getattr(msg, "survivors_known", False)
+                              else None),
+        }
 
     async def start_shell(self, shell: str = "cmd", workdir: str = "") -> dict[str, Any]:
         msg = await self._call(

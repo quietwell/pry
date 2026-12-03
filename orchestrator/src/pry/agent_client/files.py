@@ -43,7 +43,8 @@ class FilesMixin:
     # ----------------------------------------------------------------- Files ----
 
     async def file_upload(self, local_path: str, remote_path: str, *,
-                          timeout_s: float | None = None) -> dict[str, Any]:
+                          timeout_s: float | None = None,
+                          create_parents: bool = True) -> dict[str, Any]:
         """Stream *local_path* to *remote_path* on the target.
 
         The file is read and hashed off the event loop; the
@@ -52,12 +53,21 @@ class FilesMixin:
         unless the agent reports exactly ``len(data)`` bytes written AND a
         sha256 equal to the local one. Callers that swap binaries (see
         scripts/update_target.py) must check ``ok`` before using the file.
+
+        ``create_parents`` (fix #8) asks the agent to create missing
+        parent folders of *remote_path* before opening its temp file. It
+        rides the ``UploadHeader.create_parents`` field only when the
+        generated proto knows it, so a stale stub still works (old agents
+        ignore the field and fail as before).
         """
         data, local_sha = await asyncio.to_thread(_read_and_hash, local_path)
         size = len(data)
 
         async def gen():
-            yield pb.UploadChunk(header=pb.UploadHeader(path=remote_path, size=size))
+            header = pb.UploadHeader(path=remote_path, size=size)
+            if hasattr(header, "create_parents"):
+                header.create_parents = create_parents
+            yield pb.UploadChunk(header=header)
             for off in range(0, size, _CHUNK):
                 yield pb.UploadChunk(data=data[off: off + _CHUNK])
 

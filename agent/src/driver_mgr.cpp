@@ -1,5 +1,6 @@
 #include "driver_mgr.hpp"
 #include "common.h"
+#include "driver_svc.hpp"
 #include "exec.hpp"
 #include "exec/cmdline_quote.hpp"
 
@@ -10,22 +11,35 @@ namespace pry {
 DriverMgr::SysInfo DriverMgr::Query()
 {
     SysInfo info;
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (scm) {
-        SC_HANDLE svc = OpenServiceW(scm, L"PryDrv", SERVICE_QUERY_STATUS);
-        if (svc) {
-            SERVICE_STATUS st{};
-            if (QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_RUNNING) {
-                info.service = true;
-            }
-            CloseServiceHandle(svc);
-        }
-        CloseServiceHandle(scm);
-    }
     if (drv_.Open()) {
         info.loaded = drv_.Ping(&info.ping);
+    }
+    // A probe keeps nothing referenced: an open handle blocks an SCM stop of PryDrv (see
+    // UnloadService). The next driver call reopens lazily.
+    drv_.Close();
+    info.manual_mapped = info.loaded && (info.ping.Flags & PRY_FLAG_MANUAL_MAPPED) != 0;
+
+    // The service state is read alongside the device's flag, so the two views can be compared.
+    WinPryService svc;
+    DWORD state = 0;
+    DWORD gle = 0;
+    if (svc.QueryState(&state, &gle)) {
+        info.service_state = ServiceStateName(state);
+        info.service = state == SERVICE_RUNNING;
     } else {
-        drv_.Close();
+        info.service_state = gle == ERROR_SERVICE_DOES_NOT_EXIST ? "absent" : "unknown";
+    }
+    if (info.loaded) {
+        // The device and the SCM disagree when a mapped image answers while a service entry is
+        // running, or a service-route image answers with the mapped flag. Say so; never pick silently.
+        const bool serviceRoute = !info.manual_mapped;
+        if ((info.manual_mapped && info.service_state != "absent") ||
+            (serviceRoute && info.service_state != "running")) {
+            OutputDebugStringA(("pry_agent: driver views disagree: device manual_mapped=" +
+                                std::string(info.manual_mapped ? "1" : "0") +
+                                " service_state=" + info.service_state + "\n")
+                                   .c_str());
+        }
     }
     return info;
 }
@@ -89,86 +103,201 @@ std::string DriverMgr::UnloadService(bool delete_service)
     if (!cfg_.allowDriverUnload) {
         return "driver ops disabled by agent config";
     }
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) {
-        return Win32ErrorString("OpenSCManager", GetLastError());
+    // Refused while a trace session is armed: the driver would be torn down under live hooks.
+    if (trace_armed_) {
+        const std::string refusal = TraceActiveRefusal(trace_armed_());
+        if (!refusal.empty()) return refusal;
     }
-    SC_HANDLE svc = OpenServiceW(scm, L"PryDrv", SERVICE_STOP | DELETE | SERVICE_QUERY_STATUS);
-    CloseServiceHandle(scm);
-    if (!svc) {
-        return "PryDrv service not found";
-    }
-    SERVICE_STATUS st{};
-    ControlService(svc, SERVICE_CONTROL_STOP, &st);
-    Sleep(500);
-    if (delete_service) {
-        BOOL deleted = DeleteService(svc);
-        DWORD gle = GetLastError();
-        CloseServiceHandle(svc);
-        if (!deleted && gle != ERROR_SERVICE_MARKED_FOR_DELETE) {
-            // deleted only on the last handle close; a reboot clears a held driver
-            return Win32ErrorString("DeleteService(PryDrv); reboot to complete removal", gle);
-        }
-    } else {
-        // keep the service entry registered — the update flow replaces the
-        // .sys and reloads through it; a deleted-but-lingering entry makes
-        // the immediate reload fail StartService with ERROR_SERVICE_DISABLED
-        CloseServiceHandle(svc);
-    }
-    drv_.Close();
-    return "";
+    // The whole unload runs within kUnloadRpcBudgetMs, so this RPC returns in bounded time even
+    // when a driver call inside it (the PING, the device close) blocks. An unload that outlives
+    // the budget keeps running in the background; a second one is refused until it settles.
+    return RunUnloadBounded([this, delete_service] { return UnloadServiceNow(delete_service); },
+                            kUnloadRpcBudgetMs, unload_busy_);
 }
 
-std::string DriverMgr::ManualMap(UINT32 pid)
+std::string DriverMgr::UnloadServiceNow(bool delete_service)
+{
+    if (!cfg_.allowDriverUnload) {
+        return "driver ops disabled by agent config";
+    }
+    // A manually mapped image has no SCM service and is never unloaded -
+    // it stays resident until reboot (see driver/PryDriver.h PRY_LOAD_MODE
+    // and the mapper's cleanup contract). Report that explicitly instead
+    // of failing against a service that does not exist. The "mapped_resident:"
+    // prefix is the typed-error contract services_agent.cpp turns into
+    // OpStatus.kind = "mapped_resident".
+    // Query() leaves no handle open, so the stop below is not blocked by this process.
+    SysInfo mappedInfo = Query();
+    if (mappedInfo.manual_mapped) {
+        drv_.Close();
+        return "mapped_resident: the manually mapped driver is resident until "
+               "reboot and has no SCM service to stop; reboot the target to remove it";
+    }
+    // Release our handles, request the stop, and wait for SERVICE_STOPPED (10 s). A stop
+    // still pending after that is "unload_pending_handles", never a success. With
+    // delete_service false the entry stays registered: the update flow replaces the .sys and
+    // reloads through it (a deleted-but-lingering entry makes StartService fail with
+    // ERROR_SERVICE_DISABLED).
+    // A session may have armed while the probe ran: check again before the stop begins.
+    if (trace_armed_) {
+        const std::string refusal = TraceActiveRefusal(trace_armed_());
+        if (!refusal.empty()) {
+            drv_.Close();
+            return refusal;
+        }
+    }
+    WinPryService svc;
+    UnloadOptions opt;
+    opt.delete_service = delete_service;
+    return UnloadPryService(svc, [this] { drv_.Close(); }, opt, [](uint32_t ms) { Sleep(ms); });
+}
+
+// The mapper cleans up its helper on all of its own exit paths, but the
+// agent KILLS the process on timeout and a crash skips destructors too -
+// in-process cleanup then never runs. driver_mapper.exe --cleanup sweeps
+// the deterministic PryMapHelper service/temp copy after the fact (it
+// refuses to touch a service whose ImagePath it cannot verify). Run it for
+// every ambiguous exit: timeout, launch failure, or a crash-style exit
+// code. Failures are surfaced, never hidden.
+static std::string TailText(const std::vector<BYTE>& v)
+{
+    const size_t kMax = 2048;
+    size_t off = v.size() > kMax ? v.size() - kMax : 0;
+    return std::string(v.begin() + (ptrdiff_t)off, v.end());
+}
+
+// Persistent mapper diagnostics: the mapper's stdout only exists inside
+// this RPC's response - a DEADLINE_EXCEEDED or a target bugcheck loses
+// it. Every mapper launch therefore also gets --log pointing at a
+// deterministic file beside driver_mapper.exe. The mapper appends and
+// flushes each record to disk, so the post-mortem --cleanup run adds its
+// record instead of clobbering the map run's log.
+static std::wstring MapperLogPath(const std::wstring& mapperPath)
+{
+    size_t slash = mapperPath.find_last_of(L"\\/");
+    const std::wstring dir =
+        slash == std::wstring::npos ? L"" : mapperPath.substr(0, slash + 1);
+    return dir + L"driver_mapper.log";
+}
+
+// Offline symbol directory: a `symbols` directory beside
+// driver_mapper.exe is handed to the mapper as --symbol-path, so a
+// pre-populated PDB directory resolves without any environment change or
+// agent restart (re-probed on every ManualMap - drop the directory in at
+// any time). It must hold the PDB matching the TARGET's running
+// ntoskrnl. Absent that directory nothing is appended and the mapper
+// keeps its _PRY_SYMBOL_PATH / _NT_SYMBOL_PATH / default behavior. The
+// value is quoted like any argument; the mapper logs only the symbol
+// path's source, never its value.
+std::wstring MapperSymbolPathArgs(const std::wstring& mapperPath)
+{
+    size_t slash = mapperPath.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) {
+        return L""; // no directory component: no "beside the exe" to look in
+    }
+    const std::wstring dir = mapperPath.substr(0, slash + 1) + L"symbols";
+    DWORD attr = GetFileAttributesW(dir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        return L"";
+    }
+    return L" --symbol-path " + QuoteArg(dir);
+}
+
+static std::string RunMapperCleanup(const std::wstring& mapperPath)
+{
+    RunResult c = RunCommandLine(QuoteExe(mapperPath) + L" --cleanup --log " +
+                                     QuoteArg(MapperLogPath(mapperPath)),
+                                 L"", 30000);
+    std::string detail;
+    if (!c.error.empty()) {
+        detail = c.error;
+    } else if (c.timedOut) {
+        detail = "cleanup timed out";
+    } else if (c.exitCode != 0) {
+        detail = "cleanup exit=" + std::to_string(c.exitCode) + ": " +
+                 TailText(c.out) + TailText(c.err);
+    }
+    if (detail.empty()) {
+        return "";
+    }
+    OutputDebugStringA(("pry_agent: driver_mapper helper cleanup failed: " + detail + "\n")
+                           .c_str());
+    return " (helper cleanup failed: " + detail + ")";
+}
+
+std::string DriverMgr::ManualMap()
 {
     if (!cfg_.allowDriverLoad) {
         return "driver ops disabled by agent config";
     }
-    Driver drv2;
-    if (!drv2.Open()) {
-        return "manual map requires the driver already loaded (mapper talks IOCTLs)";
+    // Repeat-load safety: refuse before launching anything when a driver
+    // is already up (the mapper refuses too, but fail fast and clearly).
+    SysInfo info = Query();
+    if (info.loaded) {
+        drv_.Close();
+        return std::string("driver already loaded (route=") +
+               ((info.ping.Flags & PRY_FLAG_MANUAL_MAPPED) ? "mapped" : "service") +
+               "); manual map refused - unload (service route) or reboot "
+               "(mapped route) first";
     }
-    if (!pid) {
-        // the mapper needs a live user process hosting an alertable parked
-        // thread; System (4) has no PEB->Ldr so kernelbase is not loadable
-        // there — prefer explorer, fall back to our own process
-        pid = GetCurrentProcessId();
-        std::vector<ProcessEntry> procs;
-        if (drv2.ProcessList(procs)) {
-            for (auto& p : procs) {
-                if (_wcsicmp(p.ImageName.c_str(), L"explorer.exe") == 0 && p.Pid != 4 &&
-                    p.Pid != GetCurrentProcessId()) {
-                    pid = p.Pid;
-                    break;
-                }
-            }
-        }
-    }
-    drv2.Close();
-    // stdout/stderr are drained while the mapper runs (it used to block on
-    // a full 4 KiB pipe while we waited 120 s for it to exit); on timeout the
-    // mapper's whole job is killed instead of being left running.
-    std::wstring cmdLine = QuoteExe(cfg_.mapperPath) + L" --pid " + std::to_wstring(pid) +
-                           L" --image " + QuoteArg(cfg_.driverPath);
+    // Cold map: driver_mapper.exe needs no Pry driver, no target process
+    // and no APC host. It stages the configured image and calls its
+    // (NULL, NULL) entry; the driver brings up \Driver\PryDrv itself and
+    // stays resident until reboot. stdout/stderr are drained while the
+    // mapper runs; on timeout its whole job is killed, not left running.
+    // The same diagnostics also land in driver_mapper.log beside the exe
+    // (MapperLogPath) - the RPC response is not the only copy.
+    // The image is always the agent-configured driver path - the mapper
+    // has no image discovery and the agent never passes anything else.
+    // A `symbols` directory beside the mapper exe becomes
+    // --symbol-path (MapperSymbolPathArgs); without one the mapper keeps
+    // its env/default symbol-path behavior.
+    std::wstring cmdLine = QuoteExe(cfg_.mapperPath) + L" --image " +
+                           QuoteArg(cfg_.driverPath) + L" --log " +
+                           QuoteArg(MapperLogPath(cfg_.mapperPath)) +
+                           MapperSymbolPathArgs(cfg_.mapperPath);
     RunResult r = RunCommandLine(cmdLine, L"", 120000);
+    // Ambiguous exits: the process may have loaded the helper and then
+    // died without cleaning up (timeout kill, crash, launch failure).
+    const bool ambiguous = r.timedOut || !r.error.empty() || r.exitCode >= 0x80000000u;
+    const std::string cleanup = ambiguous ? RunMapperCleanup(cfg_.mapperPath) : std::string();
     if (!r.error.empty()) {
-        return r.error + " (mapper)";
+        return r.error + " (driver_mapper)" + cleanup;
     }
-    auto tail = [](const std::vector<BYTE>& v) {
-        const size_t kMax = 2048;
-        size_t off = v.size() > kMax ? v.size() - kMax : 0;
-        return std::string(v.begin() + (ptrdiff_t)off, v.end());
-    };
     if (r.timedOut) {
-        return "mapper timed out after 120 s (killed): " + tail(r.out) + tail(r.err);
+        return "driver_mapper timed out after 120 s (killed): " + TailText(r.out) +
+               TailText(r.err) + cleanup;
+    }
+    if (r.exitCode == 3) {
+        return "manual map refused: HVCI/KMCI is enabled - disable VBS on this target" +
+               TailText(r.out) + TailText(r.err);
+    }
+    if (r.exitCode == 4) {
+        return "manual map refused: a Pry driver is already loaded" + TailText(r.out) +
+               TailText(r.err);
     }
     if (r.exitCode != 0) {
-        return std::string("mapper exit=") + std::to_string(r.exitCode) + ": " + tail(r.out) +
-               tail(r.err);
+        return std::string("driver_mapper exit=") + std::to_string(r.exitCode) + ": " +
+               TailText(r.out) + TailText(r.err) + cleanup;
     }
     // A freshly mapped image may answer with a different ABI: re-probe.
     drv_.InvalidateAbi();
-    return GateAfterLoad();
+    std::string gate = GateAfterLoad();
+    if (!gate.empty()) {
+        return gate;
+    }
+    // Post-map validation: PING must answer with the mapped-mode flag (the
+    // mapper verified this too; a mismatch here means the image that came
+    // up is not the one we mapped).
+    PingInfo p{};
+    if (!drv_.Ping(&p)) {
+        return "mapped driver did not answer PING: " + drv_.LastError();
+    }
+    if (!(p.Flags & PRY_FLAG_MANUAL_MAPPED)) {
+        return "driver is up but did not report PRY_FLAG_MANUAL_MAPPED "
+               "(unexpected load route or stale image)";
+    }
+    return "";
 }
 
 std::string RunDriverGate(DriverMgr& mgr)

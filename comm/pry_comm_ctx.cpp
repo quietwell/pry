@@ -3,6 +3,7 @@
 // VA->PA translate. Split from pry_comm.cpp (Phase 7c).
 #include "pry_comm_internal.hpp"
 
+#include <cstddef>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -231,11 +232,21 @@ bool Driver::VaTranslate(UINT64 va, UINT64* pa)
 }
 
 bool Driver::VaTranslateEx(UINT64 va, UINT64 cr3, UINT32 pid, UINT64* pa,
-                           UINT32* pageSizeShift, UINT64* usedCr3)
+                           UINT32* pageSizeShift, UINT64* usedCr3,
+                           UINT64* leafEntry, UINT32* effFlags,
+                           bool* tailValid)
 {
     // v12: 24-byte IN satisfies a v11 driver's 16-byte minimum (extra tail
     // ignored -> legacy current-CR3 walk); a v11 driver's 16-byte reply
-    // leaves PageSizeShift/Cr3 zeroed (ret < sizeof(out)).
+    // leaves PageSizeShift/Cr3 zeroed (ret < the v12 tier).
+    // Item 12b: the OUT grew a LeafEntry/EffFlags tail (40 bytes total).
+    // Each reply tier is gated on its own size so an older driver keeps
+    // filling the fields it knows: the v12 fields (PageSizeShift/Cr3) need
+    // the 24-byte reply, the tail needs the full 40-byte one. A pre-12b
+    // driver replies at most 24 bytes -> leafEntry/effFlags stay zeroed.
+    // Item 12a: tailValid makes that gating visible to the caller instead
+    // of leaving "zeroed because old driver" to be inferred from the
+    // values themselves.
     PRY_VA_TRANSLATE_IN in{};
     in.Va = va;
     in.Cr3 = cr3;
@@ -248,12 +259,22 @@ bool Driver::VaTranslateEx(UINT64 va, UINT64 cr3, UINT32 pid, UINT64* pa,
     if (out.Status != 0) {
         return FailNt("VA_TRANSLATE", out.Status);
     }
+    constexpr ULONG kV12Tier = (ULONG)offsetof(PRY_VA_TRANSLATE_OUT, LeafEntry); // 24
     *pa = out.PhysicalAddress;
     if (pageSizeShift) {
-        *pageSizeShift = (ret >= sizeof(out)) ? out.PageSizeShift : 0;
+        *pageSizeShift = (ret >= kV12Tier) ? out.PageSizeShift : 0;
     }
     if (usedCr3) {
-        *usedCr3 = (ret >= sizeof(out)) ? out.Cr3 : 0;
+        *usedCr3 = (ret >= kV12Tier) ? out.Cr3 : 0;
+    }
+    if (leafEntry) {
+        *leafEntry = (ret >= sizeof(out)) ? out.LeafEntry : 0;
+    }
+    if (effFlags) {
+        *effFlags = (ret >= sizeof(out)) ? out.EffFlags : 0;
+    }
+    if (tailValid) {
+        *tailValid = (ret >= sizeof(out));
     }
     return true;
 }

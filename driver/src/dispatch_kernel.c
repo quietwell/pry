@@ -1,7 +1,7 @@
 #include "PryDriver.h"
 #include "dispatch_internal.h"
 
-SIZE_T PryHandlePhysRanges(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandlePhysRanges(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PVOID buf;
     SIZE_T len;
@@ -30,7 +30,7 @@ SIZE_T PryHandlePhysRanges(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_PHYS_RANGES_HDR) + (SIZE_T)count * sizeof(PRY_PHYS_RANGE_ENTRY);
 }
 
-SIZE_T PryHandlePoolScan(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandlePoolScan(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PVOID inbuf, outbuf;
     SIZE_T inlen, outlen;
@@ -79,17 +79,22 @@ SIZE_T PryHandlePoolScan(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
 
 // v5: VA -> PA via the page-table walk. v12 grows it: Cr3 (foreign-space
 // walk) and Pid (process tables via KeStackAttachProcess — the deferred
-// USER-space feature from v7). Both directions are size-tolerant: a 16-byte
-// legacy IN parses as Cr3=0/Pid=0; a 16-byte OUT gets only the legacy
-// prefix back.
-SIZE_T PryHandleVaTranslate(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+// USER-space feature from v7). Item 12b grows the OUT tail again
+// (LeafEntry + EffFlags, the raw leaf descriptor and the effective page
+// permissions). Both directions are size-tolerant: a 16-byte legacy IN
+// parses as Cr3=0/Pid=0, and the OUT degrades in tiers — a 16-byte OUT
+// gets only the legacy prefix (Status/PageSizeShift/PhysicalAddress), a
+// 24-byte OUT adds Cr3 (the v12 reply, "legacy" as of item 12b), and the
+// full 40-byte OUT adds the LeafEntry/EffFlags tail. The repLen
+// truncation below is what keeps every older caller working.
+SIZE_T PryHandleVaTranslate(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_VA_TRANSLATE_IN in;
     PRY_VA_TRANSLATE_OUT result;
     PVOID inBuf, out;
     SIZE_T inLen = 0, outLen = 0, repLen;
-    UINT64 pa = 0, usedCr3 = 0;
-    UINT32 shift = 0;
+    UINT64 pa = 0, usedCr3 = 0, leaf = 0;
+    UINT32 shift = 0, effFlags = 0;
     NTSTATUS st;
 
     // 16-byte minimum keeps v11 callers working; the v12 tail fields only
@@ -110,12 +115,14 @@ SIZE_T PryHandleVaTranslate(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     repLen = outLen < sizeof(result) ? outLen : sizeof(result);
 
     RtlZeroMemory(&result, sizeof(result));
-    st = PryTranslateVaEx(in.Va, in.Cr3, in.Pid, &pa, &shift, &usedCr3)
+    st = PryTranslateVaEx(in.Va, in.Cr3, in.Pid, &pa, &shift, &usedCr3, &leaf, &effFlags)
          ? STATUS_SUCCESS : STATUS_INVALID_ADDRESS;
     result.Status = (UINT32)st;
     result.PageSizeShift = shift;
     result.PhysicalAddress = pa;
     result.Cr3 = usedCr3;
+    result.LeafEntry = leaf;
+    result.EffFlags = effFlags;
     RtlCopyMemory(out, &result, repLen);
     PryLog("VATRAN va=%llx cr3=%llx pid=%llu -> st=%x pa=%llx shift=%u used=%llx",
              in.Va, in.Cr3, in.Pid, result.Status, pa, shift, usedCr3);
@@ -125,7 +132,7 @@ SIZE_T PryHandleVaTranslate(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
 
 // v12: per-CPU IDT enumeration — driver-side __sidt + KIDTENTRY64 decode
 // (Idt.c). Same hdr+rows OUT_DIRECT shape as OBJ_ENUM/THREAD_LIST.
-SIZE_T PryHandleIdtList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleIdtList(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_IDT_LIST_IN in;
     PVOID inBuf, sys;
@@ -168,7 +175,7 @@ SIZE_T PryHandleIdtList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_IDT_LIST_HDR) + (SIZE_T)count * sizeof(PRY_IDT_ENTRY_ROW);
 }
 
-SIZE_T PryHandleRemoteCall(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleRemoteCall(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_REMOTE_CALL_IN in;
     PVOID out;

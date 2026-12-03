@@ -27,12 +27,14 @@ from .connect import SessionConnectMixin
 from .endpoint_heal import SessionEndpointHealMixin
 from .focus import SessionFocusMixin
 from .machines import SessionMachinesMixin
+from .sysinfo_cache import SessionSysinfoCacheMixin
 from .views import SessionViewsMixin
 
 
 class Session(SessionConnectMixin, SessionBootMonitorMixin,
               SessionMachinesMixin, SessionFocusMixin,
-              SessionViewsMixin, SessionEndpointHealMixin):
+              SessionViewsMixin, SessionEndpointHealMixin,
+              SessionSysinfoCacheMixin):
     """Session state: named target clients per session, grouped by machine.
 
     View keys are ``'<machine>.<kind>'`` — e.g. ``lab2.kernel`` or
@@ -95,6 +97,11 @@ class Session(SessionConnectMixin, SessionBootMonitorMixin,
         # still surfaces it to the caller (drain-and-clear).
         self.pending_boot_notices: dict[str, dict[str, Any]] = {}
         self._boot_monitors: dict[str, asyncio.Task] = {}
+        # item 12a: per-view security-posture cache (VBS/HVCI running
+        # state from host_info) — the va_translate VBS/SLAT caveat reads
+        # it. Seeded by sysinfo / va_translate, invalidated on boot change
+        # (note_boot_identity). See session/sysinfo_cache.py.
+        self._sysinfo_cache: dict[str, dict[str, Any]] = {}
         # Minidump dir-watch seen-set per view — names already reported
         # (or seeded on first scan) so each new .dmp notifies once.
         self._dump_seen: dict[str, set[str]] = {}
@@ -193,6 +200,12 @@ class Session(SessionConnectMixin, SessionBootMonitorMixin,
         try:
             client.allow_softfault = bool(getattr(
                 self.cfg.security, "allow_kernel_softfault", False))
+        except Exception:  # noqa: BLE001 — duck-typed / slotted test clients
+            pass
+        # Fix-05 item 4: cross-view UNIMPLEMENTED rerouting switch.
+        try:
+            client.auto_fallback = bool(getattr(
+                getattr(self.cfg, "routing", None), "auto_fallback", True))
         except Exception:  # noqa: BLE001 — duck-typed / slotted test clients
             pass
 
@@ -305,6 +318,16 @@ class Session(SessionConnectMixin, SessionBootMonitorMixin,
                 f"allow_tls_capture=false: tls_manage(action={action!r})"
                 " refused; set security.allow_tls_capture=true to enable"
                 " observe-only TLS capture"
+            )
+        # MITM installs a temporary root CA in the target's trust store.
+        # Only start/renew are refused here: stop/purge are cleanup verbs and
+        # must keep working with the flag off (never strand a trusted root).
+        if (tool == "mitm_manage" and action in ("start", "renew")
+                and not getattr(self.cfg.security, "allow_mitm", False)):
+            raise PermissionError(
+                f"allow_mitm=false: mitm_manage(action={action!r})"
+                " refused; set security.allow_mitm=true to enable"
+                " system-root interception of a lab VM"
             )
         # Memory scanner wave 3 P4 (AccessTrace): the watchhw driver arms
         # the DR via the int1 hook (PatchGuard-sensitive). Refuse

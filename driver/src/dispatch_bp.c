@@ -1,7 +1,7 @@
 #include "PryDriver.h"
 #include "dispatch_internal.h"
 
-SIZE_T PryHandleBpSwSet(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleBpSwSet(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_BP_SW_SET_IN in;
     PVOID out;
@@ -19,7 +19,7 @@ SIZE_T PryHandleBpSwSet(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(result);
 }
 
-SIZE_T PryHandleBpSwClear(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleBpSwClear(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_BP_SW_CLEAR_IN in;
     PVOID out;
@@ -37,7 +37,7 @@ SIZE_T PryHandleBpSwClear(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(result);
 }
 
-SIZE_T PryHandleBpHwSet(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleBpHwSet(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_BP_HW_SET_IN in;
     PVOID out;
@@ -58,7 +58,7 @@ SIZE_T PryHandleBpHwSet(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(result);
 }
 
-SIZE_T PryHandleBpHwClear(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleBpHwClear(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_BP_HW_CLEAR_IN in;
     PVOID out;
@@ -75,7 +75,7 @@ SIZE_T PryHandleBpHwClear(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(result);
 }
 
-SIZE_T PryHandleBpList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleBpList(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PVOID buf;
     SIZE_T len;

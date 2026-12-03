@@ -29,6 +29,12 @@ HEX_ADDRESS_KEYS: frozenset[str] = frozenset({
     # Image-relative offsets (symbols_manage resolve/lookup):
     # bare-decimal RVAs caused a 15-min mis-read of kernel addresses.
     "rva", "symbol_rva",
+    # Module bases and symbol VAs (symbols_manage / svc / coherency rows).
+    "module_base", "symbol_va",
+    # Function-call surface (exec_manage call): the return value and the
+    # injected stub page are addresses on this surface; "value" is
+    # generic and deliberately NOT here (protect_big_ints covers it).
+    "return_value", "stub_va", "target_va",
     # IDA / dispatcher work
     "dispatcher_ea", "ea",
     # Watchdog timestamps (QPC-us; hex reads cleaner)
@@ -157,3 +163,46 @@ def hexify_dict(
     if isinstance(obj, list):
         return [hexify_dict(x, addr_keys, size_keys, add_int_mirror) for x in obj]
     return obj
+
+
+# Largest magnitude an IEEE double round-trips exactly. JSON clients that
+# parse numbers as doubles silently mangle anything beyond it, so those
+# ints go out as exact hex strings instead (fix plan §2).
+_JS_SAFE = (1 << 53) - 1
+
+
+def protect_big_ints(obj: Any, path: str = "") -> tuple[Any, int]:
+    """Wire-safety net for integers JSON clients cannot round-trip.
+
+    Recursively walk dict/list/tuple and replace every int (bools
+    excluded) with ``abs(v) > 2**53 - 1`` by an exact hex string:
+    ``v >= 0 -> "0x{v:x}"``, ``v < 0 -> "-0x{-v:x}"``. Returns
+    ``(new_obj, converted)`` where ``converted`` is the COUNT of values
+    rewritten — the paths are deliberately not returned (listing them
+    would bloat the response; ``finalize`` reports just the count as
+    ``summary.big_ints_hexified``).
+
+    ``path`` is the JSON-path prefix of ``obj`` inside the envelope
+    (e.g. ``"data.values[0]"``), threaded through the walk.
+    """
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        total = 0
+        for k, v in obj.items():
+            new_v, n = protect_big_ints(
+                v, f"{path}.{k}" if path else str(k))
+            out[k] = new_v
+            total += n
+        return out, total
+    if isinstance(obj, (list, tuple)):
+        items: list[Any] = []
+        total = 0
+        for i, v in enumerate(obj):
+            new_v, n = protect_big_ints(v, f"{path}[{i}]")
+            items.append(new_v)
+            total += n
+        return (tuple(items) if isinstance(obj, tuple) else items), total
+    if isinstance(obj, int) and not isinstance(obj, bool) \
+            and abs(obj) > _JS_SAFE:
+        return (f"0x{obj:x}" if obj >= 0 else f"-0x{-obj:x}"), 1
+    return obj, 0

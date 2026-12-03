@@ -184,6 +184,22 @@ def build_app(config_path: str | None):
         except Exception:  # noqa: BLE001 — never block boot on registry I/O
             logging.getLogger(__name__).warning(
                 "machine registry failed to load at startup", exc_info=True)
+        # mitm: a previous process may have died with CA key dirs on disk;
+        # destroy any not owned by a live session (sessions never survive a
+        # restart; the target is reconciled on first contact).
+        try:
+            from .mcp.tools import mitm as _mitm_tool
+            _mitm_tool.startup_mitm(ctx)
+        except Exception:  # noqa: BLE001 - never block boot on mitm hygiene
+            pass
+        # proc_trace: drop local bookkeeping of finished, expired trace sessions.
+        # Adoption of sessions a previous process left armed runs on each
+        # machine's first target verb (it needs a connected view), not here.
+        try:
+            from .mcp.tools import trace as _trace_tool
+            _trace_tool.startup_trace(ctx)
+        except Exception:  # noqa: BLE001 - never block boot on trace hygiene
+            pass
         # one-shot startup reap for debug leases, then the
         # periodic reaper. The startup reap catches leases that outlived
         # a previous orchestrator process (we persist nothing yet, so
@@ -238,6 +254,33 @@ def build_app(config_path: str | None):
                     pass
             try:
                 await leases_mgr.stop_reaper()
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
+            # Fail-open every live mitm session BEFORE views are dropped
+            # (the target must not be left pointing at a dead proxy).
+            try:
+                from .mcp.tools import mitm as _mitm_tool
+                await _mitm_tool.shutdown_mitm(ctx)
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
+            # proc_trace: stop every trace heartbeat before the views go away. No
+            # RPC is made, so the driver leases lapse and disarm the traces.
+            try:
+                from .mcp.tools import trace as _trace_tool
+                await _trace_tool.shutdown_trace(ctx)
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
+            # Session-end sweep: delete every run_script temp file still
+            # parked for a detached handle, while the views are up to
+            # serve the deletes. Best-effort, like everything else here.
+            try:
+                await ctx.sweep_script_cleanup()
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
+            # Fix-13: cancel every crash/health watch (one task per
+            # health_watch_start) before the views go away.
+            try:
+                ctx.stop_health_watches()
             except Exception:  # noqa: BLE001 - shutdown must not raise
                 pass
             try:

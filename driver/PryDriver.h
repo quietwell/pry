@@ -3,7 +3,6 @@
 
 #include <ntifs.h> // full KAPC_STATE layout (48 bytes on x64); must precede ntddk/wdm
 #include <ntddk.h>
-#include <wdf.h>
 #include <ntstrsafe.h>
 #include <wdmsec.h>
 #include "../../comm/pry_abi.h"
@@ -151,6 +150,15 @@ C_ASSERT(sizeof(PRY_SYS_THREAD_INFO) == 80);
 C_ASSERT(FIELD_OFFSET(PRY_SYS_PROC_INFO, UniqueProcessId) == 80);
 C_ASSERT(sizeof(PRY_SYS_PROC_INFO) == 256);
 
+// ---- WDM request abstraction ---------------------------------------
+// The dispatch layer was KMDF (WDFREQUEST + a sequential passive queue);
+// it is plain WDM now. One typedef keeps every handler signature stable:
+// a request IS the IRP, and PryInput/PryOutput/PryOutMdl/PryInOut below
+// reproduce the WdfRequestRetrieve* semantics the handlers were written
+// against (METHOD_BUFFERED through AssociatedIrp.SystemBuffer,
+// METHOD_OUT_DIRECT through Irp->MdlAddress).
+typedef PIRP PRY_REQ;
+
 #define PRY_POOL_TAG 'DyrP' // "PryD" in pool dump order
 #define PRY_DEVICE_NAME L"\\Device\\PryDrv"
 #define PRY_SYMLINK_NAME L"\\??\\PryDrv"
@@ -162,25 +170,66 @@ VOID PryLogCleanup(VOID);
 VOID PryLog(_In_ PCSTR Format, ...);
 ULONG PrySystemFlags(VOID);
 
-// Device.c
-NTSTATUS PryCreateControlDevice(_In_ WDFDRIVER Driver);
-VOID PryEvtDriverUnload(_In_ WDFDRIVER Driver);
-// v13: control device handle — work-item parent for KernelCall.c.
-extern WDFDEVICE PryDevice;
+// ---- How this driver is running -------------------------------------
+// Two entry routes land in the same PryRuntimeInitialize (DriverEntry.c):
+// the ordinary SCM/service load (\Registry\...\Services\PryDrv, a real
+// RegistryPath, DriverUnload wired up) and the manually mapped route, where
+// the external mapper calls the PE entry with (NULL, NULL) and the driver
+// builds its own driver object through IoCreateDriver. A mapped image has
+// no service registration, no RegistryPath worth reading and no
+// DriverSection, and it is never unloaded — it stays resident until reboot.
+typedef enum _PRY_LOAD_MODE {
+    PryLoadModeUnknown = 0,
+    PryLoadModeService = 1,
+    PryLoadModeMapped  = 2
+} PRY_LOAD_MODE;
 
-// Dispatcher.c
-VOID PryEvtIoDeviceControl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request,
-                             _In_ size_t OutputBufferLength, _In_ size_t InputBufferLength,
-                             _In_ ULONG IoControlCode);
+// DriverEntry.c — the live driver object (whichever route created it) and
+// the route that created it. Modules.c and PING read both.
+extern PDRIVER_OBJECT PryDriverObject;
+extern PRY_LOAD_MODE  PryLoadMode;
+
+// The PE entry point (/ENTRY:PryEntry): (DriverObject, RegistryPath) from
+// the kernel loader, or (NULL, NULL) from the external mapper.
+DRIVER_INITIALIZE PryEntry;
+// Resolves the linker reference GsDriverEntry makes; not the entry point.
+DRIVER_INITIALIZE DriverEntry;
+
+NTSTATUS PryRuntimeInitialize(_In_ PDRIVER_OBJECT DriverObject,
+                              _In_opt_ PUNICODE_STRING RegistryPath,
+                              _In_ PRY_LOAD_MODE Mode);
+VOID     PryRuntimeShutdown(VOID);
+
+// Device.c
+NTSTATUS PryCreateControlDevice(_In_ PDRIVER_OBJECT DriverObject);
+// Tears the control device down: symbolic link first, then the device
+// object. Safe to call when creation never got that far.
+VOID     PryDeleteControlDevice(VOID);
+// Drops the symbolic link only (stops new opens) and drains whatever
+// dispatch call is in flight. Called first thing in PryRuntimeShutdown.
+VOID     PryStopControlDevice(VOID);
+LONG     PryDeviceOpenHandles(VOID);   // unload diagnostics: control-device handles opened and not yet cleaned up
+VOID     PryFsSetServiceKey(_In_opt_ PUNICODE_STRING RegistryPath, _In_ BOOLEAN ServiceRoute);   // FILE: service key for Instances
+// The control device — work-item owner for KernelCall.c.
+extern PDEVICE_OBJECT PryDeviceObject;
+
+DRIVER_DISPATCH PryDispatchCreateClose;
+DRIVER_DISPATCH PryDispatchDeviceControl;
+DRIVER_UNLOAD   PryDriverUnload;
+
+// Dispatcher.c — the IOCTL switch. Runs at PASSIVE_LEVEL, serialized by
+// the dispatch lock in Device.c (what KMDF's sequential passive queue used
+// to give us). Returns the completion NTSTATUS; *Info is the
+// IoStatus.Information byte count.
+NTSTATUS PryHandleIoctl(_In_ PRY_REQ Request, _In_ ULONG IoControlCode, _Out_ SIZE_T* Info);
 
 // dispatch_io.c — request buffer helpers shared across dispatch TUs
-NTSTATUS PryInput(_In_ WDFREQUEST Request, _In_ SIZE_T Min, _Out_ PVOID* Buf, _Out_ SIZE_T* Len);
-NTSTATUS PryOutput(_In_ WDFREQUEST Request, _In_ SIZE_T Min, _Out_ PVOID* Buf, _Out_ SIZE_T* Len);
-NTSTATUS PryOutMdl(_In_ WDFREQUEST Request, _Out_ PVOID* Sys, _Out_ SIZE_T* Len);
-NTSTATUS PryInMdl(_In_ WDFREQUEST Request, _Out_ PVOID* Sys, _Out_ SIZE_T* Len);
+NTSTATUS PryInput(_In_ PRY_REQ Request, _In_ SIZE_T Min, _Out_ PVOID* Buf, _Out_ SIZE_T* Len);
+NTSTATUS PryOutput(_In_ PRY_REQ Request, _In_ SIZE_T Min, _Out_ PVOID* Buf, _Out_ SIZE_T* Len);
+NTSTATUS PryOutMdl(_In_ PRY_REQ Request, _Out_ PVOID* Sys, _Out_ SIZE_T* Len);
 
 // dispatch_mem.c — combined in/out fetch used across dispatch TUs
-NTSTATUS PryInOut(_In_ WDFREQUEST Request, _In_ SIZE_T InSize, _In_ SIZE_T OutSize,
+NTSTATUS PryInOut(_In_ PRY_REQ Request, _In_ SIZE_T InSize, _In_ SIZE_T OutSize,
                     _Out_ PVOID* In, _Out_ PVOID* Out);
 
 // ---- User memory ops (MemoryUser.c) ----
@@ -231,16 +280,23 @@ BOOLEAN PryTranslateVa(_In_ UINT64 Va, _Out_ UINT64* PhysicalAddress);
 // v12: walk under an explicit Cr3 (0 = resolve from context: Pid's process
 // via KeStackAttachProcess for user VAs, system tables for kernel VAs).
 // PageSizeShift = 12/21/30 for the leaf that mapped VA; UsedCr3 = the CR3
-// the walk ran under.
+// the walk ran under. Item 12b: LeafEntry = the raw leaf descriptor (bit1
+// replaced by the effective R/W, see PryWalkVaEx) and EffFlags = the
+// effective page-permission bits (bit0 W, bit1 U/S, bit2 NX, bit3 G,
+// bit4 D, bit5 A); both NULL-tolerant.
 BOOLEAN PryTranslateVaEx(_In_ UINT64 Va, _In_ UINT64 Cr3, _In_ UINT64 Pid,
                            _Out_ UINT64* PhysicalAddress,
                            _Out_opt_ UINT32* PageSizeShift,
-                           _Out_opt_ UINT64* UsedCr3);
+                           _Out_opt_ UINT64* UsedCr3,
+                           _Out_opt_ UINT64* LeafEntry,
+                           _Out_opt_ UINT32* EffFlags);
 // v12: same walk but exposes the leaf descriptor itself so callers can
 // inspect RW/NX/etc. (foreign-CR3 write pre-verifies dst pages writable).
+// Item 12b: EffFlags carries the effective W/U-S/NX bits (ANDed/ANDed/ORed
+// across levels) plus the leaf's G/D/A; NULL-tolerant.
 BOOLEAN PryWalkVaEx(_In_ UINT64 Va, _In_ UINT64 Cr3,
                       _Out_ UINT64* PhysicalAddress, _Out_ UINT64* LeafEntry,
-                      _Out_ UINT32* PageSizeShift);
+                      _Out_ UINT32* PageSizeShift, _Out_opt_ UINT32* EffFlags);
 NTSTATUS PryPhysWriteKernelVa(_In_ UINT64 Va, _In_ PVOID Src, _In_ SIZE_T Size);
 NTSTATUS PryPhysRangesEnumerate(_Out_writes_to_(Capacity, *Written) PRY_PHYS_RANGE_ENTRY* Out,
                                   _In_ ULONG Capacity, _Out_ PULONG Written, _Out_ PULONG Total);
@@ -330,9 +386,12 @@ VOID PryBpHwClearAllGates(VOID);
 NTSTATUS PryBpProcNotifyInit(VOID);
 VOID     PryBpProcNotifyShutdown(VOID);
 
-// thread-create notification so all-thread HW breakpoints reach new threads
+// thread-create notification so all-thread HW breakpoints reach new threads.
+// Both are PCREATE_THREAD_NOTIFY_ROUTINE shape: ProcessId is a process ID
+// HANDLE, NOT a PEPROCESS -- forward it verbatim, never dereference it or
+// resolve it with PsGetProcessId.
 VOID PryOnThreadNotify(_In_ HANDLE ProcessId, _In_ HANDLE ThreadId, _In_ BOOLEAN Create);
-VOID PryOnThreadNotifyClassic(_In_ PEPROCESS Process, _In_ HANDLE ThreadId, _In_ BOOLEAN Create);
+VOID PryOnThreadNotifyClassic(_In_ HANDLE ProcessId, _In_ HANDLE ThreadId, _In_ BOOLEAN Create);
 extern volatile LONG PryThreadNotifyActive;    // in-flight callback count for unload ordering
 extern volatile LONG PryBpThreadNotifyRegistered; // 1 = Ex variant, 2 = classic variant
 
@@ -354,8 +413,14 @@ NTSTATUS PryRemoteCallEx(_In_ UINT64 Pid, _In_ UINT64 Tid, _In_ UINT64 Target,
 // KernelCall.c — v13 synchronous kernel function call. Defined here with the
 // other dispatch entrypoints (dispatch_internal.h); PryKcallShutdown is
 // called from EvtDriverUnload before the image pages go away.
-SIZE_T PryHandleKernelCall(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status);
-VOID   PryKcallShutdown(VOID);
+SIZE_T PryHandleKernelCall(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status);
+// Allocates the IO_WORKITEM the thunk runs on; needs the control device,
+// so it is called right after PryCreateControlDevice.
+NTSTATUS PryKcallInit(_In_ PDEVICE_OBJECT DeviceObject);
+// Waits for a queued/running thunk to finish, then frees the work item.
+// FALSE = a thunk is still running and the work item was deliberately
+// NOT freed (the caller must then leave the device object alone too).
+BOOLEAN PryKcallShutdown(VOID);
 
 // Watchdog.c — v8 wedge-detector. See pry_abi.h and Watchdog.c header
 // comment for the contract.
@@ -400,6 +465,16 @@ NTSTATUS PryNotifyRead(_In_ UINT32 Max, _Out_writes_bytes_(CapacityBytes) PVOID 
                          _In_ SIZE_T CapacityBytes, _Out_ PUINT32 Count,
                          _Out_ PUINT64 Dropped, _Out_ PUINT64 LastSeq);
 NTSTATUS PryNotifyStats(_Out_ PRY_NOTIFY_STATS_OUT* Out);
+// proc_trace M1 (Notify.c): a trace session holds the process/image/thread
+// Ps callbacks while it is active, without a NOTIFY_SUBSCRIBE. Every successful
+// Acquire is paired with exactly one Release. PASSIVE_LEVEL only. The PRY_EVT
+// ring is unaffected: it still records only what NOTIFY_SUBSCRIBE asked for.
+NTSTATUS PryNotifyTraceAcquire(VOID);
+VOID     PryNotifyTraceRelease(VOID);
+// Trace.c (proc_trace M1): lifecycle, called from DriverEntry.c. Init is
+// PASSIVE, cannot fail. Shutdown is PASSIVE, runs before PryNotifyDisable.
+VOID     PryTraceInit(VOID);
+VOID     PryTraceShutdown(VOID);
 
 // BpTrap.c + BpTrapAsm.asm — v11 kernel HW-BP hit observability. The
 // install path redirects every CPU's IDT[1] to PryBpTrapStub by lidt'ing

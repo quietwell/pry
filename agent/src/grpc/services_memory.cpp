@@ -1379,6 +1379,12 @@ public:
     // backing of a known-good VA without a custom EXE.
     // v12: USER space (driver attaches to req->pid) and explicit-cr3 walks
     // (overrides the natural CR3 in either space) now ride the same ioctl.
+    // Item 12a: forward the v13 tail (leaf entry + effective page
+    // permissions) the comm layer decoded. flags_valid is set only when the
+    // driver actually replied the 40-byte struct (tailValid, straight from
+    // the reply length — never inferred) AND the walk found a present leaf;
+    // otherwise the bools stay at their proto defaults and the
+    // orchestrator reads them as unknown, not false.
     grpc::Status VaTranslate(::grpc::ServerContext* ctx, const VaTranslateRequest* req,
                              VaTranslateResponse* resp) override
     {
@@ -1392,11 +1398,13 @@ public:
             FillStatus(resp, "va_translate: space=USER requires pid");
             return grpc::Status::OK;
         }
-        UINT64 pa = 0, usedCr3 = 0;
-        UINT32 shift = 0;
+        UINT64 pa = 0, usedCr3 = 0, leaf = 0;
+        UINT32 shift = 0, effFlags = 0;
+        bool tailValid = false;
         if (!drv_.Comm().VaTranslateEx(req->va(), req->cr3(),
                                        req->space() == USER ? req->pid() : 0,
-                                       &pa, &shift, &usedCr3)) {
+                                       &pa, &shift, &usedCr3, &leaf, &effFlags,
+                                       &tailValid)) {
             FillStatus(resp, "driver: " + drv_.Comm().LastError());
             return grpc::Status::OK;
         }
@@ -1404,6 +1412,20 @@ public:
         resp->set_present(pa != 0);
         resp->set_page_size_shift(shift);
         resp->set_cr3(usedCr3);
+        if (tailValid && pa != 0) {
+            // EffFlags bit0 W (AND), bit1 U/S (AND), bit2 NX (OR),
+            // bit3 G, bit4 D, bit5 A (leaf-only) — see comm/abi/mem.h.
+            resp->set_leaf_entry(leaf);
+            resp->set_flags_valid(true);
+            resp->set_writable((effFlags & 0x1u) != 0);
+            resp->set_user((effFlags & 0x2u) != 0);
+            resp->set_nx((effFlags & 0x4u) != 0);
+            resp->set_global((effFlags & 0x8u) != 0);
+            resp->set_dirty((effFlags & 0x10u) != 0);
+            resp->set_accessed((effFlags & 0x20u) != 0);
+        }
+        // else: pre-12b driver (24-byte reply) or no present leaf —
+        // flags_valid stays false and the bools stay zero.
         FillStatus(resp, "");
         return grpc::Status::OK;
     }

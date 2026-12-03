@@ -20,7 +20,7 @@ import uuid
 
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
-from .._artifacts import safe_basename
+from .._artifacts import listing_leaf, safe_basename
 # Part 3 evidence envelope (detail=/retention); aliased to keep the
 # closure namespace untouched.
 from ..evidence.store import split_detail as _ev_split_detail
@@ -133,9 +133,14 @@ from .dump_snapshot import (  # noqa: F401 — public re-exports
 async def _list_dumps(c, dump_dir: str = DEFAULT_DUMP_DIR) -> list[dict]:
     """``.dmp`` rows in the remote minidump dir (newest mtime first)."""
     entries = await c.file_list_dir(dump_dir, recursive=False)
-    cands = [e for e in (entries or [])
-             if not e.get("dir")
-             and str(e.get("name") or "").lower().endswith(".dmp")]
+    cands: list[dict] = []
+    for e in entries or []:
+        if e.get("dir"):
+            continue
+        # the agent names each entry by its full path: keep the leaf as the name, the path apart
+        leaf = listing_leaf(e.get("name"))
+        if leaf.lower().endswith(".dmp"):
+            cands.append({**e, "name": leaf, "path": str(e.get("name") or "")})
     cands.sort(key=lambda e: int(e.get("mtime_unix") or 0), reverse=True)
     return cands
 

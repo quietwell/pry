@@ -334,16 +334,18 @@ class IdaOpenCloseMixin:
         }
         try:
             sid = await asyncio.wait_for(asyncio.shield(task), timeout=return_after_s)
-            # enrich the ready envelope with the same
-            # symbols/named_functions/pdb triple open_status emits, so
-            # a caller who blocks through the open doesn't need a
-            # follow-up poll to learn whether PDB actually matched.
+            # pry VA-layout dumps never auto-match in IDA — apply the
+            # cached PDB explicitly, then enrich the ready envelope with
+            # the same symbols/named_functions/pdb triple open_status
+            # emits, so a caller who blocks through the open doesn't need
+            # a follow-up poll to learn whether PDB actually matched.
+            applied = await self._apply_cached_pdb(name, binary_path)
             probe = await self._probe_ida_status(name)
             return {
                 "status": "ready", "session_id": sid, **envelope,
                 "symbols": _classify_symbols(probe),
                 "named_functions": _safe_int(probe.get("functions_count")),
-                "pdb": _classify_pdb(probe),
+                "pdb": applied or _classify_pdb(probe),
             }
         except asyncio.TimeoutError:
             return {"status": "pending", **envelope,
@@ -456,6 +458,71 @@ class IdaOpenCloseMixin:
             return {}
         return data if isinstance(data, dict) else {}
 
+    # IDA's PDB plugin "load PDB file" mode: the path goes into the
+    # "$ pdb" netnode and call code 3 tells the plugin to read the
+    # request from there instead of prompting. The base goes in
+    # altval(0) and the path in supstr(0) (the SDK's call-code 2
+    # contract, which call code 3 reuses silently). Call shape
+    # ``ida_loader.load_and_run_plugin(name: str, arg: int) -> bool``
+    # verified against the IDAPython reference and the published
+    # "$ pdb" idiom — idalib itself is NOT importable on the build host
+    # (no IDA install), so this exact snippet still needs one live run
+    # on the lab to confirm.
+    _PDB_APPLY_SNIPPET = (
+        "import ida_loader, ida_nalt, ida_netnode\n"
+        "n = ida_netnode.netnode()\n"
+        "n.create('$ pdb')\n"
+        "n.altset(0, ida_nalt.get_imagebase())\n"
+        "n.supset(0, {pdb_path})\n"
+        "result = bool(ida_loader.load_and_run_plugin('pdb', 3))\n"
+    )
+
+    async def _apply_cached_pdb(self, name: str, binary_path: Path) -> str:
+        """Best-effort explicit PDB apply after a successful open.
+
+        IDA cannot auto-match the CodeView record of a pry VA-layout
+        module dump, so it opens such dumps with ``pdb: unknown`` even
+        though the matching PDB is already cached under
+        ``artifacts/symbols`` (the orchestrator's pdb cache). Fetch it
+        via :func:`pry.symbols.ensure_pdb` and drive IDA's PDB plugin on
+        it directly with :data:`_PDB_APPLY_SNIPPET`.
+
+        Returns ``""`` when nothing was attempted (no ``exec_idapython``
+        on this shim / no PDB reachable / resolve failure),
+        ``"matched"`` when the plugin accepted the PDB, ``"failed"``
+        when it ran and did not load. Never raises."""
+        if "exec_idapython" not in self._tools:
+            return ""
+        try:
+            from .. import symbols as _sym
+            pdb = await asyncio.to_thread(
+                _sym.ensure_pdb, str(binary_path),
+                str(self.artifacts_dir / "symbols"), True)
+        except Exception:  # noqa: BLE001 - no cached pdb: leave IDA's own apply
+            return ""
+        try:
+            args = await self.resolve_database(name)
+            args["source"] = self._PDB_APPLY_SNIPPET.format(
+                pdb_path=repr(str(pdb)))
+            text = await self.call_tool("exec_idapython", args)
+        except Exception:  # noqa: BLE001 - best-effort enrichment only
+            return "failed"
+        plugin_ok = False
+        if not text.startswith("ERROR:"):
+            try:
+                data = json.loads(text)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                data = None
+            if isinstance(data, dict):
+                plugin_ok = bool(data.get("result")) and \
+                    data.get("ok") is not False
+        # Re-probe and report matched/failed — a live ida_status that
+        # knows the pdb state wins over the plugin return value.
+        cls = _classify_pdb(await self._probe_ida_status(name))
+        if cls != "unknown":
+            return cls
+        return "matched" if plugin_ok else "failed"
+
     async def open_database(
         self, binary_path: Path, preferred_name: str | None = None,
         run_auto_analysis: bool = True,
@@ -510,13 +577,15 @@ class IdaOpenCloseMixin:
             )
             # match open_database_async's ready envelope so
             # sync and async open() paths hand the caller the same
-            # symbols/named_functions/pdb triple.
+            # symbols/named_functions/pdb triple (including the explicit
+            # cached-PDB apply for pry VA-layout dumps).
+            applied = await self._apply_cached_pdb(name, binary_path)
             probe = await self._probe_ida_status(name)
             return {
                 "status": "ready", "session_id": sid, **envelope,
                 "symbols": _classify_symbols(probe),
                 "named_functions": _safe_int(probe.get("functions_count")),
-                "pdb": _classify_pdb(probe),
+                "pdb": applied or _classify_pdb(probe),
             }
         except asyncio.TimeoutError:
             # Re-enter async path with the already-resolved public name so

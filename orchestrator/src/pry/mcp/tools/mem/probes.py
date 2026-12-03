@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..._coverage import coverage as _coverage
+from ....session.sysinfo_cache import security_posture, vbs_hvci_note
 from .._runtime.addrs import _enrich_win32
 from .._runtime.driver_gate import _require_driver
 from .._runtime.envelope import _list_envelope
@@ -32,6 +33,43 @@ async def handle_probe_va(ctx, c, *, pid: int, addr: int,
                    "reason": _enrich_win32(str(exc))})
 
 
+async def _vbs_caveat(ctx, c) -> str:
+    """Item 12a: the VBS/HVCI SLAT caveat for the view behind ``c``.
+
+    Reads the per-view security-posture cache (session/sysinfo_cache.py —
+    seeded by ``target_manage(action='sysinfo')`` and earlier fetches,
+    invalidated on boot change); a cold cache is filled by one
+    best-effort ``host_info()`` fetch (va_translate is not hot). Returns
+    "" when the posture is unknown or VBS/HVCI is not running, and never
+    raises: the caveat must never fail the translate.
+    """
+    session = getattr(ctx, "session", None)
+    view = getattr(c, "view_name", "") or ""
+    get = getattr(session, "sysinfo_posture", None)
+    put = getattr(session, "note_sysinfo_posture", None)
+    posture = None
+    if get is not None and view:
+        try:
+            posture = get(view)
+        except Exception:  # noqa: BLE001 - cache is best-effort
+            posture = None
+    if posture is None:
+        try:
+            hi = await c.host_info(include_security_products=False,
+                                   include_hardware=False)
+        except Exception:  # noqa: BLE001 - caveat is best-effort
+            return ""
+        if not (isinstance(hi, dict) and hi.get("ok")):
+            return ""
+        posture = security_posture(hi)
+        if put is not None and view:
+            try:
+                put(view, posture)
+            except Exception:  # noqa: BLE001 - cache is best-effort
+                pass
+    return vbs_hvci_note(posture)
+
+
 async def handle_va_translate(ctx, c, *, pid: int, addr: int,
                               space: str) -> str:
     if not hasattr(c, "mem_va_translate"):
@@ -41,6 +79,31 @@ async def handle_va_translate(ctx, c, *, pid: int, addr: int,
     r = await c.mem_va_translate(addr, space=space, pid=pid)
     r.update({"ok": True, "va": hex(addr), "space": space, "pid": pid,
               "pa_hex": hex(r["pa"])})
+    # Item 12a: page permissions from the v13 tail (plan §12). `perms` is
+    # a 3-char rwx summary: r always (a present x86 page is readable),
+    # w from the R/W ANDed across levels, x when NX (ORed across levels)
+    # is clear. When flags_valid is false — old driver, not present, or
+    # an old agent that predates the fields — the permissions are
+    # unknown: perms goes null with a redeploy hint, and the bools
+    # already mapped to null upstream. Never a bare false.
+    if r.get("flags_valid"):
+        r["leaf_entry"] = hex(r["leaf_entry"])
+        r["perms"] = ("r"
+                      + ("w" if r.get("writable") else "-")
+                      + ("-" if r.get("nx") else "x"))
+    else:
+        r["perms"] = None
+        r["hint"] = ("driver predates permission reporting — "
+                     "redeploy the driver")
+    # VBS/HVCI caveat: SLAT/EPT can be stricter than the guest page
+    # tables the walk reports. Best-effort — never fails the translate.
+    note = ""
+    try:
+        note = await _vbs_caveat(ctx, c)
+    except Exception:  # noqa: BLE001 - caveat is best-effort
+        note = ""
+    if note:
+        r["note"] = note
     return _j(r)
 
 

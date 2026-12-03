@@ -169,9 +169,29 @@ def _looks_like_view(ctx, name: str) -> bool:
 
 
 def _is_kernel_name(name: str) -> bool:
-    """Same umagent-only policy as net_manage."""
+    """Same umagent-only policy as net_manage (and the same fix-05
+    ``_kernel_pin_can_route`` escape)."""
     n = (name or "").strip().lower()
     return n.endswith(".kernel") or n == "kernel"
+
+
+def _kernel_pin_can_route(ctx, name: str) -> bool:
+    """Fix-05 follow-up: an explicit ``.kernel`` pin is let through when
+    the targeted view's linked sibling (its ``AgentClient.fallback`` —
+    the same-machine ``.user`` view) is connected and routing.auto_fallback
+    is on. The call then reaches the client-level UNIMPLEMENTED fallback
+    and the envelope reports ``routed_via``; when either condition fails
+    the umagent-only refusal stands."""
+    try:
+        c = ctx.session.clients.get(ctx.session.resolve_view_name(name))
+        if c is None or getattr(c, "fallback", None) is None:
+            return False
+        if not bool(getattr(c, "auto_fallback", True)):
+            return False
+        return bool(getattr(getattr(ctx.cfg, "routing", None),
+                            "auto_fallback", True))
+    except Exception:  # noqa: BLE001 — a guard must never crash the call
+        return False
 
 
 def register(mcp, ctx: Context) -> None:
@@ -227,7 +247,12 @@ def register(mcp, ctx: Context) -> None:
                 svc_name, view = name, ""
             if not view:
                 view = "user"
-            if _is_kernel_name(view):
+            # fix-05: a routable explicit .kernel pin is dispatched so
+            # the client-level UNIMPLEMENTED fallback can reroute it
+            # (the envelope reports routed_via) — otherwise refused.
+            route_pin = _is_kernel_name(view) and \
+                _kernel_pin_can_route(ctx, view)
+            if _is_kernel_name(view) and not route_pin:
                 return _j({
                     "ok": False, "kind": "bad_arg",
                     "error": ("svc_manage is umagent-only — SCM is a "
@@ -242,7 +267,9 @@ def register(mcp, ctx: Context) -> None:
                 resolved = ctx.session.resolve_view_name(view)
             except Exception:
                 resolved = view
-            if _is_kernel_name(resolved):
+            # fix-05: a routable explicit .kernel pin (route_pin) passes
+            # through — bare / .user names keep this refusal.
+            if _is_kernel_name(resolved) and not route_pin:
                 return _j({
                     "ok": False, "kind": "no_target",
                     "error": ("svc_manage: no .user view connected on "

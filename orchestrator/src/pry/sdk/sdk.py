@@ -18,6 +18,7 @@ from .apis.mem import MemApi
 from .apis.mods import ModsApi
 from .apis.procs import ProcsApi
 from .apis.symbols import SymbolsApi
+from .apis.trace import TraceApi
 from .apis.yara import YaraApi
 from .reader import PRIMARY_VIEW, PryError
 
@@ -30,10 +31,18 @@ class PrySDK:
                  session_id: str = "", nt_build: int = 0,
                  symbols: SymbolsApi | None = None,
                  artifacts_dir: str = "",
-                 progress_file: str = "") -> None:
+                 progress_file: str = "",
+                 trace_manager: Any = None,
+                 trace_machine: str = "") -> None:
         self.clients: dict[str, AgentClient] = clients or {}
         self.nt_build = nt_build
         self.symbols = symbols or SymbolsApi()
+        # proc_trace: the orchestrator's TraceSessionManager (None in plugin
+        # subprocesses, where sdk.trace refuses to start anything) and the machine
+        # label its gates are checked against.
+        self.trace_manager = trace_manager
+        self.trace_machine = str(trace_machine or "")
+        self.trace = TraceApi(self)
         # Canonical artifact root passed down from the orchestrator config.
         # Falls back to cwd-relative so ad-hoc SDK use still lands somewhere
         # predictable — plugins must prefer this over Path.cwd()/artifacts.

@@ -231,6 +231,20 @@ async def do_connect(ctx, *, machine: str, name: str, views: str,
                 out["ok"] = False
                 out["views"][kind] = {"ok": False,
                                       "error": str(exc)}
+        # Fix-05 item 1: each per-kind connect auto-focuses the caller,
+        # so the LAST kind connected ('user') won the focus and bare
+        # name= calls landed on the umagent. Re-assert kernel focus —
+        # the same call target_manage(action='use') makes. focus=False
+        # callers manage focus themselves and stay untouched.
+        kst = out["views"].get("kernel", {})
+        kview = str(kst.get("view") or (f"{sel}.kernel" if sel else ""))
+        if focus and kview and kst.get("ok"):
+            try:
+                ctx.session.set_focus(cid, kview)
+            except RuntimeError:  # unknown machine — leave focus as-is
+                pass
+            else:
+                out["focus"] = kview
         # T2.7 (PR#2): auto_prepare on 'both' applies to the
         # kernel view (where driver_load belongs).
         if auto_prepare and out.get("ok"):

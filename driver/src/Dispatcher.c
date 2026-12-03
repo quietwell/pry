@@ -1,5 +1,6 @@
 #include "PryDriver.h"
 #include "dispatch_internal.h"
+#include "Trace.h"            // D3: PryTraceDispatchThread (one include line beyond the two-line hunk)
 
 static VOID PryHandlePing(_Out_ PRY_PING_OUT* Out)
 {
@@ -11,25 +12,29 @@ static VOID PryHandlePing(_Out_ PRY_PING_OUT* Out)
     Out->AbiVersion = PRY_ABI_VERSION;
 }
 
-VOID PryEvtIoDeviceControl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request,
-                             _In_ size_t OutputBufferLength, _In_ size_t InputBufferLength,
-                             _In_ ULONG IoControlCode)
+// The IOCTL switch. Device.c calls this at PASSIVE_LEVEL holding the
+// dispatch lock (one handler at a time -- what KMDF's sequential passive
+// queue used to guarantee) and completes the IRP with what comes back.
+NTSTATUS PryHandleIoctl(_In_ PRY_REQ Request, _In_ ULONG IoControlCode, _Out_ SIZE_T* Info)
 {
     NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST;
     SIZE_T info = 0;
     PVOID buf;
     SIZE_T len;
     NTSTATUS inner = STATUS_SUCCESS;
-
-    UNREFERENCED_PARAMETER(Queue);
-    UNREFERENCED_PARAMETER(OutputBufferLength);
-    UNREFERENCED_PARAMETER(InputBufferLength);
+    PKTHREAD prevDispatch;
 
     // SI #21: tell SelfProt.c that this is our own thread opening handles,
     // so its ObCallback pre-op never strips rights off our own IOCTL work.
-    // Paired with PrySelfProtLeaveCall below in the __finally.
+    // Paired with PrySelfProtLeaveCall in the __finally below, which also runs when an exception
+    // escapes the handler (D3 cleanup is in the same __finally).
     PrySelfProtEnterCall();
+    // D3: handle events from this thread are pry's own. The previous value is saved and restored,
+    // not cleared, so a nested dispatch on the same thread leaves the outer request's marker in place.
+    prevDispatch = PryTraceDispatchThread;
+    PryTraceDispatchThread = KeGetCurrentThread();
 
+    __try {
     __try {
         switch (IoControlCode) {
         case PRY_IOCTL_PING:
@@ -253,6 +258,70 @@ VOID PryEvtIoDeviceControl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request,
             st = inner;
             break;
 
+        // proc_trace M1 — tracked set, trace ring, sessions (0x8D0-0x8D6).
+        case PRY_IOCTL_TRACE_START:
+            info = PryHandleTraceStart(Request, &inner);
+            st = inner;
+            break;
+        case PRY_IOCTL_TRACE_STOP:
+            info = PryHandleTraceStop(Request, &inner);
+            st = inner;
+            break;
+        case PRY_IOCTL_TRACE_HEARTBEAT:
+            info = PryHandleTraceHeartbeat(Request, &inner);
+            st = inner;
+            break;
+        case PRY_IOCTL_TRACE_READ:
+            info = PryHandleTraceRead(Request, &inner);
+            st = inner;
+            break;
+        case PRY_IOCTL_TRACE_STATS:
+            info = PryHandleTraceStats(Request, &inner);
+            st = inner;
+            break;
+        case PRY_IOCTL_TRACE_ADD_PID:
+            info = PryHandleTraceAddPid(Request, &inner);
+            st = inner;
+            break;
+        case PRY_IOCTL_TRACE_TRACKED:
+            info = PryHandleTraceTracked(Request, &inner);
+            st = inner;
+            break;
+        // proc_trace M5 — FILE payload ring (0x8D7-0x8D8).
+        case PRY_IOCTL_TRACE_PAYLOAD_READ:
+            info = PryHandleTracePayloadRead(Request, &inner);
+            st = inner;
+            break;
+        case PRY_IOCTL_TRACE_PAYLOAD_CONFIG:
+            info = PryHandleTracePayloadConfig(Request, &inner);
+            st = inner;
+            break;
+        // proc_trace M7 — syscall source (0x8D9-0x8DE).
+        case PRY_IOCTL_TRACE_SYSCALL_ARM:
+            info = PryHandleSyscallArm(Request, &inner);
+            st = inner;
+            break;
+        case PRY_IOCTL_TRACE_SYSCALL_DISARM:
+            info = PryHandleSyscallDisarm(Request, &inner);
+            st = inner;
+            break;
+        case PRY_IOCTL_TRACE_SYSCALL_STATS:
+            info = PryHandleSyscallStats(Request, &inner);
+            st = inner;
+            break;
+        case PRY_IOCTL_TRACE_SYSCALL_COUNTERS:
+            info = PryHandleSyscallCounters(Request, &inner);
+            st = inner;
+            break;
+        case PRY_IOCTL_TRACE_SYSCALL_CONFIG:
+            info = PryHandleSyscallConfig(Request, &inner);
+            st = inner;
+            break;
+        case PRY_IOCTL_TRACE_SYSCALL_SSNMAP:
+            info = PryHandleSyscallSsnMap(Request, &inner);
+            st = inner;
+            break;
+
         default:
             PryLog("unknown ioctl %x", IoControlCode);
             st = STATUS_INVALID_DEVICE_REQUEST;
@@ -262,8 +331,11 @@ VOID PryEvtIoDeviceControl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request,
         st = GetExceptionCode();
         PryLog("EXCEPT ioctl=%x st=%x", IoControlCode, st);
     }
+    } __finally {
+        PryTraceDispatchThread = prevDispatch;       // D3: restored on every exit, including an escaped exception
+        PrySelfProtLeaveCall();
+    }
 
-    PrySelfProtLeaveCall();
-
-    WdfRequestCompleteWithInformation(Request, st, info);
+    *Info = info;
+    return st;
 }

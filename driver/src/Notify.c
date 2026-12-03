@@ -1,15 +1,14 @@
 #include "PryDriver.h"
+#include "Trace.h"
 
-// Ps{Set,Remove}CreateProcessNotifyRoutine{,Ex}: the Set variants are in
-// ntoskrnl.lib, but the Remove variants are missing from the WDK import
-// lib in this configuration — resolve all four at runtime via
-// MmGetSystemRoutineAddress (same pattern as PsGetProcessVadRoot in Vad.c).
+// Process notify: the kernel exports PsSetCreateProcessNotifyRoutineEx and PsSetCreateProcessNotifyRoutine,
+// and no PsRemoveCreateProcessNotifyRoutine* at all. The routine is removed by the Set variant with
+// Remove = TRUE. Both are resolved at runtime via MmGetSystemRoutineAddress (same pattern as Vad.c).
+// Round 8 (bugcheck 0xCE on unload, PryOnEvtProcEx still registered): the earlier Remove names resolved to
+// NULL, so the callback was never removed and the image unloaded with it registered.
 typedef NTSTATUS (*PRY_PROC_NOTIFY_SET_FN)(PVOID NotifyRoutine, BOOLEAN Remove);
-typedef NTSTATUS (*PRY_PROC_NOTIFY_RM_FN)(PVOID NotifyRoutine);
 static PRY_PROC_NOTIFY_SET_FN PryProcSetEx;   // PsSetCreateProcessNotifyRoutineEx
-static PRY_PROC_NOTIFY_RM_FN PryProcRemoveEx; // PsRemoveCreateProcessNotifyRoutineEx
 static PRY_PROC_NOTIFY_SET_FN PryProcSet;     // PsSetCreateProcessNotifyRoutine
-static PRY_PROC_NOTIFY_RM_FN PryProcRemove;   // PsRemoveCreateProcessNotifyRoutine
 NTKERNELAPI NTSTATUS PsSetLoadImageNotifyRoutine(_In_ PVOID NotifyRoutine);
 NTKERNELAPI NTSTATUS PsRemoveLoadImageNotifyRoutine(_In_ PVOID NotifyRoutine);
 
@@ -39,9 +38,37 @@ static volatile LONG PryRegProc;
 static volatile LONG PryRegImage;
 static volatile LONG PryRegThread;
 
+// proc_trace M1: a trace session holds the Ps callbacks while it is active.
+// PryTraceNotifyRefs counts the holders. The callbacks stay registered while a
+// notify subscription OR a trace session needs them.
+//
+// Reference accounting (exactly one release per acquire, on every path):
+//   * PryNotifyTraceAcquire takes +1 per successful START, before the session
+//     is published. A START that fails before that point acquires nothing.
+//   * A session holds its reference from publish until its session bit is
+//     cleared under PryTrcCtlLock (Trace.c). Whoever clears the bit owns the
+//     release:
+//       - TRACE_STOP and the START rollbacks call PryNotifyTraceRelease directly,
+//         but only when PryTrcEndSessionPassive returned TRUE;
+//       - the lease DPC adds the session to PryTrcOwedReleases, and the lease
+//         work item calls PryNotifyTraceRelease once per owed session;
+//       - shutdown releases the owed count plus the bits still set.
+//     A path that finds the bit already clear releases nothing.
+//
+// PryNotifyRegMutex is a KMUTEX: IRQL stays PASSIVE_LEVEL and APCs stay enabled.
+// It serialises every registration change, IOCTL paths and the lease work item.
+// The Ps registration routines and PryBpTrapInstall/Uninstall (IPIs, a bounded
+// sleep) are PASSIVE-only and may wait, so a guarded mutex (APC_LEVEL, APCs
+// disabled) is not usable here. Lock order: PryDispatchLock (Device.c) ->
+// PryNotifyRegMutex. The notify callbacks never take it.
+static KMUTEX PryNotifyRegMutex;
+static volatile LONG PryTraceNotifyRefs;
+
 VOID PryNotifyInit(VOID)
 {
     KeInitializeSpinLock(&PryEvtLock);
+    KeInitializeMutex(&PryNotifyRegMutex, 0);
+    PryTraceNotifyRefs = 0;
     PryEvtHead = 0;
     PryEvtBuffered = 0;
     PryEvtNextSeq = 1;
@@ -59,12 +86,8 @@ VOID PryNotifyInit(VOID)
         UNICODE_STRING s;
         RtlInitUnicodeString(&s, L"PsSetCreateProcessNotifyRoutineEx");
         PryProcSetEx = (PRY_PROC_NOTIFY_SET_FN)MmGetSystemRoutineAddress(&s);
-        RtlInitUnicodeString(&s, L"PsRemoveCreateProcessNotifyRoutineEx");
-        PryProcRemoveEx = (PRY_PROC_NOTIFY_RM_FN)MmGetSystemRoutineAddress(&s);
         RtlInitUnicodeString(&s, L"PsSetCreateProcessNotifyRoutine");
         PryProcSet = (PRY_PROC_NOTIFY_SET_FN)MmGetSystemRoutineAddress(&s);
-        RtlInitUnicodeString(&s, L"PsRemoveCreateProcessNotifyRoutine");
-        PryProcRemove = (PRY_PROC_NOTIFY_RM_FN)MmGetSystemRoutineAddress(&s);
     }
 }
 
@@ -199,7 +222,6 @@ VOID PryEvtAppendBpHit(_In_ UINT64 HitTsMs, _In_ UINT32 Pid, _In_ UINT32 Tid,
 static VOID PryOnEvtProcEx(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
                              _Inout_ PS_CREATE_NOTIFY_INFO* CreateInfo)
 {
-    UNREFERENCED_PARAMETER(Process);
     UINT32 pid = (UINT32)(ULONG_PTR)ProcessId;
     if (CreateInfo) {
         PCWSTR img = (CreateInfo->ImageFileName && CreateInfo->ImageFileName->Buffer)
@@ -210,6 +232,11 @@ static VOID PryOnEvtProcEx(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
     } else {
         PryEvtAppend(PRY_EVT_KIND_PROC_EXIT, pid, 0, 0, 0, 0, NULL);
     }
+    // proc_trace: decides tracked-ness for a create (before the child runs)
+    // and emits exit records. A no-op unless a trace session is active. The
+    // Ps routine runs at PASSIVE_LEVEL; PryTraceOnProcEx checks the IRQL itself
+    // and skips (counted in STATS.IrqlSkips) if it is above APC_LEVEL.
+    PryTraceOnProcEx(Process, ProcessId, CreateInfo);
 }
 
 static VOID PryOnEvtProcClassic(_In_ HANDLE ParentId, _In_ HANDLE ProcessId,
@@ -230,6 +257,7 @@ static VOID PryOnEvtImage(_In_opt_ PUNICODE_STRING FullImageName,
                    (UINT32)(ULONG_PTR)ProcessId, 0, 0,
                    (UINT64)ImageInfo->ImageBase, ImageInfo->ImageSize,
                    FullImageName ? FullImageName->Buffer : NULL);
+    PryTraceOnImage(FullImageName, ProcessId, ImageInfo);
 }
 
 // --- thread notify (classic variant; coexists with the BP feature's own
@@ -241,10 +269,40 @@ static VOID PryOnEvtThread(_In_ HANDLE ProcessId, _In_ HANDLE ThreadId,
     PryEvtAppend(Create ? PRY_EVT_KIND_THREAD_CREATE : PRY_EVT_KIND_THREAD_EXIT,
                    (UINT32)(ULONG_PTR)ProcessId, 0, (UINT32)(ULONG_PTR)ThreadId,
                    0, 0, NULL);
+    PryTraceOnThread(ProcessId, ThreadId, Create);
 }
 
-NTSTATUS PryNotifySubscribe(_In_ UINT32 Classes, _In_ UINT32 Flags,
-                              _Out_ UINT32* Registered)
+// Removes the process callback this driver registered: Variant 1 = Ex (PryOnEvtProcEx), 2 = classic
+// (PryOnEvtProcClassic), 0 = nothing. The kernel removes it through the Set routine with Remove = TRUE, and
+// waits for callbacks already running. Returns TRUE when the callback is no longer registered; FALSE keeps
+// the registration state so the next unload retries. Caller holds PryNotifyRegMutex.
+static BOOLEAN PryProcCallbackRemoveLocked(_In_ LONG Variant)
+{
+    NTSTATUS st = STATUS_NOT_SUPPORTED;
+
+    if (Variant == 0) {
+        return TRUE;
+    }
+    if (Variant == 1 && PryProcSetEx) {
+        st = PryProcSetEx((PVOID)PryOnEvtProcEx, TRUE);
+    } else if (Variant == 2 && PryProcSet) {
+        st = PryProcSet((PVOID)PryOnEvtProcClassic, TRUE);
+    }
+    // STATUS_PROCEDURE_NOT_FOUND: the kernel no longer has the routine, so it is removed either way.
+    if (st == STATUS_PROCEDURE_NOT_FOUND) {
+        st = STATUS_SUCCESS;
+    }
+    if (!NT_SUCCESS(st)) {
+        PryLog("NOTIFY WARNING: process callback removal failed (variant %ld st=%x); kept registered",
+               Variant, st);
+        return FALSE;
+    }
+    PryLog("notify: process callback removed (variant %ld)", Variant);
+    return TRUE;
+}
+
+static NTSTATUS PryNotifySubscribeLocked(_In_ UINT32 Classes, _In_ UINT32 Flags,
+                                           _Out_ UINT32* Registered)
 {
     NTSTATUS st;
     // Classes=0 means "all" — but the BP class installs an IDT hook, so it
@@ -331,6 +389,99 @@ NTSTATUS PryNotifySubscribe(_In_ UINT32 Classes, _In_ UINT32 Flags,
     return STATUS_SUCCESS;
 }
 
+// PASSIVE. Serialised entry point for NOTIFY_SUBSCRIBE (body above).
+NTSTATUS PryNotifySubscribe(_In_ UINT32 Classes, _In_ UINT32 Flags, _Out_ UINT32* Registered)
+{
+    NTSTATUS st;
+
+    KeWaitForSingleObject(&PryNotifyRegMutex, Executive, KernelMode, FALSE, NULL);
+    st = PryNotifySubscribeLocked(Classes, Flags, Registered);
+    KeReleaseMutex(&PryNotifyRegMutex, FALSE);
+    return st;
+}
+
+// Unregisters the Ps callbacks that neither a notify subscription nor a trace
+// session needs. Caller holds PryNotifyRegMutex. While any trace session is
+// active nothing is removed: a session needs all three of proc, image, thread.
+static VOID PryNotifyUnwantedLocked(VOID)
+{
+    if (PryTraceNotifyRefs > 0) {
+        return;
+    }
+    if (!(PryEvtSubscribed & PRY_EVT_CLASS_PROC) && PryRegProc) {
+        if (PryProcCallbackRemoveLocked(PryRegProc)) {
+            PryRegProc = 0;
+        }
+    }
+    if (!(PryEvtSubscribed & PRY_EVT_CLASS_IMAGE) && PryRegImage) {
+        PsRemoveLoadImageNotifyRoutine((PVOID)PryOnEvtImage);
+        PryRegImage = 0;
+    }
+    if (!(PryEvtSubscribed & PRY_EVT_CLASS_THREAD) && PryRegThread) {
+        PsRemoveCreateThreadNotifyRoutine(PryOnEvtThread);
+        PryRegThread = 0;
+    }
+}
+
+// PASSIVE. Takes one trace reference and makes sure the three Ps callbacks are
+// registered. Process uses the Ex routine, because it carries CreateInfo, which
+// trace needs to decide tracked-ness before the child runs. A classic process
+// registration (made by NOTIFY_SUBSCRIBE when Ex was refused) therefore refuses
+// trace with STATUS_NOT_SUPPORTED. The PRY_EVT ring does not change.
+NTSTATUS PryNotifyTraceAcquire(VOID)
+{
+    NTSTATUS st = STATUS_SUCCESS;
+
+    KeWaitForSingleObject(&PryNotifyRegMutex, Executive, KernelMode, FALSE, NULL);
+    if (PryRegProc == 2) {
+        st = STATUS_NOT_SUPPORTED;
+    } else if (PryRegProc == 0) {
+        if (!PryProcSetEx) {
+            st = STATUS_NOT_SUPPORTED;
+        } else {
+            st = PryProcSetEx((PVOID)PryOnEvtProcEx, FALSE);
+            if (NT_SUCCESS(st)) {
+                PryRegProc = 1;
+            }
+        }
+    }
+    if (NT_SUCCESS(st) && !PryRegImage) {
+        st = PsSetLoadImageNotifyRoutine((PVOID)PryOnEvtImage);
+        if (NT_SUCCESS(st)) {
+            PryRegImage = 1;
+        }
+    }
+    if (NT_SUCCESS(st) && !PryRegThread) {
+        st = PsSetCreateThreadNotifyRoutine(PryOnEvtThread);
+        if (NT_SUCCESS(st)) {
+            PryRegThread = 1;
+        }
+    }
+    if (NT_SUCCESS(st)) {
+        InterlockedIncrement(&PryTraceNotifyRefs);
+        PryLog("notify: trace acquire ok, refs=%ld proc variant=%ld image=%ld thread=%ld",
+               PryTraceNotifyRefs, PryRegProc, (LONG)PryRegImage, (LONG)PryRegThread);   // Round 5: PASSIVE, per START
+    } else {
+        PryLog("trace: process/image/thread notify register failed st=%x", st);
+        PryNotifyUnwantedLocked();
+    }
+    KeReleaseMutex(&PryNotifyRegMutex, FALSE);
+    return st;
+}
+
+// PASSIVE. Drops one trace reference. Callbacks that nothing needs any more are
+// unregistered here (the in-flight hooks are drained by the caller).
+VOID PryNotifyTraceRelease(VOID)
+{
+    KeWaitForSingleObject(&PryNotifyRegMutex, Executive, KernelMode, FALSE, NULL);
+    if (PryTraceNotifyRefs > 0) {
+        InterlockedDecrement(&PryTraceNotifyRefs);
+    }
+    PryLog("notify: trace release, refs=%ld", PryTraceNotifyRefs);   // Round 5: PASSIVE, per session end
+    PryNotifyUnwantedLocked();
+    KeReleaseMutex(&PryNotifyRegMutex, FALSE);
+}
+
 NTSTATUS PryNotifyDisable(VOID)
 {
     // a HW breakpoint's DR0-3 stay armed on their
@@ -347,21 +498,21 @@ NTSTATUS PryNotifyDisable(VOID)
         return STATUS_DEVICE_BUSY;
     }
 
-    // Snapshot-then-clear: each registered callback is removed exactly once.
-    // InterlockedExchange returns the previous value, so a concurrent
-    // DISABLE cannot double-remove.
-    LONG proc = InterlockedExchange(&PryRegProc, 0);
-    LONG img = InterlockedExchange(&PryRegImage, 0);
-    LONG thr = InterlockedExchange(&PryRegThread, 0);
+    // proc_trace: while a trace session is active it keeps the three Ps
+    // callbacks, so the registration state is left alone here. Without a
+    // session: snapshot-then-clear, each registered callback removed exactly
+    // once (InterlockedExchange returns the previous value). The mutex also
+    // orders this against trace acquire/release.
+    LONG proc = 0, img = 0, thr = 0;
+    KeWaitForSingleObject(&PryNotifyRegMutex, Executive, KernelMode, FALSE, NULL);
+    if (PryTraceNotifyRefs == 0) {
+        proc = PryRegProc; // cleared below only after the kernel confirms removal
+        img = InterlockedExchange(&PryRegImage, 0);
+        thr = InterlockedExchange(&PryRegThread, 0);
+    }
 
-    if (proc == 1) {
-        if (PryProcRemoveEx) {
-            PryProcRemoveEx(PryOnEvtProcEx);
-        }
-    } else if (proc == 2) {
-        if (PryProcRemove) {
-            PryProcRemove(PryOnEvtProcClassic);
-        }
+    if (proc != 0 && PryProcCallbackRemoveLocked(proc)) {
+        PryRegProc = 0;
     }
     if (img) {
         PsRemoveLoadImageNotifyRoutine(PryOnEvtImage);
@@ -391,6 +542,7 @@ NTSTATUS PryNotifyDisable(VOID)
     InterlockedExchange((volatile LONG*)&PryEvtSubscribed, 0);
     PryLog("notify disabled (buffered=%u dropped=%llu)",
              PryEvtBuffered, PryEvtDropped);
+    KeReleaseMutex(&PryNotifyRegMutex, FALSE);
     return STATUS_SUCCESS;
 }
 

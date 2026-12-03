@@ -13,10 +13,14 @@ import asyncio
 from typing import Any
 
 from ....allowlist import TargetNotAllowed as TargetNotAllowedError
+from ....agent_client._errors import rpc_label
+from ....agent_client.client import ROUTED_VIA
 from ....ghidra_bridge import GhidraBridgeError
 from ....ida_bridge import IdaBridgeError
 from ....plugins import PluginError
 from ....session import AmbiguousTargetError
+
+from ..._envelope import warn as _envelope_warn
 
 from .capabilities import (
     _actuator_pairs_from_registry,
@@ -26,6 +30,7 @@ from .envelope import (
     _coerce_to_envelope,
     _emit,
     _envelope_err,
+    _NAME_NOT_VIEW_TOOLS,
     _opts_from_args,
     _resolve_stamp,
     _stamp_provenance,
@@ -306,6 +311,95 @@ async def _guard(ctx, tool: str, action: str, args: dict[str, Any],
                      elapsed_ms=int((_time.monotonic() - started) * 1000))
 
 
+# Fix-13 item 1: parked boot notices ride along on every response.
+# The notice itself is NOT popped here — status/wait_boot_change keep
+# owning the drain — and each notice is emitted to a client at most once
+# (``seen_by`` on the notice dict, keyed by current_client_id()).
+
+def _compact_minidump(md: dict[str, Any]) -> dict[str, Any]:
+    """One-line summary of a parsed minidump (see dump._parse_artifact):
+    bugcheck code + name and where it came from."""
+    bc = md.get("bugcheck") or {}
+    code = bc.get("code")
+    try:
+        bug = f"0x{int(code):x}"
+    except (TypeError, ValueError):
+        bug = str(code or "")
+    src = md.get("source") or {}
+    return {"bugcheck": bug or None,
+            "bugcheck_name": str(bc.get("name") or ""),
+            "path": str(src.get("remote_path") or src.get("name") or "")}
+
+
+def _compact_boot_alert(view: str, notice: dict[str, Any]) -> dict[str, Any]:
+    import time as _time
+    kind = str(notice.get("kind") or "")
+    if not kind:
+        # standalone dump notice (no kind on purpose — see
+        # target._runtime._park_minidump_notice)
+        kind = "minidump" if notice.get("minidump") else "boot_notice"
+    at = str(notice.get("at") or "")
+    if not at:
+        at = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
+    md = notice.get("minidump")
+    return {"kind": kind,
+            "view": str(notice.get("view") or view),
+            "at": at,
+            "minidump": _compact_minidump(md) if isinstance(md, dict) else None}
+
+
+def _alert_view(ctx, tool: str, args: dict[str, Any]) -> str | None:
+    """The call's view resolved exactly like target_stamp
+    (session/focus.py) — None when nothing resolves. name= is not a view
+    on the plugin / IDA / machine-registry tools (mirrors
+    ``envelope._stamp_target``)."""
+    if tool in _NAME_NOT_VIEW_TOOLS:
+        if tool != "symbols_manage":
+            return None
+        name = str((args or {}).get("view") or "")
+    else:
+        name = str((args or {}).get("name") or "")
+        if not name and "name" not in (args or {}):
+            # hand-built args dicts may drop name= (file_manage,
+            # exec_manage) — the raw call args still carry it.
+            try:
+                from .surface import CALL_INFO
+                info = CALL_INFO.get() or {}
+                if info.get("tool") == tool:
+                    name = str((info.get("args") or {}).get("name") or "")
+            except Exception:  # noqa: BLE001 — alerts are decoration
+                name = ""
+    try:
+        return (ctx.session.target_stamp(name) or {}).get("view") or None
+    except Exception:  # noqa: BLE001 — alerts never fail a call
+        return None
+
+
+def _boot_alerts(ctx, tool: str, args: dict[str, Any]) -> list[dict[str, Any]]:
+    """Compact summaries of the boot notices parked for the call's view,
+    emitted at most once per client. Never raises."""
+    try:
+        notices = getattr(getattr(ctx, "session", None),
+                          "pending_boot_notices", None)
+        if not notices:
+            return []
+        view = _alert_view(ctx, tool, args)
+        if not view:
+            return []
+        notice = notices.get(view)
+        if not isinstance(notice, dict):
+            return []
+        from ....caller import current_client_id
+        seen = notice.setdefault("seen_by", set())
+        cid = current_client_id()
+        if cid in seen:
+            return []
+        seen.add(cid)
+        return [_compact_boot_alert(view, notice)]
+    except Exception:  # noqa: BLE001 — alerts are decoration
+        return []
+
+
 async def _guard_body(ctx, tool: str, action: str, args: dict[str, Any],
                       fn, *, kind: str | None, started: float,
                       outcome: dict[str, Any]) -> str:
@@ -313,6 +407,8 @@ async def _guard_body(ctx, tool: str, action: str, args: dict[str, Any],
     try:
         _check_actuator_trust(ctx, tool, action, args)
         ctx.session.assert_allowed(tool, action, args)
+        # Fix-05 item 3: a fresh cross-view routing log per tool call.
+        ROUTED_VIA.set(None)
         result = await fn()
         outcome.update(ok=True, error="", status="ok")
     except (PermissionError, TargetNotAllowedError, IdaBridgeError,
@@ -358,13 +454,29 @@ async def _guard_body(ctx, tool: str, action: str, args: dict[str, Any],
         return _emit(_stamp_target(
             _stamp_provenance(env, tool, action), ctx, args), ctx=ctx)
     elapsed_ms = int((_time.monotonic() - started) * 1000)
+    env = _coerce_to_envelope(
+        result, tool=tool, action=action, kind=kind,
+        elapsed_ms=elapsed_ms,
+    )
+    # Fix-05 item 3: surface the cross-view reroutes the RPC wrapper made
+    # (env["routed_via"] + one warning line per detour).
+    routed = ROUTED_VIA.get()
+    if routed:
+        env["routed_via"] = list(routed)
+        for _r in routed:
+            _envelope_warn(
+                env,
+                f"ran on {_r.get('to')}: {_r.get('from')} does not "
+                f"implement {rpc_label(str(_r.get('rpc') or ''))}")
+    # Fix-13 item 1: parked boot notices for the call's view ride along
+    # on every response (once per client; the notice itself is drained
+    # by status/wait_boot_change as before).
+    alerts = _boot_alerts(ctx, tool, args)
+    if alerts:
+        env["alerts"] = alerts
     return _emit(
         _stamp_target(
-            _stamp_provenance(
-                _coerce_to_envelope(
-                    result, tool=tool, action=action, kind=kind,
-                    elapsed_ms=elapsed_ms,
-                ), tool, action),
+            _stamp_provenance(env, tool, action),
             ctx, args),
         ctx=ctx,
         opts=_opts_from_args(args),

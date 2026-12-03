@@ -18,6 +18,7 @@
 #include "abi/call.h"
 #include "abi/notify.h"
 #include "abi/watchdog.h"
+#include "abi/trace.h"
 
 /* ---- SI adoption landing stubs (R0 scaffolding) ---- */
 #include "abi/comm_port.h"

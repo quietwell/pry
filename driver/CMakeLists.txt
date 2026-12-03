@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(pry_driver C ASM_MASM)
 
-set(PRY_KMDF_VERSION "1.33" CACHE STRING "KMDF version to build against")
+# Plain WDM driver: no KMDF/WDF include or library dependency.
 
 if(NOT PRY_WDK_ROOT)
     foreach(candidate
@@ -36,28 +36,15 @@ endif()
 set(PRY_KM_INC "${PRY_WDK_ROOT}/Include/${PRY_SDK_VERSION}/km")
 set(PRY_SHARED_INC "${PRY_WDK_ROOT}/Include/${PRY_SDK_VERSION}/shared")
 set(PRY_KM_LIB "${PRY_WDK_ROOT}/Lib/${PRY_SDK_VERSION}/km/x64")
-set(PRY_WDF_INC "${PRY_WDK_ROOT}/Include/wdf/kmdf/${PRY_KMDF_VERSION}")
 
-function(pry_find_wdf_lib name out)
-    set(candidates
-        "${PRY_WDK_ROOT}/Lib/wdf/kmdf/x64/${PRY_KMDF_VERSION}/${name}"
-        "${PRY_WDK_ROOT}/Lib/${PRY_SDK_VERSION}/km/x64/${name}")
-    foreach(c ${candidates})
-        if(EXISTS "${c}")
-            set(${out} "${c}" PARENT_SCOPE)
-            return()
-        endif()
-    endforeach()
+# wdmsec.lib backs IoCreateDeviceSecure (Device.c): the secure WDM control
+# device that replaced the KMDF control device.
+if(NOT EXISTS "${PRY_KM_LIB}/wdmsec.lib")
     message(FATAL_ERROR
-        "${name} not found. Searched:\n  ${candidates}\n"
-        "The WDK install appears incomplete (KMDF ${PRY_KMDF_VERSION} runtime libs missing). "
-        "Re-run the WDK installer with the full 'Windows Driver Kit' feature or set PRY_KMDF_VERSION to an installed version.")
-endfunction()
-
-# modern WDK KMDF link line (WindowsDriver.KernelMode.KMDF.props):
-# ntoskrnl + hal + wmilib + WdfLdr.lib + WdfDriverEntry.lib (no wdf01000)
-pry_find_wdf_lib("wdfdriverentry.lib" PRY_WDFDRIVERENTRY_LIB)
-pry_find_wdf_lib("wdfldr.lib" PRY_WDFLDR_LIB)
+        "wdmsec.lib not found under ${PRY_KM_LIB} (needed for IoCreateDeviceSecure). "
+        "The WDK install appears incomplete - re-run the WDK installer with the full "
+        "'Windows Driver Kit' feature.")
+endif()
 
 set(PRY_DRIVER_SOURCES
     src/DriverEntry.c
@@ -89,6 +76,11 @@ set(PRY_DRIVER_SOURCES
     src/Handles.c
     src/Pool.c
     src/Notify.c
+    src/Trace.c
+    src/SysSrcHal.c
+    src/SysDecode.c
+    src/dispatch_trace.c
+    src/FsPayload.c
     src/ObjDir.c
     src/Threads.c
     src/Idt.c
@@ -113,6 +105,7 @@ set(PRY_DRIVER_SOURCES
     src/CommPort.c            # feature #20 — minifilter comm port push channel
     src/FsInformer.c          # feature #22 — minifilter FS pre-op callbacks
     src/RegInformer.c         # feature #22 — registry callback informer
+    src/ObInformer.c          # proc_trace HANDLE informer (M6, real) + OBJECT placeholder (descriptor only)
     src/dispatch_informer.c   # feature #22 — FS/REG subscribe-filter IOCTLs
     src/Token.c               # feature #24 — session-token privilege model
     src/dispatch_token.c)     # feature #24 — dispatcher glue
@@ -127,7 +120,6 @@ target_include_directories(pry_driver PRIVATE
     ${PRY_KM_INC}
     ${PRY_KM_INC}/crt
     ${PRY_SHARED_INC}
-    ${PRY_WDF_INC}
     ${CMAKE_CURRENT_SOURCE_DIR})
 
 target_compile_definitions(pry_driver PRIVATE
@@ -135,24 +127,26 @@ target_compile_definitions(pry_driver PRIVATE
     AMD64
     _WIN32_WINNT=0x0A00
     NTDDI_VERSION=0x0A00000B
-    KMDF_VERSION_MAJOR=1
-    KMDF_VERSION_MINOR=33
     POOL_NX_OPTIN=1)
 
 if(MSVC)
     target_compile_options(pry_driver PRIVATE
         /kernel /W4 /GS /Zp8 /GR- /EHs-c- /Oi /Z7 /FC /permissive- /volatile:metadata
         "$<$<CONFIG:Release>:/Ox>" "$<$<CONFIG:Release>:/Oy->")
+    # /ENTRY:PryEntry - the shared PE entry point (DriverEntry.c). It serves
+    # both the SCM/service load (valid DriverObject + RegistryPath) and the
+    # manually mapped bootstrap, where the external mapper calls it with
+    # (NULL, NULL). /INTEGRITYCHECK stays: PsSetCreateThreadNotifyRoutineEx
+    # refuses an image without it.
     target_link_options(pry_driver PRIVATE
-        /SUBSYSTEM:NATIVE /ENTRY:FxDriverEntry /NODEFAULTLIB /DRIVER /MANIFEST:NO
+        /SUBSYSTEM:NATIVE /ENTRY:PryEntry /NODEFAULTLIB /DRIVER /MANIFEST:NO
         /INCREMENTAL:NO /MAP /DEBUG /MACHINE:X64 /INTEGRITYCHECK)
     target_link_directories(pry_driver PRIVATE ${PRY_KM_LIB})
     target_link_libraries(pry_driver PRIVATE
-        "${PRY_WDFDRIVERENTRY_LIB}"
-        "${PRY_WDFLDR_LIB}"
         ntoskrnl.lib
         hal.lib
         wmilib.lib
+        wdmsec.lib
         BufferOverflowK.lib
         ntstrsafe.lib)
 endif()

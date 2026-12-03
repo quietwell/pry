@@ -193,6 +193,16 @@ class SecurityConfig:
     allow_kill_connection: bool = False
     # tls_manage install/remove — writes a detour into another process; lab-only, off by default.
     allow_tls_capture: bool = False
+    # mitm_manage start/stop/renew/purge — installs a temporary root CA in the
+    # target's LocalMachine\Root and redirects its proxy; lab-only (trust
+    # must be 'lab', no force override), off by default.
+    allow_mitm: bool = False
+    # trace_manage start (proc_trace): arms kernel process/thread/image notify
+    # callbacks on the target and records what matching processes do. Needs
+    # security.allow_event_stream as well, and machine trust 'lab' (no force
+    # override). The cleanup verbs (stop/status/list/purge/audit) are never
+    # gated by this flag.
+    allow_trace: bool = False
     # gate on dump_manage.create_kernel_dump
     # (NtSystemDebugControl(SysDbgGetLiveKernelDump)).
     allow_live_kernel_dump: bool = False
@@ -408,6 +418,70 @@ class ReconstructConfig:
 
 
 @dataclass
+class MitmConfig:
+    # mitm_manage (system-root-trust HTTPS interception of a lab VM).
+    # Gated by security.allow_mitm; these knobs shape the session.
+    # Interface the proxy binds / the target connects to. "" = auto: the
+    # local interface that routes to the target.
+    proxy_host: str = ""
+    proxy_port: int = 8877
+    # Hard cap on a session's TTL (and so on the CA's validity).
+    max_ttl_s: int = 14400
+    # Target-side janitor: tear down once the proxy has been unreachable
+    # from the target for this long.
+    grace_s: int = 120
+    # Per-body capture cap stored in flows.db.
+    body_cap_bytes: int = 262144
+    # Session dirs (CA key + flows.db) older than this are swept.
+    retention_days: int = 7
+    # Whether flows/flow/har accept reveal=[...] (calls are always logged).
+    allow_reveal: bool = True
+
+
+@dataclass
+class TraceConfig:
+    # trace_manage (proc_trace: Procmon-class process tracing of a lab VM).
+    # Gated by security.allow_trace; these knobs shape the sessions and the
+    # target-side store. See docs/plans/2026-12-01-proc-trace-contracts.md.
+    # Concurrent trace sessions allowed (the driver itself holds at most 4).
+    max_sessions: int = 4
+    # Stored events per session; reaching it ends the session with reason='cap'.
+    max_events: int = 5_000_000
+    max_session_bytes: int = 2 * 1024**3
+    max_payload_bytes: int = 1024**2
+    hard_max_session_bytes: int = 16 * 1024**3
+    hard_max_payload_bytes: int = 64 * 1024**2
+    # Target-side session stores older than this are swept by the janitor.
+    retention_days: int = 7
+    # Lease deadline the heartbeat must refresh; expiry auto-disarms the trace.
+    lease_ms: int = 30000
+    # Driver trace ring size in MiB (honoured by the first active session only).
+    ring_mib: int = 16
+    default_profile: str = "overview"
+    # Whether events/event/payload accept reveal=[...] (calls are always logged).
+    allow_reveal: bool = True
+    # syscall=… with source hal_etw (proc_trace M7, experimental, lab-only). Off by default.
+    # With it on, every syscall of every process pays about +240 ns (system-wide, measured on
+    # 26200.9457) while a syscall session runs; the start also needs accept_cost=true, VBS/HVCI
+    # off and no kernel debugger.
+    allow_hal_etw: bool = False
+    # Target builds (major.ubr) the hal_etw source may run on. Checked by the orchestrator
+    # against the target's host info before start, and again by the agent.
+    syscall_build_allowlist: list[str] = field(default_factory=lambda: ["26200.9457"])
+
+
+@dataclass
+class RoutingConfig:
+    # Fix-05 (user-view routing): when a call aimed at one view of a
+    # connected '<machine>.kernel' / '<machine>.user' pair answers
+    # UNIMPLEMENTED — the sibling agent serves that RPC — the RPC wrapper
+    # retries it on the sibling view and reports the detour on the
+    # response envelope (routed_via + a warning). False keeps today's
+    # behaviour: the error plus its hint.
+    auto_fallback: bool = True
+
+
+@dataclass
 class PryConfig:
     target: TargetConfig = field(default_factory=TargetConfig)
     # named secondary targets (phase 1): e.g. targets.user -> the umagent
@@ -432,6 +506,9 @@ class PryConfig:
     snapshots: SnapshotsConfig = field(default_factory=SnapshotsConfig)
     monitor: MonitorConfig = field(default_factory=MonitorConfig)
     reconstruct: ReconstructConfig = field(default_factory=ReconstructConfig)
+    mitm: MitmConfig = field(default_factory=MitmConfig)
+    trace: TraceConfig = field(default_factory=TraceConfig)
+    routing: RoutingConfig = field(default_factory=RoutingConfig)
     # T2.3 (PR#1): operators who want the pre-PR#1 hex+ascii+text shape on
     # every file_manage(action='read') call set this to 'both' (either
     # via YAML or at runtime). 'auto' emits text-only on text, hex-only
@@ -731,7 +808,8 @@ def _merge(dc: Any, data: dict[str, Any] | None, *, where: str = "",
 #: Top-level YAML sections that map 1:1 onto a PryConfig dataclass field.
 _SECTIONS = ("security", "mcp", "dashboard", "artifacts", "ida", "ghidra",
              "plugins", "symbols", "logging", "clients", "leases",
-             "watchdog", "snapshots", "monitor", "reconstruct")
+             "watchdog", "snapshots", "monitor", "reconstruct", "mitm",
+             "trace", "routing")
 
 
 def _load_machine(alias: str, data: dict[str, Any],

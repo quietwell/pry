@@ -132,8 +132,15 @@ async def test_wp4_va_translate_cr3_threads_through() -> None:
                                         cr3=0xAAA000)
     assert captured["req"].cr3 == 0xAAA000
     assert captured["req"].space == pb.KERNEL
+    # Fix 12a: the v13-tail permission fields ride along. This fake reply
+    # predates them (flags_valid absent) — the false path: unknown, never
+    # false.
     assert res == {"pa": 0x12345000, "present": True,
-                   "cr3": 0xAAA000, "page_size_shift": 12}
+                   "cr3": 0xAAA000, "page_size_shift": 12,
+                   "flags_valid": False,
+                   "leaf_entry": None, "writable": None, "user": None,
+                   "nx": None, "global": None, "dirty": None,
+                   "accessed": None}
 
 
 async def test_wp4_va_translate_user_needs_pid() -> None:

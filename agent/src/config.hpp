@@ -14,7 +14,7 @@ struct AgentConfig {
     std::wstring tokenFile;
     std::string tokenError;
     std::wstring driverPath;       // default: <exedir>\pry_driver.sys
-    std::wstring mapperPath;       // default: <exedir>\mapper.exe
+    std::wstring mapperPath;       // default: <exedir>\driver_mapper.exe
     std::wstring trashDir;         // default: <exedir>\.pry_trash
     bool allowDriverLoad = true;
     bool allowDriverUnload = true;
@@ -23,6 +23,9 @@ struct AgentConfig {
     // trash-safe delete (no_trash=false) keeps working. The default service
     // install passes it (scripts/install_agent_service.ps1 -AllowHardDelete).
     bool allowDelete = false;
+    // --allow-hal-etw: enables the proc_trace syscall tier (hal_etw source, lab only, build-pinned).
+    // Without it every syscall session is refused with hal_etw_disabled. Off by default.
+    bool allowHalEtw = false;
     size_t maxTransferBytes = 512ull * 1024 * 1024;
     size_t maxMemReadBytes = 8ull * 1024 * 1024;
 

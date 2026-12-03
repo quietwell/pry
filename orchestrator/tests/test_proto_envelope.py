@@ -24,6 +24,20 @@ def test_driver_load_method_roundtrip() -> None:
     assert req2.method == pb.DriverLoadRequest.SERVICE
 
 
+def test_driver_unload_mapped_resident_kind_roundtrip() -> None:
+    # A manually mapped driver is resident until reboot: the agent answers
+    # DriverUnload with a typed kind instead of touching SCM (contract with
+    # agent/src/driver_mgr.cpp - the error text starts "mapped_resident:").
+    st = pb.OpStatus(ok=False, errno_code=1, kind="mapped_resident",
+                     error="mapped_resident: the manually mapped driver is "
+                           "resident until reboot and has no SCM service to "
+                           "stop; reboot the target to remove it")
+    d = status_dict(st)
+    assert d["ok"] is False
+    assert d["agent_kind"] == "mapped_resident"
+    assert d["error"].startswith("mapped_resident:")
+
+
 def test_bp_add_hw_defaults() -> None:
     req = pb.BpAddRequest(kind=pb.BpAddRequest.HW, address=0x1400, size=4, access="rw")
     assert req.size == 4

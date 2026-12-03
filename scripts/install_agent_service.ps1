@@ -1,8 +1,14 @@
 param(
     [string]$AgentPath = ".\build\agent\Release\pry_agent.exe",
     [string]$DriverPath = ".\build\driver\Release\pry_driver.sys",
-    [string]$MapperPath = ".\build\mapper\Release\mapper.exe",
+    [string]$MapperPath = ".\build\driver_mapper\Release\driver_mapper.exe",
     [string]$ExerciserPath = ".\build\tools\Release\drv_exerciser.exe",
+    # Optional operator-supplied NAL-class helper driver (never shipped in
+    # this repo). When set, it is copied to <install dir>\driver_helper.sys,
+    # the fixed name driver_mapper.exe looks for unless --helper is passed.
+    # Omitting it is a no-op — service mode works without the helper; only
+    # target_manage driver_load method=manual_map needs it.
+    [string]$HelperPath = "",
     [int]$Port = 50074,
     [int]$UmagentPort = 50075,
     [string]$Token = $(throw "-Token is required (long random string)"),
@@ -53,6 +59,18 @@ foreach ($pair in @(@("agent", $AgentPath), @("driver", $DriverPath), @("mapper"
     if ($src) {
         Copy-Item $src.Path $dest -Force
     }
+}
+
+# the optional helper must land under the fixed name driver_helper.sys (the
+# source basename is deliberately not kept). Unlike the defaulted paths
+# above, an explicit -HelperPath that does not resolve is an error.
+if ($HelperPath) {
+    $src = Resolve-Path $HelperPath -ErrorAction SilentlyContinue
+    if (-not $src) {
+        throw "helper not found: $HelperPath (pass a valid -HelperPath, or omit it)"
+    }
+    Copy-Item $src.Path (Join-Path $dest "driver_helper.sys") -Force
+    Write-Host "helper staged as $(Join-Path $dest 'driver_helper.sys') (manual_map only)"
 }
 
 $agent = Join-Path $dest "pry_agent.exe"

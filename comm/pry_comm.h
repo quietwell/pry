@@ -208,7 +208,11 @@ inline bool ReplyRowsFit(unsigned long ret, size_t bufBytes, size_t hdrSize, siz
 class Driver {
 public:
     Driver() = default;
-    ~Driver() { Close(); }
+    ~Driver()
+    {
+        StopIdleTimer();
+        Close();
+    }
     Driver(const Driver&) = delete;
     Driver& operator=(const Driver&) = delete;
 
@@ -216,7 +220,7 @@ public:
     static void SetTraceHooks(TracePreFn pre, TracePostFn post);
 
     // Process-wide ABI enforcement. 0 (default) = off — drv_exerciser and
-    // the mapper keep talking to whatever driver is loaded. The agent sets
+    // driver_mapper keep talking to whatever driver is loaded. The agent sets
     // PRY_ABI_VERSION at startup: every IOCTL except PING is then refused
     // with "driver_abi_mismatch: ..." (gle ERROR_REVISION_MISMATCH) while the
     // driver's PING-reported ABI differs, instead of misparsing its replies.
@@ -281,8 +285,18 @@ public:
     // v12: walk under an explicit cr3 (0 = resolve from pid/kernel context),
     // or a target process's tables (pid != 0). usedCr3 reports the CR3 the
     // walk actually ran under; pageSizeShift = 12/21/30 for the mapping leaf.
+    // Item 12b tail: leafEntry = the raw leaf PTE/PDE/PDPTE (bit1 = effective
+    // R/W), effFlags = effective page permissions (bit0 W, bit1 U/S, bit2 NX,
+    // bit3 G, bit4 D, bit5 A). The tail is pure wire growth — a pre-12b
+    // driver replies at most 24 bytes and both are then zeroed (they are
+    // only filled when the reply carries the full 40-byte struct).
+    // Item 12a: tailValid reports that truth directly — it is set true only
+    // when the reply actually carried the 40-byte struct, so callers don't
+    // have to infer "driver filled the tail" from leafEntry's present bit.
     bool VaTranslateEx(UINT64 va, UINT64 cr3, UINT32 pid, UINT64* pa,
-                       UINT32* pageSizeShift = nullptr, UINT64* usedCr3 = nullptr);
+                       UINT32* pageSizeShift = nullptr, UINT64* usedCr3 = nullptr,
+                       UINT64* leafEntry = nullptr, UINT32* effFlags = nullptr,
+                       bool* tailValid = nullptr);
 
     // v12: per-CPU IDT dump. allCpus walks every processor index (skips
     // holes); rows carry the IDTR.Base they were read from so per-CPU
@@ -369,6 +383,47 @@ public:
                   void* trailerBuf, size_t trailerBytes,
                   SIZE_T* bytesReturned);
 
+    // proc_trace M1 (ABI 18): tracked-process set, trace ring and session
+    // control. Wire layout: comm/abi/trace.h. Each wrapper returns false on an
+    // IOCTL failure (LastError() carries gle/nt) and on a non-success NTSTATUS
+    // in the reply (LastError() carries nt=...). The typed out-struct is filled
+    // whenever the IOCTL itself completed, so a caller can branch on its Status
+    // (STATUS_NOT_FOUND from HEARTBEAT = the driver already disarmed the lease).
+    bool TraceStart(const PRY_TRACE_START_IN& in, PRY_TRACE_START_OUT* out);
+    bool TraceStop(UINT32 sessionId, UINT32 flags, PRY_TRACE_STOP_OUT* out);
+    bool TraceHeartbeat(UINT32 sessionId, UINT32 leaseMs, PRY_TRACE_HEARTBEAT_OUT* out);
+    // READ drains the ring into `buf` (caller-owned, >= PRY_TRACE_READ_MIN_OUT
+    // bytes: the header plus the largest record). maxBytes = 0 means "as much as
+    // buf holds". On success *hdr holds PRY_TRACE_READ_HDR and the records start
+    // at buf + sizeof(PRY_TRACE_READ_HDR); *bytesReturned is what the driver wrote.
+    bool TraceRead(UINT32 maxBytes, void* buf, size_t bufBytes,
+                   PRY_TRACE_READ_HDR* hdr, ULONG* bytesReturned);
+    // Session 0 = global block only; 1..4 = that session's block is filled.
+    bool TraceStats(UINT32 sessionId, PRY_TRACE_STATS_OUT* out);
+    bool TraceAddPid(UINT32 sessionId, UINT32 pid, UINT32 flags, PRY_TRACE_ADD_PID_OUT* out);
+    // Entries matching the session, at most `max`. *more is set when the driver
+    // answered STATUS_BUFFER_OVERFLOW (more processes matched than returned).
+    bool TraceTracked(UINT32 sessionId, UINT32 max, std::vector<PRY_TRACE_TRACKED_ENTRY>& out,
+                      bool* more = nullptr);
+
+    // proc_trace M5: the FILE payload ring. PAYLOAD_READ drains records into buf
+    // (caller-owned, >= PRY_TRACE_PAYLOAD_READ_MIN_OUT bytes); the header comes back in
+    // *hdr and the records start at buf + sizeof(PRY_TRACE_PAYLOAD_READ_HDR).
+    // PAYLOAD_CONFIG sets a session's per-event capture cap (0 = off).
+    bool TracePayloadRead(UINT32 maxBytes, void* buf, size_t bufBytes,
+                          PRY_TRACE_PAYLOAD_READ_HDR* hdr, ULONG* bytesReturned);
+    bool TracePayloadConfig(UINT32 sessionId, UINT32 captureMax, PRY_TRACE_PAYLOAD_CONFIG_OUT* out);
+
+    // proc_trace M7: the syscall tier (SYSCALL_ARM 0x8D9, DISARM 0x8DA, STATS 0x8DB, COUNTERS 0x8DC,
+    // CONFIG 0x8DD, SSNMAP 0x8DE). Each returns false only when the IOCTL itself failed; a driver
+    // refusal comes back as a true return with the reply's Status / Reason set (see comm/abi/trace.h).
+    bool TraceSyscallArm(const PRY_SYS_ARM_IN& in, PRY_SYS_ARM_OUT* out);
+    bool TraceSyscallDisarm(const PRY_SYS_DISARM_IN& in, PRY_SYS_DISARM_OUT* out);
+    bool TraceSyscallStats(PRY_SYS_STATS_OUT* out);
+    bool TraceSyscallCounters(const PRY_SYS_COUNTERS_IN& in, PRY_SYS_COUNTERS_OUT* out);
+    bool TraceSyscallConfig(const PRY_SYS_CONFIG_IN& in, PRY_SYS_CONFIG_OUT* out);
+    bool TraceSyscallSsnMap(const PRY_SYS_SSNMAP_IN& in, PRY_SYS_SSNMAP_OUT* out);
+
 private:
     bool Call(ULONG ioctl, void* in, ULONG inSize, void* out, ULONG outSize, ULONG* bytesReturned);
     // One DeviceIoControl attempt under the shared lock. *reopened is set
@@ -396,6 +451,23 @@ private:
     // driver would be misparsed as payload — the version gate must never be
     // bypassed for shaped input). Reset on every handle (re)open.
     std::atomic<UINT32> abiVersion_{0};
+
+    // Idle close (pry_comm_core.cpp; policy in pry_comm_idle.h). Every successful
+    // open and request records its time; a threadpool timer closes the handle once
+    // kDefaultIdleMs pass without one. The next request reopens it lazily, so the
+    // device is not held referenced while the agent is idle (an open handle blocks
+    // an SCM stop of PryDrv).
+    // NoteUse runs with lock_ held (shared or exclusive): the timestamp then orders
+    // strictly against OnIdleTimer, which decides under the exclusive lock.
+    void NoteUse();
+    PTP_TIMER EnsureIdleTimer();
+    bool ArmIdle(uint64_t delayMs);   // false when the timer cannot be created
+    void StopIdleTimer();
+    void OnIdleTimer();   // threadpool context: takes lock_ exclusive
+    static void CALLBACK IdleTimerThunk(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_TIMER timer);
+    std::atomic<uint64_t> lastUseMs_{0};
+    std::atomic<bool> idlePending_{false};        // a timer is armed and not yet resolved
+    std::atomic<PTP_TIMER> idleTimer_{nullptr};   // created on first use, closed in the destructor
 
     mutable SRWLOCK lock_ = SRWLOCK_INIT;
     std::atomic<HANDLE> h_{INVALID_HANDLE_VALUE};

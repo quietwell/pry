@@ -47,6 +47,12 @@ memory_manage(action='read', name='lab2.kernel', ...)          # an explicit vie
 - `connect(machine=…, auto_prepare=True)` runs `use` and (when the driver
   is not loaded) `driver_load` in one call; the envelope is
   `{ok, connect:{…}, use:{…}, driver_load:{…}}`.
+- `driver_load(method='service')` is the default. `method='manual_map'` uses
+  `driver_mapper.exe` and needs HVCI off, the operator-supplied
+  `driver_helper.sys`, and a PDB matching the target's running ntoskrnl
+  (normally `symbols\ntkrnlmp.pdb` beside the mapper). The mapped image is
+  resident until reboot; `driver_unload` answers `kind='mapped_resident'`.
+  See `driver_mapper/README.md` for symbol checks and persistent logs.
 - `use` sets THIS chat's focus machine (per-MCP-client, change anytime;
   `machine='none'` clears). A bare `name=` resolves: explicit `'m.k'`/`'m'`
   > your focus > the only connected machine. **More than one machine
@@ -149,7 +155,7 @@ Useful cold-start / post-flap probes (no connected view required):
   destructive and permission-gated (`{{tool_prefix}}*: ask`). Never work
   around a pending approval.
 
-## Tool index (33 MCP tools, all `action`-style)
+## Tool index (35 MCP tools, all `action`-style)
 
 Connect, drive, and triage:
 
@@ -190,6 +196,43 @@ Memory, processes, and kernel structure:
 - `tls_manage` — observe-only TLS plaintext capture (umagent only): install/
   remove (ACTUATORS, gated by `security.allow_tls_capture`), list, stream, and
   http (reassembled request/response pairs; `as_har=True` for HAR 1.2).
+- `mitm_manage` — system-root-trust HTTPS interception of a lab VM (kernel
+  view; see docs/MITM.md). `start`/`renew` are ACTUATORS: they need
+  `security.allow_mitm` AND machine trust `lab` (no `force`); `stop`/`purge`
+  are cleanup verbs and never gated. `start(scope_domains=[...], ttl_s=)` arms a
+  name-constrained temporary root CA + system proxy for those domains only;
+  `stop` removes everything and returns `residue` (empty = verified clean);
+  `status`/`audit` verify the target live. `flows`/`flow`/`har` read captured
+  traffic with secrets redacted — pass `reveal=['headers'|'cookies'|'query'|
+  'body'|'all']` only when you need the raw values (every reveal is logged).
+- `trace_manage` — proc_trace: Procmon-class process tracing of a lab VM
+  (kernel view, driver-backed). `start` is an ACTUATOR: it needs
+  `security.allow_trace` AND `security.allow_event_stream` AND machine trust
+  `lab` (no `force`). `stop`/`status`/`list`/`purge`/`audit` are cleanup
+  verbs and are never gated. Target verbs refuse a `.user` view with
+  `kernel_view_required`. `start` arms the trace (default classes: proc,
+  thread, image, file, reg, handle; `classes='all'` takes the same six, never
+  `syscall` or `object`) and the orchestrator keeps its lease alive while it runs; a stopped
+  or lost session disarms on its own. `capture='file_write'` at start keeps the
+  bytes of file writes. `events`/`find`/`tail` return bounded rows: compact by
+  default, paged with `cursor=`, `profile=` takes `overview`, `full` or a preset
+  (`persistence`, `injection`, `ransomware`), redacted unless
+  `reveal=['paths'|'cmdline'|'detail'|'values']` (logged). Check `coverage`
+  before trusting a result: anything but `complete` is not the whole record;
+  `coverage_notes` and `loss` say why. `file_reconstruct(session_id, path)`
+  rebuilds a written file from its captured writes and reports the holes; it
+  needs a session started with capture. `status` and the read verbs carry a
+  `driver` block: `irql_skips` above 0 (a coverage WARN, events lost) and
+  `proc_variant` 0 while a session runs both mean the record is not trustworthy
+  as complete. Syscall tracing is experimental and opt-in: `syscall=` (a preset,
+  or `{profile, accept_cost, store}`) turns on the hal_etw source, which needs
+  `trace.allow_hal_etw`, `accept_cost=true` and a target build on the allow-list
+  (26200.9457). It costs about +240 ns per syscall, system-wide, on every process while
+  it runs (measured on 26200.9457: +235 ns single-thread, +250 ns with 6 threads), so get
+  the operator's yes before using it. `classes='all'` never includes `syscall` or `object`.
+  Calls the source counts but does not store make `coverage` `partial` and show
+  as "counted, not stored"; `status` carries a `syscall` block (state, stored vs
+  counted, drops, TOCTOU). Full guide: docs/TRACE.md.
 - `reg_manage` — remote registry get/set/enum/delete (wow64_32,
   create_subkey, recursive, impersonate).
 

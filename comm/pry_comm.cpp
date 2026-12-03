@@ -82,9 +82,11 @@ static_assert(sizeof(PRY_POOL_HDR) == 32,
 // + DissectService RPC families + StatusResponse.pointer_map_version
 // advert. No driver IOCTL / struct changes; the bump exists so the
 // handshake gates orchestrator ⇄ agent compatibility cleanly.
-static_assert(PRY_ABI_VERSION == 17,
-              "ABI v17 expected (Memory scanner wave 2 — PointerMapService + "
-              "DissectService + StatusResponse.pointer_map_version)");
+// ABI v19 (proc_trace M7): SYSCALL_* IOCTLs 0x8D9-0x8DE and the TRACE_STATS reply
+// grown to 312 bytes (on top of the v18 TRACE_* IOCTLs 0x8D0-0x8D6 and the trace records).
+// The trace record/payload layouts are C_ASSERTed in comm/abi/trace.h itself.
+static_assert(PRY_ABI_VERSION == 19,
+              "ABI v19 expected (proc_trace M7 — SYSCALL_* IOCTLs and the 312-byte TRACE_STATS reply)");
 static_assert(sizeof(PRY_WDG_ARM_IN) == 24 + PRY_WDG_MAX_LABEL,
               "ABI v8 watchdog arm-in size (5 fields + Label[32])");
 static_assert(offsetof(PRY_WDG_ARM_IN, Cookie) == 16,
@@ -109,10 +111,14 @@ static_assert(sizeof(PRY_VA_TRANSLATE_IN) == 24,
               "ABI v12 va-translate input size (Va + Cr3 + Pid)");
 static_assert(offsetof(PRY_VA_TRANSLATE_IN, Cr3) == 8,
               "ABI v12 va-translate layout (Cr3 occupies the old Reserved[2] slot)");
-static_assert(sizeof(PRY_VA_TRANSLATE_OUT) == 24,
-              "ABI v12 va-translate output size (Status+PageSizeShift+PhysicalAddress+Cr3)");
+static_assert(sizeof(PRY_VA_TRANSLATE_OUT) == 40,
+              "va-translate output size (24B legacy prefix + LeafEntry + EffFlags/Reserved2 tail)");
 static_assert(offsetof(PRY_VA_TRANSLATE_OUT, PhysicalAddress) == 8,
               "ABI v12 va-translate layout (PhysicalAddress must stay at offset 8 for v11 callers)");
+static_assert(offsetof(PRY_VA_TRANSLATE_OUT, LeafEntry) == 24,
+              "va-translate tail layout (LeafEntry must stay at offset 24 — the 24B legacy prefix is reply-truncated there)");
+static_assert(offsetof(PRY_VA_TRANSLATE_OUT, EffFlags) == 32,
+              "va-translate tail layout (EffFlags must stay at offset 32 — tail growth only, no PRY_ABI_VERSION bump)");
 // ABI v12 (2026-09-25): extended mem-write header (marker in the old
 // Reserved slot), write out-reply, per-CPU IDT enumeration structs.
 static_assert(sizeof(PRY_MEM_WRITE_IN) == 48,

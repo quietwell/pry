@@ -142,7 +142,24 @@ extern "C" {
 // 17: PointerMapService + DissectService. Pointer map snapshot + reverse scan +
 //     diff; typed one-shot dissector. StatusResponse.pointer_map_version
 //     advertises support (0 = not supported).
-#define PRY_ABI_VERSION 17
+// 18: proc_trace M1 (driver core). Seven additive IOCTLs, 0x8D0-0x8D6
+//     (TRACE_START/STOP/HEARTBEAT/READ/STATS/ADD_PID/TRACKED), defined in
+//     comm/abi/trace.h: a tracked-process set keyed by (pid, create time), a
+//     variable-length trace ring of PRY_TRACE_REC records, and session leases
+//     that the driver disarms itself. Process, thread and image events of
+//     tracked processes are recorded. No existing struct or IOCTL changes; the
+//     PRY_EVT notify ring and event_manage are unchanged.
+//     Review round (still 18: no build was ever loaded): PRY_TRACE_STATS_OUT
+//     grows from 224 to 256 bytes (InformerDropped[4] at 224; InformerPartialMask
+//     takes the reserved word at 180). Offsets 0..223 are unchanged.
+// 19: proc_trace M7 (syscall tier, hal_etw source). Six additive IOCTLs,
+//     0x8D9-0x8DE (SYSCALL_ARM, DISARM, STATS, COUNTERS, CONFIG, SSNMAP),
+//     defined in comm/abi/trace.h above @@TRACE_ABI_SYSCALL_END. A two-phase
+//     arm (LEARN, then COMMIT after the agent's calibration calls) precedes the
+//     START of a syscall-class session. PRY_TRACE_STATS_OUT grows from 256 to
+//     312 bytes: the Syscall* counters sit at 256..311. Offsets 0..255 are
+//     unchanged; the M1..M6 IOCTLs and records are unchanged.
+#define PRY_ABI_VERSION 19
 
 #define PRY_DEVICE_TYPE 0x00008325
 #define PRY_DRV_VERSION_MAJOR 1
@@ -164,7 +181,25 @@ extern "C" {
 //   * HW-watchpoint-backed watch (PRY_BP_REC IsWatch/WatchCookie, PRY_EVT
 //     WatchCookie tail, PRY_FLAG_WATCH_HVCI_FALLBACK PING bit,
 //     PRY_BP_HW_SLOT_AUTO auto-slot allocation).
-#define PRY_DRV_VERSION_MINOR 8
+//   * the driver is plain WDM (it was KMDF): the control device is created
+//     with IoCreateDeviceSecure and IOCTL handlers are serialized at
+//     PASSIVE_LEVEL by a dispatch mutex instead of a KMDF sequential
+//     passive queue. Same device name, same SDDL, same IOCTL numbers and
+//     payloads;
+//   * dual-mode entry: PryEntry serves both the ordinary SCM/service load
+//     and a manually mapped image, whose external mapper calls the PE entry
+//     with (NULL, NULL). The mapped route builds its own driver object via
+//     IoCreateDriver and reports PRY_FLAG_MANUAL_MAPPED in PING.Flags;
+//     service unload is unchanged, a mapped image is never unloaded;
+//   * kernel-module enumeration anchors on ntoskrnl's exported
+//     PsLoadedModuleList instead of the driver's own DriverSection (a
+//     manually mapped image has none);
+//   * proc_trace M1: TRACE_* IOCTLs (0x8D0-0x8D6), tracked-process set, trace
+//     ring, lease auto-disarm. Process-notify callbacks are registered while a
+//     trace session is active, without a NOTIFY_SUBSCRIBE;
+//   * proc_trace M7: SYSCALL_* IOCTLs 0x8D9-0x8DE (hal_etw source, build-pinned
+//     to 26200.9457); TRACE_STATS reply grows to 312 bytes (Syscall* counters).
+#define PRY_DRV_VERSION_MINOR 11
 
 // own function-code range, never borrowed from any third-party driver
 #define PRY_FUNC_PING 0x830
@@ -184,6 +219,13 @@ extern "C" {
 // must fall back to orchestrator-side polling (mem_rw watch's original
 // behaviour) whenever this bit is set.
 #define PRY_FLAG_WATCH_HVCI_FALLBACK 0x10
+// Set when this driver image was brought up by the external mapper through
+// the (NULL, NULL) entry route rather than loaded as the PryDrv service:
+// there is no service registration, no RegistryPath and no DriverSection,
+// and the image is never unloaded (it stays resident until reboot). Purely
+// informational - the IOCTL surface and payloads are identical either way,
+// and PRY_PING_OUT's size and layout are unchanged.
+#define PRY_FLAG_MANUAL_MAPPED 0x20
 
 typedef struct _PRY_PING_OUT {
     UINT32 VersionMajor;

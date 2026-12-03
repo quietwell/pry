@@ -16,6 +16,7 @@
 //     STATUS_ACCESS_DENIED on purpose; re-sending it doubled the work and
 //     tore the handle out from under every concurrent caller).
 #include "pry_comm_internal.hpp"
+#include "pry_comm_idle.h"
 
 #include <cstdio>
 #include <string>
@@ -31,6 +32,9 @@ constexpr ULONG kStatusNoSuchDevice = 0xC000000E;    // -> ERROR_FILE_NOT_FOUND
 constexpr ULONG kStatusDeviceRemoved = 0xC00002B6;   // -> ERROR_DEVICE_REMOVED
 
 std::atomic<UINT32> g_required_abi{0};
+
+// Idle close threshold shared by every Driver (see comm/pry_comm_idle.h).
+constexpr IdlePolicy kIdle{};
 
 } // namespace
 
@@ -53,6 +57,7 @@ UINT32 Driver::RequiredAbi()
 bool Driver::OpenLocked()
 {
     if (h_.load(std::memory_order_relaxed) != INVALID_HANDLE_VALUE) {
+        NoteUse();
         return true;
     }
     HANDLE h = CreateFileW(L"\\\\.\\PryDrv", GENERIC_READ | GENERIC_WRITE, 0, nullptr,
@@ -63,6 +68,7 @@ bool Driver::OpenLocked()
     }
     abiVersion_.store(0, std::memory_order_release); // new device instance: re-probe
     h_.store(h, std::memory_order_release);
+    NoteUse();
     return true;
 }
 
@@ -75,17 +81,104 @@ void Driver::CloseLocked()
     abiVersion_.store(0, std::memory_order_release);
 }
 
+// Idle close. The handle is an open reference on the device; the I/O manager will not
+// unload PryDrv while one is open, so a stopped service stays STOP_PENDING. NoteUse
+// records each use; a threadpool timer closes the handle after kIdle.idle_ms without one.
+// The next request reopens it (lazily, with the ABI re-probe). Cost: after an idle gap,
+// the first request pays one CreateFile and one PING.
+//
+// Ordering: NoteUse runs under lock_ (shared for IOCTLs, exclusive for open), and
+// OnIdleTimer decides under the exclusive lock, so a use is either seen by the decision
+// or re-arms the timer. idlePending_ says a timer is armed and unresolved.
+void Driver::NoteUse()
+{
+    lastUseMs_.store(GetTickCount64(), std::memory_order_release);
+    if (!idlePending_.exchange(true, std::memory_order_acq_rel)) {
+        if (!ArmIdle(kIdle.idle_ms)) {
+            idlePending_.store(false, std::memory_order_release);
+        }
+    }
+}
+
+PTP_TIMER Driver::EnsureIdleTimer()
+{
+    PTP_TIMER t = idleTimer_.load(std::memory_order_acquire);
+    if (t) return t;
+    PTP_TIMER fresh = CreateThreadpoolTimer(&Driver::IdleTimerThunk, this, nullptr);
+    if (!fresh) return nullptr;
+    PTP_TIMER expected = nullptr;
+    if (idleTimer_.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
+        return fresh;
+    }
+    CloseThreadpoolTimer(fresh);   // another thread created it first
+    return expected;
+}
+
+bool Driver::ArmIdle(uint64_t delayMs)
+{
+    PTP_TIMER t = EnsureIdleTimer();
+    if (!t) return false;
+    // A negative due time is relative, in 100 ns units.
+    LARGE_INTEGER due;
+    due.QuadPart = -static_cast<LONGLONG>(delayMs == 0 ? 1 : delayMs) * 10000;
+    FILETIME ft;
+    ft.dwLowDateTime = due.LowPart;
+    ft.dwHighDateTime = static_cast<DWORD>(due.HighPart);
+    SetThreadpoolTimer(t, &ft, 0, 0);
+    return true;
+}
+
+void Driver::StopIdleTimer()
+{
+    PTP_TIMER t = idleTimer_.exchange(nullptr, std::memory_order_acq_rel);
+    if (t) {
+        SetThreadpoolTimer(t, nullptr, 0, 0);            // cancel a pending firing
+        WaitForThreadpoolTimerCallbacks(t, TRUE);        // wait out a running one
+        CloseThreadpoolTimer(t);
+    }
+    idlePending_.store(false, std::memory_order_release);
+}
+
+void CALLBACK Driver::IdleTimerThunk(PTP_CALLBACK_INSTANCE, PVOID context, PTP_TIMER)
+{
+    static_cast<Driver*>(context)->OnIdleTimer();
+}
+
+void Driver::OnIdleTimer()
+{
+    AcquireSRWLockExclusive(&lock_);
+    const uint64_t now = GetTickCount64();
+    const uint64_t last = lastUseMs_.load(std::memory_order_acquire);
+    if (h_.load(std::memory_order_relaxed) == INVALID_HANDLE_VALUE) {
+        idlePending_.store(false, std::memory_order_release);
+    } else if (kIdle.Due(last, now)) {
+        CloseLocked();
+        idlePending_.store(false, std::memory_order_release);
+    } else if (!ArmIdle(kIdle.RemainingMs(last, now))) {
+        idlePending_.store(false, std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(&lock_);
+}
+
 bool Driver::Open()
 {
-    if (IsOpen()) {
+    // Fast path: an open handle is used under the shared lock, so IOCTLs do not serialize.
+    AcquireSRWLockShared(&lock_);
+    if (h_.load(std::memory_order_acquire) != INVALID_HANDLE_VALUE) {
+        NoteUse();
+        ReleaseSRWLockShared(&lock_);
         return true;
     }
+    ReleaseSRWLockShared(&lock_);
     AcquireSRWLockExclusive(&lock_);
     bool ok = OpenLocked();
     ReleaseSRWLockExclusive(&lock_);
     return ok;
 }
 
+// Thread-safe: takes the exclusive lock, so it never runs inside an IOCTL on the handle.
+// Callers reopen lazily on their next request (the trace adapter and the agent's other
+// users all go through Open()/Call()), so closing a Driver never breaks a later call.
 void Driver::Close()
 {
     AcquireSRWLockExclusive(&lock_);
@@ -96,7 +189,7 @@ void Driver::Close()
 ULONG Driver::LastNtStatus()
 {
     // ntdll is mapped into every Windows process; fetch RtlGetLastNtStatus
-    // lazily so targets that don't link ntdll.lib (mapper, drv_exerciser)
+    // lazily so targets that don't link ntdll.lib (driver_mapper, drv_exerciser)
     // build unchanged.
     typedef LONG(NTAPI* RtlGetLastNtStatusFn)();
     static RtlGetLastNtStatusFn fn = [] {
@@ -217,6 +310,7 @@ bool Driver::CallOnce(ULONG ioctl, void* in, ULONG inSize, void* out, ULONG outS
         gone = true;
     } else {
         ok = DeviceIoControl(h, ioctl, in, inSize, out, outSize, &ret, nullptr);
+        NoteUse();       // a refused request still used the handle; under the shared lock
         if (!ok) {
             gle = GetLastError();
             nt = LastNtStatus();

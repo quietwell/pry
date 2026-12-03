@@ -4,6 +4,7 @@ an in-process asyncio event bus."""
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -14,7 +15,8 @@ from ..allowlist import format_hostport
 from ..caller import current_client_id
 from ..generated import pry_pb2 as pb
 from ..generated import pry_pb2_grpc as pbg
-from ._errors import AgentRpcError, normalize_aio_errors, to_agent_error
+from ._errors import (AgentRpcError, is_unimplemented, normalize_aio_errors,
+                      to_agent_error, unimplemented_hint)
 from .cpu import CpuMixin
 from .debug import DebugMixin
 from .etw import EtwMixin
@@ -38,6 +40,7 @@ from .tls import TlsMixin
 from .svc import SvcMixin
 from .thread_inspect import ThreadInspectMixin
 from .token import TokenMixin
+from .trace import TraceMixin  # proc_trace: Trace service wrappers
 from .umagent import InputMixin
 from .wire import _summarize_req
 
@@ -68,7 +71,25 @@ def coerce_int64_fields(msg: Any, d: dict[str, Any]) -> dict[str, Any]:
     return d
 
 
-class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, HostMixin, DeviceMixin, CpuMixin, EtwMixin, HandleOpsMixin, MitigationsMixin, NetMixin, TlsMixin, SvcMixin, ThreadInspectMixin, TokenMixin, InputMixin, ScanMixin, PointerMapMixin):
+#: Fix-05 item 2/3: cross-view UNIMPLEMENTED reroutes recorded per call
+#: context (``{"rpc", "from", "to"}``). ``None`` until the first reroute;
+#: the tool-call guard resets it per call and surfaces a non-empty list as
+#: ``env["routed_via"]`` on the response envelope.
+ROUTED_VIA: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "pry_routed", default=None)
+
+
+def _record_routed(method: str, from_view: str, to_view: str) -> None:
+    """Append one reroute record to the ``pry_routed`` contextvar list."""
+    rec = {"rpc": method, "from": from_view, "to": to_view}
+    routed = ROUTED_VIA.get()
+    if routed is None:
+        routed = []
+        ROUTED_VIA.set(routed)
+    routed.append(rec)
+
+
+class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, HostMixin, DeviceMixin, CpuMixin, EtwMixin, HandleOpsMixin, MitigationsMixin, NetMixin, TlsMixin, SvcMixin, ThreadInspectMixin, TokenMixin, InputMixin, ScanMixin, PointerMapMixin, TraceMixin):
     _RING_CAP = 64
 
     def __init__(self, host: str, port: int, token: str, timeout_ms: int = 10000,
@@ -140,6 +161,9 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
         # WatchHw (SI #25 hardware data watchpoints) — the agent has
         # served it since ABI v14; the client simply never bound a stub.
         self.watch_hw = None
+        # proc_trace (Trace service). None on pre-M2 agents; every trace_* wrapper
+        # answers kind='agent_version' then.
+        self.trace = None
         self.bus = EventBus()
         # Ring buffer of the last N gRPC calls we sent to the agent.
         # Records what was in flight when the transport dies or the agent
@@ -161,6 +185,20 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
         self._last_seen_ts: float = 0.0
         self._last_op_ts: float = 0.0
         self._connected_ts: float = 0.0
+        # Fix-05 item 2: transparent cross-view routing. ``view_name`` is
+        # this client's '<machine>.<kind>' view key (stamped by the
+        # session); ``fallback`` is the linked sibling view of the same
+        # machine (kernel <-> user), set/cleared by the session when the
+        # pair connects / disconnects. An UNIMPLEMENTED RPC on one view is
+        # retried on the fallback (single retry, never ping-ponged) while
+        # ``auto_fallback`` (config routing.auto_fallback) is on.
+        self.fallback: AgentClient | None = None
+        self.view_name: str = ""
+        self.auto_fallback: bool = True
+        # service name -> stub, built per channel in _open_channel; the
+        # fallback retry resolves '<service>/<rpc>' method strings against
+        # the sibling's map. Empty until connect().
+        self._stub_by_service: dict[str, Any] = {}
 
     @property
     def endpoint(self) -> str:
@@ -373,6 +411,47 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
         # that predates SI #25.
         self.watch_hw = (pbg.WatchHwStub(self._channel)
                          if hasattr(pbg, "WatchHwStub") else None)
+        # proc_trace: Trace service (absent in pre-M2 generated stubs).
+        self.trace = (pbg.TraceStub(self._channel)
+                      if hasattr(pbg, "TraceStub") else None)
+        # Fix-05 item 2: service-name -> stub map, keyed by the service
+        # token in _method_name() ('/pry.Exec/RunExe' -> 'Exec'). The
+        # UNIMPLEMENTED fallback retry resolves its method against the
+        # linked sibling view through this map.
+        self._stub_by_service = {
+            "Agent": self.agent,
+            "Memory": self.memory,
+            "Debug": self.debug,
+            "Breakpoints": self.breakpoints,
+            "Files": self.files,
+            "Exec": self.exec_,
+            "Registry": self.registry,
+            "Watchdog": self.watchdog,
+            "Device": self.device,
+            "Telemetry": self.telemetry,
+            "Events": self.events,
+            "Cpu": self.cpu,
+            "ImageCoherency": self.coherency,
+            "SelfProt": self.selfprot,
+            "Signatures": self.signatures,
+            "EtwTrace": self.etw,
+            "HandleOps": self.handle_ops,
+            "StackWalk": self.stackwalk,
+            "ProcessDump": self.pdump,
+            "HiddenProcess": self.hidden_proc,
+            "Token": self.token_svc,
+            "Mitigations": self.mitigations,
+            "Network": self.network,
+            "TlsInspect": self.tls,
+            "Services": self.services,
+            "ThreadInspect": self.thread_inspect,
+            "Input": self.input,
+            "ScanService": self.scan_service,
+            "PointerMapService": self.pointer_map_service,
+            "DissectService": self.dissect_service,
+            "WatchHw": self.watch_hw,
+            "Trace": self.trace,
+        }
 
     async def close(self) -> None:
         if self._channel is not None:
@@ -471,10 +550,43 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
             method = method.decode("utf-8", "replace")
         return str(method)
 
+    def _fallback_fn(self, method: str) -> Any:
+        """Resolve *method* (``'/pry.Exec/RunShell'``) against the linked
+        fallback view's stub map — the callable to retry there, or ``None``
+        when no fallback is linked, the method string is unparseable, or
+        the sibling has no such service/RPC (older build)."""
+        fb = self.fallback
+        if fb is None:
+            return None
+        parts = (method or "").split("/")
+        if len(parts) != 3 or not parts[1] or not parts[2]:
+            return None
+        stub = (getattr(fb, "_stub_by_service", None) or {}).get(
+            parts[1].split(".")[-1])
+        return getattr(stub, parts[2], None) if stub is not None else None
+
+    def _unimplemented_error(self, method: str, exc: BaseException, *,
+                             fallback_tried: bool) -> AgentRpcError:
+        """UNIMPLEMENTED for *method* as a clean :class:`AgentRpcError`
+        whose hint names the service/RPC and the fallback-view situation
+        (fix-05 item 5)."""
+        err = to_agent_error(exc)
+        if isinstance(err, AgentRpcError):
+            kind, text = err.kind, err.error_text
+        else:  # non-gRPC exception carrying an UNIMPLEMENTED code
+            kind, text = "not_supported", str(exc)
+        fb = self.fallback.view_name if self.fallback is not None else ""
+        return AgentRpcError(
+            kind=kind, error=text, code=grpc.StatusCode.UNIMPLEMENTED,
+            hint=unimplemented_hint(method, view_name=self.view_name,
+                                    fallback_view=fb,
+                                    fallback_tried=fallback_tried))
+
     async def _stream(self, fn: Callable[..., Any], request: Any, *,
                       timeout: float | None = None,
                       idle_s: float | None = None,
-                      auth: bool = True) -> AsyncIterator[Any]:
+                      auth: bool = True,
+                      _is_fallback: bool = False) -> AsyncIterator[Any]:
         """Server-streaming RPC with the same guarantees as :meth:`_call`.
 
         * ``timeout`` — overall gRPC deadline (None = no deadline, for
@@ -484,6 +596,11 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
         * transport errors are normalized to :class:`AgentRpcError`;
         * the attempt lands in the recent-ops ring (``streaming`` ->
           ``ok`` / ``error`` / ``cancelled``).
+
+        Fix-05 item 2: an UNIMPLEMENTED stream reroutes to the linked
+        fallback view exactly like :meth:`_call` — but only while no
+        message has been yielded yet (a partially-consumed stream cannot
+        be replayed elsewhere), and only once (``_is_fallback``).
         """
         method = self._method_name(fn)
         entry = self._ring_entry(method, request, timeout, "streaming")
@@ -491,6 +608,8 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
         if timeout is not None and timeout > 0:
             kwargs["timeout"] = timeout
         call = None
+        yielded = False
+        routed = False
         try:
             call = fn(request, **kwargs)
             it = call.__aiter__()
@@ -511,7 +630,43 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
                         hint="the agent stopped streaming — retry, or check "
                              "target_manage(action='status')",
                         code=code) from None
+                except Exception as exc:
+                    # UNIMPLEMENTED means the far side ran nothing, so a
+                    # retry on the linked sibling view is side-effect
+                    # free. ONLY while nothing has been yielded yet.
+                    if not yielded and auth and not _is_fallback \
+                            and self.auto_fallback \
+                            and is_unimplemented(exc):
+                        fn2 = self._fallback_fn(method)
+                        if fn2 is not None:
+                            routed = True
+                            _record_routed(method, self.view_name,
+                                           self.fallback.view_name)
+                            try:
+                                call.cancel()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            call = None
+                            try:
+                                async for m in self.fallback._stream(
+                                        fn2, request, timeout=timeout,
+                                        idle_s=idle_s, auth=auth,
+                                        _is_fallback=True):
+                                    yield m
+                            except Exception as fb_exc:
+                                if not is_unimplemented(fb_exc):
+                                    raise
+                                # Single retry only — both sides refuse;
+                                # surface the ORIGINAL error.
+                                raise exc
+                            entry["routed_to"] = self.fallback.view_name
+                            self._finish(entry, "ok")
+                            self._last_seen_ts = entry["t_end"]
+                            self._last_op_ts = entry["t_end"]
+                            return
+                    raise
                 self._last_seen_ts = time.time()
+                yielded = True
                 yield msg
             self._finish(entry, "ok")
             self._last_op_ts = time.time()
@@ -519,7 +674,12 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
             self._finish(entry, "cancelled")
             raise
         except Exception as exc:
-            err = to_agent_error(exc)
+            if is_unimplemented(exc):
+                err = self._unimplemented_error(
+                    method, exc,
+                    fallback_tried=_is_fallback or routed)
+            else:
+                err = to_agent_error(exc)
             self._finish(entry, "error", f"{type(err).__name__}: {err}")
             if err is exc:
                 raise
@@ -561,7 +721,8 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
 
     @normalize_aio_errors
     async def _call(self, fn: Callable[..., Awaitable[Any]], request: Any,
-                    timeout: float | None = None, *, auth: bool = True) -> Any:
+                    timeout: float | None = None, *, auth: bool = True,
+                    _is_fallback: bool = False) -> Any:
         """Timeout override: per-call `timeout` (seconds) beats the client default.
         None -> use the client default; 0 -> no timeout (bulk ops on slow paths).
 
@@ -574,6 +735,12 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
         the clean "``UNAVAILABLE: …``" / "``DEADLINE_EXCEEDED: …``" string,
         and callers wanting structured ``{kind, hint}`` access can catch
         :class:`AgentRpcError` and lift ``exc.payload``.
+
+        Fix-05 item 2: an UNIMPLEMENTED answer reroutes transparently to
+        the linked fallback view (single retry — ``_is_fallback`` calls
+        never fall back again), while ``auto_fallback`` is on. UNIMPLEMENTED
+        means the far side executed nothing, so the retry is side-effect
+        free; no other status code ever reroutes.
         """
         eff = self._timeout if timeout is None else (timeout if timeout > 0 else None)
         method = self._method_name(fn)
@@ -591,7 +758,41 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
                 result = await fn(request, metadata=self._meta() if auth else (),
                                   timeout=eff)
             except Exception as exc:
+                # Fix-05 item 2: UNIMPLEMENTED (and only UNIMPLEMENTED)
+                # reroutes to the linked fallback view. auth=False calls
+                # (Agent.Identify identity probes) never reroute — they
+                # must hit exactly the endpoint asked about.
+                if auth and not _is_fallback and self.auto_fallback \
+                        and is_unimplemented(exc):
+                    fn2 = self._fallback_fn(method)
+                    if fn2 is not None:
+                        _record_routed(method, self.view_name,
+                                       self.fallback.view_name)
+                        try:
+                            result = await self.fallback._call(
+                                fn2, request, timeout, auth=auth,
+                                _is_fallback=True)
+                        except Exception as fb_exc:
+                            # Single retry only — when the sibling view
+                            # refuses too, surface the ORIGINAL error
+                            # (its details name the view the caller
+                            # asked for); never ping-pong the pair.
+                            if not is_unimplemented(fb_exc):
+                                raise
+                            self._finish(entry, "error",
+                                         f"{type(exc).__name__}: {exc}")
+                            raise self._unimplemented_error(
+                                method, exc, fallback_tried=True) from exc
+                        entry["routed_to"] = self.fallback.view_name
+                        self._finish(entry, "ok")
+                        self._last_seen_ts = entry["t_end"]
+                        if "Status" not in method and "Identify" not in method:
+                            self._last_op_ts = entry["t_end"]
+                        return result
                 self._finish(entry, "error", f"{type(exc).__name__}: {exc}")
+                if is_unimplemented(exc):
+                    raise self._unimplemented_error(
+                        method, exc, fallback_tried=_is_fallback) from exc
                 raise
             except BaseException:
                 # asyncio.CancelledError (the MCP call was abandoned): record

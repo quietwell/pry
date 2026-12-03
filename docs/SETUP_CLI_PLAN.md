@@ -126,7 +126,7 @@ for scripts and agents), `-v/--verbose`, `--no-color`.
 | `pry build [all\|user\|driver\|orchestrator]` | Build with live step output and a summary of failed steps. | `build.ps1` |
 | `pry sign` | Test-sign the driver (creates the cert on first run). | `sign_driver.ps1` |
 | `pry deploy <machine>` | First-time deploy over WinRM/ssh with the token from config. | `deploy_to_vm.ps1` |
-| `pry update <machine> [agent\|umagent\|driver\|all]` | Push new builds through the agent channel, with rollback. `--build` builds first. | `update_target.py` |
+| `pry update <machine> [agent\|umagent\|driver\|driver_mapper\|all]` | Push new builds through the agent channel, with rollback. `--build` builds first. | `update_target.py` |
 | `pry gate <machine>` | Driver verification gate. | `verify_roundtrip.ps1` |
 | `pry kdnet <machine>` | Enable KDNET on the target. | `enable_kdnet.ps1` |
 

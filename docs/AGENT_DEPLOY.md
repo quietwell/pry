@@ -41,12 +41,23 @@ Two independent failure modes were reported:
 On the target, elevated, payload dir as CWD:
 
 ```powershell
-# copy agent/umagent/mapper/driver (and pry_tlscap.dll, the TLS-capture
+# copy agent/umagent/driver_mapper/driver (and pry_tlscap.dll, the TLS-capture
 # DLL, next to pry_umagent.exe) next to the script, import certs,
 # create PryAgent + PryUmagent (auto start, restart-on-failure,
 # --log <dir>\pry_agent.log, firewall profile=any), start them.
+# Manual map (target_manage driver_load method=manual_map) additionally
+# needs driver_helper.sys (a NAL-class vulnerable driver, operator-supplied)
+# next to driver_mapper.exe, a PDB matching the target's running ntoskrnl,
+# HVCI/VBS off, and leaves the mapped driver resident until reboot.
 .\install_agent_service.ps1 -Token <long-random-string>
+# optional: stage that helper (operator-supplied .sys, never shipped in-repo)
+# under the fixed name driver_helper.sys (deploy_to_vm.ps1 -HelperPath does
+# the same on remote deploys). Omission is a no-op and does not block
+# service-mode use — only manual_map needs the helper.
+.\install_agent_service.ps1 -Token <long-random-string> -HelperPath <local\driver_helper.sys>
 ```
+
+For `manual_map`, also place the PDB matching the target's **running** ntoskrnl in `C:\pry\symbols` (typically `ntkrnlmp.pdb`). A plain directory needs no network or `symsrv.dll`; the agent passes it to the mapper automatically. Verify it first with `C:\pry\driver_mapper.exe --check-symbols --symbol-path C:\pry\symbols --log C:\pry\driver_mapper_symbols.log`. The map itself refuses a PDB/running-kernel identity mismatch. Mapper diagnostics append to `C:\pry\driver_mapper.log`; see `driver_mapper/README.md` for online symbol-path alternatives and function-table cleanup rules.
 
 What it sets up, spelled out for manual reproduction:
 
@@ -88,6 +99,21 @@ Applied at service start and re-applied (debounced) on
 var, or `--pin-hold-marker <path>` existing file) silences re-pins during
 deliberate flap tests. State is queryable over gRPC via the `NetPin`
 service (`Status`/`Apply`, `apply` honors `clear_hold`).
+
+## Optional: proc_trace syscall tier (lab only)
+
+The process tracer (`trace_manage`) needs no deploy step of its own: its agent side is
+part of `pry_agent.exe` and its driver side is part of `pry_driver.sys`. Deploy the agent
+and the driver together, as above; the kernel ABI is checked at ping. The syscall tier
+needs a driver built for ABI 19 (driver 1.11, `comm/abi/version.h`).
+
+The hal_etw syscall tier is off unless the agent starts with `--allow-hal-etw`, and
+`install_agent_service.ps1` does not add that flag. To enable it on a lab VM you own,
+append `--allow-hal-etw` to the `PryAgent` service's binPath (`sc.exe qc PryAgent` shows
+the current line; `sc.exe config PryAgent binPath= ...` sets it) and restart the service.
+The orchestrator side also needs `trace.allow_hal_etw: true`; both must allow it. Read
+docs/TRACE.md ("Syscall tracing") first: the source is pinned to build 26200.9457 and
+costs every process about +240 ns per syscall, system-wide, while a session runs.
 
 ## Provision (scheduled-task fallback)
 

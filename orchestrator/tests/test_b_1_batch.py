@@ -125,7 +125,7 @@ async def test_b_1b_batch_three_way_success(tmp_path, monkeypatch) -> None:
     assert body["batch"] is True
     assert body["count"] == 3
     rows = body["results"]
-    assert rows[0]["values"] == [0xAAAAAAAA]
+    assert rows[0]["values"] == ["0xaaaaaaaa"]
     assert rows[1]["values"] == [0x11, 0x22]
     assert rows[2]["values"] == ["hello"]
 
@@ -149,11 +149,11 @@ async def test_b_1b_batch_one_entry_errors(tmp_path, monkeypatch) -> None:
     })
     assert body["ok"] is not False
     rows = body["results"]
-    assert rows[0]["values"] == [0xABCD]
+    assert rows[0]["values"] == ["0xabcd"]
     assert "error" in rows[1]
     assert "invalid VA" in rows[1]["error"]
     assert rows[1]["address"] == "0x2000"
-    assert rows[2]["values"] == [0x9999]
+    assert rows[2]["values"] == ["0x9999"]
 
 
 async def test_b_1b_batch_missing_size_marks_bad_row(
@@ -173,5 +173,5 @@ async def test_b_1b_batch_missing_size_marks_bad_row(
     })
     assert body["ok"] is not False
     rows = body["results"]
-    assert rows[0]["values"] == [0xABCD]
+    assert rows[0]["values"] == ["0xabcd"]
     assert "size" in rows[1]["error"].lower()

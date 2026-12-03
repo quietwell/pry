@@ -13,6 +13,7 @@ add_library(pry_comm STATIC
     pry_comm_watchdog.cpp
     pry_comm_notify.cpp
     pry_comm_cpu.cpp
+    pry_comm_trace.cpp
     pry_comm.h
     pry_comm_internal.hpp
     pry_abi.h)

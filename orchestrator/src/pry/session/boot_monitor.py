@@ -32,6 +32,10 @@ class SessionBootMonitorMixin:
     _boot_monitors: dict[str, asyncio.Task[None]]
     pending_boot_notices: dict[str, dict[str, Any]]
 
+    if TYPE_CHECKING:
+        # Methods implemented on sibling mixins.
+        def invalidate_sysinfo(self, name: str | None = None) -> None: ...
+
     def note_boot_identity(self, name: str, status: dict[str, Any]) -> dict[str, Any] | None:
         """Compare ``status``'s boot identity against the last seen for view
         ``name``. Returns a change record when the far end came back
@@ -70,6 +74,10 @@ class SessionBootMonitorMixin:
         prev_inst = str(prev.get("agent_instance_id") or "")
         delta = abs(prev_boot - boot) if (boot and prev_boot) else 0
         if boot and prev_boot and delta > self._BOOT_EPOCH_JITTER_MS:
+            # Item 12a: a reboot can change the VBS/HVCI running state —
+            # drop the cached security posture so the next consumer
+            # refetches. Cheap, and the cache is best-effort anyway.
+            self.invalidate_sysinfo(name)
             return {"kind": "new_boot", "view": name,
                     "prev_boot_epoch_ms": prev_boot,
                     "boot_epoch_ms": boot,
@@ -77,6 +85,10 @@ class SessionBootMonitorMixin:
                     "delta_ms": delta,
                     "prev_instance_id": prev_inst or None}
         if inst and prev_inst and prev_inst != inst:
+            # An agent restart can carry an upgraded probe set (e.g. the
+            # 10b VBS/HVCI running probe appearing) — refetch rather than
+            # keep trusting the old agent's answers.
+            self.invalidate_sysinfo(name)
             return {"kind": "agent_restart", "view": name,
                     "boot_epoch_ms": boot,
                     "agent_instance_id": inst,

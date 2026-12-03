@@ -5,7 +5,7 @@
 // enumeration (OBJ_ENUM, THREAD_LIST). Same two-phase header+entries
 // output format as the process/VAD/handle lists.
 
-SIZE_T PryHandleNotifySubscribe(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleNotifySubscribe(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_NOTIFY_SUBSCRIBE_IN in;
     PVOID out;
@@ -26,7 +26,7 @@ SIZE_T PryHandleNotifySubscribe(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_NOTIFY_SUBSCRIBE_OUT);
 }
 
-SIZE_T PryHandleNotifyRead(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleNotifyRead(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_NOTIFY_READ_IN in;
     PVOID inBuf;
@@ -65,7 +65,7 @@ SIZE_T PryHandleNotifyRead(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_NOTIFY_READ_HDR) + (SIZE_T)count * sizeof(PRY_EVT);
 }
 
-SIZE_T PryHandleNotifyDisable(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleNotifyDisable(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PVOID out;
     SIZE_T len;
@@ -83,7 +83,7 @@ SIZE_T PryHandleNotifyDisable(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_NOTIFY_STATS_OUT);
 }
 
-SIZE_T PryHandleNotifyStats(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleNotifyStats(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PVOID out;
     SIZE_T len;
@@ -97,7 +97,7 @@ SIZE_T PryHandleNotifyStats(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_NOTIFY_STATS_OUT);
 }
 
-SIZE_T PryHandleObjEnum(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleObjEnum(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_OBJ_ENUM_IN in;
     PVOID inBuf;
@@ -138,7 +138,7 @@ SIZE_T PryHandleObjEnum(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
     return sizeof(PRY_OBJ_HDR) + (SIZE_T)count * sizeof(PRY_OBJ_ENTRY);
 }
 
-SIZE_T PryHandleThreadList(_In_ WDFREQUEST Request, _Out_ NTSTATUS* Status)
+SIZE_T PryHandleThreadList(_In_ PRY_REQ Request, _Out_ NTSTATUS* Status)
 {
     PRY_THREADLIST_IN in;
     PVOID inBuf;

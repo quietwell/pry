@@ -547,6 +547,13 @@ class MemMixin:
         process and walks its tables. `cr3` (either space) forces an
         explicit root instead of the space/pid-resolved one — useful for
         foreign-address-space forensics.
+
+        Item 12a adds the v13-tail permission fields: `flags_valid` gates
+        `leaf_entry` + `writable`/`user`/`nx`/`global`/`dirty`/`accessed`.
+        When `flags_valid` is false (pre-12b driver replied only the
+        24-byte prefix, the page is not present, or an old agent left the
+        proto fields absent) those fields map to None — unknown, never a
+        bare false.
         """
         if not hasattr(self.memory, "VaTranslate"):
             raise RuntimeError("mem_va_translate: agent < v7 (Memory.VaTranslate missing)")
@@ -555,10 +562,28 @@ class MemMixin:
         msg = await self._call(self.memory.VaTranslate, req)
         if not msg.status.ok:
             raise RuntimeError(msg.status.error)
-        return {
+        out: dict[str, Any] = {
             "pa": msg.pa, "present": msg.present, "cr3": msg.cr3,
             "page_size_shift": msg.page_size_shift,
+            "flags_valid": bool(getattr(msg, "flags_valid", False)),
         }
+        if out["flags_valid"]:
+            out.update({
+                "leaf_entry": msg.leaf_entry,
+                "writable": bool(msg.writable), "user": bool(msg.user),
+                "nx": bool(msg.nx),
+                # `global` is a Python keyword — no attribute syntax.
+                "global": bool(getattr(msg, "global")),
+                "dirty": bool(msg.dirty), "accessed": bool(msg.accessed),
+            })
+        else:
+            # Absent tail (old driver / not present / old agent): the bools
+            # are unknown — never report a proto default as a measurement.
+            out.update({
+                "leaf_entry": None, "writable": None, "user": None,
+                "nx": None, "global": None, "dirty": None, "accessed": None,
+            })
+        return out
 
     async def idt_list(self, all_cpus: bool = False) -> dict[str, Any]:
         """v12 per-CPU IDT dump (Memory.IdtList, ABI v12).

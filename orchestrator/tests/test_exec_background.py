@@ -30,7 +30,12 @@ from pry.session import Session
 
 
 class _ExecFake:
-    """Fake AgentClient — records detached spawns, can stall run_shell."""
+    """Fake AgentClient — records detached spawns, can stall run_shell.
+
+    Extended for the run_script background-cleanup (fix04) and merged
+    detached-tail (fix07) work: uploads/deletes are recorded, every
+    spawn registers a mutable status row in ``jobs``, and detached_tail
+    honours ``stderr_too`` like the real client."""
 
     def __init__(self, host: str, port: int, token: str, timeout_ms: int,
                  max_inflight: int = 16) -> None:
@@ -41,6 +46,13 @@ class _ExecFake:
         self.detached_calls: list[tuple] = []
         self.next_handle = "h-0001"
         self.shell_sleep_s = 0.0
+        self.uploads: list[str] = []
+        self.deletes: list[tuple[str, bool]] = []
+        # handle_id -> detached_status dict; tests flip "running" etc.
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.tail_calls: list[tuple] = []
+        self.tail_text = {"stdout": "", "stderr": ""}
+        self.tail_totals = {"stdout": 0, "stderr": 0}
 
     async def connect(self) -> None:
         return None
@@ -52,6 +64,15 @@ class _ExecFake:
         return {"ok": True, "endpoint": f"{self.host}:{self.port}",
                 "driver_state": "DRIVER_SERVICE", "boot_epoch_ms": 1}
 
+    async def file_upload(self, local: str, remote: str) -> dict[str, Any]:
+        self.uploads.append(remote)
+        return {"ok": True}
+
+    async def file_delete(self, path: str,
+                          no_trash: bool = False) -> dict[str, Any]:
+        self.deletes.append((path, no_trash))
+        return {"ok": True}
+
     async def run_detached(self, cmdline: str, workdir: str = "",
                            stdout_path: str = "", stderr_path: str = "",
                            **kw: Any) -> dict[str, Any]:
@@ -59,10 +80,36 @@ class _ExecFake:
             (cmdline, workdir, stdout_path, stderr_path))
         hid = self.next_handle
         self.next_handle = "h-%04d" % (int(hid.split("-")[1]) + 1)
+        so = stdout_path or r"C:\Temp\o.log"
+        se = stderr_path or r"C:\Temp\e.log"
+        self.jobs[hid] = {"ok": True, "running": True, "exit_code": 0,
+                          "pid": 4321, "stdout_path": so,
+                          "stderr_path": se, "exited_ts": 0,
+                          "stdout_size": 0, "stderr_size": 0}
         return {"ok": True, "handle_id": hid, "pid": 4321,
-                "stdout_path": stdout_path or r"C:\Temp\o.log",
-                "stderr_path": stderr_path or r"C:\Temp\e.log",
+                "stdout_path": so, "stderr_path": se,
                 "started_ts": 1}
+
+    async def detached_status(self, handle_id: str) -> dict[str, Any]:
+        return dict(self.jobs.get(handle_id, {
+            "ok": True, "running": False, "exit_code": 0, "pid": 0,
+            "stdout_path": "", "stderr_path": "", "exited_ts": 0,
+            "stdout_size": 0, "stderr_size": 0}))
+
+    async def detached_tail(self, handle_id: str, bytes_wanted: int = 65536,
+                            stderr_too: bool = True) -> dict[str, Any]:
+        self.tail_calls.append((handle_id, bytes_wanted, stderr_too))
+        return {"ok": True,
+                "stdout_tail": self.tail_text["stdout"],
+                "stderr_tail": self.tail_text["stderr"] if stderr_too else "",
+                "stdout_total": self.tail_totals["stdout"],
+                "stderr_total": (self.tail_totals["stderr"]
+                                 if stderr_too else 0)}
+
+    async def detached_kill(self, handle_id: str) -> dict[str, Any]:
+        st = self.jobs.setdefault(handle_id, {})
+        st["running"] = False
+        return {"ok": True, "running": False, "exit_code": 1}
 
     async def run_shell(self, command: str, shell: str = "cmd",
                         workdir: str = "",

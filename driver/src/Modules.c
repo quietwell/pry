@@ -1,10 +1,20 @@
 #include "PryDriver.h"
 
-// Kernel modules: walk PsLoadedModuleList from our own DriverSection
-// (KLDR_DATA_TABLE_ENTRY — same layout as the user-mode LDR entry).
+// Kernel modules: walk the loaded-module list (KLDR_DATA_TABLE_ENTRY —
+// same layout as the user-mode LDR entry).
 // ZwQuerySystemInformation(SystemModuleInformation) is NOT used: recent
 // builds zero ImageBase there and the entry layout drifted (path moved to
 // +0x28), which yielded garbage names and useless bases.
+//
+// The anchor used to be our OWN DriverSection, which only exists when the
+// image was loaded by the kernel loader. A manually mapped image has no
+// DriverSection (and the driver object IoCreateDriver hands it has none
+// either), so the list head is resolved from ntoskrnl's exported
+// PsLoadedModuleList — the real head of the same list, obtained by name
+// through MmGetSystemRoutineAddress, with no code pattern scan and no
+// build-specific structure offsets. DriverSection is still accepted as a
+// fallback when the export cannot be resolved; when neither is available
+// the walk fails cleanly instead of guessing.
 // User modules: attached PEB->Ldr InLoadOrderModuleList walk under SEH
 // (64-bit list, or the 32-bit PEB32 list for WoW64 targets when
 // PRY_MOD_FLAG_WOW64 is set).
@@ -74,11 +84,34 @@ static VOID PryCopyKernelString(_In_ PCUNICODE_STRING Str, _Out_ WCHAR* Dst, _In
     RtlCopyMemory(Dst, Str->Buffer, (SIZE_T)w * sizeof(WCHAR));
 }
 
+// The loaded-module list head, resolved once and cached. NULL = neither
+// route produced an anchor; the caller must report that, not walk.
+static PLIST_ENTRY PryLoadedModuleListHead(VOID)
+{
+    static PLIST_ENTRY cached = NULL;
+    UNICODE_STRING name;
+    PLIST_ENTRY head;
+
+    if (cached) {
+        return cached;
+    }
+    RtlInitUnicodeString(&name, L"PsLoadedModuleList");
+    head = (PLIST_ENTRY)MmGetSystemRoutineAddress(&name);
+    if (head) {
+        cached = head;
+        return cached;
+    }
+    // Fallback: our own loader entry, when the kernel loader gave us one.
+    if (PryDriverObject && PryDriverObject->DriverSection) {
+        cached = &((PPRY_LDR_ENTRY)PryDriverObject->DriverSection)->InLoadOrderLinks;
+        return cached;
+    }
+    return NULL;
+}
+
 NTSTATUS PryKernelModules(_Out_writes_bytes_(CapacityBytes) PVOID Buffer, _In_ SIZE_T CapacityBytes,
                             _Out_ PUINT32 Count, _Out_ PUINT32 Required)
 {
-    PDRIVER_OBJECT drv = WdfDriverWdmGetDriverObject(WdfGetDriver());
-    PPRY_LDR_ENTRY self;
     PLIST_ENTRY head;
     NTSTATUS st;
     UINT32 cap, total = 0, written = 0;
@@ -87,11 +120,11 @@ NTSTATUS PryKernelModules(_Out_writes_bytes_(CapacityBytes) PVOID Buffer, _In_ S
     *Count = 0;
     *Required = 0;
     cap = (UINT32)(CapacityBytes / sizeof(PRY_MODULE_ENTRY));
-    if (!drv || !drv->DriverSection) {
-        return STATUS_INVALID_PARAMETER;
+    head = PryLoadedModuleListHead();
+    if (!head) {
+        PryLog("KERNMODS no loaded-module list anchor (PsLoadedModuleList unresolved)");
+        return STATUS_NOT_SUPPORTED;
     }
-    self = (PPRY_LDR_ENTRY)drv->DriverSection;
-    head = &self->InLoadOrderLinks;
 
     // the loader mutates this list under its lock; walking unlocked can tear,
     // so every dereference is guarded and a fault yields partial data

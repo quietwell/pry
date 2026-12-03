@@ -185,7 +185,7 @@ async def test_latest_pulls_newest_and_parses(tmp_path, monkeypatch):
     assert body["ok"] is True, body
     assert body["bugcheck"]["code"] == 0x133
     assert body["bugcheck"]["name"] == "DPC_WATCHDOG_VIOLATION"
-    assert body["params"] == [0, 100, 200, 0xFFFFF80000001234]
+    assert body["params"] == [0, 100, 200, "0xfffff80000001234"]
     # newest by mtime — the -02 file, not -01 and never the .txt.
     assert body["source"]["name"] == DUMP_NAME
     assert body["source"]["remote_path"] == DUMP_REMOTE
@@ -309,8 +309,9 @@ async def test_parse_carries_hex_mirrors(tmp_path, monkeypatch):
     assert body["faulting_va_hex"] == "0xfffff80000001234"
     assert body["context_hex"]["rip"] == "0xfffff80000001234"
     assert body["context_hex"]["rsp"] == "0xfffff80011119000"
-    # decimal originals stay untouched
-    assert body["params"][-1] == 0xFFFFF80000001234
+    # small decimal originals stay untouched; values past 2**53 are
+    # hex-stringified at the envelope edge (JSON doubles mangle them)
+    assert body["params"][-1] == "0xfffff80000001234"
 
 
 async def test_stack_action_reports_empty_region_honestly(tmp_path,
