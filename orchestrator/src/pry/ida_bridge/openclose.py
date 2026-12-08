@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import hashlib
 import json
 import logging
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,92 @@ log = logging.getLogger(__name__)
 # the 20-min "is it applying or wedged?" ambiguity from the kernel-PDB
 # engagement. Configurable per-bridge via cfg.pdb_apply_warn_s.
 _PDB_APPLY_WARN_S = 300.0
+_PDB_NAME_CHUNK = 4000
+_PDB_NAME_PAYLOAD_BYTES = 256_000
+
+
+def _ida_symbol_rows(rows: list[dict]) -> list[tuple[int, str, bool]]:
+    """One IDA-safe name per RVA; prefer the decorated public at a function.
+
+    DbgHelp's SymTagFunction names from public Microsoft PDBs are often
+    *already demangled*, even with SYMOPT_UNDNAME cleared. The corresponding
+    SymTagPublicSymbol carries the decorated `?Name@@...` at the same RVA.
+    Setting every record in order would overwrite that useful name.
+    """
+    grouped: dict[int, list[dict]] = {}
+    for row in rows:
+        if row.get("tag") not in ("function", "data", "public_symbol"):
+            continue
+        name = str(row.get("name") or "")
+        rva = int(row.get("rva") or 0)
+        # Live idalib 9.x reports ida_name.MAXNAMELEN=512. A longer PDB
+        # name cannot be stored faithfully in IDA; use a shorter alias at
+        # this RVA when one exists rather than manufacturing a truncated
+        # name that would fail verification.
+        if not name or len(name) >= 512 or rva < 0 or "\0" in name:
+            continue
+        grouped.setdefault(rva, []).append(row)
+    result = []
+    for rva, entries in sorted(grouped.items()):
+        best = max(entries, key=lambda x: (
+            x["tag"] == "public_symbol" and x["name"].startswith("?"),
+            x["tag"] == "function",
+            x["tag"] == "data",
+            -len(x["name"])))
+        result.append((rva, best["name"],
+                       any(x["tag"] == "function" for x in entries)))
+    return result
+
+
+def _pdb_canaries(rows: list[dict], count: int = 16) -> list[tuple[int, str]]:
+    """Spread stable, IDA-storable PDB names across the image's RVA range.
+
+    Many Microsoft PDBs expose SymTagFunction only as demangled C++ names
+    with `<`, spaces, and backticks which ida_name.set_name rejects. Use
+    decorated publics when no function has a decorated alias; a public
+    symbol at a code RVA still proves a PDB name landed there.
+    """
+    functions = {int(r["rva"]) for r in rows if r.get("tag") == "function"
+                 and not str(r.get("name") or "").startswith(
+                     ("__", "??_C@", "__imp_"))}
+    canonical = _ida_symbol_rows(rows)
+    frequency = Counter(name for _, name, _ in canonical)
+    decorated = [(rva, name) for rva, name, _ in canonical
+                 if name.startswith("?") and not name.startswith(
+                     ("??_C@", "?__imp_")) and frequency[name] == 1]
+    function_decorated = [c for c in decorated if c[0] in functions]
+    if len(function_decorated) >= count:
+        choices = function_decorated
+    elif len(decorated) >= count:
+        choices = decorated
+    else:
+        choices = [(rva, name) for rva, name, _ in canonical
+                   if rva in functions and frequency[name] == 1
+                   and not name.startswith(("__", "??_C@", "__imp_"))]
+    if not choices:
+        return []
+    positions = [rva for rva, _ in choices]
+    low, high = positions[0], positions[-1]
+    indices = [min(bisect.bisect_left(positions, low + (high - low) * i //
+                                     max(1, count - 1)), len(choices) - 1)
+               for i in range(count)]
+    return [choices[i] for i in dict.fromkeys(indices)]
+
+
+def _pdb_name_chunks(rows: list[tuple[int, str, bool]]):
+    """Keep JSON transport under 256 KiB as well as 4000 names per call."""
+    chunk: list[tuple[int, str, bool]] = []
+    size = 0
+    for row in rows:
+        row_size = len(json.dumps(row, ensure_ascii=True)) + 1
+        if chunk and (len(chunk) >= _PDB_NAME_CHUNK
+                      or size + row_size > _PDB_NAME_PAYLOAD_BYTES):
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(row)
+        size += row_size
+    if chunk:
+        yield chunk
 
 
 class IdaOpenCloseMixin:
@@ -440,9 +528,14 @@ class IdaOpenCloseMixin:
         lock = self._pdb_locks.setdefault(name, asyncio.Lock())
         async with lock:
             if name not in self._pdb_state:
-                status = await self._apply_cached_pdb(name, binary_path)
-                self._pdb_state[name] = {"status": status or "unknown",
-                                         "detail": {}}
+                try:
+                    self._pdb_state[name] = await self._apply_cached_pdb(
+                        name, binary_path)
+                except Exception:  # noqa: BLE001 - open stays ready
+                    log.exception("ida_bridge: PDB apply failed for %s", name)
+                    self._pdb_state[name] = {
+                        "status": "failed", "detail": {"hint": "PDB apply raised; "
+                                                      "check the orchestrator log"}}
             return self._pdb_state[name]
 
     async def _probe_ida_status(self, name: str) -> dict[str, Any]:
@@ -476,72 +569,144 @@ class IdaOpenCloseMixin:
             return {}
         return data if isinstance(data, dict) else {}
 
-    # IDA's PDB plugin "load PDB file" mode: the path goes into the
-    # "$ pdb" netnode and call code 3 tells the plugin to read the
-    # request from there instead of prompting. The base goes in
-    # altval(0) and the path in supstr(0) (the SDK's call-code 2
-    # contract, which call code 3 reuses silently). Call shape
-    # ``ida_loader.load_and_run_plugin(name: str, arg: int) -> bool``
-    # verified against the IDAPython reference and the published
-    # "$ pdb" idiom — idalib itself is NOT importable on the build host
-    # (no IDA install), so this exact snippet still needs one live run
-    # on the lab to confirm.
+    # Live diagnosis (2026-12-08, idalib 9.x, copied udwm.dll VA-layout
+    # dump): call codes 3 and 2 both returned True, but the IDA name
+    # count stayed 1041 and three known function RVAs remained sub_...
+    # Direct ida_name.set_name on a decorated public succeeded. Thus the
+    # plugin's bool is *not* evidence that symbols landed: verify canaries
+    # after every apply and fall back to writing PDB names directly.
     _PDB_APPLY_SNIPPET = (
-        "import ida_loader, ida_nalt, ida_netnode\n"
+        "import ida_loader, ida_nalt, ida_netnode, ida_auto\n"
         "n = ida_netnode.netnode()\n"
         "n.create('$ pdb')\n"
         "n.altset(0, ida_nalt.get_imagebase())\n"
         "n.supset(0, {pdb_path})\n"
         "result = bool(ida_loader.load_and_run_plugin('pdb', 3))\n"
+        "{auto_wait}"
     )
 
-    async def _apply_cached_pdb(self, name: str, binary_path: Path) -> str:
-        """Best-effort explicit PDB apply after a successful open.
-
-        IDA cannot auto-match the CodeView record of a pry VA-layout
-        module dump, so it opens such dumps with ``pdb: unknown`` even
-        though the matching PDB is already cached under
-        ``artifacts/symbols`` (the orchestrator's pdb cache). Fetch it
-        via :func:`pry.symbols.ensure_pdb` and drive IDA's PDB plugin on
-        it directly with :data:`_PDB_APPLY_SNIPPET`.
-
-        Returns ``""`` when nothing was attempted (no ``exec_idapython``
-        on this shim / no PDB reachable / resolve failure),
-        ``"matched"`` when the plugin accepted the PDB, ``"failed"``
-        when it ran and did not load. Never raises."""
-        if "exec_idapython" not in self._tools:
-            return ""
-        try:
-            from .. import symbols as _sym
-            pdb = await asyncio.to_thread(
-                _sym.ensure_pdb, str(binary_path),
-                self.cfg.pdb_cache_dir or str(self.artifacts_dir / "symbols"),
-                self.cfg.symbols_allow_download,
-                self.cfg.symbol_servers or None)
-        except Exception:  # noqa: BLE001 - no cached pdb: leave IDA's own apply
-            return ""
+    async def _exec_pdb_python(self, name: str, source: str) -> dict | None:
+        """One exec_idapython call; None for a shim/transport/script error."""
         try:
             args = await self.resolve_database(name)
-            args["source"] = self._PDB_APPLY_SNIPPET.format(
-                pdb_path=repr(str(pdb)))
-            text = await self.call_tool("exec_idapython", args)
-        except Exception:  # noqa: BLE001 - best-effort enrichment only
-            return "failed"
-        plugin_ok = False
-        if not text.startswith("ERROR:"):
-            try:
-                data = json.loads(text)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                data = None
-            if isinstance(data, dict):
-                plugin_ok = bool(data.get("result")) and \
-                    data.get("ok") is not False
-        # Re-probe and report matched/failed — a live ida_status that
-        # knows the pdb state wins over the plugin return value.
-        cls = _classify_pdb(await self._probe_ida_status(name))
-        if cls != "unknown":
-            return cls
-        return "matched" if plugin_ok else "failed"
+            text = await self.call_tool("exec_idapython", {
+                **args, "source": source})
+            data = json.loads(text) if not text.startswith("ERROR:") else None
+            return data if isinstance(data, dict) and data.get("ok") is not False \
+                else None
+        except Exception:  # noqa: BLE001 - a failed plugin still gets fallback
+            log.exception("ida_bridge: exec_idapython failed for %s", name)
+            return None
+
+    async def _verify_pdb_canaries(self, name: str,
+                                   canaries: list[tuple[int, str]]) -> dict:
+        source = (
+            "import ida_name, ida_nalt\n"
+            "base = ida_nalt.get_imagebase()\n"
+            f"rows = {repr(canaries)}\n"
+            "result = {'imagebase': base, 'checked': len(rows), "
+            "'matched': sum(ida_name.get_name(base + rva) == nm "
+            "for rva, nm in rows)}\n"
+        )
+        response = await self._exec_pdb_python(name, source)
+        result = response.get("result") if response else None
+        return result if isinstance(result, dict) else {}
+
+    async def _apply_pdb_names(self, name: str, rows: list[dict],
+                               *, create_functions: bool) -> int:
+        applied = 0
+        for chunk in _pdb_name_chunks(_ida_symbol_rows(rows)):
+            # A bounded JSON literal keeps the shim tools/call frame small.
+            source = (
+                "import ida_name, ida_nalt, ida_funcs\n"
+                f"rows = {repr(chunk)}\n"
+                "base = ida_nalt.get_imagebase()\n"
+                "ok = 0\n"
+                "for rva, nm, is_func in rows:\n"
+                f"    if is_func and {create_functions!r} and "
+                "not ida_funcs.get_func(base + rva):\n"
+                "        ida_funcs.add_func(base + rva)\n"
+                "    if ida_name.set_name(base + rva, nm, "
+                "ida_name.SN_NOWARN | ida_name.SN_NOCHECK | ida_name.SN_FORCE):\n"
+                "        ok += 1\n"
+                "result = ok\n")
+            response = await self._exec_pdb_python(name, source)
+            if response is None:
+                return applied
+            applied += _safe_int(response.get("result"))
+        return applied
+
+    async def _apply_cached_pdb(self, name: str, binary_path: Path) -> dict:
+        """Apply, verify against PDB canaries, and fall back to names only.
+
+        A true plugin return is only a hint; `matched` requires >=75% of
+        canaries actually present at the expected IDA imagebase+RVA.
+        """
+        if "exec_idapython" not in self._tools:
+            return {"status": "unknown", "detail": {}}
+        from .. import symbols as _sym
+        cache = self.cfg.pdb_cache_dir or str(self.artifacts_dir / "symbols")
+        servers = self.cfg.symbol_servers or None
+        try:
+            pdb = await asyncio.to_thread(
+                _sym.ensure_pdb, str(binary_path), cache,
+                self.cfg.symbols_allow_download, servers)
+        except _sym.SymbolError:
+            return {"status": "missing", "detail": {"pdb_path": ""}}
+        detail: dict[str, Any] = {
+            "pdb_path": str(pdb), "plugin_ok": False,
+            "canaries_checked": 0, "canaries_matched": 0,
+            "fallback_names_applied": 0}
+        try:
+            enumeration = await asyncio.to_thread(
+                _sym.enumerate_symbols, binary_path, cache,
+                self.cfg.symbols_allow_download, servers, undecorate=False)
+            rows = enumeration["symbols"]
+            if enumeration.get("symbol_source") != "pdb":
+                return {"status": "missing", "detail": detail}
+        except Exception:  # noqa: BLE001 - can't verify, don't claim matched
+            log.exception("ida_bridge: PDB enumeration failed for %s", name)
+            return {"status": "failed", "detail": detail}
+        canaries = _pdb_canaries(rows)
+        auto = self._session_auto.get(name, True)
+        plugin = await self._exec_pdb_python(
+            name, self._PDB_APPLY_SNIPPET.format(
+                pdb_path=repr(str(pdb)),
+                auto_wait="ida_auto.auto_wait()\n" if auto else ""))
+        detail["plugin_ok"] = bool(plugin and plugin.get("result"))
+        verified = await self._verify_pdb_canaries(name, canaries)
+        detail["imagebase"] = verified.get("imagebase")
+        detail["canaries_checked"] = _safe_int(verified.get("checked"))
+        detail["canaries_matched"] = _safe_int(verified.get("matched"))
+        try:
+            pe_base = await asyncio.to_thread(_sym._image_base, binary_path)
+            if verified.get("imagebase") is not None \
+                    and int(verified["imagebase"]) != pe_base:
+                detail["imagebase_mismatch"] = {
+                    "pe": pe_base, "ida": int(verified["imagebase"])}
+        except Exception:  # noqa: BLE001 - malformed/stripped PE, still can use RVA
+            pass
+        checked = detail["canaries_checked"]
+        if detail["plugin_ok"] and checked and \
+                detail["canaries_matched"] * 4 >= checked * 3:
+            return {"status": "matched", "detail": detail}
+        detail["plugin_canaries_matched"] = detail["canaries_matched"]
+        if self.cfg.pdb_name_fallback:
+            applied = await self._apply_pdb_names(
+                name, rows, create_functions=auto)
+            detail["fallback_names_applied"] = applied
+            if not auto:
+                detail["function_creation_skipped"] = True
+            if applied:
+                after = await self._verify_pdb_canaries(name, canaries)
+                detail["canaries_matched"] = _safe_int(after.get("matched"))
+                detail["imagebase"] = after.get("imagebase",
+                                                detail.get("imagebase"))
+                detail["hint"] = (
+                    "names only; types are not applied. Use "
+                    "symbols_manage(action='layout') for struct layouts.")
+                return {"status": "names_only", "detail": detail}
+        return {"status": "failed", "detail": detail}
 
     async def open_database(
         self, binary_path: Path, preferred_name: str | None = None,
