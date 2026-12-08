@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import IdaBridgeError
-from .helpers import _classify_pdb, _classify_symbols, _safe_int, _valid_session_name
+from .helpers import _classify_symbols, _safe_int, _valid_session_name
 
 log = logging.getLogger(__name__)
 
@@ -433,8 +433,7 @@ class IdaOpenCloseMixin:
                 "status": "ready", "session_id": sid, **envelope,
                 "symbols": _classify_symbols(probe),
                 "named_functions": _safe_int(probe.get("functions_count")),
-                "pdb": state["status"] if state["status"] != "unknown"
-                       else _classify_pdb(probe),
+                "pdb": state["status"],
                 "pdb_detail": state["detail"],
             }
         except asyncio.TimeoutError:
@@ -456,7 +455,7 @@ class IdaOpenCloseMixin:
 
           ``symbols``          loading | loaded | failed | none
           ``named_functions``  int (may be 0 during early load)
-          ``pdb``              matched | missing | failed | unknown
+          ``pdb``              matched | names_only | missing | failed | unknown
 
         Every envelope also carries ``open_elapsed_s`` so
         "symbols: loading for 20+ min" is visible without a stopwatch,
@@ -518,15 +517,17 @@ class IdaOpenCloseMixin:
         probe = await self._probe_ida_status(name)
         base["symbols"] = _classify_symbols(probe)
         base["named_functions"] = _safe_int(probe.get("functions_count"))
-        base["pdb"] = state["status"] if state["status"] != "unknown" \
-            else _classify_pdb(probe)
+        base["pdb"] = state["status"]
         base["pdb_detail"] = state["detail"]
         return base
 
-    async def _ensure_pdb_applied(self, name: str, binary_path: Path) -> dict:
+    async def _ensure_pdb_applied(self, name: str, binary_path: Path,
+                                  *, force: bool = False) -> dict:
         """Once per session, including ready transitions observed by polling."""
         lock = self._pdb_locks.setdefault(name, asyncio.Lock())
         async with lock:
+            if force:
+                self._pdb_state.pop(name, None)
             if name not in self._pdb_state:
                 try:
                     self._pdb_state[name] = await self._apply_cached_pdb(
@@ -627,7 +628,12 @@ class IdaOpenCloseMixin:
                 "not ida_funcs.get_func(base + rva):\n"
                 "        ida_funcs.add_func(base + rva)\n"
                 "    if ida_name.set_name(base + rva, nm, "
-                "ida_name.SN_NOWARN | ida_name.SN_NOCHECK | ida_name.SN_FORCE):\n"
+                # Live idalib: SN_FORCE can return True but leave the
+                # visible function name at sub_... (a hidden variation is
+                # created). SN_PUBLIC without SN_FORCE makes the name
+                # visible to both ida_name.get_name and decompilation.
+                "ida_name.SN_NOWARN | ida_name.SN_NOCHECK | "
+                "ida_name.SN_PUBLIC):\n"
                 "        ok += 1\n"
                 "result = ok\n")
             response = await self._exec_pdb_python(name, source)
@@ -640,7 +646,8 @@ class IdaOpenCloseMixin:
         """Apply, verify against PDB canaries, and fall back to names only.
 
         A true plugin return is only a hint; `matched` requires >=75% of
-        canaries actually present at the expected IDA imagebase+RVA.
+        canaries newly present at the expected IDA imagebase+RVA. Existing
+        names on a restored IDB cannot establish whether types were loaded.
         """
         if "exec_idapython" not in self._tools:
             return {"status": "unknown", "detail": {}}
@@ -669,6 +676,11 @@ class IdaOpenCloseMixin:
             return {"status": "failed", "detail": detail}
         canaries = _pdb_canaries(rows)
         auto = self._session_auto.get(name, True)
+        # A restored .i64 can already contain names from a previous
+        # names-only fallback. If they matched *before* this plugin call,
+        # the plugin's True return proves nothing about type application.
+        before = await self._verify_pdb_canaries(name, canaries)
+        detail["preexisting_canaries_matched"] = _safe_int(before.get("matched"))
         plugin = await self._exec_pdb_python(
             name, self._PDB_APPLY_SNIPPET.format(
                 pdb_path=repr(str(pdb)),
@@ -688,9 +700,16 @@ class IdaOpenCloseMixin:
             pass
         checked = detail["canaries_checked"]
         if detail["plugin_ok"] and checked and \
-                detail["canaries_matched"] * 4 >= checked * 3:
+                detail["canaries_matched"] * 4 >= checked * 3 and \
+                detail["preexisting_canaries_matched"] * 4 < checked * 3:
             return {"status": "matched", "detail": detail}
         detail["plugin_canaries_matched"] = detail["canaries_matched"]
+        if checked and detail["canaries_matched"] * 4 >= checked * 3:
+            detail["hint"] = (
+                "PDB names were already present before this apply; types "
+                "are not verified. Use symbols_manage(action='layout') "
+                "for struct layouts.")
+            return {"status": "names_only", "detail": detail}
         if self.cfg.pdb_name_fallback:
             applied = await self._apply_pdb_names(
                 name, rows, create_functions=auto)
@@ -770,8 +789,7 @@ class IdaOpenCloseMixin:
                 "status": "ready", "session_id": sid, **envelope,
                 "symbols": _classify_symbols(probe),
                 "named_functions": _safe_int(probe.get("functions_count")),
-                "pdb": state["status"] if state["status"] != "unknown"
-                       else _classify_pdb(probe),
+                "pdb": state["status"],
                 "pdb_detail": state["detail"],
             }
         except asyncio.TimeoutError:
@@ -918,7 +936,7 @@ class IdaOpenCloseMixin:
     }
 
     # actions that don't map to a shim tool — handled entirely bridge-side
-    BRIDGE_ACTIONS = ("open_async", "open_status")
+    BRIDGE_ACTIONS = ("open_async", "open_status", "apply_pdb")
 
     async def ida_manage(self, action: str, name: str | None = None,
                          args: dict[str, Any] | None = None,
@@ -943,6 +961,20 @@ class IdaOpenCloseMixin:
             await self.ensure_started()
             return json.dumps(await self.open_status(name))
         await self.ensure_started()
+        if action == "apply_pdb":
+            if not name:
+                raise IdaBridgeError("ida_manage apply_pdb requires 'name'")
+            if call_args_early.get("path"):
+                raise IdaBridgeError("ida_manage apply_pdb uses the session's "
+                                     "original image; path= override is not supported")
+            if name not in self._sessions and name in self._manifest_sessions:
+                await self._maybe_lazy_reopen(name, owner=owner)
+            path = self._session_paths.get(name)
+            if not path or name not in self._sessions:
+                raise IdaBridgeError(f"ida_manage apply_pdb: no live session {name!r}")
+            state = await self._ensure_pdb_applied(name, Path(path), force=True)
+            return json.dumps({"name": name, "session_id": self._sessions[name],
+                               "pdb": state["status"], "pdb_detail": state["detail"]})
         if action == "open_async":
             path = call_args_early.pop("path", None)
             if not path:

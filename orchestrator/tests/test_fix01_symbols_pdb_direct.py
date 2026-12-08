@@ -554,10 +554,11 @@ async def test_info_reports_load_state(tmp_path, monkeypatch) -> None:
 # --------------------------------------------------------------------------- #
 
 # Fake shim offering idb_open + exec_idapython; the executed IDAPython
-# source is written to <tmp>/snippet.txt so the test can inspect it.
+# PDB plugin source is written to <tmp>/snippet.txt so the test can inspect it.
 _FAKE_IDA_SERVER = '''
 import json, sys
 OUT = {out!r}
+APPLIED = False
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -583,10 +584,16 @@ for line in sys.stdin:
         if name == "idb_open":
             text = "opened session sid_" + str(args.get("preferred_session_id", "x"))
         elif name == "exec_idapython":
-            with open(OUT, "w", encoding="utf-8") as fh:
-                fh.write(str(args.get("source", "")))
-            text = json.dumps({{"ok": True, "result": True,
-                               "result_type": "bool"}})
+            source = str(args.get("source", ""))
+            if "load_and_run_plugin" in source:
+                APPLIED = True
+                with open(OUT, "w", encoding="utf-8") as fh:
+                    fh.write(source)
+                value = True
+            else:
+                value = {{"checked": 1, "matched": int(APPLIED),
+                          "imagebase": 0x400000}}
+            text = json.dumps({{"ok": True, "result": value}})
         else:
             text = "called " + str(name)
         result = {{"content": [{{"type": "text", "text": text}}],
@@ -603,7 +610,8 @@ for line in sys.stdin:
 '''
 
 
-async def test_open_applies_cached_pdb_via_netnode(tmp_path) -> None:
+async def test_open_applies_cached_pdb_via_netnode(
+        tmp_path, monkeypatch) -> None:
     fake = tmp_path / "fake_idalib_mcp.py"
     fake.write_text(_FAKE_IDA_SERVER.format(out=str(tmp_path / "snippet.txt")),
                     encoding="utf-8")
@@ -615,10 +623,17 @@ async def test_open_applies_cached_pdb_via_netnode(tmp_path) -> None:
     binary = tmp_path / "victim.exe"
     _write_minipe(binary, size_of_image=0x4000)
     cached = _seed_cache(tmp_path / "artifacts" / "symbols")
+    # The cache fixture is a placeholder, not a valid DbgHelp PDB. Supply a
+    # canary here and let the fake shim model it becoming visible after apply.
+    import pry.symbols as _s
+    monkeypatch.setattr(_s, "enumerate_symbols", lambda *a, **k: {
+        "symbols": [{"rva": 0x1000, "name": "CanaryFunction",
+                     "tag": "function", "size": 1}], "symbol_source": "pdb"})
     try:
         envelope = await b.open_database(binary, "victim")
         assert envelope["status"] == "ready"
         assert envelope["pdb"] == "matched"
+        assert envelope["pdb_detail"]["canaries_matched"] == 1
         snippet = (tmp_path / "snippet.txt").read_text(encoding="utf-8")
         assert "$ pdb" in snippet
         assert "load_and_run_plugin" in snippet
@@ -628,10 +643,9 @@ async def test_open_applies_cached_pdb_via_netnode(tmp_path) -> None:
         await b.stop()
 
 
-async def test_open_without_cached_pdb_leaves_pdb_unknown(
+async def test_open_without_cached_pdb_reports_missing(
         tmp_path, monkeypatch) -> None:
-    """No cached PDB reachable -> nothing is applied and the envelope
-    keeps the probe classification ('unknown' with no ida_status)."""
+    """No reachable PDB -> nothing is applied and the envelope says missing."""
     fake = tmp_path / "fake_idalib_mcp.py"
     fake.write_text(_FAKE_IDA_SERVER.format(out=str(tmp_path / "snippet.txt")),
                     encoding="utf-8")
@@ -651,7 +665,7 @@ async def test_open_without_cached_pdb_leaves_pdb_unknown(
     try:
         envelope = await b.open_database(binary, "victim")
         assert envelope["status"] == "ready"
-        assert envelope["pdb"] == "unknown"
+        assert envelope["pdb"] == "missing"
         assert not (tmp_path / "snippet.txt").exists()
     finally:
         await b.stop()

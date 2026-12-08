@@ -257,8 +257,8 @@ Debug, emulate, and binary analysis:
   coverage); `call` runs either side once. A pass is bounded by inputs
   + coverage.
 - `ida_manage` — headless idalib-mcp sessions: open/open_async/open_status/
-  list/close/schemas; every other action forwards verbatim as an
-  idalib-mcp tool name.
+  apply_pdb (re-apply/verify PDB names)/list/close/schemas; every other
+  action forwards verbatim as an idalib-mcp tool name.
 - `ghidra_manage` — headless Ghidra twin of `ida_manage` (opt-in
   `ghidra.enabled`): same session surface over one shared JVM/project.
 - `symbols_manage` — PDB symbol/type queries: info/ensure/resolve/search

@@ -66,14 +66,18 @@ def _safe_int(val: Any) -> int:
 
 def _classify_pdb(status: dict[str, Any]) -> str:
     """Map ``ida_status`` to one of
-    ``matched | missing | failed | unknown``.
+    ``matched | names_only | missing | failed | unknown``.
 
-    The extension's ``ida_status()`` may grow a ``pdb_matched`` field
-    (C2-3); until then this stays at ``unknown``. Callers get a
-    consistent slot in the envelope either way.
+    The bridge sets ``matched`` only after canaries agree with IDA names;
+    ``names_only`` is its direct dbghelp-name fallback or preexisting names
+    whose types could not be verified.
+    The pure helper keeps the legacy ``pdb_matched`` mapping for callers,
+    but ready envelopes use only the verified bridge state; a shim probe
+    alone cannot prove names were applied.
     """
     val = status.get("pdb")
-    if isinstance(val, str) and val in ("matched", "missing", "failed"):
+    if isinstance(val, str) and val in (
+            "matched", "names_only", "missing", "failed", "unknown"):
         return val
     matched = status.get("pdb_matched")
     if matched is True:

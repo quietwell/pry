@@ -75,7 +75,7 @@ _ENUM_TOOLS: dict[str, tuple[str, str]] = {
 # Short verbs of the deliberately-enum-less tools (still pinned).
 _OPEN_TOOLS: dict[str, list[str]] = {
     "ida_manage": ["actions", "list", "schemas", "tools", "health",
-                   "open", "open_async", "open_status", "close",
+                   "open", "open_async", "open_status", "apply_pdb", "close",
                    "dump_layout"],
     "ghidra_manage": ["actions", "list", "schemas", "tools", "health",
                       "open", "open_async", "open_status", "close",

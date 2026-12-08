@@ -6,9 +6,12 @@ import ast
 import json
 from pathlib import Path
 
+import pytest
+
 from pry import symbols as sym
 from pry.config import PryConfig
 from pry.ida_bridge import IdaBridge, IdaConfigLite
+from pry.ida_bridge.errors import IdaBridgeError
 from pry.ida_bridge.openclose import _ida_symbol_rows, _pdb_canaries, _pdb_name_chunks
 
 
@@ -89,7 +92,7 @@ async def test_config_uses_symbol_settings(tmp_path, monkeypatch):
 
 
 def _fake_pdb(tmp_path, monkeypatch, *, count=16, plugin_ok=True,
-              plugin_matches=0):
+              plugin_matches=0, preexisting_matches=0):
     bridge = _bridge(tmp_path, monkeypatch)
     bridge._tools["exec_idapython"] = {}
     bridge._session_auto["module"] = True
@@ -105,16 +108,18 @@ def _fake_pdb(tmp_path, monkeypatch, *, count=16, plugin_ok=True,
     monkeypatch.setattr(sym, "_image_base", lambda *a: 0x400000)
     calls = []
     fallback_seen = False
+    plugin_seen = False
 
     async def resolve(_name, **_kwargs):
         return {"database": "sid"}
 
     async def call(_tool, args):
-        nonlocal fallback_seen
+        nonlocal fallback_seen, plugin_seen
         source = args["source"]
         calls.append(source)
         if "load_and_run_plugin" in source:
             fallback_seen = False
+            plugin_seen = True
             result = plugin_ok
         elif "ida_name.set_name" in source:
             fallback_seen = True
@@ -123,7 +128,8 @@ def _fake_pdb(tmp_path, monkeypatch, *, count=16, plugin_ok=True,
         else:
             result = {"checked": min(16, count), "matched": (
                 min(16, count) if fallback_seen
-                else plugin_matches), "imagebase": 0x500000}
+                else plugin_matches if plugin_seen
+                else preexisting_matches), "imagebase": 0x500000}
         return json.dumps({"ok": True, "result": result})
 
     monkeypatch.setattr(bridge, "resolve_database", resolve)
@@ -137,9 +143,20 @@ async def test_plugin_success_requires_canaries(tmp_path, monkeypatch):
     state = await bridge._ensure_pdb_applied("module", binary)
     assert state["status"] == "matched"
     assert state["detail"]["plugin_ok"] is True
+    assert state["detail"]["preexisting_canaries_matched"] == 0
     assert state["detail"]["canaries_matched"] == 16
     assert state["detail"]["imagebase_mismatch"] == {
         "pe": 0x400000, "ida": 0x500000}
+    assert not any("ida_name.set_name" in s for s in calls)
+
+
+async def test_preexisting_names_do_not_prove_plugin_types(tmp_path, monkeypatch):
+    bridge, binary, _, calls = _fake_pdb(
+        tmp_path, monkeypatch, plugin_matches=16, preexisting_matches=16)
+    state = await bridge._ensure_pdb_applied("module", binary)
+    assert state["status"] == "names_only"
+    assert state["detail"]["preexisting_canaries_matched"] == 16
+    assert state["detail"]["fallback_names_applied"] == 0
     assert not any("ida_name.set_name" in s for s in calls)
 
 
@@ -153,6 +170,8 @@ async def test_plugin_true_without_names_falls_back_chunked(tmp_path, monkeypatc
     assert state["detail"]["fallback_names_applied"] == 9000
     assert state["detail"]["canaries_matched"] == 16
     assert len([s for s in calls if "ida_name.set_name" in s]) == 3
+    assert all("SN_PUBLIC" in s for s in calls if "ida_name.set_name" in s)
+    assert not any("SN_FORCE" in s for s in calls if "ida_name.set_name" in s)
     assert "types are not applied" in state["detail"]["hint"]
 
 
@@ -229,6 +248,41 @@ async def test_shared_session_reuses_pdb_state(tmp_path, monkeypatch):
         binary, preferred_name="module", owner="second", share=True)
     assert joined["shared"] and joined["pdb"] == "names_only"
     assert len(calls) == first
+
+
+async def test_apply_pdb_forces_reapply(tmp_path, monkeypatch):
+    bridge, binary, _, calls = _fake_pdb(tmp_path, monkeypatch)
+    bridge._sessions["module"] = "sid"
+    bridge._session_paths["module"] = str(binary)
+
+    async def started():
+        return None
+
+    monkeypatch.setattr(bridge, "ensure_started", started)
+    await bridge._ensure_pdb_applied("module", binary)
+    first = len(calls)
+    reply = json.loads(await bridge.ida_manage("apply_pdb", "module"))
+    assert reply["pdb"] == "names_only"
+    assert reply["pdb_detail"]["preexisting_canaries_matched"] == 16
+    assert len(calls) > first
+
+
+async def test_apply_pdb_rejects_missing_session_and_image_override(
+        tmp_path, monkeypatch):
+    bridge, binary, _, _ = _fake_pdb(tmp_path, monkeypatch)
+
+    async def started():
+        return None
+
+    monkeypatch.setattr(bridge, "ensure_started", started)
+    with pytest.raises(IdaBridgeError, match="requires 'name'"):
+        await bridge.ida_manage("apply_pdb")
+    with pytest.raises(IdaBridgeError, match="no live session"):
+        await bridge.ida_manage("apply_pdb", "module")
+    bridge._sessions["module"] = "sid"
+    bridge._session_paths["module"] = str(binary)
+    with pytest.raises(IdaBridgeError, match="path= override"):
+        await bridge.ida_manage("apply_pdb", "module", {"path": "other.dll"})
 
 
 def test_pdb_canary_prefers_decorated_public_and_chunks():

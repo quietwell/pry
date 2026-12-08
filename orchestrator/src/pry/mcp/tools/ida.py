@@ -44,7 +44,7 @@ _DECOMPILER_COVERAGE_ACTIONS = frozenset({
 # runtime input (unknown actions keep passing through to the shim).
 IDA_KNOWN_ACTIONS = [
     "actions",
-    "open", "open_async", "open_status",
+    "open", "open_async", "open_status", "apply_pdb",
     "list", "schemas", "tools",
     "close",
     "health", "dump_layout",
@@ -73,7 +73,11 @@ _IDA_ACTION_HELP = {
     "open_status": {"one_liner": "poll an async open",
                     "key_args": "name",
                     "example": "ida_manage(action='open_status', "
-                               "name='big.sys')"},
+                                "name='big.sys')"},
+    "apply_pdb": {"one_liner": "re-apply and verify the cached PDB on a "
+                               "live session; fall back to dbghelp names",
+                  "key_args": "name",
+                  "example": "ida_manage(action='apply_pdb', name='udwm.dll')"},
     "close": {"one_liner": "close an IDA session",
               "key_args": "name, force",
               "example": "ida_manage(action='close', name='x.sys')"},
@@ -155,7 +159,8 @@ def register(mcp, ctx: Context) -> None:
                              "'complete' inlines the full payload."))] = "summary"
                          ) -> str:
         """IDA analysis proxied to headless idalib-mcp — open/open_async/
-        open_status manage persistent idb sessions; every other action is
+        open_status manage persistent idb sessions; apply_pdb forces PDB
+        re-application on a live session; every other action is
         an idalib tool name forwarded verbatim (action='schemas' lists the
         full inventory, 'tools' a light one). Slow/oversize calls convert
         to background jobs (ida_job_*).

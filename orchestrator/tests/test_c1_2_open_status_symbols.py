@@ -68,6 +68,7 @@ def test_c1_2_classify_pdb_string_wins():
     assert _classify_pdb({"pdb": "matched"}) == "matched"
     assert _classify_pdb({"pdb": "failed"}) == "failed"
     assert _classify_pdb({"pdb": "missing"}) == "missing"
+    assert _classify_pdb({"pdb": "names_only"}) == "names_only"
 
 
 def test_c1_2_classify_pdb_unknown_when_absent():
@@ -299,18 +300,17 @@ async def test_c1_2_open_envelope_carries_symbols_triple(
         await bridge.stop()
 
 
-async def test_c1_2_open_envelope_pdb_matched_bool(
+async def test_c1_2_open_envelope_does_not_trust_probe_bool(
     bridge: IdaBridge, tmp_path: Path,
 ):
-    """When the extension exposes ``pdb_matched=True`` (C2-3 hookup)
-    the envelope reports ``pdb=matched`` instead of unknown."""
+    """Without exec_idapython, an ida_status bool cannot verify PDB names."""
     binary = tmp_path / "victim.exe"
     binary.write_bytes(b"MZ\x90\x00fake")
     try:
         env = json.loads(await bridge.ida_manage(
             "open", "pdb_ok", {"path": str(binary)}))
         assert env["status"] == "ready"
-        assert env["pdb"] == "matched", env
+        assert env["pdb"] == "unknown", env
         assert env["symbols"] == "loaded", env
         assert env["named_functions"] == 1, env
     finally:

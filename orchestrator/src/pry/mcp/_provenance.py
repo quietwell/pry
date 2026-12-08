@@ -181,7 +181,7 @@ _TABLE: dict[str, dict[str, str]] = {
         "actions": _TRUSTED,
         "list": _TARGET, "schemas": _TARGET, "tools": _TARGET,
         "health": _TARGET, "open": _TARGET, "open_async": _TARGET,
-        "open_status": _TARGET, "close": _TARGET,
+        "open_status": _TARGET, "apply_pdb": _TARGET, "close": _TARGET,
         "dump_layout": _TARGET,
     },
     "ghidra_manage": {
@@ -294,6 +294,7 @@ _TABLE: dict[str, dict[str, str]] = {
     "symbols_manage": {
         "actions": _TRUSTED,
         "info": _TARGET, "ensure": _TARGET, "resolve": _TARGET,
+        "search": _TARGET,
         "lookup": _TARGET, "layout": _TARGET, "struct_info": _TARGET,
         "resolve_member": _TARGET, "enum_info": _TARGET,
         "layouts": _TARGET,
