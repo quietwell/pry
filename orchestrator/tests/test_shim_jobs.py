@@ -17,6 +17,21 @@ from pathlib import Path
 import pytest
 
 SHIM_PATH = Path(__file__).parent.parent / "idalib_stdio_shim.py"
+_STUBBED: list[str] = []
+_MISSING = object()
+_STUB_ATTRS = {
+    "anyio": ("run",),
+    "mcp": ("ClientSession",),
+    "mcp.types": ("TextContent", "Tool"),
+    "mcp.client.sse": ("sse_client",),
+    "mcp.server.lowlevel": ("Server",),
+    "mcp.server.stdio": ("stdio_server",),
+}
+_SAVED_ATTRS = {
+    (name, attr): getattr(sys.modules[name], attr, _MISSING)
+    for name, attrs in _STUB_ATTRS.items() if name in sys.modules
+    for attr in attrs
+}
 
 
 def _install_stubs() -> None:
@@ -26,7 +41,9 @@ def _install_stubs() -> None:
     for name in ("anyio", "mcp", "mcp.types", "mcp.client",
                  "mcp.client.sse", "mcp.server", "mcp.server.lowlevel",
                  "mcp.server.stdio"):
-        sys.modules.setdefault(name, types.ModuleType(name))
+        if name not in sys.modules:
+            sys.modules[name] = types.ModuleType(name)
+            _STUBBED.append(name)
     # mcp.types.TextContent / Tool: dataclass-ish stubs
     tt = sys.modules["mcp.types"]
     class TextContent:
@@ -66,6 +83,15 @@ _install_stubs()
 _spec = importlib.util.spec_from_file_location("pry_shim_under_test", SHIM_PATH)
 shim = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(shim)  # type: ignore[union-attr]
+# Keep stub references inside the imported shim, but restore global runtime
+# modules: other tests need the real ClientSession (and anyio.run).
+for (_name, _attr), _original in _SAVED_ATTRS.items():
+    if _original is _MISSING:
+        delattr(sys.modules[_name], _attr)
+    else:
+        setattr(sys.modules[_name], _attr, _original)
+for _name in _STUBBED:
+    sys.modules.pop(_name, None)
 
 
 async def test_stash_result_and_page_roundtrip() -> None:

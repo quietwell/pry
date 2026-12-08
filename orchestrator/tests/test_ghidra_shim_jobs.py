@@ -18,6 +18,19 @@ if str(_ORCH_DIR) not in sys.path:
 
 
 _STUBBED: list[str] = []
+_MISSING = object()
+_STUB_ATTRS = {
+    "mcp": ("ClientSession",),
+    "mcp.types": ("TextContent", "Content", "Tool"),
+    "mcp.client.sse": ("sse_client",),
+    "mcp.server.lowlevel": ("Server",),
+    "mcp.server.stdio": ("stdio_server",),
+}
+_SAVED_ATTRS = {
+    (name, attr): getattr(sys.modules[name], attr, _MISSING)
+    for name, attrs in _STUB_ATTRS.items() if name in sys.modules
+    for attr in attrs
+}
 
 
 def _install_stubs() -> None:
@@ -94,9 +107,14 @@ from ghidra_shim.jobs import (  # noqa: E402
     _stash_result,
 )
 
-# Stubs served their purpose (ghidra_shim.* modules hold bound
-# references); drop them so real `mcp` resolves normally for every other
-# test module in this run.
+# Stubs served their purpose (ghidra_shim.* modules hold bound references).
+# Restore real module attributes as well as modules created for this import:
+# a later FastMCP import otherwise captures `mcp.ClientSession = object`.
+for (_name, _attr), _original in _SAVED_ATTRS.items():
+    if _original is _MISSING:
+        delattr(sys.modules[_name], _attr)
+    else:
+        setattr(sys.modules[_name], _attr, _original)
 for _name in _STUBBED:
     sys.modules.pop(_name, None)
 
