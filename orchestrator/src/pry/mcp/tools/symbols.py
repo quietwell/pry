@@ -40,9 +40,11 @@ from .context import Context
 
 from ... import pdb_layout_cache as _plc
 from ... import symbols as _sym
+from .. import _coverage
+from ._runtime.envelope import _list_envelope
 
 
-SYMBOL_ACTIONS = ["info", "ensure", "resolve", "lookup", "lookup_batch",
+SYMBOL_ACTIONS = ["info", "ensure", "resolve", "search", "lookup", "lookup_batch",
                   "layout",
                   "struct_info", "resolve_member", "enum_info",
                   "layouts",
@@ -68,7 +70,14 @@ _SYMBOL_ACTION_HELP = {
                             "symbol='mod!Name', base | view",
                 "example": "symbols_manage(action='resolve', "
                            "module='ntoskrnl.exe', "
-                           "names=['PsLoadedModuleList','PiDDBCacheTable'])"},
+                            "names=['PsLoadedModuleList','PiDDBCacheTable'])"},
+    "search": {"one_liner": "wildcard/regex search over the module's PDB "
+                            "symbols (SymEnumSymbolsW) -> name, rva, size, "
+                            "tag (+va with base=/view=); paged",
+               "key_args": "path | module, mask, regex, sym_kind, base | view, "
+                           "limit/offset/cursor, summary",
+               "example": "symbols_manage(action='search', module='udwm.dll', "
+                          "mask='*Composition*', sym_kind='function')"},
     "lookup": {"one_liner": "RVA/VA -> nearest symbol + displacement "
                             "(SymFromAddrW); displacement > max_disp "
                             "flags confidence:'low' — nearest-match "
@@ -500,6 +509,10 @@ def register(mcp, ctx: Context) -> None:
             pdb_guid: str = "", pdb_age: int | str = 0,
             pdb_name: str = "", max_disp: int | str = 0x1000,
             fallback: str = "",
+            mask: str = "", regex: str = "", sym_kind: str = "",
+            case_sensitive: bool = False, decorated: bool = False,
+            limit: int = 0, fields: list[str] | None = None,
+            filter: str = "", summary: bool = False,
             # --- Wave 3 Phase D (§5.2): batched VA -> symbol -------------
             vas: list[int | str] | None = None) -> str:
         """PDB-backed symbol + type queries — dbghelp on the orchestrator,
@@ -698,6 +711,54 @@ def register(mcp, ctx: Context) -> None:
                 return _j({"ok": False, "kind": "module_not_found",
                            "error": str(exc)})
 
+            if action == "search":
+                kinds = tuple(k.strip().lower() for k in sym_kind.split(",")
+                              if k.strip())
+                if set(kinds) - {"function", "data", "public"}:
+                    return _j({"ok": False, "kind": "bad_arg",
+                               "error": "sym_kind= accepts function, data, "
+                                        "public (comma-separated)"})
+                try:
+                    # Check invalid patterns before potentially fetching a PDB.
+                    _sym.search_symbols([], mask, regex)
+                except ValueError as exc:
+                    return _j({"ok": False, "kind": "bad_arg", "error": str(exc)})
+                try:
+                    result = await asyncio.to_thread(
+                        _sym.enumerate_symbols, img, pdb_dir, allow_dl,
+                        servers, undecorate=not decorated)
+                except (_sym.SymbolError, OSError) as exc:
+                    return _j(_err_sym(exc))
+                rows = _sym.search_symbols(result["symbols"], mask, regex,
+                                           kinds, case_sensitive)
+                base_i = _addr(base, name="base") if base else None
+                if base_i is None and view:
+                    base_i = await _live_module_base(ctx, view, img_name, pid)
+                if base_i is not None:
+                    rows = [{**row, "va": base_i + row["rva"]}
+                            for row in rows]
+                src = result.get("symbol_source", "none")
+                extras = {"image": img_name, "symbol_source": src,
+                          "mask": mask, "regex": regex,
+                          "total_in_pdb": len(result["symbols"])}
+                if base_i is not None:
+                    extras["module_base"] = base_i
+                env = _list_envelope(
+                    rows, tool="symbols_manage", action="search",
+                    limit=limit, offset=_addr(offset, name="offset"),
+                    fields=fields or (), filter=filter, summary=summary,
+                    global_cap=ctx.cfg.mcp_max_items(), default_limit=200,
+                    extras=extras)
+                env["coverage"] = _coverage.coverage(
+                    "symbols", "complete" if src == "pdb"
+                    else "partial" if src == "export" else "unknown",
+                    *(["export_only"] if src == "export" else []))
+                if src == "export":
+                    env.setdefault("warnings", []).append(_EXPORT_ONLY_WARNING)
+                if not rows and src == "pdb":
+                    env["data"]["hint"] = "try regex= or a broader mask="
+                return _j(_hexify_dict(env))
+
             if action == "info":
                 try:
                     info = _sym.read_pdb_info(img)
@@ -848,14 +909,14 @@ def register(mcp, ctx: Context) -> None:
                                     best_va: int | None = None
                                     hits = 0
                                     for entry in entries:
-                                        needle, mask = _sp.parse_pattern(
+                                        needle, byte_mask = _sp.parse_pattern(
                                             entry.pattern)
                                         # Scan buf for a masked match.
                                         for i in range(
                                                 0, len(buf) - len(needle) + 1):
                                             ok = True
                                             for k in range(len(needle)):
-                                                if mask[k] and \
+                                                if byte_mask[k] and \
                                                         buf[i + k] != needle[k]:
                                                     ok = False
                                                     break

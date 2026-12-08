@@ -111,7 +111,7 @@ TOOL_PURPOSE: dict[str, str] = {
     'reconstruct_manage':
         'Reconstruct-and-verify one function: compile a C reconstruction into a DLL (host MSVC or clang-cl, x64 or x86; gated by `security.allow_host_compile`), then verify it against the original under Unicorn — explicit + boundary + coverage-guided inputs, every declared output compared, the original\'s block coverage reported. toolchains, compile, call (one run, no gate), verify. A pass is bounded by its inputs and coverage.',
     'symbols_manage':
-        'PDB-backed symbol/type queries: info, ensure (MSDL download/cache), resolve (name → RVA/VA), lookup (VA → nearest symbol), layout; IDA-dumped layout cache: struct_info, resolve_member, enum_info, layouts.',
+        'PDB-backed symbol/type queries: info, ensure (MSDL download/cache), resolve (name → RVA/VA), search (wildcard/regex over PDB symbols), lookup (VA → nearest symbol), layout; IDA-dumped layout cache: struct_info, resolve_member, enum_info, layouts.',
     'device_manage':
         "ioctl — send one CTL_CODE to a device (double-gated actuator; a bad code can bugcheck the target). ETW inventory lives on event_manage.",
     'cpu_manage':

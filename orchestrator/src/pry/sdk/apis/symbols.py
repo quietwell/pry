@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ...symbols import ensure_pdb, resolve_rvas
+from ...symbols import ensure_pdb, enumerate_symbols, resolve_rvas, search_symbols
 
 
 class SymbolsApi:
@@ -28,3 +28,10 @@ class SymbolsApi:
         ("pdb" | "export" | "none")."""
         return resolve_rvas(binary_path, names, self._cache_dir, self._allow_download,
                             self._servers)
+
+    def search(self, binary_path: str, mask: str = "", regex: str = "",
+               tags: tuple[str, ...] = ()) -> list[dict]:
+        """Filter cached PDB symbols by name and kind (or image exports)."""
+        result = enumerate_symbols(binary_path, self._cache_dir,
+                                   self._allow_download, self._servers)
+        return search_symbols(result["symbols"], mask, regex, tags)

@@ -323,6 +323,12 @@ NAME_IS_NOT_VIEW: dict[str, str] = {
 }
 
 OVERLOADED: dict[str, dict[str, str]] = {
+    "symbols_manage": {
+        "mask": "search: whole-name wildcard (*, ?); optional module! prefix",
+        "regex": "search: additional Python regex on symbol names",
+        "sym_kind": "search: function, data, public (comma-separated)",
+        "decorated": "search: return decorated names (for applying to IDA)",
+    },
     "memory_manage": {
         "value": ("write/value_scan: the value; resolve: module+offset or "
                   "VA; dt: type name; walk_list: next-pointer offset "

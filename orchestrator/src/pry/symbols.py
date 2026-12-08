@@ -15,11 +15,13 @@ ADDRESSES only — struct field layouts stay in recipes (_patterns.yaml).
 from __future__ import annotations
 
 import ctypes
+import fnmatch
 import os
 import re
 import threading
 import urllib.request
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -416,6 +418,47 @@ class _SYMBOL_INFOW(ctypes.Structure):
     ]
 
 
+_ENUM_CB = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
+    ctypes.c_int, ctypes.POINTER(_SYMBOL_INFOW), ctypes.c_uint32,
+    ctypes.c_void_p)
+
+
+def _dedupe_symbols(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the typed (function/data) record when a public duplicates it."""
+    unique: dict[tuple[int, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (row["rva"], row["name"])
+        previous = unique.get(key)
+        if previous is None or (previous["tag"] == "public_symbol"
+                                and row["tag"] != "public_symbol"):
+            unique[key] = row
+    return sorted(unique.values(), key=lambda row: (row["rva"], row["name"]))
+
+
+def search_symbols(rows: list[dict[str, Any]], mask: str = "",
+                   regex: str = "", tags: tuple[str, ...] = (),
+                   case_sensitive: bool = False) -> list[dict[str, Any]]:
+    """Whole-name wildcard, optional regex, and tag filters over cached rows.
+
+    An invalid regex raises ValueError for the MCP layer to report as bad_arg.
+    """
+    pattern = mask.split("!", 1)[-1] if "!" in mask else mask
+    allowed = {"public_symbol" if tag == "public" else tag for tag in tags}
+    try:
+        compiled = re.compile(regex, 0 if case_sensitive else re.IGNORECASE) \
+            if regex else None
+    except re.error as exc:
+        raise ValueError(f"invalid regex={regex!r}: {exc}") from exc
+    folded = pattern if case_sensitive else pattern.casefold()
+    return [
+        row for row in rows
+        if (not allowed or row["tag"] in allowed)
+        and (not pattern or fnmatch.fnmatchcase(
+            row["name"] if case_sensitive else row["name"].casefold(), folded))
+        and (compiled is None or compiled.search(row["name"]))
+    ]
+
+
 class _GUID(ctypes.Structure):
     _fields_ = [
         ("Data1", ctypes.c_uint32),
@@ -484,6 +527,11 @@ class DbgHelp:
         self._dll.SymUnloadModule64.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
         self._dll.SymFromNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
                                            ctypes.POINTER(_SYMBOL_INFOW)]
+        self._dll.SymEnumSymbolsW.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_wchar_p, _ENUM_CB,
+            ctypes.c_void_p]
+        self._dll.SymGetOptions.restype = ctypes.c_uint32
+        self._dll.SymSetOptions.argtypes = [ctypes.c_uint32]
         # SymFromAddrW for va->symbol+displacement, and the
         # SymGetTypeFromNameW/SymGetTypeInfo pair for the layout walk.
         self._dll.SymFromAddrW.argtypes = [
@@ -641,6 +689,54 @@ class DbgHelp:
                 out["symbol_source"] = src
                 return out
             finally:
+                self._unload_module(base)
+
+    def enumerate(self, pdb_path: str, image_size: int, image_base: int = 0,
+                  *, undecorate: bool = True) -> dict[str, Any]:
+        """List every address-bearing symbol in a PDB (or image exports)."""
+        with self._lock:
+            base = self._load_pdb(pdb_path, image_size, image_base)
+            # The dev-host dbghelp.dll defaults to 0x2 (SYMOPT_UNDNAME);
+            # temporarily clearing it for IDA must not affect resolve().
+            options = self._dll.SymGetOptions()
+            rows: list[dict[str, Any]] = []
+            callback_error: Exception | None = None
+
+            def collect(ptr, _size, _context):
+                nonlocal callback_error
+                try:
+                    sym = ptr.contents
+                    # The callback owns a variable-sized buffer: sym.Name is
+                    # declared as 256 wchar_t but names may be much longer.
+                    name = ctypes.wstring_at(
+                        ctypes.addressof(sym) + _SYMBOL_INFOW.Name.offset,
+                        sym.NameLen).rstrip("\0")
+                    rows.append({"name": name, "rva": int(sym.Address) - base,
+                                 "size": int(sym.Size),
+                                 "tag": _SYMTAG_NAMES.get(
+                                     int(sym.Tag), str(sym.Tag))})
+                    return 1
+                except Exception as exc:  # ctypes callbacks cannot raise
+                    callback_error = exc
+                    return 0
+
+            cb = _ENUM_CB(collect)  # keep alive through the native call
+            try:
+                self._dll.SymSetOptions(
+                    (options | 0x2) if undecorate else (options & ~0x2))
+                info = self._module_info_locked(base)
+                ok = self._dll.SymEnumSymbolsW(
+                    self._handle, base, "*", cb, None)
+                if callback_error is not None:
+                    raise SymbolError(f"SymEnumSymbolsW callback: {callback_error}")
+                if not ok and ctypes.get_last_error() not in (0, 259):
+                    raise SymbolError(
+                        f"SymEnumSymbolsW failed: {ctypes.get_last_error()}")
+                return {"symbols": _dedupe_symbols(rows),
+                        "symbol_source": info["symbol_source"],
+                        "num_syms": info["num_syms"]}
+            finally:
+                self._dll.SymSetOptions(options)
                 self._unload_module(base)
 
     def lookup(self, pdb_path: str, rva: int,
@@ -908,6 +1004,8 @@ class DbgHelp:
 
 
 _instance: DbgHelp | None = None
+_enum_cache: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+_enum_cache_lock = threading.Lock()
 
 
 def _dbghelp() -> DbgHelp:
@@ -952,6 +1050,26 @@ def resolve_rvas(binary_path: str | Path, names: list[str], cache_dir: str | Pat
     module, size, base = _module_source(binary_path, cache_dir,
                                         allow_download, servers)
     return _dbghelp().resolve(module, names, size, base)
+
+
+def enumerate_symbols(binary_path: str | Path, cache_dir: str | Path = "",
+                      allow_download: bool = True,
+                      servers: list[str] | None = None, *,
+                      undecorate: bool = True) -> dict[str, Any]:
+    """Cached full PDB enumeration; export-only when the PDB is unavailable."""
+    module, size, base = _module_source(binary_path, cache_dir,
+                                        allow_download, servers)
+    key = (module, os.path.getmtime(module), size, base, undecorate)
+    with _enum_cache_lock:
+        if key in _enum_cache:
+            _enum_cache.move_to_end(key)
+            return _enum_cache[key]
+        result = _dbghelp().enumerate(module, size, base,
+                                      undecorate=undecorate)
+        _enum_cache[key] = result
+        if len(_enum_cache) > 6:
+            _enum_cache.popitem(last=False)
+        return result
 
 
 def lookup_rva(binary_path: str | Path, rva: int, cache_dir: str | Path = "",

@@ -34,6 +34,7 @@ APPROVED_SCOPES: frozenset[str] = frozenset({
     "mem-read",        # memory_manage read/disasm/dt/dps byte windows
     "scan-window",     # memory_manage pattern_scan / pool_scan ranges
     "enumeration",     # memory_manage inventory listings (modules, handles, ...)
+    "symbols",         # complete PDB enumeration or partial exports only
     "static-analysis", # bin_manage cfg/xrefs/gadgets/ioctl_surface
     "decompiler",      # ida_manage / ghidra_manage decompile + xref
     "dump-threads",    # dump_manage parse / stack thread walks

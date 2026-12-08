@@ -504,6 +504,7 @@
         "lookup_batch",
         "resolve",
         "resolve_member",
+        "search",
         "struct_info"
       ],
       "alias_of": null,

@@ -260,8 +260,9 @@ Debug, emulate, and binary analysis:
   idalib-mcp tool name.
 - `ghidra_manage` — headless Ghidra twin of `ida_manage` (opt-in
   `ghidra.enabled`): same session surface over one shared JVM/project.
-- `symbols_manage` — PDB symbol/type queries: info/ensure/resolve/lookup/
-  layout + the IDA-dumped layout cache.
+- `symbols_manage` — PDB symbol/type queries: info/ensure/resolve/search
+  (wildcard/regex, paged names and RVAs)/lookup/layout + the IDA-dumped
+  layout cache.
 - `cpu_manage` — per-core MSR/CPUID reader: msr_read/cpuid/list_known_msrs.
 
 Devices, telemetry, dumps, and files:
