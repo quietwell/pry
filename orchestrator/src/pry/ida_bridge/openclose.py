@@ -339,13 +339,15 @@ class IdaOpenCloseMixin:
             # the same symbols/named_functions/pdb triple open_status
             # emits, so a caller who blocks through the open doesn't need
             # a follow-up poll to learn whether PDB actually matched.
-            applied = await self._apply_cached_pdb(name, binary_path)
+            state = await self._ensure_pdb_applied(name, binary_path)
             probe = await self._probe_ida_status(name)
             return {
                 "status": "ready", "session_id": sid, **envelope,
                 "symbols": _classify_symbols(probe),
                 "named_functions": _safe_int(probe.get("functions_count")),
-                "pdb": applied or _classify_pdb(probe),
+                "pdb": state["status"] if state["status"] != "unknown"
+                       else _classify_pdb(probe),
+                "pdb_detail": state["detail"],
             }
         except asyncio.TimeoutError:
             return {"status": "pending", **envelope,
@@ -420,12 +422,28 @@ class IdaOpenCloseMixin:
                     "session_id": task.result()}
         if elapsed is not None:
             base["open_elapsed_s"] = elapsed
-        # ready path: enrich with a best-effort ida_status probe.
+        # This is also the ready path for long opens. A fast initial
+        # open() call is not required for the PDB apply to run.
+        path = self._session_paths.get(name)
+        state = (await self._ensure_pdb_applied(name, Path(path))
+                 if path else {"status": "unknown", "detail": {}})
         probe = await self._probe_ida_status(name)
         base["symbols"] = _classify_symbols(probe)
         base["named_functions"] = _safe_int(probe.get("functions_count"))
-        base["pdb"] = _classify_pdb(probe)
+        base["pdb"] = state["status"] if state["status"] != "unknown" \
+            else _classify_pdb(probe)
+        base["pdb_detail"] = state["detail"]
         return base
+
+    async def _ensure_pdb_applied(self, name: str, binary_path: Path) -> dict:
+        """Once per session, including ready transitions observed by polling."""
+        lock = self._pdb_locks.setdefault(name, asyncio.Lock())
+        async with lock:
+            if name not in self._pdb_state:
+                status = await self._apply_cached_pdb(name, binary_path)
+                self._pdb_state[name] = {"status": status or "unknown",
+                                         "detail": {}}
+            return self._pdb_state[name]
 
     async def _probe_ida_status(self, name: str) -> dict[str, Any]:
         """Run ``ida_status`` against a live session; empty dict on failure.
@@ -497,7 +515,9 @@ class IdaOpenCloseMixin:
             from .. import symbols as _sym
             pdb = await asyncio.to_thread(
                 _sym.ensure_pdb, str(binary_path),
-                str(self.artifacts_dir / "symbols"), True)
+                self.cfg.pdb_cache_dir or str(self.artifacts_dir / "symbols"),
+                self.cfg.symbols_allow_download,
+                self.cfg.symbol_servers or None)
         except Exception:  # noqa: BLE001 - no cached pdb: leave IDA's own apply
             return ""
         try:
@@ -579,13 +599,15 @@ class IdaOpenCloseMixin:
             # sync and async open() paths hand the caller the same
             # symbols/named_functions/pdb triple (including the explicit
             # cached-PDB apply for pry VA-layout dumps).
-            applied = await self._apply_cached_pdb(name, binary_path)
+            state = await self._ensure_pdb_applied(name, binary_path)
             probe = await self._probe_ida_status(name)
             return {
                 "status": "ready", "session_id": sid, **envelope,
                 "symbols": _classify_symbols(probe),
                 "named_functions": _safe_int(probe.get("functions_count")),
-                "pdb": applied or _classify_pdb(probe),
+                "pdb": state["status"] if state["status"] != "unknown"
+                       else _classify_pdb(probe),
+                "pdb_detail": state["detail"],
             }
         except asyncio.TimeoutError:
             # Re-enter async path with the already-resolved public name so
@@ -690,6 +712,8 @@ class IdaOpenCloseMixin:
         self._co_owners.pop(name, None)
         self._session_paths.pop(name, None)
         getattr(self, "_session_auto", {}).pop(name, None)
+        self._pdb_state.pop(name, None)
+        self._pdb_locks.pop(name, None)
         self._open_started_at.pop(name, None)
         # rotate MRU after the session is really gone —
         # detach/handover paths already returned above (session stays

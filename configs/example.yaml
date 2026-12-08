@@ -122,6 +122,7 @@ ida:
   command: ["uv", "run", "idalib-mcp", "--stdio"]
   prefer_gui: false            # true: prefer an existing GUI IDA session
   open_timeout_s: 180          # idb_open + auto-analysis budget
+  pdb_name_fallback: true       # apply dbghelp names when IDA's PDB plugin misses
 
 # Ghidra engine — sibling of ida:, OFF by default. ghidra_manage stays
 # registered but answers a typed "disabled" error until this flips on.

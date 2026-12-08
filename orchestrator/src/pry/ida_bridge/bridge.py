@@ -61,6 +61,10 @@ class IdaBridge(
         # (the manifest used to hard-code True, so every lazy reopen
         # after a restart re-ran full auto-analysis).
         self._session_auto: dict[str, bool] = {}
+        # A PDB apply is idempotent per live session; concurrent ready polls
+        # share a lock and the same result.
+        self._pdb_state: dict[str, dict[str, Any]] = {}
+        self._pdb_locks: dict[str, asyncio.Lock] = {}
         # name -> (task, binary_path) for open_database_async: a caller
         # that gave up on the first open call can poll open_status without
         # triggering a second spawn. The task runs to completion regardless.

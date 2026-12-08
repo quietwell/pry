@@ -46,10 +46,15 @@ class IdaConfigLite:
     # open_database_async would have produced, so callers with tight gRPC
     # deadlines transparently fall back to polling open_status(name).
     open_soft_deadline_s: float = 8.0
+    pdb_cache_dir: str = ""
+    symbols_allow_download: bool = True
+    symbol_servers: list[str] = field(default_factory=list)
+    pdb_name_fallback: bool = True
 
     @classmethod
-    def from_config(cls, cfg: Any) -> "IdaConfigLite":
+    def from_config(cls, cfg: Any, root_cfg: Any = None) -> "IdaConfigLite":
         defaults = cls()
+        symbols = getattr(root_cfg, "symbols", None)
         return cls(
             enabled=getattr(cfg, "enabled", True),
             ida_path=getattr(cfg, "ida_path", ""),
@@ -59,4 +64,8 @@ class IdaConfigLite:
             open_soft_deadline_s=float(
                 getattr(cfg, "open_soft_deadline_s", defaults.open_soft_deadline_s)
             ),
+            pdb_cache_dir=str(root_cfg.pdb_cache_dir()) if root_cfg else "",
+            symbols_allow_download=getattr(symbols, "allow_download", True),
+            symbol_servers=list(getattr(symbols, "servers", []) or []),
+            pdb_name_fallback=getattr(cfg, "pdb_name_fallback", True),
         )

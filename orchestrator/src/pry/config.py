@@ -287,6 +287,7 @@ class IdaConfig:
     command: list[str] = field(default_factory=lambda: ["uv", "run", "idalib-mcp", "--stdio"])
     prefer_gui: bool = False
     open_timeout_s: int = 180
+    pdb_name_fallback: bool = True  # apply PDB names directly if IDA's plugin misses
 
 
 @dataclass

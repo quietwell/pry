@@ -114,7 +114,7 @@ def build_app(config_path: str | None):
         cfg.findings_db(),
         artifacts_dir=cfg.artifacts_dir(),
     )
-    bridge = IdaBridge(IdaConfigLite.from_config(cfg.ida), cfg.artifacts_dir())
+    bridge = IdaBridge(IdaConfigLite.from_config(cfg.ida, cfg), cfg.artifacts_dir())
     # Ghidra engine is opt-in (cfg.ghidra.enabled, default false) — no
     # shim/backend proc is spawned until it is, so a box without Java /
     # Ghidra / pyghidra runs exactly as before. Dormant-but-wired keeps
@@ -434,7 +434,7 @@ def main() -> None:
         _takeover(cfg.mcp.bind, cfg.mcp.port)
     if cfg.ida.enabled:
         try:
-            IdaBridge(IdaConfigLite.from_config(cfg.ida), cfg.artifacts_dir()).precheck()
+            IdaBridge(IdaConfigLite.from_config(cfg.ida, cfg), cfg.artifacts_dir()).precheck()
         except Exception as exc:
             logging.getLogger(__name__).warning("%s", exc)
     if getattr(cfg, "ghidra", None) is not None and cfg.ghidra.enabled:
