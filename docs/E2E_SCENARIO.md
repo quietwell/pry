@@ -22,7 +22,7 @@ with the target host/token filled in. MCP endpoint: http://127.0.0.1:8765/mcp.
 ## 1. Scripted sequence (no LLM)
 
 ```python
-# run with: uv run python docs/e2e_scenario.py   (see smoke_mcp.py for client boilerplate)
+# run with: uv run python scripts/e2e_scenario.py   (see smoke_mcp.py for client boilerplate)
 target_manage(action="connect")                                  # status shows driver+testsigning
 target_manage(action="driver_load", method="service")            # service path (HVCI off for map path)
 process_manage(action="list")                                    # kernel-side process iteration
