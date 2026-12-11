@@ -32,7 +32,6 @@ from pry.mcp._provenance import (
 # passthrough verb falls back to the tool default — covered below.
 _ENUM_TOOLS: dict[str, tuple[str, str]] = {
     "target_manage": ("pry.mcp.tools.target", "TARGET_ACTIONS"),
-    "memory_manage": ("pry.mcp.tools.mem", "_MEMORY_ACTIONS_MASTER"),
     "debug_manage": ("pry.mcp.tools.debug", "DEBUG_ACTIONS"),
     "bp_manage": ("pry.mcp.tools.bp", "BP_ACTIONS"),
     "cpu_manage": ("pry.mcp.tools.cpu", "CPU_ACTIONS"),
@@ -50,7 +49,6 @@ _ENUM_TOOLS: dict[str, tuple[str, str]] = {
     "event_manage": ("pry.mcp.tools.events", "EVENT_ACTIONS"),
     "symbols_manage": ("pry.mcp.tools.symbols", "SYMBOL_ACTIONS"),
     "dump_manage": ("pry.mcp.tools.dump", "DUMP_ACTIONS"),
-    "desktop_manage": ("pry.mcp.tools.screen", "_DESKTOP_ACTIONS_MASTER"),
     # taxonomy refactor — ten new canonical tools.
     "process_manage": ("pry.mcp.tools.process", "PROCESS_ACTIONS"),
     "thread_manage": ("pry.mcp.tools.thread", "THREAD_ACTIONS"),

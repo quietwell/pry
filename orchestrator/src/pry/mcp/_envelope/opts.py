@@ -112,17 +112,10 @@ def resolve_kind(tool: str, action: str, explicit: str | None = None) -> str:
 # picked from the "New default" column of the plan's paging table. Any
 # action not in this table falls back to `default_limit`.
 DEFAULT_LIMITS: dict[tuple[str, str], int] = {
-    # canonical ``memory_manage`` is the public home. The
-    # internal ``memory_manage`` dispatcher keeps its own entries so
-    # ``resolve_limit`` works whether the caller used the new name or
-    # the response was still envelope-stamped with the internal one.
-    ("memory_manage", "modules"):       64,
-    ("memory_manage", "vad"):           128,
-    ("memory_manage", "handles"):       128,
-    ("memory_manage", "process_list"):  64,
-    ("memory_manage", "pool_scan"):     64,
-    ("memory_manage", "pattern_scan"):  64,
-    ("memory_manage", "disasm"):        64,
+    # ``memory_manage`` is the public home; the internal dispatcher's
+    # responses are pinned to the same tool name on the way out
+    # (see ``_pin_tool_name`` in ``tools/memory.py``), so one set of
+    # entries covers both paths.
     ("memory_manage", "modules"):       64,
     ("memory_manage", "vad"):           128,
     ("memory_manage", "handles"):       128,
