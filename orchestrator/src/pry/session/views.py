@@ -14,6 +14,11 @@ from typing import TYPE_CHECKING, Any
 
 from ..agent_client import AgentClient
 
+def _utc_iso(ts: float) -> str:
+    """UTC ISO-8601 with a trailing ``Z`` (naive form, as before)."""
+    return _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).replace(tzinfo=None).isoformat() + "Z"
+
+
 if TYPE_CHECKING:
     from ..config import PryConfig
 
@@ -93,11 +98,11 @@ class SessionViewsMixin:
                 "configured_endpoint": cfg_endpoint,
                 "state": state,
                 "connected": True,
-                "connected_ts": _dt.datetime.utcfromtimestamp(client.connected_ts).isoformat() + "Z"
+                "connected_ts": _utc_iso(client.connected_ts)
                                 if client.connected_ts else None,
-                "last_seen_ts": _dt.datetime.utcfromtimestamp(client.last_seen_ts).isoformat() + "Z"
+                "last_seen_ts": _utc_iso(client.last_seen_ts)
                                 if client.last_seen_ts else None,
-                "last_op_ts": _dt.datetime.utcfromtimestamp(client.last_op_ts).isoformat() + "Z"
+                "last_op_ts": _utc_iso(client.last_op_ts)
                               if client.last_op_ts else None,
                 "seconds_since_last_op": round(now - last_op, 1) if last_op else None,
                 "primary": (name == self.primary),
