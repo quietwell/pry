@@ -22,21 +22,6 @@ def test_record_update_evidence(tmp_path: Path) -> None:
     led.close()
 
 
-def test_report_generation(tmp_path: Path) -> None:
-    led = FindingsLedger(tmp_path / "f.db")
-    sid = led.start_session("target-a")
-    fid = led.record(sid, "critical", "Auth bypass in agent token check", "empty token accepted")
-    led.add_evidence(fid, "command", "grpcurl -plaintext ... Status")
-    out = led.generate_report(tmp_path / "reports", sid, title="Unit Test Report")
-    md = Path(out["markdown"]).read_text(encoding="utf-8")
-    html = Path(out["html"]).read_text(encoding="utf-8")
-    assert "Auth bypass in agent token check" in md
-    assert "[CRITICAL]" in md
-    assert "Auth bypass" in html
-    assert "Unit Test Report" in html
-    led.close()
-
-
 def test_export_json(tmp_path: Path) -> None:
     import json
 

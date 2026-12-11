@@ -37,9 +37,7 @@ README_PATH = REPO_ROOT / "README.md"
 SKILL_PATH = REPO_ROOT / ".kilo" / "skills" / "pry" / "SKILL.md"
 
 # tool name -> (module, *_ACTIONS constant) collecting each tool's verb list,
-# or None for an open passthrough surface. ``findings_manage`` is the
-# deprecated alias of ``knowledge_manage`` and forwards its whole
-# surface, so it maps to the same constant. ida_manage / ghidra_manage
+# or None for an open passthrough surface. ida_manage / ghidra_manage
 # deliberately have NO action enum (every unknown verb is forwarded
 # verbatim to the analysis backend) — null in the catalog. Add new tools
 # HERE and regenerate the snapshot.

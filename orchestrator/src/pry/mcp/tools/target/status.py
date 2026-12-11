@@ -598,12 +598,6 @@ async def do_sysinfo(ctx, *, name: str) -> str:
     out["agent_uptime_ms"] = up if isinstance(up, int) else None
     out["agent_uptime_ms_source"] = "api" if isinstance(up, int) else "unknown"
 
-    # ---- deprecated alias (one release) ----------------------------------
-    # `patchguard_expected` reads as patchguard == "armed" where the
-    # verdict is known; where it is unknown the alias is null with the
-    # rest of the unknowns — never a bare false.
-    out["patchguard_expected"] = (
-        out["patchguard"] == "armed" if out["patchguard"] != "unknown" else None)
     # Item 12a: seed the per-view security-posture cache
     # (session/sysinfo_cache.py) with what this round-trip just measured —
     # memory_manage va_translate's VBS/SLAT caveat reuses it. Only a real
@@ -617,12 +611,7 @@ async def do_sysinfo(ctx, *, name: str) -> str:
                 note_posture(view, security_posture(hi))
             except Exception:  # noqa: BLE001 — cache seeding is best-effort
                 pass
-    warns = [
-        "deprecated: patchguard_expected is a one-release alias for "
-        "patchguard == 'armed' and will be removed next release — use "
-        "patchguard ('armed' | 'disabled_by_kd' | 'unknown')",
-    ]
-    return _j({"ok": True, **out, "warnings": warns})
+    return _j({"ok": True, **out})
 
 
 async def do_host_info(ctx, *, name: str,

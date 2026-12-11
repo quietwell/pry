@@ -126,8 +126,8 @@ def register(mcp, ctx: Context) -> None:
     # --------------------------------------------------------- knowledge_manage --
     # renamed from `findings_manage` to reflect the wider surface
     # (findings + notes + artifact index + tool-event breadcrumbs + IDA
-    # sessions + FTS search). `findings_manage` is preserved as a
-    # deprecation alias below.
+    # sessions + FTS search). The old `findings_manage` alias is gone
+    # (see the note at the end of this function).
 
     _KB_ACTION_HELP = {
         "actions": {"one_liner": "this list — per-verb help",

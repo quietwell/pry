@@ -813,7 +813,7 @@ function renderPosture() {
   const m = cur();
   const { agent } = statusAgent();
   const sig = [S.selected, m && m.connected, agent && POSTURE.map(([k]) => agent[k]),
-    agent && (agent.patchguard_state ?? agent.patchguard_expected), agent && agent.driver_present];
+    agent && agent.patchguard_state, agent && agent.driver_present];
   if (!changed("posture", sig)) return;
   const grid = $("posture-grid");
   const note = $("posture-note");
@@ -831,7 +831,7 @@ function renderPosture() {
       t.soft ? h("span", { class: "chip-soft", title: "driver absent — default value, not verified", text: "⚠" }) : null,
       h("span", { class: "chip-v", text: t.label }));
   });
-  const pg = agent.patchguard_state ?? agent.patchguard_expected;
+  const pg = agent.patchguard_state;
   if (pg != null && pg !== "") {
     const t = triState(pg);
     chips.push(h("div", { class: `chip ${t.state} wide`, title: "PatchGuard" },

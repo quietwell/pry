@@ -74,7 +74,7 @@ async def main() -> int:
                 return {"raw": text}
 
         # findings roundtrip (local-only)
-        rec = await call("findings_manage", {
+        rec = await call("knowledge_manage", {
             "action": "record", "severity": "info",
             "title": "smoke test finding", "description": "recorded by smoke_mcp.py",
         })
@@ -83,12 +83,12 @@ async def main() -> int:
             failures.append(f"findings record failed: {rec}")
         else:
             fid = (rec.get("data") or {}).get("finding_id") or rec.get("finding_id")
-            srch = await call("findings_manage", {"action": "search",
+            srch = await call("knowledge_manage", {"action": "search",
                                                   "q": "smoke test finding"})
             print("search:", json.dumps(srch)[:200])
             if not srch.get("ok"):
                 failures.append(f"search failed: {srch}")
-            upd = await call("findings_manage", {"action": "update",
+            upd = await call("knowledge_manage", {"action": "update",
                                                  "finding_id": fid,
                                                  "status": "closed"})
             print("update:", json.dumps(upd)[:200])

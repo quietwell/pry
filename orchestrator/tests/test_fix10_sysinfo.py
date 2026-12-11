@@ -11,8 +11,7 @@ Covers (plan pry-mcp-fixes §10a):
   absent (the old ``patchguard_expected`` proto default said false);
 * null + ``_source: "unknown"`` when host_info failed — never a proto
   default;
-* the deprecated ``patchguard_expected`` alias is present with the
-  ``deprecated`` warning, and both survive the finalize() pass.
+* the flat shape survives the finalize() pass untouched.
 """
 from __future__ import annotations
 
@@ -206,8 +205,7 @@ async def test_sysinfo_patchguard_armed_with_driver_absent() -> None:
     out = await _run(client)
     assert out["patchguard"] == "armed"
     assert out["patchguard_source"] == "api"
-    # the deprecated alias follows the derived verdict, not the proto default
-    assert out["patchguard_expected"] is True
+    assert "patchguard_expected" not in out
 
 
 async def test_sysinfo_patchguard_disabled_by_kd() -> None:
@@ -219,7 +217,6 @@ async def test_sysinfo_patchguard_disabled_by_kd() -> None:
         host_info=hi))
     assert out["patchguard"] == "disabled_by_kd"
     assert out["patchguard"] != "armed"
-    assert out["patchguard_expected"] is False
 
 
 # --------------------------------------------------------------------------- #
@@ -241,8 +238,6 @@ async def test_sysinfo_host_info_failed_gives_unknown_not_defaults() -> None:
     assert out["patchguard_source"] == "unknown"
     assert out["virtualization"] == "unknown"
     assert out["virtualization_source"] == "unknown"
-    # the deprecated alias is null too — never a bare false from no data
-    assert out["patchguard_expected"] is None
     # status()-sourced fields still populate
     assert out["os"] == "Windows 11"
     assert out["build"] == 26200
@@ -277,23 +272,20 @@ async def test_sysinfo_unknown_pair_source_reads_as_unknown() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# deprecated alias + warnings survive the finalize() pass
+# flat shape survives the finalize() pass
 # --------------------------------------------------------------------------- #
 
-async def test_sysinfo_deprecated_alias_with_warning() -> None:
+async def test_sysinfo_alias_removed() -> None:
     out = await _run(_FakeClient(status=_status_payload(),
                                  host_info=_host_info_payload()))
-    assert "patchguard_expected" in out
-    assert out["patchguard_expected"] == (out["patchguard"] == "armed")
-    warns = out.get("warnings") or []
-    assert any("deprecated" in w for w in warns), warns
+    assert "patchguard_expected" not in out
+    assert not any("deprecated" in w for w in (out.get("warnings") or []))
 
 
 async def test_sysinfo_flat_shape_survives_finalize() -> None:
     # The old bug lived in finalize(): _collapse_flag_wrappers stripped the
     # {value, confidence, note} caveats at the default verbosity. The flat
-    # shape must pass through untouched and the deprecated warning must
-    # surface at the envelope top level.
+    # shape must pass through untouched.
     client = _FakeClient(status=_status_payload(),
                          host_info=_host_info_payload())
     raw = await do_sysinfo(_FakeCtx(client), name="")
@@ -304,8 +296,7 @@ async def test_sysinfo_flat_shape_survives_finalize() -> None:
     _assert_no_wrappers(data)
     assert data["patchguard"] == "armed"
     assert data["kernel_debugger"] is False   # bare value, no wrapper
-    assert data["patchguard_expected"] is True
-    assert any("deprecated" in w for w in (env.get("warnings") or []))
+    assert "patchguard_expected" not in data
 
 
 # --------------------------------------------------------------------------- #

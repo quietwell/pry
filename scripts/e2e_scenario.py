@@ -115,12 +115,12 @@ async def main() -> int:
                              {"action": "decompile", "name": args.victim.split("\\")[-1]})
             print("decompile:", str(dec)[:200])
 
-        await call(client, "findings_manage", {
+        await call(client, "knowledge_manage", {
             "action": "record", "severity": "high", "title": "E2E scenario finding",
             "description": f"bp hit at rip={entry}; dump sha256={dump.get('sha256')}",
         })
-        rep = await call(client, "findings_manage", {"action": "generate_report"})
-        print("report:", rep)
+        rep = await call(client, "knowledge_manage", {"action": "export_json"})
+        print("report:", str(rep)[:300])
 
         await call(client, "debug_manage", {"action": "detach", "kill": True})
 

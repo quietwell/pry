@@ -2,9 +2,8 @@
 table must agree with the committed tool catalog.
 
 Convention (decided here): the SKILL count and README rows cover REAL
-tools only — the deprecated ``findings_manage`` alias does not count
-(it is documented inside ``knowledge_manage``'s row instead). So the
-count is 19 while the registry lists 20 names.
+tools only; the removed ``findings_manage`` alias is not listed
+anywhere (``knowledge_manage`` replaced it).
 """
 
 from __future__ import annotations

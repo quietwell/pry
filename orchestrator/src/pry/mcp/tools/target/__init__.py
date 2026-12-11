@@ -186,9 +186,7 @@ _TARGET_ACTION_HELP = {
                              "system_manufacturer, system_model, "
                              "driver_state, driver_present, "
                              "agent_uptime_ms. Unknown provenance is "
-                             "null + 'unknown', never a proto default. "
-                             "patchguard_expected is a deprecated "
-                             "alias of patchguard == 'armed'",
+                             "null + 'unknown', never a proto default.",
                 "key_args": "name",
                 "example": "target_manage(action='sysinfo')"},
     "host_info": {"one_liner": "host hardware/security-product inventory",

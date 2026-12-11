@@ -40,8 +40,7 @@ Three test files pin documented surfaces to a committed snapshot
   "run `uv run python scripts/gen_tool_catalog.py`" on drift).
 - `test_docs_drift.py` — `.kilo/skills/pry/SKILL.md` tool count and
   the `<!-- tool-table:start/end -->` region of `README.md` must match
-  the catalog (real tools only; the deprecated `findings_manage` alias
-  is not counted).
+  the catalog (real tools only).
 - `test_version.py` — `pyproject` `project.version` and `SERVER_VERSION`
   (date suffix ignored) must agree.
 
