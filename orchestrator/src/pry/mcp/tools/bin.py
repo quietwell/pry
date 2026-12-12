@@ -28,7 +28,7 @@ _BIN_ACTIONS = [
     # function extents from the exception directory (.pdata) and a
     # padding-only code-cave scan with a purity percentage.
     "functions", "caves",
-    "sec", "strings", "iocs", "entropy", "scan", "caps",
+    "sec", "strings", "iocs", "entropy", "scan", "pattern_scan", "caps",
     "funcs", "disasm_func", "xrefs", "paths", "callgraph", "cfg",
     "irp_surface", "ioctl_surface", "audit", "diff", "pseudo",
     "gadgets", "gadget_check", "chain_check",
@@ -104,10 +104,29 @@ _BIN_ACTION_HELP = {
                 "key_args": "path | sha256 | module+pid, buckets",
                 "example": "bin_manage(action='entropy', sha256='...')"},
     "scan": {"one_liner": "built-in signature + packer-section scan "
-                          "over the image (no custom pattern; use "
-                          "memory_manage scan_start for byte patterns)",
+                          "over the image (crypto tables, packer "
+                          "markers). For a CUSTOM byte pattern use "
+                          "bin_manage(action='pattern_scan') on the same "
+                          "source; memory_manage scan_start is for LIVE "
+                          "memory only",
              "key_args": "path | sha256 | module+pid",
              "example": "bin_manage(action='scan', sha256='...')"},
+    "pattern_scan": {"one_liner": "IDA-style byte-pattern search over "
+                                  "the source ('?' / '??' = one wildcard "
+                                  "byte, '6?' / '?F' pin a nibble). Each "
+                                  "hit carries file offset, RVA, VA, "
+                                  "containing section and whether it is "
+                                  "executable; a hit outside every "
+                                  "raw-backed section is reported with "
+                                  "in_section=false. Zero hits report "
+                                  "the longest matching prefix so a "
+                                  "stale signature shows where it "
+                                  "diverged",
+                     "key_args": "path | sha256 | module+pid, pattern, "
+                                 "limit, offset, fields, summary",
+                     "example": "bin_manage(action='pattern_scan', "
+                                "path='SteamService.dll', "
+                                "pattern='55 8B EC 83 EC ?? 53 56')"},
     "caps": {"one_liner": "capability inference — what the binary can "
                           "do (heuristic)",
              "key_args": "path | sha256 | module+pid",
@@ -184,7 +203,10 @@ _BIN_ACTION_HELP = {
 # Actions that only need the raw bytes — no PE parse attempted.
 # (Gadget actions scan exec regions of a PE when one parses, but a raw
 # blob is a valid source too — the whole buffer is treated as exec.)
+# pattern_scan is here too: a byte pattern is meaningful over a raw dump
+# with no parseable PE (the rows just come back without RVA/VA/section).
 _BYTES_ACTIONS = frozenset({"strings", "iocs", "entropy", "scan", "hashes",
+                            "pattern_scan",
                             "gadgets", "gadget_check", "chain_check"})
 
 _MAX_SOURCE_BYTES = 256 * 1024 * 1024  # refuse to ingest past this
@@ -200,6 +222,9 @@ _BIN_ADDR_KEYS = frozenset({
     # Gadget scan / emulation validation surfaces.
     "base_va", "start_ip", "end_ip", "chain_base", "sentinel_va",
     "scratch_va", "fault_va",
+    # pattern_scan hit rows: the buffer offset a hit sits at (file offset
+    # for a file-layout source) and the pattern byte that killed a miss.
+    "file_offset", "expected_byte",
 })
 _BIN_SIZE_KEYS = frozenset({
     "driver_size", "size_of_image", "overlay_size", "cert_size",
@@ -236,6 +261,9 @@ def register(mcp, ctx: Context) -> None:
                          layout: str = "auto",
                          min_len: int = 5,
                          buckets: int = 64,
+                         # pattern_scan: IDA-style byte pattern, '?'/'??'
+                         # per wildcard byte. Optional everywhere else.
+                         pattern: str = "",
                          target: Any = "",
                          func: Any = "",
                          compare_path: str = "",
@@ -283,7 +311,15 @@ def register(mcp, ctx: Context) -> None:
         code caves and entropy on a running process without the kernel
         agent. Per-verb help: bin_manage(action='actions')."""
         args = {"action": action, "path": path or sha256 or module,
-                "source": source}
+                "source": source,
+                # Forward the response-shaping kwargs so _guard's
+                # _opts_from_args honors them in finalize (mirror strips,
+                # projection, row-collapse, spill budget). Without these
+                # in `args` the per-call verbosity/fields were ignored on
+                # the way out, so verbosity='full' could not recover the
+                # `_int` mirrors on an address-bearing row.
+                "verbosity": verbosity, "fields": fields or [],
+                "filter": filter}
 
         async def run() -> Any:
             from ... import analysis as _an  # local import — cold path
@@ -330,11 +366,16 @@ def register(mcp, ctx: Context) -> None:
                         budget, origin, current_client_id(),
                         refresh=refresh, sha=data_sha)
                     if job.get("status") == "ready":
-                        return _jh({"ok": True, "kind": "analysis_ready",
-                                    "cached": True, "origin": origin,
-                                    "hint": "inventory is cached — engine "
-                                            "actions (funcs/xrefs/cfg/…) "
-                                            "return instantly now"})
+                        out = {"ok": True, "kind": "analysis_ready",
+                               "cached": True, "origin": origin,
+                               "hint": "inventory is cached — engine "
+                                       "actions (funcs/xrefs/cfg/…) "
+                                       "return instantly now"}
+                        # Re-primed from a finished job rather than found
+                        # in the cache: say which job it came from.
+                        if job.get("from_job"):
+                            out["from_job"] = job["from_job"]
+                        return _jh(out)
                     return _jh(_be.ajob_status(job["analyze_id"],
                                                current_client_id()))
                 gated = _be.maybe_start_job(
@@ -352,6 +393,7 @@ def register(mcp, ctx: Context) -> None:
             return await asyncio.to_thread(
                 _dispatch_bin, ctx, _an, action, data, img, img_base,
                                  min_len=min_len, buckets=buckets,
+                                 pattern=pattern,
                                  target=target, func=func,
                                  compare_path=compare_path,
                                  reachability=reachability,
@@ -878,6 +920,7 @@ def _parse_fill_bytes(spec: str):
 
 def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
                   img_base: int, *, min_len: int, buckets: int,
+                  pattern: str = "",
                   target: Any, func: Any, compare_path: str,
                   reachability: str, max_functions: int,
                   max_instructions: int, limit: int, offset: int,
@@ -1119,6 +1162,26 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
                                  "note": f"section {s.name!r} → {tag}"})
             rows.sort(key=lambda h: h["offset"])
         return _jh(_list_envelope(rows, kind="scan", **list_kw))
+    if action == "pattern_scan":
+        from ...analysis import patterns as _pat
+        try:
+            res = _pat.scan(data, img, pattern=pattern, base_va=img_base)
+        except _pat.PatternError as exc:
+            return _j({"ok": False, "kind": exc.kind, "error": str(exc),
+                       "hint": exc.hint})
+        rows = res.pop("hits")
+        extras = dict(res)
+        if extras.get("capped"):
+            extras["hint"] = (
+                f"{extras['hits_total']} hits, capped at {_pat.MAX_HITS} "
+                "rows (the paging total counts the returned rows, "
+                "hits_total the real figure) — the pattern is too short "
+                "to be a signature; pin more bytes")
+        elif not extras["hits_total"]:
+            extras["hint"] = ("no hit; prefix_probe says how far the "
+                              "pattern got before it diverged")
+        return _jh(_list_envelope(rows, kind="pattern_scan",
+                                  extras=extras, **list_kw))
     if action == "caps":
         imp = {e["name"] for d in img.imports for e in d["entries"]
                if e["name"]}

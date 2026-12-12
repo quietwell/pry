@@ -28,6 +28,7 @@
         "ioctl_surface",
         "irp_surface",
         "paths",
+        "pattern_scan",
         "pseudo",
         "scan",
         "sec",

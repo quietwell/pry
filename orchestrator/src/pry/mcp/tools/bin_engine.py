@@ -104,6 +104,17 @@ def _cached_analysis(data: bytes, view, budget: int,
 # timeouts even though to_thread keeps the loop alive, so big-engine
 # actions auto-kick a job instead of blocking: the caller polls
 # analyze_status, then re-issues and hits the warm cache.
+#
+# The retry MUST land somewhere. ``_ANALYSIS_CACHE`` alone could not carry
+# that promise: it is an LRU capped at _ANALYSIS_CACHE_CAP images, and the
+# job registry kept only counters, matching a job solely while its status
+# was "running". So once the entry aged out, every re-issue of the same
+# call started a NEW job and returned the same "poll, then re-issue, it
+# will hit the warm cache" hint — an unbounded re-queue with nothing ever
+# served. Finished jobs now RETAIN their Analysis (the same object the
+# cache holds, so no extra memory) and a repeat call re-primes the cache
+# from it; when the result is genuinely gone the envelope says so with
+# its own kind instead of quietly queueing again.
 # ---------------------------------------------------------------------------
 
 ENGINE_ACTIONS = frozenset({
@@ -116,6 +127,11 @@ _AJOBS: "OrderedDict[str, dict]" = OrderedDict()
 _AJOB_SEQ = [0]
 _AJOB_CAP = 32
 
+#: How many FINISHED jobs keep a strong reference to their Analysis.
+#: Matched to the analysis cache so retention costs nothing beyond what
+#: the cache already holds.
+_AJOB_RETAIN = _ANALYSIS_CACHE_CAP
+
 
 def _ajob_progress(job: dict) -> dict:
     eng = job.get("engine")
@@ -124,8 +140,32 @@ def _ajob_progress(job: dict) -> dict:
                             or job.get("insns_decoded", 0),
             "functions": (len(r.functions) if r is not None
                           else job.get("functions", 0)),
-            "budget": getattr(eng, "budget", 0),
-            "elapsed_s": round(time.time() - job["started_ts"], 1)}
+            # The engine handle only exists while the task runs, so
+            # reading the budget off it reported 0 both before the task
+            # started and after it finished — a display artifact that
+            # reads exactly like "no budget". The job record carries the
+            # real figure.
+            "budget": getattr(eng, "budget", 0) or job.get("budget", 0),
+            "elapsed_s": round(
+                (job.get("finished_ts") or time.time()) - job["started_ts"],
+                1)}
+
+
+def _finished_job_for(key: tuple) -> dict | None:
+    """The most recent FINISHED job for *key* (ready or error), if any."""
+    for job in reversed(_AJOBS.values()):
+        if job["key"] == key and job["status"] != "running":
+            return job
+    return None
+
+
+def _retain_analysis(job: dict) -> None:
+    """Keep this job's Analysis reachable, dropping the oldest beyond
+    :data:`_AJOB_RETAIN` so the registry can never outgrow the cache."""
+    holders = [j for j in _AJOBS.values() if j.get("analysis") is not None]
+    for old in holders[:max(0, len(holders) - _AJOB_RETAIN)]:
+        if old is not job:
+            old["analysis"] = None
 
 
 def _prune_ajobs() -> None:
@@ -152,6 +192,17 @@ def start_or_join_analysis(data: bytes, view, budget: int,
         with _CACHE_LOCK:
             if key in _ANALYSIS_CACHE:
                 return {"status": "ready", "cached": True}
+        # Cache aged out but a finished job still holds the result —
+        # re-prime rather than rebuild.
+        done = _finished_job_for(key)
+        if done is not None and done.get("analysis") is not None:
+            with _CACHE_LOCK:
+                _ANALYSIS_CACHE[key] = done["analysis"]
+                _ANALYSIS_CACHE.move_to_end(key)
+                while len(_ANALYSIS_CACHE) > _ANALYSIS_CACHE_CAP:
+                    _ANALYSIS_CACHE.popitem(last=False)
+            return {"status": "ready", "cached": True,
+                    "from_job": done["analyze_id"]}
     for job in _AJOBS.values():
         if job["key"] == key and job["status"] == "running":
             return job
@@ -160,8 +211,9 @@ def start_or_join_analysis(data: bytes, view, budget: int,
     job: dict[str, Any] = {
         "analyze_id": jid, "key": key, "kind": "engine",
         "status": "running", "origin": origin, "owner": owner,
+        "budget": int(budget),
         "started_ts": time.time(), "finished_ts": None,
-        "error": "", "task": None, "engine": None}
+        "error": "", "task": None, "engine": None, "analysis": None}
 
     async def _run() -> None:
         from ...analysis import engine as _eng
@@ -178,6 +230,10 @@ def start_or_join_analysis(data: bytes, view, budget: int,
             job["functions"] = len(analysis.functions)
             job["insns_decoded"] = analysis.insns_decoded
             job["truncated"] = analysis.truncated
+            # Keep the result reachable through the job so a re-issue
+            # after a cache eviction serves instead of re-queueing.
+            job["analysis"] = analysis
+            _retain_analysis(job)
         except Exception as exc:  # noqa: BLE001 — surfaced via status
             job["status"] = "error"
             job["error"] = f"{type(exc).__name__}: {exc}"
@@ -196,7 +252,15 @@ def maybe_start_job(action: str, data: bytes, img, img_base: int,
                     budget: int, origin: str, owner: str,
                     refresh: bool = False, sha: str = "") -> dict | None:
     """Gate for engine actions: ``None`` → run inline (small image or
-    warm cache); a dict envelope → job kicked, caller returns it."""
+    warm cache); a dict envelope → job kicked, caller returns it.
+
+    A SECOND background build for an image a finished job already covers
+    is refused rather than queued silently: the envelope then carries
+    ``kind='analysis_failed'`` (the earlier run errored) or
+    ``kind='analysis_incomplete'`` (it finished but the result is no
+    longer held), both naming the earlier job. Re-queueing is an explicit
+    caller choice via ``refresh=true``.
+    """
     view = _engine_view(None, data, img, img_base)
     exec_bytes = sum(e - s for s, e in view.exec_ranges())
     if exec_bytes <= _ENGINE_SYNC_MAX and not refresh:
@@ -207,19 +271,54 @@ def maybe_start_job(action: str, data: bytes, img, img_base: int,
         with _CACHE_LOCK:
             if key in _ANALYSIS_CACHE:
                 return None      # warm — the inline call is instant
+        done = _finished_job_for(key)
+        if done is not None and done.get("analysis") is None:
+            # A rebuild is the only way back to a result, but it must be
+            # the caller's decision — the old code queued one every time
+            # and answered with the same "re-issue, it will be warm"
+            # hint, forever.
+            if done["status"] == "error":
+                return {"ok": False, "kind": "analysis_failed",
+                        "error": f"analysis of {origin} failed: "
+                                 f"{done.get('error') or 'unknown'}",
+                        "analyze_id": done["analyze_id"],
+                        "action": action, "exec_bytes": exec_bytes,
+                        "hint": "fix the source or retry with refresh=true"}
+            return {"ok": False, "kind": "analysis_incomplete",
+                    "error": (f"analysis {done['analyze_id']} of {origin} "
+                              "completed but its inventory is no longer "
+                              "held (the cache keeps "
+                              f"{_ANALYSIS_CACHE_CAP} images), so "
+                              f"{action} cannot be served from it"),
+                    "analyze_id": done["analyze_id"],
+                    "action": action, "exec_bytes": exec_bytes,
+                    "previous_run": {
+                        "functions": done.get("functions"),
+                        "insns_decoded": done.get("insns_decoded"),
+                        "truncated": done.get("truncated"),
+                        "budget": done.get("budget"),
+                        "finished_ts": done.get("finished_ts")},
+                    "hint": ("re-run the build explicitly with "
+                             f"bin_manage(action='{action}', …, "
+                             "refresh=true) — it will NOT be queued "
+                             "implicitly a second time")}
     job = start_or_join_analysis(data, view, budget, origin, owner,
                                  refresh=refresh, sha=sha)
     if job.get("status") == "ready":
         return None
-    return {"ok": True, "kind": "analysis_running",
-            "analyze_id": job["analyze_id"], "status": job["status"],
-            "action": action, "exec_bytes": exec_bytes,
-            "origin": origin,
-            "progress": _ajob_progress(job),
-            "hint": ("function inventory is building in the background — "
-                     "poll bin_manage(action='analyze_status', job_id="
-                     f"'{job['analyze_id']}'), then re-issue this call; "
-                     "it will hit the warm cache and return instantly")}
+    out = {"ok": True, "kind": "analysis_running",
+           "analyze_id": job["analyze_id"], "status": job["status"],
+           "action": action, "exec_bytes": exec_bytes,
+           "origin": origin,
+           "progress": _ajob_progress(job),
+           "hint": ("function inventory is building in the background — "
+                    "poll bin_manage(action='analyze_status', job_id="
+                    f"'{job['analyze_id']}'), then re-issue this call; "
+                    "it will hit the warm cache and return instantly")}
+    out["next"] = {"poll": {"tool": "bin_manage",
+                            "action": "analyze_status",
+                            "args": {"job_id": job["analyze_id"]}}}
+    return out
 
 
 def ajob_status(job_id: str, current: str) -> dict:
@@ -228,16 +327,29 @@ def ajob_status(job_id: str, current: str) -> dict:
         return {"ok": False, "kind": "unknown_job",
                 "error": f"analyze_id {job_id!r} not found",
                 "hint": "bin_manage(action='analyze_list') to see jobs"}
-    return {"ok": True, "analyze_id": job_id, "status": job["status"],
-            "progress": _ajob_progress(job),
-            "origin": job["origin"], "owner": job["owner"],
-            "foreign": job["owner"] != current,
-            "started_ts": job["started_ts"],
-            "finished_ts": job.get("finished_ts"),
-            "functions": job.get("functions"),
-            "insns_decoded": job.get("insns_decoded"),
-            "truncated": job.get("truncated"),
-            "error": job.get("error") or ""}
+    out = {"ok": True, "analyze_id": job_id, "status": job["status"],
+           "progress": _ajob_progress(job),
+           "origin": job["origin"], "owner": job["owner"],
+           "foreign": job["owner"] != current,
+           "started_ts": job["started_ts"],
+           "finished_ts": job.get("finished_ts"),
+           "functions": job.get("functions"),
+           "insns_decoded": job.get("insns_decoded"),
+           "truncated": job.get("truncated"),
+           # status='ready' used to be the whole story, yet the result
+           # could already be gone — the caller re-issued and got a
+           # fresh job. Say plainly whether the inventory is still here.
+           "result_held": job.get("analysis") is not None,
+           "error": job.get("error") or ""}
+    if job["status"] == "ready" and not out["result_held"]:
+        out["hint"] = ("the inventory this job built is no longer held; "
+                       "re-issue the engine call with refresh=true to "
+                       "rebuild it")
+    elif job.get("truncated"):
+        out["hint"] = (f"the decoder stopped at the {job.get('budget')} "
+                       "instruction budget — the inventory is PARTIAL; "
+                       "raise it with max_instructions=")
+    return out
 
 
 def ajob_list(current: str) -> dict:
@@ -312,16 +424,13 @@ def dispatch(ctx: Any, _an, action: str, data: bytes, img,
     if action == "disasm_func":
         fn = _resolve_func(analysis, view, func)
         if fn is None:
-            return _j({"ok": False, "kind": "func_not_found",
-                       "error": f"disasm_func: no function for {func!r}",
-                       "hint": "bin_manage(action='funcs') to list"})
+            return _j(_no_function(analysis, view, "disasm_func", func))
         return _jh(_render_function(analysis, view, fn))
 
     if action == "cfg":
         fn = _resolve_func(analysis, view, func)
         if fn is None:
-            return _j({"ok": False, "kind": "func_not_found",
-                       "error": f"cfg: no function for {func!r}"})
+            return _j(_no_function(analysis, view, "cfg", func))
         nodes = [f"0x{a:X}" for a in sorted(fn.blocks)]
         edges = []
         for b in fn.blocks.values():
@@ -393,8 +502,7 @@ def dispatch(ctx: Any, _an, action: str, data: bytes, img,
         from ...analysis import pseudo as _ps
         fn = _resolve_func(analysis, view, func)
         if fn is None:
-            return _j({"ok": False, "kind": "func_not_found",
-                       "error": f"pseudo: no function for {func!r}"})
+            return _j(_no_function(analysis, view, "pseudo", func))
         return _jh(_ps.pseudo(view, analysis, fn))
 
     return _unknown_action("bin_manage", action,
@@ -438,6 +546,47 @@ def _resolve_target(analysis, view, target: Any):
         if nm == t or nm.split("!", 1)[-1] == t:
             return nm
     return t
+
+
+def _no_function(analysis, view, action: str, func: Any) -> dict:
+    """The honest refusal when a function selector misses.
+
+    "not found" is only true when the recovery actually covered the
+    address. Recovery is SEEDED (``.pdata`` starts, exports, entry) and
+    walks call/jump edges from there, so on an image with no exception
+    directory — every pe32/x86 binary — most of ``.text`` is never
+    visited and a perfectly real function is simply outside the
+    inventory. Say which case this is, and name the verb that answers
+    the question anyway.
+    """
+    seeds = len(view.pdata_starts) + len(view.names)
+    if analysis.truncated:
+        return {"ok": False, "kind": "analysis_incomplete",
+                "error": (f"{action}: {func!r} is not in the function "
+                          "inventory, and that inventory is TRUNCATED "
+                          f"({analysis.insns_decoded} instructions "
+                          f"decoded, {len(analysis.functions)} "
+                          "functions) — absence here is not evidence"),
+                "truncated": True,
+                "insns_decoded": analysis.insns_decoded,
+                "functions": len(analysis.functions),
+                "hint": ("raise the decode budget with "
+                         f"bin_manage(action='{action}', …, "
+                         "max_instructions=<N>, refresh=true)")}
+    out = {"ok": False, "kind": "func_not_found",
+           "error": f"{action}: no function for {func!r}",
+           "functions": len(analysis.functions),
+           "seeds": seeds,
+           "hint": "bin_manage(action='funcs') to list"}
+    if not view.pdata_starts:
+        out["coverage_note"] = (
+            f"the inventory was seeded from {seeds} address(es) "
+            "(exports + entry) because this image has no .pdata "
+            "exception directory — pe32/x86 never does — so flow "
+            "recovery reached only what those seeds call into, not all "
+            "of .text. bin_manage(action='pattern_scan', pattern=…) "
+            "locates a function by its bytes without the inventory")
+    return out
 
 
 def _resolve_func(analysis, view, func: Any):
@@ -746,7 +895,10 @@ def _rop_dispatch(ctx: Any, view, action: str, data: bytes,
             expected = _parse_expected(expected_json)
             out = _remu.validate_chain(view, qwords, expected=expected)
     except ValueError as exc:
-        return _j({"ok": False, "kind": "bad_arg", "error": str(exc)})
+        # An x64-only refusal is a property of the validator, not a bad
+        # argument: the caller cannot fix it by rewording the call.
+        kind = ("not_supported" if "x64-only" in str(exc) else "bad_arg")
+        return _j({"ok": False, "kind": kind, "error": str(exc)})
     except Exception as exc:
         return _codegen_extra_err(exc)
     return _jh(out)

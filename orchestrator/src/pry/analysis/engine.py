@@ -1,4 +1,4 @@
-"""Recursive-descent x64 analysis engine — the knife-derived core.
+"""Recursive-descent x86/x64 analysis engine — the knife-derived core.
 
 Given a byte image (a :class:`pe.PeImage` or a raw code blob wrapped by
 :func:`wrap_blob`) this recovers functions by flow analysis rather than
@@ -11,6 +11,11 @@ Design contract (carried from knife):
 * Bounded work: ``budget`` instructions total, ``MAX_JT_ENTRIES`` per
   switch, block walk dies at unmapped/non-exec bytes. ``truncated`` on
   the result distinguishes "no more code" from "ran out of budget".
+* Decoder width comes from the image (``ImageView.bits``) unless a
+  caller names one. Recovery is still SEED-driven, so an image with no
+  ``.pdata`` exception directory — every pe32/x86 binary — is covered
+  only as far as its exports and entry point call: a small
+  ``functions`` count there means "not reached", not "not present".
 * Never invent edges: constant tracking is limited to ``lea reg,[rip+x]``
   and ``mov reg,imm``; anything else invalidates the slot. A jmp reg that
   doesn't match a known table shape is an unresolved indirect, not a
@@ -124,6 +129,23 @@ class ImageView:
 
     def name_for(self, va: int) -> str:
         return self.names.get(va) or self.iat_slots.get(va) or ""
+
+    @property
+    def bits(self) -> int:
+        """Decoder width for this image: 32 for an i386/ARM-32 PE, else
+        64. A raw blob has no header to ask, so it stays 64 (what every
+        caller got before this existed).
+
+        Without this the decoder read a pe32/x86 ``.text`` in 64-bit
+        mode — it still produces instructions, they are just the wrong
+        ones, which is worse than failing.
+        """
+        img = self.img
+        if img is None:
+            return 64
+        if getattr(img, "pe32_plus", False):
+            return 64
+        return 32 if img.machine in (0x014C, 0x01C0, 0x01C4) else 64
 
 
 # ---------------------------------------------------------------------------
@@ -349,9 +371,13 @@ _JCC = {"je", "jz", "jne", "jnz", "ja", "jae", "jb", "jbe", "jg", "jge",
 
 class Engine:
     def __init__(self, view: ImageView, *, budget: int = ANALYSIS_BUDGET,
-                 bits: int = 64):
+                 bits: int = 0):
         self.view = view
-        self.dec = _Decoder(bits)
+        # bits=0 (the default) derives the width from the image header.
+        # An explicit 32/64 still wins — reconstruct passes the arch it
+        # compiled for.
+        self.bits = int(bits) or view.bits
+        self.dec = _Decoder(self.bits)
         self.budget = budget
         self.result = Analysis(view)
 

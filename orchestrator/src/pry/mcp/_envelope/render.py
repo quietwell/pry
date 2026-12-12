@@ -275,7 +275,9 @@ COMPACT_TRANSFORMS: dict[tuple[str, str], tuple[str, Any]] = {
     # bp_manage has no verbosity param, so a caller could not opt back out to
     # structured rows — left uncollapsed (the list is small anyway).
     ("knowledge_manage", "list"):   ("items",  _text_line_kv),
-    ("knowledge_manage", "search"): ("items",  _text_line_kv),
+    # search answers under its established `hits` key (see
+    # paging.list_envelope's items_key), so that is what collapses.
+    ("knowledge_manage", "search"): ("hits",   _text_line_kv),
     ("reg_manage", "enum"):         ("values", _text_line_kv),
 }
 

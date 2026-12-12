@@ -167,7 +167,9 @@ class SearchMixin:
 
     def search(self, q: str, *, since: float | None = None, agent: str = "",
                kind: str = "", limit: int = 50,
-               raw: bool | None = None) -> list[dict]:
+               raw: bool | None = None,
+               module: str = "", artifact_sha: str = "",
+               address: str = "", function: str = "") -> list[dict]:
         """FTS5 full-text search over findings + notes + evidence.
 
         ``q`` is treated as plain terms by default: every whitespace-split
@@ -179,6 +181,15 @@ class SearchMixin:
         the quoted form when FTS rejects them; ``raw=True/False`` forces
         either mode. ``since`` / ``agent`` / ``kind`` filter in SQL before
         ``LIMIT``, and rows come back best-match first (bm25 rank).
+
+        ``module`` / ``artifact_sha`` / ``address`` / ``function`` narrow
+        to the finding or note carrying that scope. They are joined in
+        SQL (so they apply before ``LIMIT``) and the resolved scope rides
+        along on every hit row, which is what makes a hit locatable —
+        before this, a caller passing ``module=`` got the unscoped hit
+        set back with nothing saying the selector had been ignored.
+        Evidence rows carry no scope of their own, so any of these
+        selectors excludes them.
         """
         if not q or not q.strip() or not self.fts_available():
             return []
@@ -194,7 +205,13 @@ class SearchMixin:
             " snippet(fts, 3, '[', ']', ' ... ', 12) AS snippet,"
             " COALESCE(f.created, n.created, e.created) AS created,"
             " COALESCE(f.agent_id, n.agent_id, '') AS agent_id,"
-            " COALESCE(f.title, n.kind, e.kind) AS source_title"
+            " COALESCE(f.title, n.kind, e.kind) AS source_title,"
+            # The scope of the hit, so a result is locatable and the
+            # selectors below can filter on it.
+            " COALESCE(f.module, n.module, '') AS module,"
+            " COALESCE(f.artifact_sha, n.artifact_sha, '') AS artifact_sha,"
+            " COALESCE(f.address, n.address, '') AS address,"
+            " COALESCE(f.function, n.function, '') AS function"
             " FROM fts"
             " LEFT JOIN findings f ON fts.kind='finding' AND f.id=fts.ref_id"
             " LEFT JOIN notes n ON fts.kind='note' AND n.id=fts.ref_id"
@@ -211,6 +228,11 @@ class SearchMixin:
         if agent:
             sql += " AND COALESCE(f.agent_id, n.agent_id, '')=?"
             extra.append(agent)
+        for col, val in (("module", module), ("artifact_sha", artifact_sha),
+                         ("address", address), ("function", function)):
+            if val:
+                sql += f" AND COALESCE(f.{col}, n.{col}, '')=?"
+                extra.append(val)
         sql += " ORDER BY fts.rank LIMIT ?"
         extra.append(int(limit))
         last_exc: sqlite3.Error | None = None

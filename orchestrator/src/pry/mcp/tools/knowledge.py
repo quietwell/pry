@@ -36,6 +36,88 @@ def _ev_int(v: Any) -> int:
         return 0
 
 
+# ---------------------------------------------------------------------------
+# Row selectors on the list-returning verbs.
+#
+# ``list`` used to push only session_id/status into SQL. Every other
+# scoping key on the tool — module, artifact_sha, address, function,
+# agent, target, … — was accepted, ignored, and the WHOLE findings table
+# came back with nothing saying so, which is indistinguishable from a
+# genuine "no matches". The tables below are the contract: what each verb
+# honours, and what it must WARN about instead of quietly dropping.
+# ---------------------------------------------------------------------------
+
+#: Scoping params each list-returning verb turns into a row filter.
+_HONOURED: dict[str, tuple[str, ...]] = {
+    # q= routes to search and since= filters, so both ARE honoured here;
+    # search_kind only means anything on the q route (which reports
+    # against the "search" row below).
+    "list": ("session_id", "status", "finding_id", "artifact_sha", "alias",
+             "module", "address", "function", "agent", "severity",
+             "target", "q", "since"),
+    "search": ("q", "since", "agent", "search_kind", "artifact_sha",
+               "module", "address", "function"),
+    "artifacts": ("alias", "module", "artifact_sha", "kind"),
+    "sessions": (),
+    "evidence_list": (),
+}
+
+#: Every scoping param a caller might reasonably expect to filter rows,
+#: with where it IS honoured — so the warning can say where to go.
+_SELECTOR_HOMES: dict[str, str] = {
+    "session_id": "list",
+    "status": "list",
+    "finding_id": "list / update / add_evidence / link / mark_stale",
+    "artifact_sha": "list / search / artifacts / about",
+    "alias": "list / artifacts / about",
+    "module": "list / search / artifacts / about",
+    "address": "list / search / about",
+    "function": "list / search / about",
+    "agent": "list / search",
+    "severity": "list (filter={'severity': …} works everywhere)",
+    "target": "list / about / mark_stale",
+    "kind": "artifacts (artifact kind); search_kind= scopes search",
+    "path": "about only (it hashes the file to a sha)",
+    "q": "search / list(q=)",
+    "since": "search / list(since=)",
+    "search_kind": "search / list(q=)",
+}
+
+
+def _raw_args() -> dict:
+    """The arguments the caller actually sent, parked in CALL_INFO by the
+    surface middleware. Needed because a param with a non-empty default
+    (``severity='info'``) cannot otherwise be told from one the caller
+    chose — the same reason ``trace_manage._explicit_offset`` reads it."""
+    try:
+        from ._runtime.surface import CALL_INFO
+    except Exception:  # noqa: BLE001 — import cycles during bootstrap
+        return {}
+    info = CALL_INFO.get() or {}
+    raw = info.get("args") if info.get("tool") == "knowledge_manage" else None
+    return raw if isinstance(raw, dict) else {}
+
+
+def _selector_warnings(verb: str) -> list[str]:
+    """One warning per scoping param the caller sent that *verb* does not
+    turn into a row filter. Never silently drop a selector."""
+    honoured = _HONOURED.get(verb)
+    if honoured is None:
+        return []
+    raw = _raw_args()
+    out: list[str] = []
+    for name, home in _SELECTOR_HOMES.items():
+        if name in honoured or not str(raw.get(name) or "").strip():
+            continue
+        out.append(
+            f"{name}= is not a row selector for action='{verb}' and was "
+            f"NOT applied; it is honoured by: {home}. Verb selectors: "
+            f"{', '.join(honoured) or 'none'}"
+            + ("" if verb in ("sessions", "evidence_list")
+               else " (filter={field: value} narrows any column)"))
+    return out
+
+
 def _missing_evidence(evidence_id: str) -> str:
     """Standard ``missing_evidence`` error — malformed AND unknown ids both
     land here (never a filesystem path), with the exact id echoed."""
@@ -136,19 +218,30 @@ def register(mcp, ctx: Context) -> None:
         "record": {"one_liner": "file a finding (dedupes an open finding "
                                 "with the same title/artifact_sha/address/"
                                 "module/function, only when artifact_sha or "
-                                "address is set)",
+                                "address is set). supersedes=<finding_id> "
+                                "records provenance ONLY — it does not "
+                                "mark that finding stale; mark_stale does",
                    "key_args": "title, description, severity, artifact_sha, "
-                               "address, dedupe",
+                               "address, module, function, supersedes, "
+                               "dedupe",
                    "example": "knowledge_manage(action='record', "
                               "title='pool tag X is owned by Y.sys', "
                               "artifact_sha='...')"},
-        "list": {"one_liner": "list findings (filter by session/status; "
-                              "filter={'severity': 'high'} narrows rows; "
-                              "q= / since= route to search for ranked rows)",
-                 "key_args": "session_id, status, q, since, agent, "
-                             "search_kind, filter, limit/offset",
+        "list": {"one_liner": "list findings, narrowed by EVERY selector "
+                              "given (AND): session_id, status, "
+                              "finding_id, artifact_sha, alias, module, "
+                              "address, function, agent, severity, "
+                              "target. filter={'stale': 1} reaches any "
+                              "other column; q= / since= route to search "
+                              "for ranked rows. A selector this verb "
+                              "cannot apply comes back in warnings — it "
+                              "is never dropped silently",
+                 "key_args": "module, artifact_sha, alias, address, "
+                             "function, session_id, status, agent, "
+                             "severity, target, q, since, filter, "
+                             "fields, limit/offset",
                  "example": "knowledge_manage(action='list', "
-                            "filter={'severity': 'high'})"},
+                            "module='SteamService.dll')"},
         "update": {"one_liner": "change a finding's status/severity/title",
                    "key_args": "finding_id, status, severity, title",
                    "example": "knowledge_manage(action='update', "
@@ -158,8 +251,11 @@ def register(mcp, ctx: Context) -> None:
                          "key_args": "finding_id, evidence_kind, content",
                          "example": "knowledge_manage(action='add_evidence', "
                                     "finding_id='f-123', content='...')"},
-        "sessions": {"one_liner": "list KB sessions",
-                     "key_args": "none",
+        "sessions": {"one_liner": "list KB sessions (paged/projected like "
+                                  "every other list verb; no row "
+                                  "selectors — filter={'target': …} "
+                                  "narrows)",
+                     "key_args": "limit/offset, fields, filter, summary",
                      "example": "knowledge_manage(action='sessions')"},
         "about": {"one_liner": "check-first lookup: findings + notes + "
                                "events for an artifact/module/address/target "
@@ -169,8 +265,15 @@ def register(mcp, ctx: Context) -> None:
                               "function | target | path, verbosity, summary",
                   "example": "knowledge_manage(action='about', "
                              "alias='nvlddmkm.sys')"},
-        "search": {"one_liner": "FTS over findings + notes + evidence",
-                   "key_args": "q, search_kind, limit",
+        "search": {"one_liner": "FTS over findings + notes + evidence. "
+                                "module/artifact_sha/address/function "
+                                "narrow the hits in SQL (and ride along "
+                                "on each row, so a hit is locatable); "
+                                "evidence rows carry no scope, so any of "
+                                "those selectors excludes them",
+                   "key_args": "q, search_kind, since, agent, module, "
+                               "artifact_sha, address, function, "
+                               "limit/offset, fields, filter",
                    "example": "knowledge_manage(action='search', "
                               "q='object header')"},
         "annotate": {"one_liner": "write a scratch note (no finding "
@@ -187,8 +290,10 @@ def register(mcp, ctx: Context) -> None:
                        "example": "knowledge_manage(action='mark_stale', "
                                   "finding_id='f-123', stale_reason='rebased')"},
         "artifacts": {"one_liner": "version index — every sha256 under an "
-                                   "alias",
-                      "key_args": "alias | module",
+                                   "alias (module= resolves the same way; "
+                                   "artifact_sha= and kind= narrow too)",
+                      "key_args": "alias | module, artifact_sha, kind, "
+                                  "limit/offset, fields, filter, summary",
                       "example": "knowledge_manage(action='artifacts', "
                                  "alias='ntoskrnl.exe')"},
         "export_json": {"one_liner": "dump the whole KB to reports/ as JSON",
@@ -263,6 +368,47 @@ def register(mcp, ctx: Context) -> None:
         async def run() -> str:
             led = ctx.ledger
             cid = current_client_id()
+
+            def _list_sel() -> dict:
+                """``list_findings`` kwargs for this call's selectors.
+
+                Every one is optional and absent when the caller did not
+                scope by it, so a bare ``list`` is the same global query
+                it has always been.
+
+                ``severity`` is read off the caller's own arguments
+                because the param defaults to ``'info'`` for ``record``
+                — filtering on the default would silently hide every
+                non-info finding from a plain ``list``.
+                """
+                raw = _raw_args()
+                sel: dict[str, Any] = {
+                    "session_id": session_id or None,
+                    "status": status or None,
+                }
+                if finding_id:
+                    sel["finding_id"] = finding_id
+                if artifact_sha:
+                    sel["artifact_sha"] = artifact_sha
+                if alias:
+                    # An alias can name several shas (one per version);
+                    # an empty list means "resolved to nothing", which
+                    # list_findings treats as no match — NOT as no
+                    # filter.
+                    sel["sha_in"] = led.artifact_by_alias(alias)
+                for name, val in (("module", module), ("address", address),
+                                  ("function", function),
+                                  ("agent_id", agent), ("target", target)):
+                    if val:
+                        sel[name] = val
+                sev = str(raw.get("severity") or "").strip()
+                if sev:
+                    sel["severity"] = sev
+                # `stale` is a column, not a tool param (an unknown kwarg
+                # is already refused as bad_arg); filter={'stale': 1}
+                # reaches it.
+                return sel
+
             if action == "record":
                 sid = session_id or ctx.get_current_session_id(cid) or led.start_session(
                     ctx.session.cfg.target_endpoint)
@@ -282,6 +428,27 @@ def register(mcp, ctx: Context) -> None:
                         "module+function already exists; add_evidence to"
                         " append, or dedupe=false to force a new row"
                     )
+                if supersedes:
+                    # supersedes= is a PROVENANCE pointer, by design: the
+                    # only writer of stale=1 is mark_stale (which also
+                    # files the reason as evidence), so recording a
+                    # successor never silently rewrites someone else's
+                    # row. Say so here rather than leave the caller to
+                    # infer it from an unchanged stale=0.
+                    warns = [
+                        f"supersedes={supersedes!r} is recorded on this "
+                        "finding as provenance only — it does NOT mark "
+                        f"{supersedes!r} stale. Use "
+                        "knowledge_manage(action='mark_stale', "
+                        f"finding_id={supersedes!r}, stale_reason=…) if "
+                        "that is what you meant."
+                    ]
+                    if led.get_finding(supersedes) is None:
+                        warns.append(
+                            f"supersedes={supersedes!r} does not name any "
+                            "known finding — the pointer was stored as "
+                            "given; check the id")
+                    out["warnings"] = warns
                 return _j(out)
             if action == "list":
                 # default scope is now GLOBAL (all sessions). Pass
@@ -309,19 +476,39 @@ def register(mcp, ctx: Context) -> None:
                                                     f"since: {since!r}"})
                     eff_limit = limit or max_results or 50
                     if q:
+                        # The scoping keys ride into the FTS join, so a
+                        # q= search narrowed by module= returns hits in
+                        # that module instead of the unscoped set.
                         hits = led.search(q, since=since_v, agent=agent,
-                                          kind=search_kind, limit=eff_limit)
-                        return _j({"ok": True, "hits": hits,
-                                   "count": len(hits),
-                                   "routed_to": "search",
-                                   "hint": ("list(q=|since=) routes to "
-                                            "search for ranked results; "
-                                            "call search directly for q= "
-                                            "tuning")})
+                                          kind=search_kind, limit=eff_limit,
+                                          module=module,
+                                          artifact_sha=artifact_sha,
+                                          address=address,
+                                          function=function)
+                        # Rows keep their established `hits` name (and
+                        # `count`), so existing callers are unaffected —
+                        # but they now flow through the shared envelope,
+                        # which is what makes fields/filter/offset/
+                        # summary work instead of being dropped.
+                        env = _list_envelope(
+                            hits, tool="knowledge_manage", action="list",
+                            items_key="hits",
+                            limit=eff_limit, offset=offset,
+                            fields=fields or (), filter=filter,
+                            summary=summary,
+                            global_cap=ctx.cfg.mcp_max_items(),
+                            warnings=_selector_warnings("search"),
+                            extras={
+                                "routed_to": "search",
+                                "hint": ("list(q=|since=) routes to search "
+                                         "for ranked results; call search "
+                                         "directly for q= tuning")})
+                        env["data"]["count"] = len(env["data"]["hits"])
+                        return _j(env)
                     # since-only path: no FTS query, filter the plain
                     # list_findings output.
-                    rows_all = [f.__dict__ for f in led.list_findings(
-                        session_id or None, status or None)]
+                    rows_all = [f.__dict__ for f in
+                                led.list_findings(**_list_sel())]
                     if since_v is not None:
                         rows_all = [r for r in rows_all
                                     if float(r.get("created") or 0)
@@ -334,9 +521,9 @@ def register(mcp, ctx: Context) -> None:
                         filter=filter,
                         summary=summary,
                         global_cap=ctx.cfg.mcp_max_items(),
+                        warnings=_selector_warnings("list"),
                     ))
-                rows = [f.__dict__ for f in led.list_findings(
-                    session_id or None, status or None)]
+                rows = [f.__dict__ for f in led.list_findings(**_list_sel())]
                 eff_limit = limit or max_results
                 return _j(_list_envelope(
                     rows, tool="knowledge_manage", action="list",
@@ -345,6 +532,7 @@ def register(mcp, ctx: Context) -> None:
                     filter=filter,
                     summary=summary,
                     global_cap=ctx.cfg.mcp_max_items(),
+                    warnings=_selector_warnings("list"),
                 ))
             if action == "update":
                 led.update(finding_id, status or None, title or None,
@@ -354,7 +542,17 @@ def register(mcp, ctx: Context) -> None:
                 eid = led.add_evidence(finding_id, evidence_kind, content)
                 return _j({"ok": True, "evidence_id": eid})
             if action == "sessions":
-                return _j(led.sessions())
+                # Was a bare list dump: limit/offset/fields/filter/summary
+                # were all accepted and ignored. Same rows, now shaped.
+                return _j(_list_envelope(
+                    led.sessions(), tool="knowledge_manage",
+                    action="sessions",
+                    limit=limit or max_results, offset=offset,
+                    cursor=cursor, fields=fields or (), filter=filter,
+                    summary=summary,
+                    global_cap=ctx.cfg.mcp_max_items(),
+                    warnings=_selector_warnings("sessions"),
+                ))
             if action == "about":
                 # path= (artifacts-relative or absolute) resolves to
                 # the artifact sha so "what do we know about this dump" works
@@ -427,8 +625,22 @@ def register(mcp, ctx: Context) -> None:
                                        "error": f"unparseable since: {since!r}"})
                 eff_limit = limit or max_results or 50
                 hits = led.search(q, since=since_v, agent=agent,
-                                  kind=search_kind, limit=eff_limit)
-                return _j({"ok": True, "hits": hits, "count": len(hits)})
+                                  kind=search_kind, limit=eff_limit,
+                                  module=module, artifact_sha=artifact_sha,
+                                  address=address, function=function)
+                # fields/filter/offset/summary were accepted and ignored
+                # here too; route through the shared envelope and keep
+                # the legacy hits/count keys for existing callers.
+                env = _list_envelope(
+                    hits, tool="knowledge_manage", action="search",
+                    items_key="hits",
+                    limit=eff_limit, offset=offset, cursor=cursor,
+                    fields=fields or (), filter=filter, summary=summary,
+                    global_cap=ctx.cfg.mcp_max_items(),
+                    warnings=_selector_warnings("search"),
+                )
+                env["data"]["count"] = len(env["data"]["hits"])
+                return _j(env)
             if action == "annotate":
                 if not content:
                     return _j({"ok": False, "kind": "bad_arg",
@@ -468,8 +680,15 @@ def register(mcp, ctx: Context) -> None:
                 return _j({"ok": True, "marked": n})
             if action == "artifacts":
                 eff_limit = limit or max_results or 100
+                # The help says "alias | module" and the verb only ever
+                # read alias=; an artifact's alias IS its module name, so
+                # module= now resolves the same way instead of being
+                # dropped.
+                # The SQL LIMIT has to cover the page the envelope will
+                # slice, or offset= pages off the end of the fetch.
                 rows = [a.__dict__ for a in led.artifacts_list(
-                    alias=alias, sha=artifact_sha, kind=kind, limit=eff_limit)]
+                    alias=alias or module, sha=artifact_sha, kind=kind,
+                    limit=max(0, _ev_int(offset)) + eff_limit)]
                 for r in rows:
                     r["findings_count"] = led._count(
                         "findings", "artifact_sha=?", (r["sha256"],))
@@ -477,7 +696,19 @@ def register(mcp, ctx: Context) -> None:
                         "notes", "artifact_sha=?", (r["sha256"],))
                     r["events_count"] = led._count(
                         "tool_events", "artifact_sha=?", (r["sha256"],))
-                return _j({"ok": True, "artifacts": rows, "count": len(rows)})
+                # offset/fields/filter/summary/cursor were accepted and
+                # ignored; shape through the shared envelope and keep the
+                # legacy artifacts/count keys.
+                env = _list_envelope(
+                    rows, tool="knowledge_manage", action="artifacts",
+                    items_key="artifacts",
+                    limit=eff_limit, offset=offset, cursor=cursor,
+                    fields=fields or (), filter=filter, summary=summary,
+                    global_cap=ctx.cfg.mcp_max_items(),
+                    warnings=_selector_warnings("artifacts"),
+                )
+                env["data"]["count"] = len(env["data"]["artifacts"])
+                return _j(env)
             if action == "generate_report":
                 # dropped. Kept an explicit steer for anyone with
                 # scripted callers so they see the migration hint instead
@@ -548,8 +779,12 @@ def register(mcp, ctx: Context) -> None:
                 return _j(_list_envelope(
                     rows, tool="knowledge_manage", action="evidence_list",
                     limit=limit or max_results or 50, offset=offset,
-                    filter=filter,
+                    cursor=cursor,
+                    # fields= and summary= were the two shaping kwargs
+                    # this verb accepted and dropped.
+                    fields=fields or (), filter=filter, summary=summary,
                     global_cap=ctx.cfg.mcp_max_items(),
+                    warnings=_selector_warnings("evidence_list"),
                 ))
             if action == "evidence_prune":
                 # Gated in Session.assert_allowed via security.allow_delete;

@@ -72,6 +72,73 @@ def _ingest_copy(src_p, dest_dir, module: str) -> tuple[Any, str, int]:
     return dest, digest, size
 
 
+async def _download_defaulted(c, art_dir, remote: str) -> dict:
+    """``download`` with no ``local_path``: land the remote file under its
+    OWN basename in ``artifacts/`` and never clobber a different file.
+
+    The old default was a single shared ``artifacts/download.bin`` (and it
+    read the basename off ``path=`` only, so the documented ``remote_path=``
+    form always fell through to it) — two downloads in one session
+    overwrote each other and only a sha256 comparison showed the loss.
+
+    Collision rules, matching ``ingest``'s:
+
+    * free name          -> write straight to it;
+    * same content       -> keep the existing file, report ``reused``;
+    * different content   -> ``<stem>_<sha8><suffix>`` beside it.
+
+    The clash path downloads to a per-call temp name first (a concurrent
+    download of the same file never shares a half-written copy) and only
+    then renames — so the existing file survives a failed transfer.
+    """
+    import uuid as _uuid
+    from pathlib import Path as _P
+    art = _P(art_dir)
+    await asyncio.to_thread(art.mkdir, parents=True, exist_ok=True)
+    dest = art / _art_index.safe_basename(remote, default="download.bin")
+    if not dest.exists():
+        return await c.file_download(remote, str(dest))
+    tmp = dest.with_name(f".{dest.name}.{_uuid.uuid4().hex[:8]}.part")
+    r = await c.file_download(remote, str(tmp))
+    try:
+        digest = str((r or {}).get("sha256") or "") or \
+            await asyncio.to_thread(_artifact_sha256, tmp)
+        if await asyncio.to_thread(_artifact_sha256, dest) == digest:
+            # Byte-identical: the file on disk already IS the answer.
+            await asyncio.to_thread(tmp.unlink)
+            final, reused = dest, True
+        else:
+            final = art / _art_index.safe_basename(
+                f"{dest.stem}_{digest[:8]}{dest.suffix}",
+                default=f"download_{digest[:8]}.bin")
+            await asyncio.to_thread(os.replace, tmp, final)
+            reused = False
+        out = dict(r or {})
+        out["path"] = str(final)
+        try:
+            out["abs_path"] = str(final.resolve())
+        except Exception:  # noqa: BLE001 — cosmetic
+            out["abs_path"] = str(final)
+        out["name_collision"] = True
+        if reused:
+            out["reused"] = True
+            out["note"] = (f"{dest.name} already held these exact bytes — "
+                           "kept it instead of rewriting")
+        else:
+            out["note"] = (f"{dest.name} already held DIFFERENT bytes — "
+                           f"landed on {final.name} instead of overwriting "
+                           "it (pass local_path= to choose the name)")
+        if digest:
+            _art_index.note_artifact(final, digest)
+        return out
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 async def _register_dump_async(ctx, dest: str, module: str,
                                kernel: bool) -> None:
     """``_register_dumped_module`` with the hash moved off the event loop
@@ -146,11 +213,15 @@ _FILE_ACTION_HELP = {
                "example": "file_manage(action='upload', "
                           "local_path='x.exe', "
                           "remote_path='C:\\\\Temp\\\\x.exe')"},
-    "download": {"one_liner": "remote file -> local artifacts dir "
-                              "(recursive=true mirrors a remote directory "
-                              "tree into artifacts/downloads/; response "
-                              "carries abs_path for the local landing "
-                              "point)",
+    "download": {"one_liner": "remote file -> local artifacts dir. With no "
+                              "local_path it lands on the remote file's own "
+                              "basename under artifacts/ and NEVER "
+                              "overwrites: same bytes reuse the file, "
+                              "different bytes land on "
+                              "<stem>_<sha8><ext>. recursive=true mirrors "
+                              "a remote directory tree into "
+                              "artifacts/downloads/; the response carries "
+                              "path/abs_path for what was actually written",
                  "key_args": "remote_path, local_path, recursive",
                  "example": "file_manage(action='download', "
                             "remote_path='C:\\\\Temp\\\\out.bin')"},
@@ -183,8 +254,17 @@ _FILE_ACTION_HELP = {
                "key_args": "remote_path, no_trash",
                "example": "file_manage(action='delete', "
                           "remote_path='C:\\\\Temp\\\\x.exe')"},
-    "yara": {"one_liner": "scan a remote file with a YARA rule",
-             "key_args": "remote_path, rule | rule_path",
+    "yara": {"one_liner": "scan a remote file with a YARA rule. Full YARA "
+                          "needs the extra (pip install 'pry[yara]'); "
+                          "without it a built-in fallback still runs rules "
+                          "whose strings are hex byte patterns "
+                          "({ 55 8B EC ?? }) with an any/all/N-of-them or "
+                          "$id boolean condition. The response names the "
+                          "engine that served it; a rule neither can run "
+                          "is refused as kind='yara_absent' "
+                          "(class='unavailable')",
+             "key_args": "remote_path, rule | rule_path (artifacts-"
+                         "relative)",
              "example": "file_manage(action='yara', "
                         "remote_path='C:\\\\x.sys', rule='rule r { ... }')"},
     "tail": {"one_liner": "last N bytes of a remote file (no full pull)",
@@ -569,10 +649,14 @@ def register(mcp, ctx: Context) -> None:
                                        "re-run on a subdir or raise "
                                        "security.max_transfer_mb")
                     return _j(out)
-                dest = local_path
-                if not dest:
-                    dest = ctx.cfg.artifacts_dir() / (path.split("/")[-1] if path else "download.bin")
-                r = await c.file_download(remote_path or path, str(dest))
+                if local_path:
+                    # Caller named the landing point — write exactly
+                    # there, overwrite included. Unchanged behaviour.
+                    r = await c.file_download(remote_path or path,
+                                              str(local_path))
+                else:
+                    r = await _download_defaulted(
+                        c, ctx.cfg.artifacts_dir(), remote_path or path)
                 # T2.3 (PR#1): echo abs_path so a caller never has to
                 # `Resolve-Path` the result to find where the file
                 # landed. Matches ingest's shape.
@@ -1038,26 +1122,79 @@ def register(mcp, ctx: Context) -> None:
                 except ValueError as exc:
                     return _j({"ok": False, "kind": "bad_arg", "error": str(exc)})
             if action == "yara":
-                from ...yara import yara_available, yara_scan_file, yara_scan_remote_file
+                from ...yara import (ENGINE_FALLBACK, INSTALL_HINT,
+                                     resolve_engine, yara_scan_remote_file)
 
-                if not yara_available():
-                    return _j({"ok": False,
-                               "error": "yara-python not installed (pip install pry[yara])"})
+                # Rule text first: "which engine can run this?" is a
+                # question about the rule, so a missing rule is a bad_arg
+                # and not an availability verdict.
                 rule_src = rule
                 if not rule_src and rule_path:
-                    from pathlib import Path as _P
-                    rule_src = _P(rule_path).read_text(encoding="utf-8")
+                    # Containment, same rule as grep_artifact /
+                    # read_artifact: a rule file is read from the
+                    # artifacts store, never from an arbitrary path on
+                    # the orchestrator host. The MCP caller does not get
+                    # to turn "scan with my rule" into "read me any
+                    # local file" (compile errors echo the rule text
+                    # back, which makes it a read primitive).
+                    from .._artifacts import resolve_artifact_path as _rap
+                    rp = _rap(ctx.cfg, rule_path)
+                    if rp is None or not rp.is_file():
+                        return _j({
+                            "ok": False, "kind": "bad_arg",
+                            "error": (f"yara: rule_path {rule_path!r} is "
+                                      "not a readable file under "
+                                      "artifacts/"),
+                            "hint": ("put the .yar under artifacts/ (or "
+                                     "file_manage(action='ingest', "
+                                     "local_path=…) it there) and pass "
+                                     "the artifacts-relative path, or "
+                                     "pass the rule text in rule=")})
+                    try:
+                        rule_src = rp.read_text(encoding="utf-8")
+                    except OSError as exc:
+                        return _j({"ok": False, "kind": "read_failed",
+                                   "error": f"yara: rule_path: {exc}"})
                 if not rule_src:
-                    return _j({"ok": False, "error": "yara requires 'rule' or 'rule_path'"})
+                    return _j({"ok": False, "kind": "bad_arg",
+                               "error": "yara requires 'rule' or 'rule_path'"})
+                # A missing optional dependency is `unavailable`, never
+                # `internal`/`unknown` — same shape as driver_absent. The
+                # hex-pattern fallback keeps the capability reachable on a
+                # stock install; when it cannot evaluate the rule the
+                # refusal says exactly why and how to fix it. A rule that
+                # is simply WRONG is `bad_rule` (-> bad_arg), not an
+                # availability verdict, and is caught before the file is
+                # pulled across the wire.
+                engine, why, kind = await asyncio.to_thread(resolve_engine,
+                                                            rule_src)
+                if not engine and kind == "bad_rule":
+                    return _j({"ok": False, "kind": "bad_rule",
+                               "error": f"yara: {why}",
+                               "hint": "fix the rule text; no install "
+                                       "changes this"})
+                if not engine:
+                    return _j({"ok": False, "kind": "yara_absent",
+                               "error": f"no YARA engine can run this rule: "
+                                        f"{why}",
+                               "hint": INSTALL_HINT})
                 matches, scan_error = await yara_scan_remote_file(c, remote_path or path,
                                                                   rule_src,
                                                                   ctx.cfg.artifacts_dir())
                 if scan_error:
-                    return _j({"ok": False, "error": scan_error})
+                    return _j({"ok": False, "kind": "read_failed",
+                               "error": scan_error})
+                engine_note = {"engine": engine}
+                if engine == ENGINE_FALLBACK:
+                    engine_note["note"] = (
+                        "served by pry's hex-byte-pattern fallback, not "
+                        "yara-python — byte patterns and the "
+                        "any/all/N-of-them conditions only")
                 if not matches:
                     # A clean scan is an answer, not a finding — filing
                     # "0 rule match(es)" rows buried the real hits.
-                    return _j({"ok": True, "matches": [], "count": 0})
+                    return _j({"ok": True, "matches": [], "count": 0,
+                               **engine_note})
                 cid = current_client_id()
                 sid = ctx.get_current_session_id(cid) or ctx.ledger.start_session(
                     ctx.session.cfg.target_endpoint)
@@ -1069,7 +1206,8 @@ def register(mcp, ctx: Context) -> None:
                                         agent_id=cid)
                 ctx.ledger.add_evidence(fid, "yara_matches", _j(matches))
                 return _j({"ok": True, "matches": matches,
-                           "count": len(matches), "finding_id": fid})
+                           "count": len(matches), "finding_id": fid,
+                           **engine_note})
             return _unknown_action("file_manage", action, FILE_ACTIONS, _FILE_ACTION_HELP)
 
         return await _guard(ctx, "file_manage", action, args, run)

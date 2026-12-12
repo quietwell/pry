@@ -132,21 +132,35 @@ def list_envelope(
     global_cap: int = 0,
     default_limit: int = 64,
     extras: dict | None = None,
+    warnings: Iterable[str] = (),
+    items_key: str = "items",
 ) -> dict:
     """Compose apply_page_opts + envelope_ok into a full envelope for
     a list-returning action. Every migrated list action returns:
         return _list_envelope(rows, tool="memory_manage", action="modules", ...)
     and inherits the uniform {data: {items: [...]}, summary: {item_count,
     item_total, truncated, next_cursor?}} shape automatically.
+
+    ``warnings`` are the caller's own (e.g. a row selector this verb
+    cannot honour); the field-projection warnings below are appended to
+    them. A list action must never answer a request it silently ignored.
+
+    ``items_key`` renames the payload list for a verb whose established
+    response names it something else (``hits``, ``artifacts``).
     """
-    warnings = unknown_fields_warning(rows, fields)
+    warnings = [str(w) for w in (warnings or []) if w]
+    warnings += unknown_fields_warning(rows, fields)
+    warnings += empty_fields_warning(rows, fields)
     items, count, total, next_offset, truncated = apply_page_opts(
         rows, tool=tool, action=action,
         limit=limit, offset=offset, cursor=cursor, fields=fields, filter=filter,
         summary=summary,
         global_cap=global_cap, default_limit=default_limit,
     )
-    data: dict[str, Any] = {"items": items}
+    # ``items_key`` lets a verb with an established payload name
+    # ("hits", "artifacts") move onto this envelope without either
+    # breaking its callers or carrying the rows twice.
+    data: dict[str, Any] = {items_key: items}
     if extras:
         data.update(extras)
     next_cursor = None
@@ -186,3 +200,37 @@ def unknown_fields_warning(rows: list, fields: Iterable[str]) -> list[str]:
         return []
     return [f"fields= ignored unknown field(s) {unknown}; available: "
             f"{sorted(keys)}"]
+
+
+def empty_fields_warning(rows: list, fields: Iterable[str]) -> list[str]:
+    """A warning when ``fields=`` names a real column that is empty on
+    every row.
+
+    The compact renderer drops empty scalars from a row, so a requested
+    column that happens to be blank everywhere comes back looking
+    *dropped* — indistinguishable from "this tool ignored my field".
+    Saying so costs one line and settles the question. Only fires when
+    the caller asked for fields explicitly, and never for a field
+    ``unknown_fields_warning`` already reported."""
+    wanted = [f for f in (fields or ()) if f]
+    if not wanted:
+        return []
+    dict_rows = [r for r in rows[:200] if isinstance(r, dict)]
+    if not dict_rows:
+        return []
+    keys: set[str] = set()
+    for r in dict_rows:
+        keys.update(r.keys())
+    def _invisible(v: Any) -> bool:
+        # Exactly what _text_line_kv drops: empties and a False flag.
+        # ``is False`` rather than ``in (…, False)`` so an honest 0
+        # (stale=0, which the compact line DOES render) never counts.
+        return v is False or v is None or v in ("", [], {})
+
+    blank = [f for f in wanted if f in keys
+             and all(_invisible(r.get(f)) for r in dict_rows)]
+    if not blank:
+        return []
+    return [f"fields= {blank} exist but are empty on every returned row "
+            "(the column is real; the rows have no value for it) — the "
+            "compact row rendering omits empty values"]

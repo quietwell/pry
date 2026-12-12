@@ -1018,6 +1018,12 @@ _bulk([
                object="artifact",
                help="padding-only code caves with a purity percentage "
                     "and .pdata gap cross-reference"),
+    Capability(tool="bin_manage", action="pattern_scan", domain="binary",
+               object="artifact",
+               help="IDA-style wildcard byte pattern over the artifact; "
+                    "each hit located by file offset / RVA / VA / "
+                    "section (memory_manage pattern_scan is the live "
+                    "twin)"),
     Capability(tool="bin_manage", action="actions", domain="binary",
                object="artifact", views=_NO_VIEW,
                help="per-verb discovery"),

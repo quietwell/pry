@@ -61,6 +61,18 @@ _EXACT: dict[str, str] = {
     "pp_target_requires_feature_23": "unavailable",
     "eprocess_offsets_unknown": "unavailable",
     "privilege_absent": "unavailable", "schema_mismatch": "unavailable",
+    # A missing optional dependency is a setup fact, not a bug: the
+    # generic `_absent` suffix has no rule, so name it here.
+    "yara_absent": "unavailable",
+    # The prerequisite (a complete, still-held function inventory) is
+    # missing — same shape as not_ready, and explicitly NOT retryable:
+    # the identical call cannot succeed, it needs refresh=true or a
+    # bigger budget.
+    "analysis_incomplete": "unavailable",
+    # The mechanism does not exist for this target shape (x64 stub in a
+    # 32-bit process): fix the call shape or the deployed agent, then
+    # retry — exactly `unavailable`'s meaning, and never retryable as-is.
+    "wow64_unsupported": "unavailable",
     # denied
     "access_denied": "denied", "attach_denied": "denied",
     "not_allowed": "denied", "connect_blocked": "denied",

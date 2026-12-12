@@ -262,6 +262,9 @@ _TABLE: dict[str, dict[str, str]] = {
         "exports": _TARGET, "hashes": _TARGET, "imphash": _TARGET,
         "sec": _TARGET, "strings": _TARGET, "iocs": _TARGET,
         "entropy": _TARGET, "scan": _TARGET, "caps": _TARGET,
+        # Hit rows name the section the pattern landed in — section
+        # names come out of the analysed image, same as `sections`.
+        "pattern_scan": _TARGET,
         "funcs": _TARGET, "disasm_func": _TARGET, "xrefs": _TARGET,
         "paths": _TARGET, "callgraph": _TARGET, "cfg": _TARGET,
         "irp_surface": _TARGET, "ioctl_surface": _TARGET,

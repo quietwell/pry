@@ -78,6 +78,12 @@ KNOWN_KINDS: frozenset[str] = frozenset({
     "foreign_owned",  # ownership refusals (bp/exec/scan/watchdog)
     "artifact_missing",
     "input_too_large",
+    # optional-dependency surface: no engine can run the request. Same
+    # shape as driver_absent / codegen_extra_missing -> 'unavailable'.
+    "yara_absent",       # yara-python absent AND the rule is outside
+                         # the hex-byte-pattern fallback's grammar
+    "bad_rule",          # the YARA rule text itself does not compile —
+                         # bad_arg, never an availability verdict
     # emulate / codegen surface
     "codegen_extra_missing", "engine_init_failed", "unknown_session",
     "no_session", "load_failed", "run_failed", "step_failed",
@@ -141,6 +147,9 @@ KNOWN_KINDS: frozenset[str] = frozenset({
     # ------ v15 (exec_manage call) ------
     "bad_target",          # target VA unresolvable / not executable / WOW64
     "call_failed",         # call transport error (non-UNIMPLEMENTED)
+    # A 32-bit (WOW64) target cannot run the x64 marshalling stub; only
+    # the direct_entry path serves it, and only on inject_version >= 2.
+    "wow64_unsupported",
     "not_connected",       # require_client(name) found no live view
 
     # ------ bin_manage PE-structure payload kinds ------
@@ -149,10 +158,16 @@ KNOWN_KINDS: frozenset[str] = frozenset({
     "functions",           # .pdata RUNTIME_FUNCTION extents
     "function_gaps",       # spans NOT covered by any function
     "caves",               # padding-only code caves + purity
+    "pattern_scan",        # IDA-style byte-pattern hits over an artifact
+    "bad_pattern",         # pattern= is not a parseable byte pattern
 
     # ------ bin_manage async analysis engine ------
     "analysis_running",    # job accepted; poll bin_manage(job=...)
     "analysis_ready",      # job finished; result payload returned
+    "analysis_incomplete", # the inventory cannot answer: it is truncated,
+                           # or a finished job's result is no longer held
+                           # (never silently re-queue a second build)
+    "analysis_failed",     # a previous background build errored
     "unknown_job",         # analyze_id/job selector matched nothing
     "engine",              # live progress/result payload for a job
 

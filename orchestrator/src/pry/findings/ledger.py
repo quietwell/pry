@@ -11,6 +11,7 @@ import contextlib
 import logging
 import sqlite3
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 
 from .artifacts import ArtifactsMixin
@@ -578,7 +579,34 @@ class LedgerCore:
         return cur.rowcount
 
     def list_findings(self, session_id: str | None = None,
-                      status: str | None = None) -> list[Finding]:
+                      status: str | None = None,
+                      *,
+                      finding_id: str | None = None,
+                      artifact_sha: str | None = None,
+                      sha_in: Sequence[str] | None = None,
+                      module: str | None = None,
+                      address: str | None = None,
+                      function: str | None = None,
+                      agent_id: str | None = None,
+                      severity: str | None = None,
+                      stale: int | None = None,
+                      target: str | None = None) -> list[Finding]:
+        """Findings, narrowed by every selector given (AND, not OR).
+
+        Only ``session_id`` and ``status`` were filterable before, so
+        ``knowledge_manage(action='list', module=…)`` returned the WHOLE
+        table and said nothing — a caller could not tell an ignored
+        filter from a genuine "no matches". The keyword-only selectors
+        below are all optional and default to ``None``, so every existing
+        positional caller gets byte-identical SQL.
+
+        ``sha_in`` is the alias→sha expansion (an alias can name several
+        shas); it ORs with ``artifact_sha`` when both are given, because
+        they name the same column. An EMPTY ``sha_in`` means the alias
+        resolved to no artifact and matches nothing — ``None`` is the way
+        to say "no sha filter". ``target`` resolves through the sessions
+        table, the same way :meth:`mark_stale` and ``about`` do.
+        """
         q = "SELECT * FROM findings WHERE 1=1"
         vals: list = []
         if session_id:
@@ -587,6 +615,37 @@ class LedgerCore:
         if status:
             q += " AND status=?"
             vals.append(status)
+        if finding_id:
+            q += " AND id=?"
+            vals.append(finding_id)
+        # ``sha_in=None`` is "no sha filter"; ``sha_in=[]`` is "the alias
+        # resolved to no artifact", which matches NOTHING — falling back
+        # to unfiltered there is the very bug this signature fixes.
+        shas: list[str] | None = None
+        if sha_in is not None:
+            shas = [s for s in sha_in if s]
+        if artifact_sha:
+            shas = list(shas or [])
+            if artifact_sha not in shas:
+                shas.append(artifact_sha)
+        if shas is not None:
+            if not shas:
+                return []
+            q += " AND artifact_sha IN (" + ",".join("?" * len(shas)) + ")"
+            vals.extend(shas)
+        for col, v in (("module", module), ("address", address),
+                       ("function", function), ("agent_id", agent_id),
+                       ("severity", severity)):
+            if v:
+                q += f" AND {col}=?"
+                vals.append(v)
+        if stale is not None:
+            q += " AND COALESCE(stale,0)=?"
+            vals.append(int(stale))
+        if target:
+            q += (" AND session_id IN (SELECT id FROM sessions"
+                  " WHERE target=?)")
+            vals.append(target)
         q += " ORDER BY created"
         return [Finding(**dict(r)) for r in self._conn.execute(q, vals).fetchall()]
 
