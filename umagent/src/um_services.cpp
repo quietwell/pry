@@ -238,6 +238,14 @@ public:
         resp->set_driver_abi_version(0);
         resp->set_agent_abi_version(0);
         resp->set_driver_abi_ok(false);
+        // CallFunction honours flags bit2 (direct_entry) on the user
+        // view too — this is the view that matters for the AppContainer
+        // shellcode path, since it needs no driver.
+        resp->set_inject_version(1);
+        resp->set_crash_capture_version(1);
+        // EtwStartRequest.pid_filter is honoured (EVENT_FILTER_TYPE_PID
+        // for manifest/GUID providers).
+        resp->set_etw_pid_filter_version(1);
         resp->mutable_status()->set_ok(true);
         return grpc::Status::OK;
     }
@@ -776,9 +784,12 @@ public:
         for (uint64_t a : req->args()) {
             args.push_back(a);
         }
+        // flags bit0 kill_on_timeout, bit2 direct_entry (start the thread
+        // at target_va with args[0], no marshalling stub — the whole
+        // point on the driver-free view used for AppContainer injection).
         pry::CallUserResult r = pry::CallUser(
             (uint32_t)req->pid(), req->target_va(), args, req->timeout_ms(),
-            (req->flags() & 0x1) != 0);
+            (req->flags() & 0x1) != 0, (req->flags() & 0x4) != 0);
         resp->set_return_value(r.ret);
         resp->set_last_error(r.last_error);
         resp->set_exit_code(r.exit_code);

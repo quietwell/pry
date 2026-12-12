@@ -82,6 +82,14 @@ bool EtwSession::Start(const StartParams& p, StartResult* result,
     }
 
     name_ = p.session_name;
+    // Kernel-side pid scope filter, applied per provider in
+    // EnableProvider_. EVENT_FILTER_TYPE_PID accepts at most 8 pids.
+    pid_filter_.assign(p.pid_filter.begin(), p.pid_filter.end());
+    if (pid_filter_.size() > 8) {
+        if (err) *err = "etw: pid_filter accepts at most 8 pids "
+                        "(EVENT_FILTER_TYPE_PID limit)";
+        return false;
+    }
     std::wstring wname = Utf8ToWide(name_);
     size_t name_bytes = (wname.size() + 1) * sizeof(wchar_t);
     size_t total = sizeof(EVENT_TRACE_PROPERTIES) + name_bytes;
@@ -173,10 +181,29 @@ bool EtwSession::EnableProvider_(const ProviderSpec& ps, std::string* err)
         return false;
     }
     uint8_t level = (uint8_t)(ps.level ? ps.level : TRACE_LEVEL_VERBOSE);
+
+    // Optional per-pid scope filter. EVENT_FILTER_TYPE_PID carries a
+    // packed array of ULONG pids; ETW copies it during the call, so the
+    // local descriptor is safe. Omitted when pid_filter_ is empty, which
+    // keeps the old behaviour (0, nullptr) exactly.
+    EVENT_FILTER_DESCRIPTOR fd{};
+    ENABLE_TRACE_PARAMETERS etp{};
+    ENABLE_TRACE_PARAMETERS* etpp = nullptr;
+    std::vector<ULONG> pids;
+    if (!pid_filter_.empty()) {
+        pids.assign(pid_filter_.begin(), pid_filter_.end());
+        fd.Ptr = (ULONGLONG)(uintptr_t)pids.data();
+        fd.Size = (ULONG)(pids.size() * sizeof(ULONG));
+        fd.Type = EVENT_FILTER_TYPE_PID;
+        etp.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
+        etp.EnableFilterDesc = &fd;
+        etp.FilterDescCount = 1;
+        etpp = &etp;
+    }
     ULONG rc = ::EnableTraceEx2((TRACEHANDLE)session_handle_, &g,
                                  EVENT_CONTROL_CODE_ENABLE_PROVIDER, level,
                                  ps.keywords_any, ps.keywords_all,
-                                 0, nullptr);
+                                 0, etpp);
     if (rc != ERROR_SUCCESS) {
         if (err) *err = "EnableTraceEx2 failed, gle="
                         + std::to_string(rc);

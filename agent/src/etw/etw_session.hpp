@@ -36,6 +36,12 @@ struct StartParams {
     uint32_t min_buffers = 0;
     uint32_t max_buffers = 0;
     uint32_t ring_capacity = 0;  // 0 => 16384
+    // Per-pid scope filter (EVENT_FILTER_TYPE_PID), applied at
+    // EnableTraceEx2 so matching events are dropped in the kernel before
+    // the buffers. At most 8 pids (the filter's own limit). Empty = off.
+    // Classic NT-Kernel-Logger providers ignore scope filters; the
+    // orchestrator handles those client-side and does not send them here.
+    std::vector<uint32_t> pid_filter;
 };
 
 struct StartResult {
@@ -73,6 +79,7 @@ private:
     uint64_t session_handle_ = 0;
     std::vector<uint8_t> props_buf_;  // EVENT_TRACE_PROPERTIES + session name
     std::vector<ProviderSpec> enabled_;
+    std::vector<uint32_t> pid_filter_;  // EVENT_FILTER_TYPE_PID scope (<=8)
     std::unique_ptr<EtwConsumer> consumer_;
 };
 

@@ -60,8 +60,18 @@ struct CallUserResult {
     bool killed = false;       // kill_on_timeout path actually terminated
 };
 
+// direct_entry: start the remote thread AT `target` with args[0] as its
+// LPVOID parameter, instead of at the injected 107-byte marshalling
+// stub. Skips the stub's own two-page allocation entirely — the caller's
+// page is the only private RX region in the target — so it suits PIC
+// shellcode that already follows the LPTHREAD_START_ROUTINE contract.
+// With direct_entry, argc must be <= 1 (a bare thread start takes one
+// argument), and Ret/LastError/Done are NOT captured: the thread exit
+// code (GetExitCodeThread) is the only result, which is what shellcode
+// communicates anyway. stub_va comes back 0.
 CallUserResult CallUser(std::uint32_t pid, std::uint64_t target,
                         const std::vector<std::uint64_t>& args,
-                        std::uint32_t timeout_ms, bool kill_on_timeout);
+                        std::uint32_t timeout_ms, bool kill_on_timeout,
+                        bool direct_entry = false);
 
 } // namespace pry

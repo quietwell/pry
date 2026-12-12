@@ -121,6 +121,28 @@ message StatusResponse {
   // "unknown"). Filled in both the driver-loaded and driver-absent
   // branches; empty on agents that predate the field.
   string patchguard_state = 22;
+  // Advertises CallFunction flags bit2 (direct_entry): start a user
+  // thread AT target_va instead of at the injected marshalling stub, so
+  // no second private RX allocation appears in the target.
+  //   0 — the agent predates the bit; it is ignored and the stub path
+  //       runs. memory_manage(action='inject', direct_entry=true) is
+  //       refused with kind='feature_unavailable' naming
+  //       direct_entry=false as the fallback.
+  //   1 — honoured.
+  uint32 inject_version = 23;
+  // Advertises the WER LocalDumps crash-capture verbs
+  // (dump_manage arm_crash_dumps / disarm_crash_dumps / collect_crash).
+  // They are orchestrator-side compositions over the existing registry
+  // and file RPCs, so 0 does NOT mean unavailable — it means this agent
+  // predates the field. Reserved for a future agent-side fast path.
+  uint32 crash_capture_version = 24;
+  // Advertises EtwStartRequest.pid_filter support (EVENT_FILTER_TYPE_PID
+  // applied at EnableTraceEx2 for manifest/GUID providers).
+  //   0 — the agent predates the field and silently ignores it, so the
+  //       orchestrator must apply its client-side row filter and report
+  //       pid_filter_applied="client".
+  //   1 — honoured for non-classic providers.
+  uint32 etw_pid_filter_version = 25;
 }
 
 // Unauthenticated identity probe. The ONLY
@@ -2071,7 +2093,19 @@ message CallFunctionRequest {
   CallSpace space = 4;
   uint32 timeout_ms = 5;          // 0 = 30 s default
   uint32 flags = 6;               // bit0 kill_on_timeout (user);
-                                  // bit1 force (kernel: skip VA checks)
+                                  // bit1 force (kernel: skip VA checks);
+                                  // bit2 direct_entry (user): start the
+                                  //   thread AT target_va with args[0]
+                                  //   as its parameter, instead of at
+                                  //   the injected marshalling stub.
+                                  //   Skips the second RX allocation;
+                                  //   argc>1 is then a bad_arg and no
+                                  //   return value is captured (the
+                                  //   thread exit code is the result).
+                                  //   Advertised by
+                                  //   StatusResponse.inject_version >= 1;
+                                  //   an agent that predates it ignores
+                                  //   the bit and runs the stub path.
 }
 message CallFunctionResponse {
   OpStatus status = 1;            // transport-level op result (arg errors etc.)
@@ -2805,6 +2839,17 @@ message EtwStartRequest {
   uint32 min_buffers = 7;        // 0 = ETW default
   uint32 max_buffers = 8;        // 0 = ETW default
   uint32 ring_capacity = 9;      // SPSC ring rows (0 = 16384)
+  // Per-pid scope filter applied at EnableTraceEx2 time via an
+  // EVENT_FILTER_DESCRIPTOR of type EVENT_FILTER_TYPE_PID, so matching
+  // events are dropped in the kernel BEFORE they reach the session's
+  // buffers — the only thing that actually prevents a flood. At most 8
+  // pids (the EVENT_FILTER_TYPE_PID limit); more is a bad_arg.
+  // Honoured only for manifest/GUID providers enabled through
+  // EnableTraceEx2; classic NT-Kernel-Logger providers (image/process/
+  // thread/diskio/fileio/tcpip/udpip) ignore scope filters, so the
+  // orchestrator applies a client-side filter for those and reports
+  // pid_filter_applied="client". Empty = no filter.
+  repeated uint32 pid_filter = 10;
 }
 message EtwStartResponse {
   OpStatus status = 1;

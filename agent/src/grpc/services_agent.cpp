@@ -163,6 +163,15 @@ public:
         pry::host::detail::ProbeKernelDebugger(pg);
         pry::host::detail::ProbePatchGuard(pg);
         resp->set_patchguard_state(pg.patchguard_state);
+        // CallFunction honours flags bit2 (direct_entry): start a user
+        // thread at target_va with args[0], no marshalling stub.
+        resp->set_inject_version(1);
+        // WER LocalDumps crash-capture verbs are orchestrator-side
+        // compositions; 1 just marks that this build knows the feature.
+        resp->set_crash_capture_version(1);
+        // EtwStartRequest.pid_filter is honoured (EVENT_FILTER_TYPE_PID
+        // for manifest/GUID providers).
+        resp->set_etw_pid_filter_version(1);
         if (info.loaded) {
             // PRY_FLAG_MANUAL_MAPPED is authoritative for the load route;
             // fall back to the old inference (loaded, no SCM service) for

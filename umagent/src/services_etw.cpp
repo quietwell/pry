@@ -67,6 +67,11 @@ pry::etw::StartParams ToStartParams(const pry::EtwStartRequest* req)
         ps.level = req->level();
         p.providers.push_back(std::move(ps));
     }
+    // Per-pid kernel scope filter (EVENT_FILTER_TYPE_PID). The session
+    // caps it at 8 and rejects an over-long list.
+    for (uint32_t pid : req->pid_filter()) {
+        p.pid_filter.push_back(pid);
+    }
     return p;
 }
 

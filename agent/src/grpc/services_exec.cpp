@@ -450,8 +450,11 @@ public:
             FillStatus(resp, "call: pid required for CALL_USER");
             return grpc::Status::OK;
         }
+        // flags bit0 kill_on_timeout, bit2 direct_entry (start the thread
+        // at target_va with args[0], no marshalling stub).
         CallUserResult r = CallUser((uint32_t)req->pid(), req->target_va(), args,
-                                    req->timeout_ms(), (req->flags() & 0x1) != 0);
+                                    req->timeout_ms(), (req->flags() & 0x1) != 0,
+                                    (req->flags() & 0x4) != 0);
         resp->set_return_value(r.ret);
         resp->set_last_error(r.last_error);
         resp->set_exit_code(r.exit_code);

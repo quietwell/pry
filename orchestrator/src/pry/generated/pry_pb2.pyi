@@ -111,7 +111,7 @@ class StatusRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class StatusResponse(_message.Message):
-    __slots__ = ("status", "agent_version", "os_version", "os_build", "testsigning", "hvci", "secureboot", "driver_state", "driver_version", "patchguard_expected", "agent_uptime_ms", "boot_epoch_ms", "agent_instance_id", "ipv4", "scan_service_version", "pointer_map_version", "dissect_version", "memory_heap_attrib_version", "driver_abi_version", "agent_abi_version", "driver_abi_ok", "patchguard_state")
+    __slots__ = ("status", "agent_version", "os_version", "os_build", "testsigning", "hvci", "secureboot", "driver_state", "driver_version", "patchguard_expected", "agent_uptime_ms", "boot_epoch_ms", "agent_instance_id", "ipv4", "scan_service_version", "pointer_map_version", "dissect_version", "memory_heap_attrib_version", "driver_abi_version", "agent_abi_version", "driver_abi_ok", "patchguard_state", "inject_version", "crash_capture_version", "etw_pid_filter_version")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     AGENT_VERSION_FIELD_NUMBER: _ClassVar[int]
     OS_VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -134,6 +134,9 @@ class StatusResponse(_message.Message):
     AGENT_ABI_VERSION_FIELD_NUMBER: _ClassVar[int]
     DRIVER_ABI_OK_FIELD_NUMBER: _ClassVar[int]
     PATCHGUARD_STATE_FIELD_NUMBER: _ClassVar[int]
+    INJECT_VERSION_FIELD_NUMBER: _ClassVar[int]
+    CRASH_CAPTURE_VERSION_FIELD_NUMBER: _ClassVar[int]
+    ETW_PID_FILTER_VERSION_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     agent_version: str
     os_version: str
@@ -156,7 +159,10 @@ class StatusResponse(_message.Message):
     agent_abi_version: int
     driver_abi_ok: bool
     patchguard_state: str
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., agent_version: _Optional[str] = ..., os_version: _Optional[str] = ..., os_build: _Optional[int] = ..., testsigning: _Optional[bool] = ..., hvci: _Optional[bool] = ..., secureboot: _Optional[bool] = ..., driver_state: _Optional[_Union[DriverState, str]] = ..., driver_version: _Optional[str] = ..., patchguard_expected: _Optional[bool] = ..., agent_uptime_ms: _Optional[int] = ..., boot_epoch_ms: _Optional[int] = ..., agent_instance_id: _Optional[str] = ..., ipv4: _Optional[_Iterable[_Union[AdapterInfo, _Mapping]]] = ..., scan_service_version: _Optional[int] = ..., pointer_map_version: _Optional[int] = ..., dissect_version: _Optional[int] = ..., memory_heap_attrib_version: _Optional[int] = ..., driver_abi_version: _Optional[int] = ..., agent_abi_version: _Optional[int] = ..., driver_abi_ok: _Optional[bool] = ..., patchguard_state: _Optional[str] = ...) -> None: ...
+    inject_version: int
+    crash_capture_version: int
+    etw_pid_filter_version: int
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., agent_version: _Optional[str] = ..., os_version: _Optional[str] = ..., os_build: _Optional[int] = ..., testsigning: _Optional[bool] = ..., hvci: _Optional[bool] = ..., secureboot: _Optional[bool] = ..., driver_state: _Optional[_Union[DriverState, str]] = ..., driver_version: _Optional[str] = ..., patchguard_expected: _Optional[bool] = ..., agent_uptime_ms: _Optional[int] = ..., boot_epoch_ms: _Optional[int] = ..., agent_instance_id: _Optional[str] = ..., ipv4: _Optional[_Iterable[_Union[AdapterInfo, _Mapping]]] = ..., scan_service_version: _Optional[int] = ..., pointer_map_version: _Optional[int] = ..., dissect_version: _Optional[int] = ..., memory_heap_attrib_version: _Optional[int] = ..., driver_abi_version: _Optional[int] = ..., agent_abi_version: _Optional[int] = ..., driver_abi_ok: _Optional[bool] = ..., patchguard_state: _Optional[str] = ..., inject_version: _Optional[int] = ..., crash_capture_version: _Optional[int] = ..., etw_pid_filter_version: _Optional[int] = ...) -> None: ...
 
 class IdentifyRequest(_message.Message):
     __slots__ = ()
@@ -3558,7 +3564,7 @@ class CreateLiveKernelDumpResponse(_message.Message):
     def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., path: _Optional[str] = ..., size: _Optional[int] = ..., sha256: _Optional[str] = ..., flags_used_mask: _Optional[int] = ..., flags_unknown: _Optional[_Iterable[str]] = ..., kind: _Optional[str] = ..., error_detail: _Optional[str] = ...) -> None: ...
 
 class EtwStartRequest(_message.Message):
-    __slots__ = ("session_name", "providers", "keywords_any", "keywords_all", "level", "buffer_size_kb", "min_buffers", "max_buffers", "ring_capacity")
+    __slots__ = ("session_name", "providers", "keywords_any", "keywords_all", "level", "buffer_size_kb", "min_buffers", "max_buffers", "ring_capacity", "pid_filter")
     SESSION_NAME_FIELD_NUMBER: _ClassVar[int]
     PROVIDERS_FIELD_NUMBER: _ClassVar[int]
     KEYWORDS_ANY_FIELD_NUMBER: _ClassVar[int]
@@ -3568,6 +3574,7 @@ class EtwStartRequest(_message.Message):
     MIN_BUFFERS_FIELD_NUMBER: _ClassVar[int]
     MAX_BUFFERS_FIELD_NUMBER: _ClassVar[int]
     RING_CAPACITY_FIELD_NUMBER: _ClassVar[int]
+    PID_FILTER_FIELD_NUMBER: _ClassVar[int]
     session_name: str
     providers: _containers.RepeatedScalarFieldContainer[str]
     keywords_any: int
@@ -3577,7 +3584,8 @@ class EtwStartRequest(_message.Message):
     min_buffers: int
     max_buffers: int
     ring_capacity: int
-    def __init__(self, session_name: _Optional[str] = ..., providers: _Optional[_Iterable[str]] = ..., keywords_any: _Optional[int] = ..., keywords_all: _Optional[int] = ..., level: _Optional[int] = ..., buffer_size_kb: _Optional[int] = ..., min_buffers: _Optional[int] = ..., max_buffers: _Optional[int] = ..., ring_capacity: _Optional[int] = ...) -> None: ...
+    pid_filter: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, session_name: _Optional[str] = ..., providers: _Optional[_Iterable[str]] = ..., keywords_any: _Optional[int] = ..., keywords_all: _Optional[int] = ..., level: _Optional[int] = ..., buffer_size_kb: _Optional[int] = ..., min_buffers: _Optional[int] = ..., max_buffers: _Optional[int] = ..., ring_capacity: _Optional[int] = ..., pid_filter: _Optional[_Iterable[int]] = ...) -> None: ...
 
 class EtwStartResponse(_message.Message):
     __slots__ = ("status", "session_name", "session_handle", "started_providers", "failed_providers", "ring_capacity")

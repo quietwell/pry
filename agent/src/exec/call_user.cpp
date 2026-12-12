@@ -87,12 +87,23 @@ std::string Win32Err(const char* what, DWORD gle)
 
 CallUserResult CallUser(std::uint32_t pid, std::uint64_t target,
                         const std::vector<std::uint64_t>& args,
-                        std::uint32_t timeout_ms, bool kill_on_timeout)
+                        std::uint32_t timeout_ms, bool kill_on_timeout,
+                        bool direct_entry)
 {
     CallUserResult r;
     r.stub_va = 0;
 
-    if (args.size() > 16) {
+    if (direct_entry) {
+        // A bare thread start (LPTHREAD_START_ROUTINE) takes exactly one
+        // argument, in rcx. More than that cannot be delivered without
+        // the marshalling stub, so refuse rather than silently drop.
+        if (args.size() > 1) {
+            r.error = "call: direct_entry takes at most 1 arg (bare "
+                      "thread start); drop direct_entry for a __fastcall "
+                      "with more args";
+            return r;
+        }
+    } else if (args.size() > 16) {
         r.error = "call: argc>16";
         return r;
     }
@@ -134,6 +145,63 @@ CallUserResult CallUser(std::uint32_t pid, std::uint64_t target,
         DWORD vq = GetLastError();
         CloseHandle(hProc);
         r.error = "call: target not executable (" + std::to_string(vq) + ")";
+        return r;
+    }
+
+    // ---- direct_entry: no stub, no second allocation ---------------
+    // The target page is already executable (checked just above — the
+    // orchestrator's inject verb allocated + wrote + protected it), so
+    // start the thread straight at it with args[0] as the LPVOID
+    // parameter. No CallParams mailbox exists, so Ret/LastError/Done
+    // stay 0 and the thread exit code carries the result.
+    if (direct_entry) {
+        DWORD dtid = 0;
+        LPVOID arg0 = args.empty() ? nullptr
+                                   : (LPVOID)(uintptr_t)args[0];
+        HANDLE hThr = CreateRemoteThread(
+            hProc, nullptr, 0,
+            (LPTHREAD_START_ROUTINE)(uintptr_t)target, arg0, 0, &dtid);
+        r.tid = (uint32_t)dtid;
+        if (!hThr) {
+            r.error = Win32Err("call: CreateRemoteThread (direct)",
+                               GetLastError());
+            CloseHandle(hProc);
+            return r;
+        }
+        DWORD w = WaitForSingleObject(hThr, timeout_ms ? timeout_ms : 30000);
+        if (w == WAIT_TIMEOUT) {
+            r.timed_out = true;
+            r.ok = true;
+            if (kill_on_timeout) {
+                if (TerminateThread(hThr, 0)) {
+                    WaitForSingleObject(hThr, 2000);
+                    r.killed = true;
+                } else {
+                    r.error = Win32Err("call: TerminateThread (direct)",
+                                       GetLastError());
+                }
+            }
+            CloseHandle(hThr);
+            CloseHandle(hProc);
+            return r;   // stub_va stays 0: the caller owns the only page
+        }
+        DWORD ec = 0;
+        if (!GetExitCodeThread(hThr, &ec)) {
+            r.error = Win32Err("call: GetExitCodeThread (direct)",
+                               GetLastError());
+            CloseHandle(hThr);
+            CloseHandle(hProc);
+            return r;
+        }
+        r.exit_code = ec;
+        r.exception = (ec >= 0xC0000000u) && (ec != STILL_ACTIVE);
+        // No mailbox: Done marks "the thread ran to completion", which a
+        // non-timeout wait already proves. Ret/LastError are unavailable
+        // by design — the orchestrator reports return_value_valid=false.
+        r.done = 1;
+        r.ok = true;
+        CloseHandle(hThr);
+        CloseHandle(hProc);
         return r;
     }
 
