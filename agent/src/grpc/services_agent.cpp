@@ -165,7 +165,10 @@ public:
         resp->set_patchguard_state(pg.patchguard_state);
         // CallFunction honours flags bit2 (direct_entry): start a user
         // thread at target_va with args[0], no marshalling stub.
-        resp->set_inject_version(1);
+        // 2: direct_entry also serves a WOW64 (32-bit) target — the
+        // WOW64 layer brings the remote thread up in 32-bit mode at
+        // target_va. The stub path still refuses a WOW64 pid.
+        resp->set_inject_version(2);
         // WER LocalDumps crash-capture verbs are orchestrator-side
         // compositions; 1 just marks that this build knows the feature.
         resp->set_crash_capture_version(1);

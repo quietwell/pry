@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace pry::pe {
@@ -22,12 +23,26 @@ constexpr uint32_t kMaxExports = 65536;
 
 struct Header {
     IMAGE_DOS_HEADER dos;
-    IMAGE_NT_HEADERS64 nt;
     uint32_t size_of_image;
     uint32_t import_rva;
     uint32_t import_size;
     uint32_t export_rva;
     uint32_t export_size;
+    // PE32 (i386/ARM-32) vs PE32+ (x64/ARM64). The walker used to accept
+    // PE32+ only, so every live 32-bit module — i.e. every module of a
+    // WOW64 process — failed with "not PE32+" and the orchestrator
+    // reported it as an internal error. The two formats differ here in
+    // exactly two places: the optional-header layout (handled below) and
+    // the import thunk width (4 vs 8 bytes, with a different ordinal
+    // flag), which `thunk_size()` / `ordinal_flag()` carry.
+    bool pe32 = false;
+
+    uint32_t thunk_size() const { return pe32 ? 4u : 8u; }
+    uint64_t ordinal_flag() const
+    {
+        return pe32 ? (uint64_t)IMAGE_ORDINAL_FLAG32
+                    : (uint64_t)IMAGE_ORDINAL_FLAG64;
+    }
 };
 
 // Read null-terminated ASCII string via `read` at (base + rva); caps at `max`.
@@ -65,29 +80,61 @@ bool ReadHeader(uint64_t base, ReadFn& read, Header& h, std::string* err)
         if (err) *err = "bad e_lfanew";
         return false;
     }
-    if (!read(base + (uint64_t)h.dos.e_lfanew, &h.nt, sizeof(h.nt))) {
+    // Read the widest of the two header shapes, then pick the optional
+    // header by Magic. A PE32 module is shorter than IMAGE_NT_HEADERS64,
+    // so a short read at the very end of a mapped image must not fail
+    // the parse: read the 32-bit size first and top it up only for
+    // PE32+.
+    const uint64_t nt_at = base + (uint64_t)h.dos.e_lfanew;
+    IMAGE_NT_HEADERS32 nt32{};
+    if (!read(nt_at, &nt32, sizeof(nt32))) {
         if (err) *err = "read NT headers";
         return false;
     }
-    if (h.nt.Signature != IMAGE_NT_SIGNATURE) {
+    if (nt32.Signature != IMAGE_NT_SIGNATURE) {
         if (err) *err = "bad NT signature";
         return false;
     }
-    if (h.nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        if (err) *err = "not PE32+";
+    const WORD magic = nt32.OptionalHeader.Magic;
+    const IMAGE_DATA_DIRECTORY* dirs = nullptr;
+    DWORD n_dirs = 0;
+    IMAGE_NT_HEADERS64 nt64{};
+    if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+        h.pe32 = true;
+        h.size_of_image = nt32.OptionalHeader.SizeOfImage;
+        dirs = nt32.OptionalHeader.DataDirectory;
+        n_dirs = nt32.OptionalHeader.NumberOfRvaAndSizes;
+    } else if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        if (!read(nt_at, &nt64, sizeof(nt64))) {
+            if (err) *err = "read NT headers (PE32+)";
+            return false;
+        }
+        h.pe32 = false;
+        h.size_of_image = nt64.OptionalHeader.SizeOfImage;
+        dirs = nt64.OptionalHeader.DataDirectory;
+        n_dirs = nt64.OptionalHeader.NumberOfRvaAndSizes;
+    } else {
+        if (err) {
+            char buf[64]{};
+            _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+                        "unknown optional-header magic 0x%04x",
+                        (unsigned)magic);
+            *err = buf;
+        }
         return false;
     }
-    h.size_of_image = h.nt.OptionalHeader.SizeOfImage;
     if (h.size_of_image == 0 || h.size_of_image > kMaxImageSize) {
         if (err) *err = "bad SizeOfImage";
         return false;
     }
-    const auto& imp = h.nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    const auto& exp = h.nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    h.import_rva = imp.VirtualAddress;
-    h.import_size = imp.Size;
-    h.export_rva = exp.VirtualAddress;
-    h.export_size = exp.Size;
+    if (n_dirs > IMAGE_DIRECTORY_ENTRY_IMPORT) {
+        h.import_rva = dirs[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+        h.import_size = dirs[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
+    }
+    if (n_dirs > IMAGE_DIRECTORY_ENTRY_EXPORT) {
+        h.export_rva = dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+        h.export_size = dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
+    }
     return true;
 }
 
@@ -133,26 +180,28 @@ bool ParseImports(uint64_t base, ReadFn read, std::vector<IatRow>& out, std::str
         uint32_t int_rva = desc.OriginalFirstThunk ? desc.OriginalFirstThunk
                                                    : desc.FirstThunk;
         uint32_t iat_rva = desc.FirstThunk;
-        if (!RvaInImage(h, iat_rva, sizeof(uint64_t))) {
+        // Thunks are pointer-width: 4 bytes in a PE32 image, 8 in PE32+.
+        const uint32_t tsz = h.thunk_size();
+        if (!RvaInImage(h, iat_rva, tsz)) {
             desc_off += sizeof(desc);
             continue;
         }
         uint32_t i = 0;
         for (; i < kMaxImports; ++i) {
-            uint32_t int_slot_rva = int_rva + i * sizeof(uint64_t);
-            uint32_t iat_slot_rva = iat_rva + i * sizeof(uint64_t);
-            if (!RvaInImage(h, int_slot_rva, sizeof(uint64_t))) break;
-            if (!RvaInImage(h, iat_slot_rva, sizeof(uint64_t))) break;
+            uint32_t int_slot_rva = int_rva + i * tsz;
+            uint32_t iat_slot_rva = iat_rva + i * tsz;
+            if (!RvaInImage(h, int_slot_rva, tsz)) break;
+            if (!RvaInImage(h, iat_slot_rva, tsz)) break;
             uint64_t int_val = 0, iat_val = 0;
-            if (!read(base + int_slot_rva, &int_val, sizeof(int_val))) break;
-            if (!read(base + iat_slot_rva, &iat_val, sizeof(iat_val))) break;
+            if (!read(base + int_slot_rva, &int_val, tsz)) break;
+            if (!read(base + iat_slot_rva, &iat_val, tsz)) break;
             if (int_val == 0) break;
 
             IatRow row{};
             row.dll = dll;
             row.iat_slot = base + iat_slot_rva;
             row.resolved = iat_val;
-            if (int_val & IMAGE_ORDINAL_FLAG64) {
+            if (int_val & h.ordinal_flag()) {
                 row.ordinal = (uint32_t)(int_val & 0xFFFF);
             } else {
                 uint32_t iname_rva = (uint32_t)(int_val & 0xFFFFFFFF);

@@ -129,6 +129,13 @@ message StatusResponse {
   //       refused with kind='feature_unavailable' naming
   //       direct_entry=false as the fallback.
   //   1 — honoured.
+  //   2 — honoured, and a WOW64 (32-bit) target is served on that path:
+  //       the WOW64 layer brings the remote thread up in 32-bit mode at
+  //       target_va, so 32-bit PIC runs and reports through its exit
+  //       code. The marshalling-stub path still refuses a WOW64 pid (the
+  //       stub is x64 code); memory_manage(action='inject') refuses it
+  //       up front with kind='wow64_unsupported' rather than allocating
+  //       first. target_va above 4 GiB is refused for a WOW64 target.
   uint32 inject_version = 23;
   // Advertises the WER LocalDumps crash-capture verbs
   // (dump_manage arm_crash_dumps / disarm_crash_dumps / collect_crash).
@@ -2106,6 +2113,9 @@ message CallFunctionRequest {
                                   //   StatusResponse.inject_version >= 1;
                                   //   an agent that predates it ignores
                                   //   the bit and runs the stub path.
+                                  //   inject_version >= 2 also serves a
+                                  //   WOW64 (32-bit) target on this
+                                  //   path; the stub path never can.
 }
 message CallFunctionResponse {
   OpStatus status = 1;            // transport-level op result (arg errors etc.)

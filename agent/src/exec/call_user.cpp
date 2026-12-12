@@ -108,19 +108,47 @@ CallUserResult CallUser(std::uint32_t pid, std::uint64_t target,
         return r;
     }
 
-    // x64 stub only. Refuse WOW64 pids up front — the injected code would
-    // be 64-bit in a 32-bit process.
+    // ---- WOW64 (32-bit target in a 64-bit OS) ----------------------
+    // The 107-byte marshalling stub above is x64 machine code, so it can
+    // never run in a WOW64 process — that is why this used to refuse
+    // every WOW64 pid outright. The direct_entry path has no stub: it
+    // starts a remote thread AT the caller's own page, and for a WOW64
+    // target the WOW64 layer brings each new thread up in 32-bit mode at
+    // the context's start address (the same mechanism every
+    // CreateRemoteThread(LoadLibraryA) injector into a 32-bit process
+    // relies on). The parameter arrives per the 32-bit
+    // LPTHREAD_START_ROUTINE contract, which direct_entry already
+    // requires, so the shape carries over unchanged.
+    //
+    // Serve direct_entry, refuse the stub, and say which is which:
+    // "WOW64 not supported" with no way forward cost a whole session.
+    bool wow64 = false;
     {
         HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (h) {
-            BOOL wow = FALSE;
-            if (IsWow64Process(h, &wow) && wow) {
-                CloseHandle(h);
-                r.error = "call: WOW64 pid not supported (x64-stub)";
-                return r;
+            BOOL w = FALSE;
+            if (IsWow64Process(h, &w)) {
+                wow64 = (w != FALSE);
             }
             CloseHandle(h);
         }
+    }
+    if (wow64 && !direct_entry) {
+        r.error = "call: WOW64 pid: the argument-marshalling stub is x64 "
+                  "code and cannot execute in a 32-bit process. Re-issue "
+                  "with direct_entry (CallFunctionRequest flags bit2) and "
+                  "at most 1 arg; the thread then starts at the 32-bit "
+                  "code itself. No return value is captured on that path "
+                  "- the thread exit code is the result.";
+        return r;
+    }
+    if (wow64 && target > 0xFFFFFFFFull) {
+        char buf[64]{};
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "0x%llx",
+                    (unsigned long long)target);
+        r.error = std::string("call: WOW64 pid: target_va ") + buf +
+                  " is above 4 GiB, which 32-bit code cannot reach";
+        return r;
     }
 
     DWORD access = PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION |

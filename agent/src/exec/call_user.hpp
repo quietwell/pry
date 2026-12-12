@@ -9,7 +9,11 @@
 // records rax + TEB LastErrorValue + a Done marker.
 //
 // Contract:
-//   * x64 targets only; WOW64 pids are refused (the stub is x64 code).
+//   * x64 targets on the stub path; a WOW64 (32-bit) target is served
+//     only by direct_entry, because the stub is x64 code. The stub path
+//     refuses a WOW64 pid with a message naming direct_entry, and
+//     direct_entry additionally refuses a target_va above 4 GiB there.
+//     Advertised by StatusResponse.inject_version >= 2.
 //   * No SEH in the stub: an unhandled callee exception TERMINATES THE
 //     WHOLE PROCESS (WerFault) — the crashed thread's exit code still
 //     carries the NTSTATUS, detected by the 0xC0000000 range check.
@@ -69,6 +73,11 @@ struct CallUserResult {
 // argument), and Ret/LastError/Done are NOT captured: the thread exit
 // code (GetExitCodeThread) is the only result, which is what shellcode
 // communicates anyway. stub_va comes back 0.
+//
+// direct_entry is also the ONLY path that serves a WOW64 target: the
+// WOW64 layer starts the remote thread in 32-bit mode at `target`, so
+// 32-bit PIC (a LoadLibraryA thunk, say) runs and reports through its
+// exit code.
 CallUserResult CallUser(std::uint32_t pid, std::uint64_t target,
                         const std::vector<std::uint64_t>& args,
                         std::uint32_t timeout_ms, bool kill_on_timeout,

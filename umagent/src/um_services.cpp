@@ -241,7 +241,8 @@ public:
         // CallFunction honours flags bit2 (direct_entry) on the user
         // view too — this is the view that matters for the AppContainer
         // shellcode path, since it needs no driver.
-        resp->set_inject_version(1);
+        // 2: direct_entry also serves a WOW64 (32-bit) target.
+        resp->set_inject_version(2);
         resp->set_crash_capture_version(1);
         // EtwStartRequest.pid_filter is honoured (EVENT_FILTER_TYPE_PID
         // for manifest/GUID providers).
