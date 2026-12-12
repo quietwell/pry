@@ -44,6 +44,10 @@ _TRUSTED, _TARGET, _SESSION = "trusted", "target", "session"
 _TABLE: dict[str, dict[str, str]] = {
     "target_manage": {
         "actions": _TRUSTED, "tool_index": _TRUSTED,
+        # The capability matrix is the orchestrator's own registry joined
+        # against each view's status(); agent_version / driver_state come
+        # from the target, so the result carries target content.
+        "capabilities": _TARGET,
         "connect": _TARGET, "disconnect": _TARGET, "reconnect": _TARGET,
         "use": _TARGET, "status": _TARGET, "targets": _TARGET,
         "parity": _TARGET, "driver_load": _TARGET,
@@ -119,6 +123,9 @@ _TABLE: dict[str, dict[str, str]] = {
         # bytes + decoded offset text.
         "dissect": _TARGET, "dissect_compare": _TARGET,
         "heap_attrib": _TARGET,
+        # inject's response reports the target's own allocation address,
+        # exit code and last-error.
+        "inject": _TARGET,
     },
     "debug_manage": {
         "actions": _TRUSTED,
@@ -249,6 +256,9 @@ _TABLE: dict[str, dict[str, str]] = {
     "bin_manage": {
         "actions": _TRUSTED,
         "info": _TARGET, "sections": _TARGET, "imports": _TARGET,
+        # Both read PE structure out of the analysed image, so their
+        # rows are target-authored exactly like `sections`.
+        "functions": _TARGET, "caves": _TARGET,
         "exports": _TARGET, "hashes": _TARGET, "imphash": _TARGET,
         "sec": _TARGET, "strings": _TARGET, "iocs": _TARGET,
         "entropy": _TARGET, "scan": _TARGET, "caps": _TARGET,
@@ -290,6 +300,10 @@ _TABLE: dict[str, dict[str, str]] = {
         "etw_events": _TARGET, "etw_stats": _TARGET,
         # Canonical ETW inventory.
         "etw_providers": _TARGET, "etw_sessions": _TARGET,
+        # Preset catalog is orchestrator-authored static data — the
+        # provider/keyword/level bundles live in events_presets.py and no
+        # part of the response comes from a target.
+        "etw_presets": _TRUSTED,
     },
     "symbols_manage": {
         "actions": _TRUSTED,
@@ -313,6 +327,12 @@ _TABLE: dict[str, dict[str, str]] = {
         # NtSystemDebugControl kernel dump;
         # the writeback is a full live-kernel snapshot.
         "create_kernel_dump": _TARGET,
+        # Crash capture: the arm/disarm responses are our own registry
+        # bookkeeping, but collect_crash parses a dump written BY the
+        # target, so its exception record / module names are target
+        # content.
+        "arm_crash_dumps": _TRUSTED, "disarm_crash_dumps": _TRUSTED,
+        "collect_crash": _TARGET,
     },
     "desktop_manage": {
         "actions": _TRUSTED,
@@ -444,6 +464,9 @@ _TABLE: dict[str, dict[str, str]] = {
         "actions": _TRUSTED,
         "register": _TRUSTED, "set": _TRUSTED,
         "unregister": _TRUSTED, "prune": _TRUSTED,
+        # same-box aliasing: operator-authored registry metadata, same
+        # as register/set — nothing in the response comes from a target.
+        "link": _TRUSTED, "unlink": _TRUSTED,
         "list": _TARGET,
     },
     # SI #21 driver self-protection moved out

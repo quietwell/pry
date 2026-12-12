@@ -181,7 +181,13 @@ def _mdmp(*, exc_code: int = 0xC0000005,
     memlist = struct.pack("<I", 1)
     memlist += struct.pack("<QII", rsp, len(stack_b), stack_off)
 
-    streams = [(6, exc_len, exc_off), (4, memlist_len, memlist_off)]
+    # MINIDUMP_STREAM_TYPE: ExceptionStream = 6, MemoryListStream = 5.
+    # This fixture used to write the memory list as stream 4, matching a
+    # parser that read 4 as the memory list — but 4 is ModuleListStream,
+    # so the fixture was encoding the bug rather than the file format.
+    # Corrected 2026-12-11 alongside the parser; see
+    # tests/test_gap02_crash_capture.py for the regression guard.
+    streams = [(6, exc_len, exc_off), (5, memlist_len, memlist_off)]
     hdr = struct.pack("<IIIIIIQ", 0x504D444D, 0xA793, nstreams, 32, 0,
                       0x65654321, 0)
     dirent = b"".join(struct.pack("<III", t, s, o) for t, s, o in streams)

@@ -85,6 +85,11 @@ TARGET_ACTIONS = ["connect", "disconnect", "reconnect", "use",
                   "subscribe_peers",
                   # discoverability
                   "actions", "tool_index",
+                  # which verbs each CONNECTED view can actually serve,
+                  # joining the static registry against the live
+                  # status() (view kind, driver state, ABI match, agent
+                  # feature versions, config gates, machine trust).
+                  "capabilities",
                   # post-reboot choreography
                   "boot_recover",
                   # merged timeline view
@@ -115,6 +120,19 @@ _TARGET_ACTION_HELP = {
     "actions": {"one_liner": "this list — per-verb help",
                 "key_args": "none",
                 "example": "target_manage(action='actions')"},
+    "capabilities": {"one_liner": "per-view capability matrix: which "
+                                  "verbs each CONNECTED view can serve "
+                                  "and WHY NOT when it cannot "
+                                  "(kernel_view_only / driver_absent / "
+                                  "feature_version / gate_disabled / "
+                                  "trust_too_low), with sibling_view "
+                                  "naming the view that can. Call it "
+                                  "before planning a run instead of "
+                                  "discovering gaps by failing calls",
+                     "key_args": "name (one view; default all), tool, "
+                                 "available_only",
+                     "example": "target_manage(action='capabilities', "
+                                "name='lab2.user')"},
     "tool_index": {"one_liner": "global surface map — every registered "
                                 "MCP tool + one-liner + verb count "
                                 "(verbose=true adds verb lists)",
@@ -355,6 +373,10 @@ def register(mcp, ctx: Context) -> None:
                             since_iso: str = "",
                             until_iso: str = "",
                             focus: bool = True,
+                            # action='capabilities'
+                            tool: str = "",
+                            available_only: bool = False,
+                            verbosity: str = "compact",
                             # T2.6 (PR#1): status fast-fail probe. True
                             # tightens TCP+gRPC deadlines to 1s each so a
                             # wedged view can be told apart from a gone
@@ -557,6 +579,12 @@ def register(mcp, ctx: Context) -> None:
             if action == "health_wait":
                 return await _health.do_health_wait(
                     ctx, name=name, timeout_s=timeout_s)
+            if action == "capabilities":
+                from . import caps as _caps_mod
+                return await _caps_mod.do_capabilities(
+                    ctx, name=name, tool=tool,
+                    available_only=bool(available_only),
+                    verbosity=verbosity)
             return _unknown_action("target_manage", action, TARGET_ACTIONS, _TARGET_ACTION_HELP)
 
         return await _guard(ctx, "target_manage", action, args, run)

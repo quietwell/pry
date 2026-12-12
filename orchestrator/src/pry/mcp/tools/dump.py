@@ -46,6 +46,11 @@ DUMP_ACTIONS = ["parse", "latest", "stack", "process_snapshot",
                 # hint='use name=user'). Gated by
                 # security.allow_live_kernel_dump.
                 "create_kernel_dump",
+                # crash capture for a process we perturb: arm WER
+                # LocalDumps, then collect the exception record and the
+                # faulting module/RVA after it dies. Orchestrator-side
+                # compositions over reg/file verbs — no new agent RPC.
+                "arm_crash_dumps", "disarm_crash_dumps", "collect_crash",
                 "actions"]
 
 
@@ -81,6 +86,42 @@ _DUMP_ACTION_HELP = {
               "example": "dump_manage(action='stack', "
                          "remote_path='C:\\\\Windows\\\\Minidump\\\\"
                          "Mini100526-01.dmp')"},
+    "arm_crash_dumps": {"one_liner": "arm WER LocalDumps for an image so "
+                                     "a crash leaves a dump behind — "
+                                     "including a WerFault kill from a "
+                                     "fault in injected code. Records the "
+                                     "prior registry state for disarm. "
+                                     "NOTE: LocalDumps is read when a "
+                                     "process STARTS, so restart the "
+                                     "target if it is already running",
+                        "key_args": "image | pid, dir (dump folder), "
+                                    "dump_type (1 mini | 2 full, default "
+                                    "full), dump_count, name",
+                        "example": "dump_manage(action='arm_crash_dumps', "
+                                   "image='target.exe')"},
+    "disarm_crash_dumps": {"one_liner": "restore the LocalDumps state "
+                                        "arm_crash_dumps saved (or delete "
+                                        "the subkey when it did not exist "
+                                        "before). Only an arm from THIS "
+                                        "session is restored, so a key you "
+                                        "set up yourself is never deleted "
+                                        "behind your back",
+                           "key_args": "image | pid, name",
+                           "example": "dump_manage(action="
+                                      "'disarm_crash_dumps', "
+                                      "image='target.exe')"},
+    "collect_crash": {"one_liner": "fetch + parse the newest crash dump "
+                                   "for an image: exception record, "
+                                   "faulting module and RVA, context and "
+                                   "stack. A fault in private memory "
+                                   "(injected code) is reported as "
+                                   "in_module=false with the private "
+                                   "base, not as a failed lookup",
+                      "key_args": "image | pid, dir (dump folder), "
+                                  "since_ms, fetch, resolve, "
+                                  "injected_base, injected_size, name",
+                      "example": "dump_manage(action='collect_crash', "
+                                 "image='target.exe')"},
     "process_snapshot": {"one_liner": "SI #14 — capture a live process "
                                        "minidump via PssCaptureSnapshot "
                                        "+ MiniDumpWriteDump with a "
@@ -128,6 +169,20 @@ from .dump_snapshot import (  # noqa: F401 — public re-exports
     _resolve_live_kernel_flags,
     _resolve_minidump_flags,
 )
+
+
+def _int_or_0(v) -> int:
+    """Accept an int or a ``'0x...'``/decimal string, like every other
+    address kwarg in the kit. Junk reads as 0 rather than raising."""
+    if isinstance(v, int):
+        return v
+    s = str(v or "").strip()
+    if not s:
+        return 0
+    try:
+        return int(s, 16) if s.lower().startswith("0x") else int(s, 10)
+    except ValueError:
+        return 0
 
 
 async def _list_dumps(c, dump_dir: str = DEFAULT_DUMP_DIR) -> list[dict]:
@@ -490,7 +545,23 @@ def register(mcp, ctx: Context) -> None:
                           use_snapshot: bool = True,
                           # live-kernel-dump kwargs
                           compression: bool = False,
-                          allow_cancel: bool = False) -> str:
+                          allow_cancel: bool = False,
+                          # ---- crash capture (arm/disarm/collect) ----
+                          # image is the executable basename WER keys
+                          # LocalDumps on; pid= resolves to it.
+                          image: str = "",
+                          dump_type: int = 0,
+                          dump_count: int = 0,
+                          # only dumps newer than this (default: the arm
+                          # timestamp, so a stale dump is never mistaken
+                          # for this run's crash). Pass 1 to ignore it.
+                          since_ms: int = 0,
+                          fetch: bool = True,
+                          # when the fault may be inside a page this
+                          # session injected, these let collect_crash
+                          # report the offset into the blob.
+                          injected_base: int | str = 0,
+                          injected_size: int | str = 0) -> str:
         """Crash-dump triage: parse kernel dumps (DUMP_HEADER64) and
         usermode MDMP into bugcheck code+name, params, CONTEXT/EXCEPTION,
         stack qwords — pointers resolve to module!sym+off on same-boot
@@ -498,7 +569,15 @@ def register(mcp, ctx: Context) -> None:
         newest C:\\Windows\\Minidump .dmp. stack walks the dump's saved
         stack and attributes every frame — triage dumps resolve offline
         via the embedded driver list + KernBase, so stale-boot dumps
-        work. Per-verb help: dump_manage(action='actions')."""
+        work.
+
+        For a USERMODE process you are perturbing: arm_crash_dumps
+        (WER LocalDumps, per image) before the experiment, then
+        collect_crash for the exception record, faulting module and RVA
+        — a fault in injected private memory is reported as such with
+        the offset into the blob. disarm_crash_dumps restores the
+        registry state the arm saved. Per-verb help:
+        dump_manage(action='actions')."""
         args = {"action": action,
                 "path": path or sha256 or remote_path, "name": name}
         # Part 3: detail="summary" swaps the inline payload for a counts
@@ -595,6 +674,23 @@ def register(mcp, ctx: Context) -> None:
                     output_path=output_path,
                     use_snapshot=use_snapshot, name=name)
                 return _j(res)
+            if action in ("arm_crash_dumps", "disarm_crash_dumps",
+                          "collect_crash"):
+                from . import dump_crash as _crash
+                c = ctx.session.require_client(name)
+                if action == "arm_crash_dumps":
+                    return await _crash.do_arm(
+                        ctx, c, pid=pid, image=image, dump_dir=dir,
+                        dump_type=dump_type, dump_count=dump_count,
+                        name=name)
+                if action == "disarm_crash_dumps":
+                    return await _crash.do_disarm(
+                        ctx, c, image=image, pid=pid, name=name)
+                return await _crash.do_collect(
+                    ctx, c, image=image, pid=pid, dump_dir=dir,
+                    since_ms=since_ms, fetch=fetch, resolve=resolve,
+                    injected_base=_int_or_0(injected_base),
+                    injected_size=_int_or_0(injected_size), name=name)
             if action == "create_kernel_dump":
                 # live kernel dump via
                 # NtSystemDebugControl(SysDbgGetLiveKernelDump).

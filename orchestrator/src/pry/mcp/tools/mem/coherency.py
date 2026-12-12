@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Any
 
 from ....analysis.coherency import classify as _classify
+from ....analysis.coherency import rollup as _rollup
 from ..._coverage import coverage as _coverage
 from .._runtime.envelope import _list_envelope
 from .._runtime.response import _hexify_dict, _j
@@ -138,6 +139,27 @@ async def handle_coherency(ctx, c, *, pid: int, module: str,
         "coherency_excluded_regions": excluded,
     }
 
+    # Per-section rollup. The agent already sends the section layout and
+    # labels every mismatch run with its section, so this is a pure
+    # orchestrator-side aggregation — no second RPC. On a sampled run
+    # (quick/normal) the per-section compared count is unknown, so the
+    # ratio comes back null with a coverage limit rather than a number
+    # computed against the section SIZE, which would understate the
+    # mismatch rate.
+    _roll = _rollup(
+        res.get("mismatches") or [],
+        sections=res.get("sections") or [],
+        mode=mode_norm,
+        bytes_compared=int(res.get("bytes_compared") or 0),
+        bytes_mismatched=int(res.get("bytes_mismatched") or 0),
+    )
+    extras["per_section"] = _roll["per_section"]
+    if _roll.get("outside_sections"):
+        extras["outside_sections"] = _roll["outside_sections"]
+    if _roll.get("ranges_capped"):
+        extras["per_section_ranges_capped"] = _roll["ranges_capped"]
+    _roll_limits = tuple(_roll.get("coverage_limits") or ())
+
     env = _list_envelope(
         res.get("mismatches") or [], tool="memory_manage", action="coherency",
         limit=limit or max_r, offset=offset,
@@ -147,6 +169,9 @@ async def handle_coherency(ctx, c, *, pid: int, module: str,
         global_cap=ctx.cfg.mcp_max_items(),
         extras=extras,
     )
+    if _roll_limits:
+        cov = _coverage("coherency-window", status,
+                        *(tuple(limits) + _roll_limits))
     env["coverage"] = cov
     return _hexify_dict(env, add_int_mirror=True)
 

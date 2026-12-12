@@ -12,7 +12,12 @@ from .target import machines as _tgt_machines
 
 
 MACHINES_ACTIONS = ["register", "set", "unregister", "list",
-                    "prune", "actions"]
+                    "prune",
+                    # same-box aliasing: two registrations of ONE
+                    # physical machine made every bare target call fail
+                    # with ambiguous_target. A link collapses them.
+                    "link", "unlink",
+                    "actions"]
 
 
 _MACHINES_ACTION_HELP = {
@@ -46,6 +51,20 @@ _MACHINES_ACTION_HELP = {
                           "connection state",
              "key_args": "none",
              "example": "machines_manage(action='list')"},
+    "link": {"one_liner": "mark a registration as a second entry for "
+                          "the SAME physical box as primary= — bare "
+                          "target calls then resolve to primary "
+                          "instead of failing with ambiguous_target "
+                          "while both are connected",
+             "key_args": "machine, primary",
+             "example": "machines_manage(action='link', "
+                        "machine='desktop-0qqhnkh-agent2', "
+                        "primary='desktop-0qqhnkh')"},
+    "unlink": {"one_liner": "drop a same_box_as link; the entry goes "
+                            "back to being its own machine",
+               "key_args": "machine",
+               "example": "machines_manage(action='unlink', "
+                          "machine='desktop-0qqhnkh-agent2')"},
     "prune": {"one_liner": "drop alias-only registry shells "
                            "(no trust/host/purpose/note/tags/"
                            "operator/token, not currently "
@@ -65,6 +84,7 @@ def register(mcp, ctx: Context) -> None:
     async def machines_manage(action: Annotated[str, Field(
                                   json_schema_extra={"enum": MACHINES_ACTIONS})],
                               machine: str = "",
+                              primary: str = "",
                               host: str = "",
                               port: int = 0,
                               user_port: int = 0,
@@ -93,6 +113,10 @@ def register(mcp, ctx: Context) -> None:
             if action == "prune":
                 return await _tgt_machines.do_machines_prune(
                     ctx, dry_run=dry_run)
+            if action in ("link", "unlink"):
+                return await _tgt_machines.do_machines_link(
+                    ctx, machine=machine, primary=primary,
+                    unlink=(action == "unlink"))
             if action in ("register", "set", "unregister", "list"):
                 # The underlying handler still dispatches on the legacy
                 # ``target_manage`` action names: ``machines_<verb>`` for

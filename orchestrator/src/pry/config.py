@@ -480,6 +480,13 @@ class RoutingConfig:
     # response envelope (routed_via + a warning). False keeps today's
     # behaviour: the error plus its hint.
     auto_fallback: bool = True
+    # Opt-in: when a verb's preflight finds no driver, load it and retry
+    # the verb ONCE instead of returning driver_absent. Default OFF —
+    # driver_load is destructive and permission-gated, so it must never
+    # happen because a read verb was called. The machine's
+    # security.min_trust_actuator gate still applies, so this is not a
+    # way around a trust refusal. Per-call override: load_driver=true.
+    auto_driver_load: bool = False
 
 
 @dataclass

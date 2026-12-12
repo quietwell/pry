@@ -43,7 +43,11 @@ _MODULE_ACTION_HELP = {
                 "example": "module_manage(action='exports', pid=4812, "
                            "module='ntdll.dll')"},
     "coherency": {"one_liner": "image coherency scorer: in-memory "
-                                "image vs on-disk file",
+                                "image vs on-disk file; the response "
+                                "carries a per_section rollup "
+                                "(bytes_mismatched + ratio per section, "
+                                "worst first — the ratio is null on a "
+                                "sampled run, use mode='full' for it)",
                   "key_args": "pid, module, base, mode, "
                               "max_mismatch_ranges, include_mismatch_hex",
                   "example": "module_manage(action='coherency', pid=4812, "

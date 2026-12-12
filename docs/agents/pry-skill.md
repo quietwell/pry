@@ -112,7 +112,8 @@ Useful cold-start / post-flap probes (no connected view required):
     symbol. Only trivial identity tautologies are exempt.
 - **Never hand-decode PE / structured binary.** Use `bin_manage` for
   triage (imports/exports/sections/strings/IOCs/entropy/mitigations/IRP
-  surface on a dumped module or live image via `source="memory"`) and
+  surface, `functions`, `caves` — on a dumped module, or on a live one
+  with `module=` + `pid=`, which needs no driver) and
   IDA/Ghidra for decompiler-grade work. For a named kernel type, use
   `memory_manage(action='read', decode=<layout>)` or `action='dt'` so the
   orchestrator decodes it against the real PDB layout — never eyeball raw
@@ -246,9 +247,24 @@ Debug, emulate, and binary analysis:
   load_shellcode/load_pe, run/step, regs, mem_*, hooks, snapshot/restore,
   seed_from_target.
 - `bin_manage` — static analysis without IDA: info/sections/imports/
-  exports/hashes, strings/iocs/entropy/scan, the engine passes (funcs/
-  disasm_func/cfg/xrefs/paths/callgraph with async analyze_*), driver IRP/
-  IOCTL surface, and the ROP set (gadgets/gadget_check/chain_check).
+  exports/hashes, strings/iocs/entropy/scan, `functions` (.pdata
+  RUNTIME_FUNCTION extents, `gaps=true` for the spans no function
+  covers), `caves` (padding-only code caves, each row carrying its
+  purity percentage and whether it sits in a .pdata gap), the engine
+  passes (funcs/disasm_func/cfg/xrefs/paths/callgraph with async
+  analyze_*), driver IRP/IOCTL surface, and the ROP set
+  (gadgets/gadget_check/chain_check).
+  **Every one of those verbs works on a LIVE module, with no driver:**
+  pass `module='x.dll'` + `pid=` and the in-memory image is pulled
+  through the connected view and parsed in image layout, so it answers
+  on the `<machine>.user` view. Reach for this before writing a PE
+  walker by hand.
+- `module_manage(action='coherency')` — in-memory image vs on-disk
+  file. The response carries a `per_section` rollup (mismatched bytes
+  and range count per section, worst first). The per-section ratio is
+  `null` on a sampled run (`mode='quick'|'normal'` compare a share of a
+  fixed budget, so a ratio against the section SIZE would understate the
+  mismatch rate); pass `mode='full'` when you need the number.
 - `reconstruct_manage` — reconstruct-and-verify one function: compile C
   into a DLL (host MSVC/clang-cl, x64/x86; gated by
   `security.allow_host_compile`), then `verify` it against the original

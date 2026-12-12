@@ -213,10 +213,15 @@ _FILE_ACTION_HELP = {
                       "example": "file_manage(action='grep_artifact', "
                                  "sha256='...', pattern='CRITICAL')"},
     "read_artifact": {"one_liner": "read back a spilled response payload "
-                                   "from artifacts/spill/",
-                      "key_args": "sha256, offset, length, page, page_size",
+                                   "from artifacts/spill/ — ranged "
+                                   "(offset/length), paged (page/"
+                                   "page_size, .jsonl) or from the END "
+                                   "(tail_lines/tail_bytes, no need to "
+                                   "learn the size first)",
+                      "key_args": "sha256, offset, length, page, "
+                                  "page_size, tail_lines, tail_bytes",
                       "example": "file_manage(action='read_artifact', "
-                                 "sha256='...', page=0)"},
+                                 "sha256='...', tail_lines=50)"},
     "list_artifacts": {"one_liner": "list everything under the local "
                                     "artifacts dir",
                        "key_args": "path (kind / extension filter), "
@@ -270,6 +275,10 @@ def register(mcp, ctx: Context) -> None:
                           max_matches: int = 100,
                           sha256: str = "", offset: int = 0, length: int = 0,
                           page: int = 0, page_size: int = 64,
+                          # read_artifact tail: read from the END without
+                          # having to learn the artifact's size first.
+                          # Mutually exclusive with offset.
+                          tail_lines: int = 0, tail_bytes: int = 0,
                           # unified paging (Layer 3)
                           limit: int = 0,
                           cursor: str = "",
@@ -1005,7 +1014,9 @@ def register(mcp, ctx: Context) -> None:
                                              page=page, page_size=page_size))
                     # Any remaining suffix (.bin, .txt, .json) — byte-range read.
                     return _j(_read_slice(sha256, spill_dir,
-                                          offset=offset, length=length))
+                                          offset=offset, length=length,
+                                          tail_lines=tail_lines,
+                                          tail_bytes=tail_bytes))
                 except FileNotFoundError:
                     # the caller may hold a dumps/ingested artifact's
                     # sha — the store index covers those too, not just spill/.
@@ -1021,7 +1032,9 @@ def register(mcp, ctx: Context) -> None:
                                            "'list_artifacts') to browse"})
                     return _j(_read_slice(hit[1], spill_dir,
                                           offset=offset, length=length,
-                                          path=Path(hit[0])))
+                                          path=Path(hit[0]),
+                                          tail_lines=tail_lines,
+                                          tail_bytes=tail_bytes))
                 except ValueError as exc:
                     return _j({"ok": False, "kind": "bad_arg", "error": str(exc)})
             if action == "yara":

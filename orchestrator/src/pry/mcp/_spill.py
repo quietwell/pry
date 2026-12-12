@@ -58,28 +58,122 @@ _NEVER_SPILL: frozenset[str] = frozenset({
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 
+def _replay_hint(sha: str, ct: str) -> str:
+    """How to get the rest of a spilled payload back, per content type.
+
+    For `text` — which is what a spilled ``stdout``/``stderr``/``output``
+    field is — searching is almost always what the caller wants, and
+    ``grep_artifact`` already does regex-with-context over the file
+    locally with no target contact. The hint used to name only
+    ``read_artifact(offset=0)``, so at the one moment a caller held a
+    truncated multi-megabyte command output, it told them to page through
+    it from the first byte. Naming the search verb first is the whole
+    point of this function.
+
+    Binary content gets no grep suggestion (regex over a hex blob is the
+    wrong advice) and `jsonl` keeps its row-paging hint.
+    """
+    read = f"file_manage(action='read_artifact', sha256='{sha}'"
+    if ct == "jsonl":
+        return f"{read}, page=0, page_size=64)"
+    if ct in ("text", "listing"):
+        return (
+            f"file_manage(action='grep_artifact', sha256='{sha}', "
+            f"pattern='...') to search; {read}, tail_lines=50) for the "
+            f"end; {read}, offset=0) for the start"
+        )
+    if ct == "json":
+        return f"{read}, offset=0)"
+    return f"{read}, offset=0)"
+
+
 # ---------------------------------------------------------------------------
 # Public: read a spilled artifact back
 # ---------------------------------------------------------------------------
 
+#: Per-read ceiling, so one read cannot blow the caller's budget.
+_MAX_READ = 4 * 1024 * 1024
+
+#: How far back from EOF a `tail_lines` read may scan for line starts.
+#: A log line past this is read as one truncated line rather than
+#: dragging the whole file into memory.
+_TAIL_SCAN_CAP = 4 * 1024 * 1024
+
+
+def _tail_window(path: Path, total: int, *, tail_lines: int,
+                 tail_bytes: int) -> int:
+    """Byte offset where a tail read should start.
+
+    `tail_bytes` is exact. `tail_lines` walks back from EOF counting
+    newlines, capped at `_TAIL_SCAN_CAP`, and lands on the byte after the
+    (n+1)-th newline from the end so the first line returned is whole.
+    """
+    if tail_bytes > 0:
+        return max(0, total - min(int(tail_bytes), _MAX_READ))
+    want = max(1, int(tail_lines))
+    scan = min(total, _TAIL_SCAN_CAP)
+    with path.open("rb") as f:
+        f.seek(total - scan)
+        blob = f.read(scan)
+    # Walk back over newlines. A trailing newline does not open a line.
+    end = len(blob)
+    if end and blob[-1:] == b"\n":
+        end -= 1
+    seen = 0
+    pos = end
+    while pos > 0:
+        nl = blob.rfind(b"\n", 0, pos)
+        if nl < 0:
+            # Fewer than `want` lines in the scanned window: if we
+            # scanned the whole file, start at 0; otherwise the window
+            # boundary is the honest start.
+            return (total - scan) if scan < total else 0
+        seen += 1
+        pos = nl
+        if seen >= want:
+            return (total - scan) + nl + 1
+    return (total - scan) if scan < total else 0
+
+
 def read_slice(sha256: str, spill_dir: Path,
                offset: int = 0, length: int = 0,
-               *, path: Path | None = None) -> dict[str, Any]:
+               *, path: Path | None = None,
+               tail_lines: int = 0, tail_bytes: int = 0) -> dict[str, Any]:
     """Read a byte range from a spilled artifact. Works for .bin / .txt / .json.
     `length=0` reads to EOF (bounded by 4 MiB per read to keep responses
     within the caller's budget). Returns a dict suitable for use as an
     envelope's `data` field.
 
+    `tail_lines` / `tail_bytes` read from the END instead: the caller gets
+    the last N lines (line-aligned, for text content types) or the last N
+    bytes without having to learn the size first. The result reports
+    `tail: True` and the `offset` it landed on, so a follow-up ranged read
+    knows where it is in the file. Passing a tail with a non-zero `offset`
+    is a caller error — :class:`ValueError`, since one or the other.
+
     `path=` reads a resolved artifact file directly — the
     whole-store sha index (``_artifacts.find_artifact_by_sha``) finds
     dumps/ingested payloads that never passed through spill/."""
+    tail_lines = max(0, int(tail_lines))
+    tail_bytes = max(0, int(tail_bytes))
+    want_tail = bool(tail_lines or tail_bytes)
+    if want_tail and int(offset or 0) > 0:
+        raise ValueError(
+            "read_slice: tail_lines/tail_bytes and offset are mutually "
+            "exclusive — pass one or the other")
     if path is None:
         path = _resolve_by_sha(sha256, spill_dir)
         _touch(path)  # LRU: a read keeps the payload alive in the sweep
     total = path.stat().st_size
-    offset = max(0, int(offset))
-    max_read = 4 * 1024 * 1024
-    length = min(int(length) if length > 0 else total - offset, total - offset, max_read)
+
+    if want_tail:
+        offset = _tail_window(path, total, tail_lines=tail_lines,
+                              tail_bytes=tail_bytes)
+        length = min(total - offset, _MAX_READ)
+    else:
+        offset = max(0, int(offset))
+        length = min(int(length) if length > 0 else total - offset,
+                     total - offset, _MAX_READ)
 
     with path.open("rb") as f:
         f.seek(offset)
@@ -94,8 +188,14 @@ def read_slice(sha256: str, spill_dir: Path,
         "length": len(data),
         "next_offset": offset + len(data) if offset + len(data) < total else None,
     }
+    if want_tail:
+        result["tail"] = True
+        result["from_offset"] = offset
     if ct in ("text", "json", "jsonl", "listing"):
-        result["text"] = data.decode("utf-8", errors="replace")
+        text = data.decode("utf-8", errors="replace")
+        result["text"] = text
+        if want_tail:
+            result["lines_returned"] = len(text.splitlines())
     else:
         result["hex"] = data.hex()
     return result
@@ -392,10 +492,7 @@ def _spill_field(env: dict, data: dict, name: str, value: Any,
         "content_type": ct,
         "field": name,
         "preview": preview if preview is not None else "",
-        "replay_hint": (
-            f"file_manage(action='read_artifact', sha256='{sha}', "
-            + ("page=0, page_size=64)" if ct == "jsonl" else "offset=0)")
-        ),
+        "replay_hint": _replay_hint(sha, ct),
     }
     return True
 
@@ -426,10 +523,7 @@ def _spill_list(env: dict, data: list, spill_dir: Path,
         "content_type": ct,
         "field": "data",
         "preview": "",
-        "replay_hint": (
-            f"file_manage(action='read_artifact', sha256='{sha}', "
-            + ("page=0, page_size=64)" if ct == "jsonl" else "offset=0)")
-        ),
+        "replay_hint": _replay_hint(sha, ct),
     }
     return True
 
@@ -658,9 +752,32 @@ def read_listing_page(sha256: str, spill_dir: Path,
     return result
 
 
+def store_text(text: str, spill_dir: Path) -> dict[str, Any]:
+    """Write *text* into the spill store under its content hash.
+
+    For callers that filter a payload before the envelope is built and
+    must keep the full version reachable — ``exec_manage``'s inline
+    ``grep`` / ``tail_lines``, which would otherwise make the filtered
+    text the only copy. Content-addressed, so re-storing identical text
+    dedupes. Returns ``{sha256, size, lines}``; retrieve with
+    ``read_slice`` / ``grep_artifact`` like any other spilled payload.
+    """
+    raw = text.encode("utf-8", errors="replace")
+    sha = hashlib.sha256(raw).hexdigest()
+    dest = spill_dir / f"{sha}.txt"
+    if not dest.exists():
+        _store_payload(dest, raw, None)
+    else:
+        _touch(dest)
+    return {"sha256": sha, "size": len(raw),
+            "lines": text.count("\n") + (1 if text and not
+                                         text.endswith("\n") else 0)}
+
+
 __all__ = [
     "maybe_spill",
     "read_slice",
     "read_rows",
     "read_listing_page",
+    "store_text",
 ]

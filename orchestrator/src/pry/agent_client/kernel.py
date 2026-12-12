@@ -63,7 +63,10 @@ class KernelMixin:
         req = pb.RegSetRequest(hive=hive, subkey=subkey, value=value, type=reg_type,
                                data=data, wow64_32=wow64_32,
                                create_subkey=create_subkey, impersonate=impersonate)
-        return status_dict(await self._call(self.registry.Set, req))
+        # RegSet returns RegSetResponse { OpStatus status = 1 }, not a
+        # bare OpStatus — unwrap before status_dict (which reads .ok).
+        resp = await self._call(self.registry.Set, req)
+        return status_dict(getattr(resp, "status", resp))
 
     async def reg_enum(self, hive: str, subkey: str, wow64_32: bool = False,
                        want_subkeys: bool = True, want_values: bool = True,
@@ -90,4 +93,6 @@ class KernelMixin:
         req = pb.RegDeleteRequest(hive=hive, subkey=subkey, value=value,
                                   recursive=recursive, wow64_32=wow64_32,
                                   impersonate=impersonate)
-        return status_dict(await self._call(self.registry.Delete, req))
+        # RegDelete returns RegDeleteResponse { OpStatus status = 1 }.
+        resp = await self._call(self.registry.Delete, req)
+        return status_dict(getattr(resp, "status", resp))

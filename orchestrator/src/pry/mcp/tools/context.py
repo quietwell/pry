@@ -66,6 +66,19 @@ class Context:
         # swept per view / at session end otherwise.
         # {(view, handle_id): remote script path}
         self._script_cleanup: dict[tuple[str, str], str] = {}
+        # pid filter an ETW session was started with, so etw_tail /
+        # etw_events apply it without the caller repeating it on every
+        # poll. Client-side only (rows are dropped after the ring); the
+        # responses say so via pid_filter_applied.
+        # {(view, etw_session_name): [pid, ...]}
+        self._etw_pid_filter: dict[tuple[str, str], list[int]] = {}
+        # WER LocalDumps armed by dump_manage(action='arm_crash_dumps'),
+        # with the registry state found BEFORE the write so disarm can
+        # restore it. Armed state is a machine-wide HKLM change, so it is
+        # swept per view / at session end like the run_script temp files.
+        # {(view, image_lower): {"image", "prior", "dump_dir",
+        #                        "armed_at_ms"}}
+        self._crash_arm: dict[tuple[str, str], dict] = {}
         # fix-13 crash/health watch state — one entry per
         # target_manage(action='health_watch_start'). Same shape rule as
         # the follows above: ids are globally unique so the map stays

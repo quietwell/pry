@@ -189,8 +189,150 @@ def _run_outer_deadline(timeout_s: float, eff_ms: int) -> float:
     return float(timeout_s)
 
 
+#: Result fields that carry a command's captured text output. Filtering
+#: applies to each independently so a `grep` that matches only in stderr
+#: does not silently empty stdout.
+_OUTPUT_FIELDS = ("output", "stdout", "stderr",
+                  "partial_output", "partial_stderr",
+                  # read_console (shell_read -> {"data": ...})
+                  "data", "text",
+                  # detached_tail: merged "tail", or the split pair
+                  "tail", "stdout_tail", "stderr_tail")
+
+#: Hard cap on filtered lines kept inline, so a pattern matching
+#: everything cannot defeat the point of filtering.
+_FILTER_LINE_CAP = 2000
+
+
+def _filter_text(text: str, *, grep: str, grep_context: int,
+                 tail_lines: int) -> tuple[str, int, int, int]:
+    """Apply grep / tail to one output field.
+
+    Returns ``(text, lines_in, lines_out, matches)``. `grep` runs first,
+    keeping matching lines plus `grep_context` lines either side (merged,
+    never duplicated); `tail_lines` then keeps the last N of whatever
+    survived. A grep that matches nothing yields the empty string — the
+    caller is told so explicitly rather than being handed something that
+    looks like empty command output.
+    """
+    import re as _re
+    lines = text.splitlines()
+    lines_in = len(lines)
+    matches = 0
+    if grep:
+        rx = _re.compile(grep)
+        keep: set[int] = set()
+        for i, ln in enumerate(lines):
+            if rx.search(ln):
+                matches += 1
+                lo = max(0, i - grep_context)
+                hi = min(len(lines), i + grep_context + 1)
+                keep.update(range(lo, hi))
+        lines = [lines[i] for i in sorted(keep)]
+    if tail_lines > 0:
+        lines = lines[-tail_lines:]
+    if len(lines) > _FILTER_LINE_CAP:
+        lines = lines[:_FILTER_LINE_CAP]
+    return "\n".join(lines), lines_in, len(lines), matches
+
+
+#: Don't bother storing a full copy of output this small — the filtered
+#: text is within a few lines of it anyway.
+_FILTER_STORE_MIN = 2048
+
+
+def apply_output_filter(r: Any, *, grep: str = "", grep_context: int = 0,
+                        tail_lines: int = 0, spill_dir: Any = None) -> Any:
+    """Filter a run result's text output in place, reporting what it did.
+
+    Runs orchestrator-side AFTER the RPC and BEFORE the spill check, so a
+    multi-megabyte output filtered to a handful of lines never spills at
+    all and the caller saves the follow-up round trip.
+
+    Two invariants keep this honest:
+
+    * **The unfiltered text is never the thing that got thrown away.**
+      Each field over ``_FILTER_STORE_MIN`` is written to the spill store
+      first, and its sha is reported under ``filter.unfiltered``, so the
+      complete output stays retrievable with ``read_artifact`` /
+      ``grep_artifact``. A filter must not be the only copy.
+    * A pattern that matches nothing reports ``lines_out: 0`` plus a hint
+      naming ``grep_artifact`` with the stored sha, so an empty result can
+      never be misread as empty command output.
+    """
+    if not isinstance(r, dict) or not (grep or tail_lines > 0):
+        return r
+    grep_context = max(0, int(grep_context))
+    tail_lines = max(0, int(tail_lines))
+    total_in = total_out = total_matches = 0
+    touched: list[str] = []
+    stored: dict[str, Any] = {}
+    for field in _OUTPUT_FIELDS:
+        val = r.get(field)
+        if not isinstance(val, str) or not val:
+            continue
+        if spill_dir is not None and len(val) >= _FILTER_STORE_MIN:
+            try:
+                from .._spill import store_text as _store_text
+                stored[field] = _store_text(val, spill_dir)
+            except Exception as exc:  # noqa: BLE001
+                # Storing is best effort, but a caller must never believe
+                # the full output is retrievable when it is not.
+                stored[field] = {"error": f"{type(exc).__name__}: {exc}"}
+        new, lin, lout, m = _filter_text(
+            val, grep=grep, grep_context=grep_context, tail_lines=tail_lines)
+        r[field] = new
+        total_in += lin
+        total_out += lout
+        total_matches += m
+        touched.append(field)
+    if not touched:
+        return r
+    info: dict[str, Any] = {
+        "fields": touched,
+        "lines_in": total_in,
+        "lines_out": total_out,
+    }
+    if grep:
+        info["grep"] = grep
+        info["matches"] = total_matches
+        if grep_context:
+            info["grep_context"] = grep_context
+    if tail_lines:
+        info["tail_lines"] = tail_lines
+    if stored:
+        info["unfiltered"] = stored
+        shas = [v.get("sha256") for v in stored.values() if v.get("sha256")]
+        info["note"] = (
+            "filtered orchestrator-side; the unfiltered output is stored in "
+            "full — read it with file_manage(action='read_artifact'|"
+            "'grep_artifact', sha256=filter.unfiltered.<field>.sha256)"
+            if shas else
+            "filtered orchestrator-side; storing the unfiltered output "
+            "FAILED — see filter.unfiltered.<field>.error")
+    else:
+        info["note"] = ("filtered orchestrator-side; the output was small "
+                        "enough that no full copy was stored")
+    if grep and total_matches == 0:
+        sha_hint = ""
+        for v in stored.values():
+            if v.get("sha256"):
+                sha_hint = (f" or search the full payload with "
+                            f"file_manage(action='grep_artifact', "
+                            f"sha256='{v['sha256']}', pattern=...)")
+                break
+        info["hint"] = (
+            f"grep {grep!r} matched no line in {total_in} lines of output — "
+            f"this is an empty FILTER result, not empty output; retry with a "
+            f"looser pattern{sha_hint}")
+    r["filter"] = info
+    return r
+
+
 def _sync_run_result(action: str, r: Any, eff_ms: int,
-                     elapsed_s: float) -> Any:
+                     elapsed_s: float, *,
+                     grep: str = "", grep_context: int = 0,
+                     tail_lines: int = 0, spill_dir: Any = None) -> Any:
     """fix14 response shaping for a foreground run_* result.
 
     A run the agent had to kill on timeout is an ERROR
@@ -224,7 +366,10 @@ def _sync_run_result(action: str, r: Any, eff_ms: int,
                            "kernel or protected): inspect with "
                            "process_manage(get, pid=…)/thread_manage("
                            "list, pid=…)")
-        return out
+        return apply_output_filter(out, grep=grep,
+                                   grep_context=grep_context,
+                                   tail_lines=tail_lines,
+                                   spill_dir=spill_dir)
     if (r.get("timed_out") is None and r.get("exit_code") == 1
             and eff_ms and elapsed_s >= eff_ms / 1000.0 - 1.0):
         # Old agent (no timed_out on run_cmd/run_powershell): an exit 1
@@ -232,7 +377,8 @@ def _sync_run_result(action: str, r: Any, eff_ms: int,
         # agent just performed but cannot report.
         r.setdefault("warnings", []).append(
             f"may have timed out (agent predates timed_out on {action})")
-    return r
+    return apply_output_filter(r, grep=grep, grep_context=grep_context,
+                               tail_lines=tail_lines, spill_dir=spill_dir)
 
 
 # module-level so the lazy action-enum annotation resolves.
@@ -324,7 +470,7 @@ def register(mcp, ctx: Context) -> None:
                                  "on run_script, which uploads the "
                                  "script verbatim; background=true "
                                  "detaches)",
-                    "key_args": "command, timeout_ms, background, timeout_s",
+                    "key_args": "command, timeout_ms, background, timeout_s, grep, grep_context, tail_lines",
                     "example": "exec_manage(action='run_cmd', command='dir C:\\\\')"},
         "start_shell": {"one_liner": "open a persistent interactive shell "
                                      "session on the target",
@@ -422,7 +568,18 @@ def register(mcp, ctx: Context) -> None:
                           # T2.2 (PR#1): keep trailing CLIXML <Objs ...>
                           # on stderr/stdout for diagnostic callers. Agent
                           # trims by default (noise reduction).
-                          preserve_clixml: bool = False) -> str:
+                          preserve_clixml: bool = False,
+                          # Inline output filtering, applied
+                          # orchestrator-side after the RPC and before the
+                          # spill check: a big output reduced to the lines
+                          # that matter never spills, so the follow-up
+                          # read_artifact round trip disappears. The
+                          # unfiltered text is stored in full and its sha
+                          # reported under filter.unfiltered — a filter is
+                          # never the only copy.
+                          grep: str = "",
+                          grep_context: int = 0,
+                          tail_lines: int = 0) -> str:
         """Process execution: run_exe/run_cmd/run_powershell (sync),
         run_script (upload+run), run_detached + detached_* handles,
         start_shell/write_console/read_console persistent shells,
@@ -433,10 +590,21 @@ def register(mcp, ctx: Context) -> None:
         Anything that CAN hang belongs on run_detached or background=true
         — the sync verbs lose stdout to DEADLINE_EXCEEDED. Anything beyond
         a trivial one-liner belongs on run_script (the cmd/powershell
-        double parse mangles quoting). Per-verb help:
-        exec_manage(action='actions', verb='<verb>')."""
+        double parse mangles quoting).
+
+        Big output: pass grep='regex' (with grep_context=N) and/or
+        tail_lines=N to filter orchestrator-side before the response is
+        built, so a huge stdout never spills and no follow-up read is
+        needed. The unfiltered text is still stored in full — its sha
+        arrives on filter.unfiltered.<field>.sha256 for
+        file_manage(action='read_artifact'|'grep_artifact'). Per-verb
+        help: exec_manage(action='actions', verb='<verb>')."""
         args_list = args_list or []
         args = {"action": action, "exe": exe, "command": command, "pid": pid}
+        # Inline output filter, threaded into the sync-run shaping helper.
+        _filt = {"grep": grep, "grep_context": grep_context,
+                 "tail_lines": tail_lines,
+                 "spill_dir": ctx.cfg.spill_dir()}
 
         async def run() -> str:
             nonlocal action, script, shell
@@ -587,7 +755,8 @@ def register(mcp, ctx: Context) -> None:
                 # (kind="timed_out", partial_output), not a plain result
                 # with a hint bolted on.
                 return _j(_sync_run_result("run_exe", r, _eff_ms,
-                                           _time.monotonic() - _t0))
+                                           _time.monotonic() - _t0,
+                                           **_filt))
             if action == "run_script":
                 # first-class upload-and-run. Blessed path
                 # for anything non-trivial (nested-cmd quoting breaks on
@@ -684,7 +853,7 @@ def register(mcp, ctx: Context) -> None:
                     # kind="timed_out" (run_script runs through run_exe).
                     result = _sync_run_result(
                         "run_script", result, _eff_ms,
-                        _time.monotonic() - _t0)
+                        _time.monotonic() - _t0, **_filt)
                 out = dict(result) if isinstance(result, dict) else {"result": result}
                 out["ok"] = out.get("ok", True)
                 out.setdefault("uploaded", remote_full)
@@ -748,7 +917,8 @@ def register(mcp, ctx: Context) -> None:
                                     _eff_ms, **_run_shell_kwargs),
                         _run_outer_deadline(timeout_s, _eff_ms))
                     return _j(_sync_run_result("run_powershell", r, _eff_ms,
-                                               _time.monotonic() - _t0))
+                                               _time.monotonic() - _t0,
+                                               **_filt))
                 except asyncio.TimeoutError:
                     # T2.6 (PR#1): auto-retry only fires on the outer
                     # orchestrator deadline — run_exe surfaces timed_out
@@ -770,7 +940,7 @@ def register(mcp, ctx: Context) -> None:
                                     "first_timeout_s": timeout_s}
                             return _j(_sync_run_result(
                                 "run_powershell", r, _retry_ms,
-                                _time.monotonic() - _t0))
+                                _time.monotonic() - _t0, **_filt))
                         except asyncio.TimeoutError:
                             pass
                     return _deadline_err(action, timeout_s,
@@ -783,7 +953,8 @@ def register(mcp, ctx: Context) -> None:
                         c.run_shell(command, "cmd", workdir, _eff_ms),
                         _run_outer_deadline(timeout_s, _eff_ms))
                     return _j(_sync_run_result("run_cmd", r, _eff_ms,
-                                               _time.monotonic() - _t0))
+                                               _time.monotonic() - _t0,
+                                               **_filt))
                 except asyncio.TimeoutError:
                     if auto_retry_on_timeout and timeout_s and timeout_s > 0:
                         _retry_ms = min(_eff_ms * 2,
@@ -799,7 +970,7 @@ def register(mcp, ctx: Context) -> None:
                                     "first_timeout_s": timeout_s}
                             return _j(_sync_run_result(
                                 "run_cmd", r, _retry_ms,
-                                _time.monotonic() - _t0))
+                                _time.monotonic() - _t0, **_filt))
                         except asyncio.TimeoutError:
                             pass
                     return _deadline_err(action, timeout_s,
@@ -850,7 +1021,8 @@ def register(mcp, ctx: Context) -> None:
                 if action == "write_console":
                     return _j(await c.shell_write(session_id, data + "\n"))
                 if action == "read_console":
-                    return _j(await c.shell_read(session_id, timeout_ms))
+                    return _j(apply_output_filter(
+                        await c.shell_read(session_id, timeout_ms), **_filt))
                 # stop_shell
                 r = await c.shell_stop(session_id)
                 if isinstance(r, dict) and r.get("ok") and ctx.ownership is not None:
@@ -1084,7 +1256,7 @@ def register(mcp, ctx: Context) -> None:
                         })
                     else:
                         out.update(t)
-                    return _j(out)
+                    return _j(apply_output_filter(out, **_filt))
                 # detached_kill
                 r = await c.detached_kill(handle_id)
                 if isinstance(r, dict) and r.get("ok") and ctx.ownership is not None:

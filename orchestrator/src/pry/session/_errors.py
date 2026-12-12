@@ -71,13 +71,28 @@ class AmbiguousTargetError(RuntimeError):
 
     kind = "ambiguous_target"
 
-    def __init__(self, machines: list[str]):
+    def __init__(self, machines: list[str],
+                 groups: list[list[str]] | None = None):
         self.machines = list(machines)
+        #: Connected machines grouped by physical box. A group with more
+        #: than one member names registrations of the SAME box, so the
+        #: caller is not left comparing two names for one machine.
+        self.groups = [list(g) for g in (groups or [])]
+        siblings = [g for g in self.groups if len(g) > 1]
+        sib_text = ""
+        if siblings:
+            sib_text = " (" + "; ".join(
+                " and ".join(g) + " are the same box" for g in siblings
+            ) + ")"
         super().__init__(
             "ambiguous target: " + (", ".join(self.machines) or "<none>")
-            + " connected — pick one with "
+            + " connected" + sib_text + " — pick one with "
               "target_manage(action='use', machine='<name>') "
               "or pass name='<machine>.kernel' explicitly")
         self.hint = ("target_manage(action='use', machine=...) sets your "
                      "chat's current machine; name='<machine>.kernel|user' "
                      "selects a view explicitly")
+        if siblings:
+            self.hint += ("; registrations of one box can be merged with "
+                          "machines_manage(action='link', machine=..., "
+                          "primary=...) so bare calls stop failing")

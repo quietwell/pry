@@ -61,6 +61,29 @@ _MEMORY_ACTION_HELP = {
               "key_args": "pid, address, data_hex, space",
               "example": "memory_manage(action='write', pid=1234, "
                          "address='0x...', data_hex='90')"},
+    "inject": {"one_liner": "ONE call: allocate RW, write the blob, "
+                            "flip to RX, start a thread at the entry, "
+                            "wait, free. Driver-free (the usermode "
+                            "VirtualAllocEx family), so it answers on "
+                            "the '<machine>.user' view. The blob must be "
+                            "POSITION-INDEPENDENT. Gated by "
+                            "security.allow_function_call. Frees the "
+                            "allocation on every failure path, and "
+                            "NEVER frees it while a timed-out thread is "
+                            "still running in it. Preflights the "
+                            "target's dynamic-code policy before "
+                            "mutating anything. WARNING: the call stub "
+                            "installs no SEH, so an unhandled fault in "
+                            "the blob takes the WHOLE PROCESS down via "
+                            "WerFault — arm "
+                            "dump_manage(action='arm_crash_dumps') "
+                            "first and collect_crash after",
+               "key_args": "pid, data_hex | sha256, entry_offset, arg, "
+                           "protect (0x20 default), timeout_ms, "
+                           "kill_on_timeout, free_on_exit, "
+                           "keep_on_failure, direct_entry, name",
+               "example": "memory_manage(action='inject', pid=7312, "
+                          "data_hex='4831c0c3', arg=0)"},
     "alloc": {"one_liner": "VirtualAlloc(Ex) in the target",
               "key_args": "pid, size, protect, space",
               "example": "memory_manage(action='alloc', pid=1234, size=0x1000, "

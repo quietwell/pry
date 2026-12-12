@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
+from . import events_presets as _presets
 from .context import Context
 
 EVENT_ACTIONS = ["subscribe", "poll", "unsubscribe", "list", "stats",
@@ -34,7 +35,59 @@ EVENT_ACTIONS = ["subscribe", "poll", "unsubscribe", "list", "stats",
                  # ETW consolidation: canonical home for ETW
                  # inventory. Handlers move from ``device_manage``.
                  "etw_providers", "etw_sessions",
+                 # named provider/keyword/level bundles, so a trace does
+                 # not have to start from a raw uint64 keyword guess.
+                 "etw_presets",
                  "actions"]
+
+#: Rows a decoded-ETW response can carry.
+_ETW_ROW_FIELDS = ("events", "rows", "items")
+
+
+def _eff_pid_filter(ctx, view: str, session: str,
+                    explicit: list[int] | None) -> list[int]:
+    """The pid filter for a tail/events call.
+
+    An explicit ``pid_filter=`` on the call wins; otherwise the one the
+    session was started with is reused, so a caller does not have to
+    repeat it on every poll.
+    """
+    if explicit:
+        return [int(p) for p in explicit]
+    try:
+        return list(ctx._etw_pid_filter.get((view, session)) or [])
+    except Exception:  # noqa: BLE001 — a missing store is not an error
+        return []
+
+
+def _filter_rows(res, pids: list[int]):
+    """Drop rows whose pid is not in *pids*, reporting the loss honestly.
+
+    ``filtered_out`` is kept distinct from the response's ``dropped``:
+    a row the caller asked us to hide is NOT a row the ring lost, and
+    conflating the two would corrupt the loss accounting the ETW surface
+    exists to provide.
+    """
+    if not pids or not isinstance(res, dict):
+        return res
+    want = {int(p) for p in pids}
+    removed = 0
+    for field in _ETW_ROW_FIELDS:
+        rows = res.get(field)
+        if not isinstance(rows, list):
+            continue
+        kept = [r for r in rows
+                if not isinstance(r, dict) or int(r.get("pid") or 0) in want]
+        removed += len(rows) - len(kept)
+        res[field] = kept
+    res["pid_filter"] = sorted(want)
+    res["pid_filter_applied"] = "client"
+    res["filtered_out"] = removed
+    res["filter_note"] = ("filtered_out counts rows hidden by pid_filter; "
+                          "it is NOT ring loss — see dropped/events_lost "
+                          "for that")
+    return res
+
 
 # per-verb help for action='actions'.
 _EVENT_ACTION_HELP = {
@@ -68,14 +121,19 @@ _EVENT_ACTION_HELP = {
     # the agent and the umagent host EtwTrace).
     "etw_start": {"one_liner": "start a private kernel ETW session + "
                                 "ProcessTrace consumer; providers may be "
-                                "friendly names (image/process/thread/...) "
-                                "or GUID strings",
-                   "key_args": ("etw_session_name, etw_providers, "
-                                "etw_keywords_any, etw_level, "
-                                "etw_ring_capacity, name"),
+                                "friendly names (image/process/thread/...), "
+                                "GUID strings, or a MANIFEST name "
+                                "('Microsoft-Windows-Win32k') resolved "
+                                "against the target. etw_preset= expands "
+                                "a vetted providers/keywords/level bundle "
+                                "instead of guessing a keyword bitmask",
+                   "key_args": ("etw_session_name, etw_preset, "
+                                "etw_providers, etw_keywords_any, "
+                                "etw_level, etw_ring_capacity, "
+                                "pid_filter, name"),
                    "example": ("event_manage(action='etw_start', "
-                               "etw_session_name='pry-img', "
-                               "etw_providers=['image'])")},
+                               "etw_session_name='pry-win', "
+                               "etw_preset='window', pid_filter=[7312])")},
     "etw_stop": {"one_liner": "stop a private ETW session; returns "
                                 "events_total/events_dropped tally",
                    "key_args": "etw_session_name, name",
@@ -89,6 +147,13 @@ _EVENT_ACTION_HELP = {
                             "key_args": "name",
                             "example": ("event_manage(action="
                                         "'etw_trace_sessions')")},
+    "etw_presets": {"one_liner": "named (providers, keywords, level) "
+                                 "bundles for etw_start, each with a "
+                                 "VOLUME note — read the note before "
+                                 "starting one; 'window' / 'ui_input' "
+                                 "cover UI events and want a pid_filter",
+                    "key_args": "none",
+                    "example": "event_manage(action='etw_presets')"},
     "etw_providers": {"one_liner": "list registered ETW providers "
                                    "(canonical home — moved from "
                                    "device_manage)",
@@ -102,9 +167,13 @@ _EVENT_ACTION_HELP = {
                      "key_args": "name_filter",
                      "example": "event_manage(action='etw_sessions')"},
     "etw_tail": {"one_liner": "drain decoded events since since_seq from "
-                                "the session's SPSC ring; non-blocking",
+                                "the session's SPSC ring; non-blocking. "
+                                "pid_filter=[...] keeps only those pids "
+                                "(reported as filtered_out, which is NOT "
+                                "ring loss); the session's start-time "
+                                "filter is reused when omitted",
                    "key_args": ("etw_session_name, etw_since_seq, "
-                                "etw_limit, name"),
+                                "etw_limit, pid_filter, name"),
                    "example": ("event_manage(action='etw_tail', "
                                "etw_session_name='pry-img', "
                                "etw_since_seq=0, etw_limit=256)")},
@@ -161,6 +230,17 @@ def register(mcp, ctx: Context) -> None:
                            etw_limit: int = 0,
                            etw_max_events: int = 0,
                            etw_timeout_ms: int = 0,
+                           # named bundle of providers/keywords/level;
+                           # explicit etw_* args override it field by
+                           # field. event_manage(action='etw_presets')
+                           # lists them with their volume notes.
+                           etw_preset: str = "",
+                           # keep only these pids. Applied to the rows
+                           # returned by etw_tail / etw_events; see the
+                           # response's pid_filter_applied for whether a
+                           # session-level (kernel-side) filter was
+                           # possible for the providers in play.
+                           pid_filter: list[int] | None = None,
                            name_filter: str = "",
                            name: str = "") -> str:
         """Kernel event stream (process/thread/image-load notify + bp_hit):
@@ -170,8 +250,16 @@ def register(mcp, ctx: Context) -> None:
         ETW sessions (etw_start / etw_stop / etw_tail / etw_events /
         etw_stats / etw_trace_sessions) and the box-wide ETW inventory
         (etw_providers / etw_sessions) are driver-free and answer on both
-        views; name= picks the view. Per-verb help:
-        event_manage(action='actions', verb='<verb>')."""
+        views; name= picks the view.
+
+        Volume control: etw_preset='window'|'ui_input'|'proc_life'|
+        'file'|'net'|'registry' expands to a vetted
+        (providers, keywords, level) bundle with a volume note, instead
+        of guessing a raw keyword bitmask; pid_filter=[pid, ...] keeps
+        only those pids on etw_tail / etw_events. A provider may also be
+        named by its MANIFEST name ('Microsoft-Windows-Win32k') — it is
+        resolved to a GUID against the target at start time. Per-verb
+        help: event_manage(action='actions', verb='<verb>')."""
         args = {"action": action, "subscription_id": subscription_id,
                 "etw_session_name": etw_session_name}
 
@@ -337,8 +425,24 @@ def register(mcp, ctx: Context) -> None:
                 return _j(await c.etw_sessions(name_filter=name_filter))
 
             # ---------------- SI #10 private kernel ETW session -----
+            if action == "etw_presets":
+                # Pure compute — no view needed.
+                return _j({"ok": True, "presets": _presets.describe_presets(),
+                           "count": len(_presets.ETW_PRESETS),
+                           "hint": ("event_manage(action='etw_start', "
+                                    "etw_session_name='s', "
+                                    "etw_preset='window', "
+                                    "pid_filter=[<pid>]) — read the note "
+                                    "field before starting a high-volume "
+                                    "preset")})
             if action in ("etw_start", "etw_stop", "etw_trace_sessions",
                           "etw_tail", "etw_events", "etw_stats"):
+                # Stable per-view key for the remembered pid filter.
+                try:
+                    view = ctx.session.resolve_view_name(name)
+                except Exception:  # noqa: BLE001 — falls back to the
+                    # raw selector; the filter store is keyed either way.
+                    view = name or ""
                 if getattr(c, "etw", None) is None:
                     return _j({"ok": False, "kind": "agent_version",
                                "error": ("etw: this agent predates the ETW service "
@@ -350,21 +454,143 @@ def register(mcp, ctx: Context) -> None:
                         return _j({"ok": False, "kind": "bad_arg",
                                    "error": ("etw_start: etw_session_name= "
                                              "is required")})
-                    provs = list(etw_providers or [])
+                    eff: dict[str, Any] = {}
+                    if etw_preset:
+                        try:
+                            eff = _presets.apply_preset(
+                                etw_preset, providers=etw_providers,
+                                keywords_any=etw_keywords_any,
+                                keywords_all=etw_keywords_all,
+                                level=etw_level)
+                        except _presets.PresetError as exc:
+                            return _j({"ok": False, "kind": "bad_arg",
+                                       "error": str(exc),
+                                       "valid_presets": exc.valid})
+                        provs = eff["providers"]
+                        kw_any = eff["keywords_any"]
+                        kw_all = eff["keywords_all"]
+                        lvl = eff["level"]
+                    else:
+                        provs = list(etw_providers or [])
+                        kw_any, kw_all = etw_keywords_any, etw_keywords_all
+                        lvl = etw_level
                     if not provs:
                         return _j({"ok": False, "kind": "bad_arg",
                                    "error": ("etw_start: etw_providers= "
-                                             "requires at least one entry")})
-                    return _j(await c.etw_start(
+                                             "requires at least one entry "
+                                             "(or pass etw_preset=)"),
+                                   "hint": ("event_manage(action="
+                                            "'etw_presets') lists the "
+                                            "named bundles")})
+                    # Manifest-name resolution: a token that is neither an
+                    # agent friendly-name alias nor a GUID is looked up on
+                    # the TARGET, so the GUID is the one that machine
+                    # actually registered rather than one baked in here.
+                    unresolved = _presets.needs_name_resolution(provs)
+                    resolved_map: dict[str, str] = {}
+                    if unresolved:
+                        for tok in unresolved:
+                            got = await c.etw_providers(name_filter=tok)
+                            rows = (got or {}).get("providers") or []
+                            exact = [r for r in rows
+                                     if str(r.get("name", "")).lower()
+                                     == tok.lower()]
+                            pick = (exact or rows)
+                            if not pick:
+                                return _j({
+                                    "ok": False, "kind": "not_found",
+                                    "error": (f"etw_start: provider {tok!r} "
+                                              "is not registered on this "
+                                              "target and is not a known "
+                                              "alias or GUID"),
+                                    "hint": ("event_manage(action="
+                                             f"'etw_providers', "
+                                             f"name_filter='{tok[:24]}') "
+                                             "shows what this box has"),
+                                })
+                            resolved_map[tok] = str(pick[0].get("guid") or "")
+                        provs = [resolved_map.get(t, t) for t in provs]
+                    # Classify providers for the pid filter. Classic
+                    # NT-Kernel-Logger providers ignore scope filters, so
+                    # only non-classic ones can be filtered in the kernel;
+                    # the rest fall back to the client-side row filter.
+                    orig_provs = (eff.get("providers") if eff
+                                  else list(etw_providers or []))
+                    classic = _presets.has_classic_provider(orig_provs)
+                    non_classic = [p for p in orig_provs if p not in classic]
+                    # Does this agent honour EtwStartRequest.pid_filter?
+                    session_capable = False
+                    if pid_filter and non_classic:
+                        try:
+                            st = await c.status()
+                            session_capable = int(
+                                (st or {}).get("etw_pid_filter_version")
+                                or 0) >= 1
+                        except Exception:  # noqa: BLE001
+                            session_capable = False
+                    if pid_filter and len(pid_filter) > 8 and session_capable:
+                        return _j({"ok": False, "kind": "bad_arg",
+                                   "error": ("etw_start: session-level "
+                                             "pid_filter accepts at most 8 "
+                                             "pids (EVENT_FILTER_TYPE_PID "
+                                             f"limit); got {len(pid_filter)}"),
+                                   "hint": ("drop some pids, or omit them "
+                                            "and filter client-side on "
+                                            "etw_tail (no such cap there)")})
+                    send_filter = (list(pid_filter)
+                                   if pid_filter and session_capable
+                                   else None)
+                    r = await c.etw_start(
                         session_name=etw_session_name,
                         providers=provs,
-                        keywords_any=etw_keywords_any,
-                        keywords_all=etw_keywords_all,
-                        level=etw_level,
+                        keywords_any=kw_any,
+                        keywords_all=kw_all,
+                        level=lvl,
                         buffer_size_kb=etw_buffer_size_kb,
                         min_buffers=etw_min_buffers,
                         max_buffers=etw_max_buffers,
-                        ring_capacity=etw_ring_capacity))
+                        ring_capacity=etw_ring_capacity,
+                        pid_filter=send_filter)
+                    if isinstance(r, dict):
+                        if eff:
+                            r["effective"] = eff["effective"]
+                        if resolved_map:
+                            r["resolved_providers"] = resolved_map
+                        if pid_filter:
+                            r["pid_filter"] = list(pid_filter)
+                            # session: dropped in the kernel before the
+                            # ring. client: dropped on etw_tail, after the
+                            # ring. mixed: session for the manifest
+                            # providers, client for the classic ones.
+                            if send_filter and not classic:
+                                applied = "session"
+                            elif send_filter and classic:
+                                applied = "mixed"
+                            else:
+                                applied = "client"
+                            r["pid_filter_applied"] = applied
+                            notes = []
+                            if applied in ("session", "mixed"):
+                                notes.append(
+                                    "non-classic providers are filtered in "
+                                    "the kernel (EVENT_FILTER_TYPE_PID), "
+                                    "before the ring")
+                            if applied in ("client", "mixed"):
+                                why = (f"{', '.join(classic)} are classic "
+                                       "kernel providers that ignore scope "
+                                       "filters" if classic else
+                                       "this agent predates "
+                                       "EtwStartRequest.pid_filter")
+                                notes.append(
+                                    f"rows are filtered on etw_tail / "
+                                    f"etw_events, after the ring ({why})")
+                            r["pid_filter_note"] = "; ".join(notes)
+                        # Always register the client-side filter: it is a
+                        # no-op on rows the kernel already dropped, and it
+                        # covers the classic providers in a mixed session.
+                        ctx._etw_pid_filter[
+                            (view, etw_session_name)] = list(pid_filter or [])
+                    return _j(r)
                 if action == "etw_stop":
                     if not etw_session_name:
                         return _j({"ok": False, "kind": "bad_arg",
@@ -378,17 +604,23 @@ def register(mcp, ctx: Context) -> None:
                         return _j({"ok": False, "kind": "bad_arg",
                                    "error": ("etw_tail: etw_session_name= "
                                              "is required")})
-                    return _j(await c.etw_tail(etw_session_name,
-                                                 since_seq=etw_since_seq,
-                                                 limit=etw_limit))
+                    return _j(_filter_rows(
+                        await c.etw_tail(etw_session_name,
+                                         since_seq=etw_since_seq,
+                                         limit=etw_limit),
+                        _eff_pid_filter(ctx, view, etw_session_name,
+                                        pid_filter)))
                 if action == "etw_events":
                     if not etw_session_name:
                         return _j({"ok": False, "kind": "bad_arg",
                                    "error": ("etw_events: etw_session_name= "
                                              "is required")})
-                    return _j(await c.etw_events(etw_session_name,
-                                                    max_events=etw_max_events,
-                                                    timeout_ms=etw_timeout_ms))
+                    return _j(_filter_rows(
+                        await c.etw_events(etw_session_name,
+                                           max_events=etw_max_events,
+                                           timeout_ms=etw_timeout_ms),
+                        _eff_pid_filter(ctx, view, etw_session_name,
+                                        pid_filter)))
                 if action == "etw_stats":
                     if not etw_session_name:
                         return _j({"ok": False, "kind": "bad_arg",

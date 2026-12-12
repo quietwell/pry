@@ -20,6 +20,7 @@ from ..context import Context
 from ..mem import forensics as _mem_forensics
 from ..mem import pool as _mem_pool
 
+from .._runtime.driver_gate import needs_driver as _needs_driver
 from . import _struct_read
 
 
@@ -104,11 +105,20 @@ def register(mcp, ctx: Context) -> None:
         va: int | str = 0,
         lookup_by: dict[str, Any] | None = None,
         max_depth: int = 1,
+        # Load the pry driver and retry this verb ONCE when the
+        # preflight finds it absent, instead of returning
+        # driver_absent. Opt-in per call; routing.auto_driver_load does
+        # the same for every driver-gated verb.
+        load_driver: bool = False,
     ) -> str:
         """Semantic kernel structures: pool_scan (pool tag / content
         scan), idt (per-CPU IDT), struct_read (named struct, decoded).
         ``memory_manage(action='read', space='kernel', ...)`` is the
-        raw-byte path. Per-verb help:
+        raw-byte path. Every verb here needs the pry driver: a missing
+        driver answers kind='driver_absent' up front (no deep gRPC
+        error), and load_driver=true loads it and retries once.
+        target_manage(action='capabilities') says which verbs a view can
+        serve before you call them. Per-verb help:
         kernel_manage(action='actions', verb='<verb>')."""
         args = {"action": action, "pid": pid, "name": name,
                 "verbosity": verbosity, "fields": fields or [],
@@ -132,6 +142,14 @@ def register(mcp, ctx: Context) -> None:
                                     "'kernel' (or omitted); user is on "
                                     "memory_manage",
                            "hint": "pass space='kernel' or drop the kwarg"})
+            # Driver preflight, driven by the capability registry's
+            # needs_driver flag rather than a hard-coded list here.
+            if _needs_driver("kernel_manage", action):
+                guard = await _require_driver(
+                    ctx, "kernel_manage", action, name,
+                    load_driver=bool(load_driver))
+                if guard is not None:
+                    return _j(guard)
             c = ctx.session.require_client(name)
             if action == "pool_scan":
                 return await _mem_pool.handle_pool_scan(

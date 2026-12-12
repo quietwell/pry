@@ -25,6 +25,9 @@ from .. import _coverage
 
 _BIN_ACTIONS = [
     "info", "sections", "imports", "exports", "hashes", "imphash",
+    # function extents from the exception directory (.pdata) and a
+    # padding-only code-cave scan with a purity percentage.
+    "functions", "caves",
     "sec", "strings", "iocs", "entropy", "scan", "caps",
     "funcs", "disasm_func", "xrefs", "paths", "callgraph", "cfg",
     "irp_surface", "ioctl_surface", "audit", "diff", "pseudo",
@@ -51,103 +54,122 @@ _BIN_ACTION_HELP = {
              "key_args": "path | sha256 | module+pid",
              "example": "bin_manage(action='info', sha256='...')"},
     "sections": {"one_liner": "section table + per-section entropy",
-                 "key_args": "path|sha256",
-                 "example": "bin_manage(action='sections', path='x.sys')"},
+                 "key_args": "path | sha256 | module+pid",
+                 "example": "bin_manage(action='sections', "
+                            "module='ntdll.dll', pid=4812)"},
+    "functions": {"one_liner": "function extents from the exception "
+                               "directory (.pdata RUNTIME_FUNCTION "
+                               "table); gaps=true returns the spans "
+                               "NOT covered by any function instead",
+                  "key_args": "path | sha256 | module+pid, gaps",
+                  "example": "bin_manage(action='functions', "
+                             "module='ntdll.dll', pid=4812)"},
+    "caves": {"one_liner": "code caves — runs of PURE padding in "
+                           "executable sections, each row carrying its "
+                           "purity percentage, aligned usable sub-range "
+                           "and whether it sits in a .pdata gap "
+                           "(min_purity=100 by default: pure padding "
+                           "only)",
+              "key_args": "path | sha256 | module+pid, min_size, "
+                          "fill_bytes, min_purity, align, sections, "
+                          "include_section_slack",
+              "example": "bin_manage(action='caves', "
+                         "module='ntdll.dll', pid=4812, min_size=32)"},
     "imports": {"one_liner": "import table grouped by DLL",
-                "key_args": "path|sha256",
+                "key_args": "path | sha256 | module+pid",
                 "example": "bin_manage(action='imports', sha256='...')"},
     "exports": {"one_liner": "export table",
-                "key_args": "path|sha256",
+                "key_args": "path | sha256 | module+pid",
                 "example": "bin_manage(action='exports', sha256='...')"},
     "hashes": {"one_liner": "sha256 + authentihash + per-section digests",
-               "key_args": "path|sha256",
+               "key_args": "path | sha256 | module+pid",
                "example": "bin_manage(action='hashes', sha256='...')"},
     "imphash": {"one_liner": "import hash (pefile convention)",
-                "key_args": "path|sha256",
+                "key_args": "path | sha256 | module+pid",
                 "example": "bin_manage(action='imphash', sha256='...')"},
     "sec": {"one_liner": "security posture — signing, mitigations "
                          "(CFG/GS/ASLR), cert chain",
-            "key_args": "path|sha256",
+            "key_args": "path | sha256 | module+pid",
             "example": "bin_manage(action='sec', sha256='...')"},
     "strings": {"one_liner": "extract printable strings (raw bytes, no PE "
                              "parse needed)",
-                "key_args": "path|sha256, min_len",
+                "key_args": "path | sha256 | module+pid, min_len",
                 "example": "bin_manage(action='strings', sha256='...', "
                            "min_len=8)"},
     "iocs": {"one_liner": "extract indicators — URLs, IPs, registry "
                           "paths, file paths",
-             "key_args": "path|sha256",
+             "key_args": "path | sha256 | module+pid",
              "example": "bin_manage(action='iocs', sha256='...')"},
     "entropy": {"one_liner": "whole-blob + windowed entropy profile",
-                "key_args": "path|sha256, buckets",
+                "key_args": "path | sha256 | module+pid, buckets",
                 "example": "bin_manage(action='entropy', sha256='...')"},
     "scan": {"one_liner": "built-in signature + packer-section scan "
                           "over the image (no custom pattern; use "
                           "memory_manage scan_start for byte patterns)",
-             "key_args": "path|sha256",
+             "key_args": "path | sha256 | module+pid",
              "example": "bin_manage(action='scan', sha256='...')"},
     "caps": {"one_liner": "capability inference — what the binary can "
                           "do (heuristic)",
-             "key_args": "path|sha256",
+             "key_args": "path | sha256 | module+pid",
              "example": "bin_manage(action='caps', sha256='...')"},
     "funcs": {"one_liner": "function inventory (paged)",
-              "key_args": "path|sha256, limit, offset",
+              "key_args": "path | sha256 | module+pid, limit, offset",
               "example": "bin_manage(action='funcs', sha256='...')"},
     "disasm_func": {"one_liner": "disassemble one function",
-                    "key_args": "path|sha256, func",
+                    "key_args": "path | sha256 | module+pid, func",
                     "example": "bin_manage(action='disasm_func', "
                                "sha256='...', func='0x1000')"},
     "xrefs": {"one_liner": "xrefs to an address/string",
-              "key_args": "path|sha256, target",
+              "key_args": "path | sha256 | module+pid, target",
               "example": "bin_manage(action='xrefs', sha256='...', "
                          "target='0x1000')"},
     "paths": {"one_liner": "execution paths between two points",
-              "key_args": "path|sha256, func, target",
+              "key_args": "path | sha256 | module+pid, func, target",
               "example": "bin_manage(action='paths', sha256='...', "
                          "func='0x1000', target='0x1400')"},
     "callgraph": {"one_liner": "function call graph",
-                  "key_args": "path|sha256, func",
+                  "key_args": "path | sha256 | module+pid, func",
                   "example": "bin_manage(action='callgraph', sha256='...')"},
     "cfg": {"one_liner": "control-flow graph for a function",
-            "key_args": "path|sha256, func",
+            "key_args": "path | sha256 | module+pid, func",
             "example": "bin_manage(action='cfg', sha256='...', "
                        "func='0x1000')"},
     "irp_surface": {"one_liner": "driver IRP dispatch surface",
-                    "key_args": "path|sha256",
+                    "key_args": "path | sha256 | module+pid",
                     "example": "bin_manage(action='irp_surface', "
                                "sha256='...')"},
     "ioctl_surface": {"one_liner": "driver IOCTL surface — CTL codes + "
                                    "dispatch paths",
-                      "key_args": "path|sha256",
+                      "key_args": "path | sha256 | module+pid",
                       "example": "bin_manage(action='ioctl_surface', "
                                  "sha256='...')"},
     "audit": {"one_liner": "bundled security audit — surfaces + "
                            "dangerous-API hits",
-              "key_args": "path|sha256",
+              "key_args": "path | sha256 | module+pid",
               "example": "bin_manage(action='audit', sha256='...')"},
     "diff": {"one_liner": "diff two binaries (bindiff-lite)",
-             "key_args": "path|sha256, compare_path",
+             "key_args": "path | sha256 | module+pid, compare_path",
              "example": "bin_manage(action='diff', sha256='...', "
                         "compare_path='old.sys')"},
     "pseudo": {"one_liner": "pseudo-C rendering of a function (no IDA)",
-               "key_args": "path|sha256, func",
+               "key_args": "path | sha256 | module+pid, func",
                "example": "bin_manage(action='pseudo', sha256='...', "
                           "func='0x1000')"},
     "gadgets": {"one_liner": "ROP/JOP gadget inventory over exec regions",
-                "key_args": "path|sha256, ending, category, bad_bytes",
+                "key_args": "path | sha256 | module+pid, ending, category, bad_bytes",
                 "example": "bin_manage(action='gadgets', sha256='...')"},
     "gadget_check": {"one_liner": "verify specific gadget bytes at an "
                                   "address",
-                     "key_args": "path|sha256, address",
+                     "key_args": "path | sha256 | module+pid, address",
                      "example": "bin_manage(action='gadget_check', "
                                 "sha256='...', address='0x1234')"},
     "chain_check": {"one_liner": "emulate-validate a ROP chain buffer",
-                    "key_args": "path|sha256, address, size",
+                    "key_args": "path | sha256 | module+pid, address, size",
                     "example": "bin_manage(action='chain_check', "
                                "sha256='...', address='0x...')"},
     "analyze": {"one_liner": "warm the function-inventory cache in the "
                              "background (multi-MB images)",
-                "key_args": "path|sha256",
+                "key_args": "path | sha256 | module+pid",
                 "example": "bin_manage(action='analyze', "
                            "path='dumps/big.sys')"},
     "analyze_status": {"one_liner": "poll a background analysis job",
@@ -238,6 +260,14 @@ def register(mcp, ctx: Context) -> None:
                          refresh: bool = False,
                          chain: Any = "",
                          expected_json: str = "",
+                         # functions / caves
+                         gaps: bool = False,
+                         min_size: int = 0,
+                         fill_bytes: str = "",
+                         min_purity: float = 0.0,
+                         align: int = 0,
+                         sections: str = "",
+                         include_section_slack: bool = False,
                          job_id: str = "") -> str:
         """Static binary analysis of artifacts and live module images —
         PE parse (info/imports/sec/caps), byte surface
@@ -245,7 +275,13 @@ def register(mcp, ctx: Context) -> None:
         callgraph), driver IRP+IOCTL surfaces, audit/diff/pseudo, ROP
         gadget scan + Unicorn validation. Source via sha256=, path=
         (artifacts-relative), or source='memory' + module=/address=.
-        Per-verb help: bin_manage(action='actions')."""
+
+        EVERY verb here accepts a LIVE module: pass module='x.dll' + pid=
+        and the in-memory image is pulled through the connected view and
+        parsed in image layout. That needs no driver, so it works on the
+        '<machine>.user' view — section table, .pdata function extents,
+        code caves and entropy on a running process without the kernel
+        agent. Per-verb help: bin_manage(action='actions')."""
         args = {"action": action, "path": path or sha256 or module,
                 "source": source}
 
@@ -334,6 +370,13 @@ def register(mcp, ctx: Context) -> None:
                                  unique=unique, refresh=refresh,
                                  chain=chain,
                                  expected_json=expected_json,
+                                 gaps=gaps, min_size=min_size,
+                                 fill_bytes=fill_bytes,
+                                 min_purity=min_purity, align=align,
+                                 sections=sections,
+                                 include_section_slack=(
+                                     include_section_slack),
+                                 origin=origin,
                                  data_sha=data_sha)
 
         return await _guard(ctx, "bin_manage", action, args, run)
@@ -362,6 +405,16 @@ async def _load_source(ctx: Context, *, source: str, path: str,
     """
     import re as _re
     from ...analysis import pe as _pe
+
+    # Auto-infer the live-memory source: a caller who passes a module (or
+    # a raw address) + a pid and no artifact path/sha clearly means "read
+    # it from the running process", which is exactly what every verb's
+    # help now advertises as `module+pid`. Without this they hit a
+    # confusing "need source='memory'" error — the item-3 friction that
+    # had people rewriting section/pdata/cave analysis in PowerShell.
+    if source in ("", "artifact") and not path and not sha256 \
+            and (module or address):
+        source = "memory"
 
     if source == "memory":
         data, origin, base, size_img, salvage = await _load_memory(
@@ -788,6 +841,41 @@ def _bin_breadcrumb(ctx: Context, action: str, data: bytes,
         pass
 
 
+#: Mirrors ``analysis.pe.MAX_PDATA_ENTRIES`` — when the parse hit this
+#: ceiling the function list is a prefix, not the whole table.
+_MAX_PDATA = 262144
+
+
+def _parse_fill_bytes(spec: str):
+    """``'00,cc,90'`` / ``'0x00 0xCC'`` -> ``[0, 204, 144]``.
+
+    Returns an error envelope (a ``str``) on bad input rather than
+    raising, matching how the rest of this dispatcher reports arg
+    errors. Empty input returns ``None`` so the scanner's defaults win.
+    """
+    if not spec or not str(spec).strip():
+        return None
+    out: list[int] = []
+    for tok in str(spec).replace(",", " ").split():
+        t = tok.strip().lower()
+        if not t:
+            continue
+        try:
+            v = int(t, 16) if not t.startswith("0x") else int(t, 16)
+        except ValueError:
+            return _j({"ok": False, "kind": "bad_arg",
+                       "error": f"caves: fill_bytes token {tok!r} is not "
+                                "a hex byte",
+                       "hint": "fill_bytes='00,cc,90' — comma or space "
+                               "separated hex bytes"})
+        if not 0 <= v <= 0xFF:
+            return _j({"ok": False, "kind": "bad_arg",
+                       "error": f"caves: fill_bytes {tok!r} is out of "
+                                "range for a byte"})
+        out.append(v)
+    return out or None
+
+
 def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
                   img_base: int, *, min_len: int, buckets: int,
                   target: Any, func: Any, compare_path: str,
@@ -799,6 +887,11 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
                   max_gadget_bytes: int = 0, scan_budget: int = 0,
                   unique: bool = False, refresh: bool = False,
                   chain: Any = "", expected_json: str = "",
+                  gaps: bool = False, min_size: int = 0,
+                  fill_bytes: str = "", min_purity: float = 0.0,
+                  align: int = 0, sections: str = "",
+                  include_section_slack: bool = False,
+                  origin: str = "",
                   salvage: dict | None = None, data_sha: str = "") -> str:
     """Route one bin_manage action to its analysis pass."""
     from ...analysis import caps as _caps
@@ -836,6 +929,116 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
                          + ("W" if s.writable else "-"),
             })
         return _jh(_list_envelope(rows, kind="sections", **list_kw))
+    if action == "functions":
+        # Function extents from the exception directory. `_parse_pdata`
+        # has always built this table (it seeds the analysis engine);
+        # until now only its COUNT was reachable, via info's
+        # `pdata_functions`.
+        from ...analysis import caves as _caves
+        if not img.pdata:
+            x86 = not img.pe32_plus
+            return _jh({
+                "ok": True, "kind": "functions", "functions": [],
+                "count": 0, "origin": origin,
+                "machine": hex(img.machine),
+                "coverage": {"source": "exception_directory",
+                             "status": "complete"},
+                "note": ("this image has no .pdata — x86/32-bit PEs carry "
+                         "no exception directory, so function extents must "
+                         "come from bin_manage(action='analyze'/'funcs')"
+                         if x86 else
+                         "the exception directory is empty or absent; use "
+                         "bin_manage(action='analyze'/'funcs') for a "
+                         "recovered inventory"),
+            })
+        rows = []
+        for f in img.pdata:
+            b, e = int(f["begin_rva"]), int(f["end_rva"])
+            sec = next((s.name for s in img.sections
+                        if s.va <= b < s.va + max(s.vsize, 1)), "")
+            rows.append({
+                "begin_rva": b, "end_rva": e, "size": e - b,
+                "begin_va": img_base + b, "end_va": img_base + e,
+                "unwind_rva": int(f.get("unwind_rva") or 0),
+                "section": sec,
+            })
+        if gaps:
+            # The honest function-extent view: what is NOT covered by a
+            # RUNTIME_FUNCTION inside each executable section.
+            grows = []
+            for s in img.sections:
+                if not s.exec or s.vsize <= 0:
+                    continue
+                for g0, g1 in _caves.pdata_gaps(
+                        img.pdata, section_rva=s.va,
+                        section_end=s.va + s.vsize):
+                    grows.append({"rva": g0, "size": g1 - g0,
+                                  "va": img_base + g0, "section": s.name,
+                                  "end_rva": g1})
+            grows.sort(key=lambda r: (-r["size"], r["rva"]))
+            return _jh({"ok": True, "kind": "function_gaps",
+                        "gaps": grows, "count": len(grows),
+                        "functions_total": len(rows), "origin": origin,
+                        "coverage": {"source": "exception_directory",
+                                     "status": "complete"}})
+        env = _list_envelope(rows, kind="functions", **list_kw)
+        if isinstance(env, dict):
+            env["coverage"] = {
+                "source": "exception_directory",
+                "status": ("partial" if len(img.pdata) >= _MAX_PDATA
+                           else "complete"),
+                **({"limits": ["pdata_cap"]}
+                   if len(img.pdata) >= _MAX_PDATA else {}),
+            }
+        return _jh(env)
+    if action == "caves":
+        from ...analysis import caves as _caves
+        fills = _parse_fill_bytes(fill_bytes)
+        if isinstance(fills, str):
+            return fills
+        sec_names = [s.strip() for s in (sections or "").split(",")
+                     if s.strip()]
+        spans = _caves.spans_from_image(
+            img, only_exec=not sec_names, names=sec_names or None,
+            include_slack=bool(include_section_slack))
+        if not spans:
+            return _jh({"ok": True, "kind": "caves", "caves": [],
+                        "count": 0, "origin": origin,
+                        "coverage": {"source": origin, "status": "complete"},
+                        "note": ("no executable section bytes were "
+                                 "readable in this source"
+                                 if not sec_names else
+                                 f"no section matched {sections!r}")})
+        gap_list = None
+        if img.pdata:
+            gap_list = []
+            for s in spans:
+                gap_list.extend(_caves.pdata_gaps(
+                    img.pdata, section_rva=s.rva,
+                    section_end=s.rva + len(s.data)))
+        res = _caves.scan_caves(
+            spans, min_size=min_size or 24, fill_bytes=fills,
+            min_purity=100.0 if min_purity <= 0 else float(min_purity),
+            align=align or 16, gaps=gap_list)
+        for row in res["caves"]:
+            row["va"] = img_base + row["rva"]
+            row["fill"] = hex(row["fill"])
+            row["aligned_va"] = img_base + row["aligned_rva"]
+        res.update({
+            "ok": True, "kind": "caves", "origin": origin,
+            "fill_bytes": [hex(f) for f in res["fill_bytes"]],
+            "pdata_cross_referenced": gap_list is not None,
+            "coverage": {"source": origin,
+                         "status": "partial" if res["truncated"]
+                                   else "complete",
+                         **({"limits": ["max_caves"]}
+                            if res["truncated"] else {})},
+        })
+        if gap_list is None:
+            res["note"] = ("no .pdata in this image, so in_pdata_gap is "
+                           "absent — a run inside a function's extent "
+                           "cannot be told from one between functions")
+        return _jh(res)
     if action == "imports":
         rows = []
         for d in img.imports:

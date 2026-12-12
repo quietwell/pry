@@ -36,6 +36,7 @@ from ..follow import (  # noqa: F401 — file_manage closure calls these directl
 # ``from ..common import *`` as explicit kwargs. The dispatcher inside
 # ``register()`` collapses to one-line delegations.
 from . import alloc as _mem_alloc
+from . import inject as _mem_inject
 from . import codegen as _mem_codegen
 from . import coherency as _mem_coherency
 from . import extraction as _mem_extraction
@@ -86,7 +87,13 @@ _MEMORY_MANAGE_FN = None
 
 # module-level so the lazy action-enum annotation resolves
 # (from __future__ import annotations defers eval to module globals).
-_MEMORY_ACTIONS_MASTER = ["read", "write", "alloc", "free", "protect", "modules",
+_MEMORY_ACTIONS_MASTER = ["read", "write", "alloc", "free", "protect",
+               # one-call alloc+write+protect+run-thread+wait+free, on
+               # the driver-free user view. Gated by
+               # security.allow_function_call (same gate as
+               # exec_manage call, which it composes).
+               "inject",
+               "modules",
                "process_list", "pattern_scan", "vad", "handles",
                "imports", "exports", "heaps", "probe_va",
                "phys_ranges", "pool_scan",
@@ -369,6 +376,33 @@ def register(mcp, ctx: Context) -> None:
                      vas: list[int] | None = None,
                      refresh: bool = False,
                      va: int | str = 0,
+                     # ---- action='inject' -------------------------
+                     # The blob comes from data_hex= (inline) or
+                     # sha256= (a stored artifact). It must be
+                     # POSITION-INDEPENDENT: it is written into a fresh
+                     # private allocation with no relocations applied.
+                     sha256: str = "",
+                     # byte offset of the entry point inside the blob,
+                     # and the single uint64 handed to it (rcx, per the
+                     # LPTHREAD_START_ROUTINE contract).
+                     entry_offset: int = 0,
+                     arg: int = 0,
+                     timeout_ms: int = 0,
+                     kill_on_timeout: bool = False,
+                     # release the allocation once the thread is reaped.
+                     free_on_exit: bool = True,
+                     # leave the page behind for post-mortem instead of
+                     # freeing it when a step fails.
+                     keep_on_failure: bool = False,
+                     # start the thread AT the blob rather than at the
+                     # argument-marshalling stub, so no second private
+                     # RX allocation appears in the target. Set False
+                     # when the blob is a __fastcall function wanting
+                     # more than one argument.
+                     direct_entry: bool = True,
+                     # proceed past a failed/blocking dynamic-code
+                     # preflight (it will likely still fail at protect).
+                     force: bool = False,
                      name: str = "") -> str:
         """User/kernel/physical memory R/W, alloc/free/protect, module +
         process lists, pattern scan, VAD/handle tables, decode/dt,
@@ -491,6 +525,11 @@ def register(mcp, ctx: Context) -> None:
             # _pending`` envelope rather than ``driver_absent``.
             if action == "heap_info":
                 _driver_free.add("heap_info")
+            # inject is the usermode VirtualAllocEx/WriteProcessMemory/
+            # CreateRemoteThread family — the umagent serves all of it,
+            # so the driver preflight must not refuse it.
+            if action == "inject":
+                _driver_free.add("inject")
             if ctx.session.view_kind_of(name) != "user" \
                     and action not in _driver_free:
                 guard = await _require_driver(ctx, "memory_manage", action, name)
@@ -531,6 +570,30 @@ def register(mcp, ctx: Context) -> None:
                     allow_fault=allow_fault,
                     allow_map_write=allow_map_write,
                     timeout_s=timeout_s,
+                )
+            if action == "inject":
+                # Gated exactly like exec_manage call, which it composes:
+                # this runs caller-chosen code in the target's context.
+                if not getattr(ctx.cfg.security, "allow_function_call",
+                               False):
+                    return _j({"ok": False, "kind": "not_allowed",
+                               "error": ("memory_manage inject: disabled "
+                                         "(security.allow_function_call="
+                                         "false) — injecting and running "
+                                         "shellcode executes "
+                                         "attacker-chosen code in target "
+                                         "context"),
+                               "hint": ("enable security.allow_function_"
+                                        "call in the orchestrator config "
+                                        "once the target is known-good")})
+                return await _mem_inject.handle_inject(
+                    ctx, c, pid=pid, data_hex=data_hex, sha256=sha256,
+                    entry_offset=entry_offset, arg=arg,
+                    protect=protect, timeout_ms=timeout_ms,
+                    kill_on_timeout=kill_on_timeout,
+                    free_on_exit=free_on_exit,
+                    keep_on_failure=keep_on_failure,
+                    direct_entry=direct_entry, force=force, name=name,
                 )
             if action == "alloc":
                 return await _mem_alloc.handle_alloc(

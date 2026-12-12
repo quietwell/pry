@@ -409,6 +409,80 @@ class MachineRegistry:
         assert desc is not None  # alias was validated non-empty above
         return desc
 
+    def link_same_box(self, alias: str, primary: str) -> dict[str, Any]:
+        """Record that *alias* is a second registration of *primary*.
+
+        Both must already exist, and ``primary`` must not itself be
+        linked elsewhere (no chains — a group has one primary). Linking
+        an alias to itself, or creating a cycle, is refused.
+        """
+        self._check_writable()
+        alias = _validate_alias(alias)
+        primary = _validate_alias(primary)
+        a_low, p_low = alias.lower(), primary.lower()
+        if a_low == p_low:
+            raise ValueError(
+                f"link: {alias!r} cannot be the same box as itself")
+        for label, low in ((alias, a_low), (primary, p_low)):
+            if low not in self._entries and self._find_machine(label) is None:
+                raise ValueError(
+                    f"link: machine {label!r} is not registered — "
+                    "machines_manage(action='register') it first")
+        onward = self.same_box_as(primary)
+        if onward and onward.strip().lower() != a_low:
+            raise ValueError(
+                f"link: {primary!r} is itself linked to {onward!r} — "
+                f"link to {onward!r} instead (a group has one primary)")
+        if onward:
+            raise ValueError(
+                f"link: {primary!r} is already linked to {alias!r} — "
+                "that would make a cycle")
+        ent = dict(self._entries.get(a_low) or {"alias": alias})
+        ent["alias"] = alias
+        ent["same_box_as"] = primary
+        ent.setdefault("registered_at", _now())
+        self._entries[a_low] = ent
+        self._save()
+        self.merge_into_cfg()
+        return {"alias": alias, "same_box_as": primary,
+                "group": self.same_box_groups([alias, primary])}
+
+    def unlink_same_box(self, alias: str) -> bool:
+        """Drop an alias's ``same_box_as`` link. False when it had none."""
+        self._check_writable()
+        alias = _validate_alias(alias)
+        lower = alias.lower()
+        ent = self._entries.get(lower)
+        if not ent or not ent.get("same_box_as"):
+            return False
+        ent = dict(ent)
+        ent.pop("same_box_as", None)
+        self._entries[lower] = ent
+        self._save()
+        self.merge_into_cfg()
+        return True
+
+    def same_box_candidates(self, alias: str, *, computer_name: str = "",
+                            host: str = "", port: int = 0) -> list[str]:
+        """Existing aliases that look like the same box as the given
+        identity — what ``register`` warns about. Never refuses a
+        registration; the operator may genuinely want two entries."""
+        out: list[str] = []
+        want_cn = str(computer_name or "").strip().lower()
+        a_low = str(alias or "").strip().lower()
+        for low, ent in self._entries.items():
+            if low == a_low:
+                continue
+            cn = str(ent.get("computer_name") or "").strip().lower()
+            if want_cn and cn == want_cn:
+                out.append(str(ent.get("alias") or low))
+                continue
+            if host and str(ent.get("host") or "").strip() == str(host).strip():
+                if not port or port in (int(ent.get("kernel_port") or 0),
+                                        int(ent.get("user_port") or 0)):
+                    out.append(str(ent.get("alias") or low))
+        return sorted(set(out))
+
     def unregister(self, alias: str, force: bool = False) -> bool:
         """Drop a registry entry. YAML aliases keep their endpoints (they
         live in the YAML file) — only the metadata overlay is removed;
@@ -463,6 +537,147 @@ class MachineRegistry:
             if cn and cn == wanted:
                 return str(ent.get("alias") or lower)
         return None
+
+    # ------------------------------------------------------ same box ----
+
+    def same_box_as(self, alias: str) -> str:
+        """The primary alias an entry is explicitly linked to, or ``""``.
+
+        Set by ``machines_manage(action='link')``. An explicit link beats
+        inference: inference drives the *hint*, the stored link drives
+        behaviour.
+        """
+        ent = self._entries.get(str(alias or "").strip().lower())
+        return str((ent or {}).get("same_box_as") or "")
+
+    def same_box_groups(self, aliases: list[str] | None = None,
+                        ) -> list[list[str]]:
+        """Group *aliases* (default: every registry entry) by physical box.
+
+        Two aliases are the same box when any of these hold:
+
+        * one carries ``same_box_as`` naming the other (an explicit
+          ``machines_manage(action='link')``);
+        * they share a non-empty ``computer_name``;
+        * their configured ``host:port`` pairs collide; or
+        * their ``observed_endpoints`` share a
+          ``(host, port, boot_epoch_ms)`` triple — ``boot_epoch_ms`` is
+          the strong signal, since one boot cannot be two machines.
+
+        Returns one list per group, each sorted, groups ordered by their
+        first member. An alias with no sibling comes back as a group of
+        one, so ``len(groups) == len(aliases)`` means "all distinct".
+        """
+        if aliases is None:
+            names = [str(e.get("alias") or k)
+                     for k, e in self._entries.items()]
+        else:
+            names = [str(a) for a in aliases]
+        if len(names) < 2:
+            return [[n] for n in names]
+
+        # Union-find over the alias list.
+        parent = {n: n for n in names}
+
+        def find(x: str) -> str:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a: str, b: str) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        lower = {n: n.strip().lower() for n in names}
+        by_lower: dict[str, str] = {}
+        for n in names:
+            by_lower.setdefault(lower[n], n)
+
+        def ent_of(n: str) -> dict[str, Any]:
+            return self._entries.get(lower[n]) or {}
+
+        # 1. explicit links
+        for n in names:
+            link = str(ent_of(n).get("same_box_as") or "").strip().lower()
+            if link and link in by_lower:
+                union(by_lower[link], n)
+
+        # 2. computer_name
+        cn_seen: dict[str, str] = {}
+        for n in names:
+            cn = str(ent_of(n).get("computer_name") or "").strip().lower()
+            if not cn:
+                continue
+            if cn in cn_seen:
+                union(cn_seen[cn], n)
+            else:
+                cn_seen[cn] = n
+
+        # 3. configured host:port collision
+        ep_seen: dict[tuple[str, int], str] = {}
+        for n in names:
+            e = ent_of(n)
+            host = str(e.get("host") or "").strip()
+            if not host:
+                continue
+            for pk in ("kernel_port", "user_port", "port"):
+                port = int(e.get(pk) or 0)
+                if not port:
+                    continue
+                key = (host, port)
+                if key in ep_seen:
+                    union(ep_seen[key], n)
+                else:
+                    ep_seen[key] = n
+
+        # 4. observed (host, port, boot_epoch_ms) triple
+        tri_seen: dict[tuple[str, int, int], str] = {}
+        for n in names:
+            for o in (ent_of(n).get("observed_endpoints") or []):
+                if not isinstance(o, dict):
+                    continue
+                boot = int(o.get("boot_epoch_ms") or 0)
+                if not boot:
+                    # Without a boot epoch, a shared host:port could be a
+                    # recycled DHCP lease. Not enough to merge on.
+                    continue
+                key = (str(o.get("host") or ""), int(o.get("port") or 0), boot)
+                if not key[0] or not key[1]:
+                    continue
+                if key in tri_seen:
+                    union(tri_seen[key], n)
+                else:
+                    tri_seen[key] = n
+
+        groups: dict[str, list[str]] = {}
+        for n in names:
+            groups.setdefault(find(n), []).append(n)
+        out = [sorted(g) for g in groups.values()]
+        out.sort(key=lambda g: g[0])
+        return out
+
+    def primary_of(self, group: list[str]) -> str:
+        """Which alias of a same-box *group* a bare selector should land on.
+
+        Deterministic in every case: an explicitly linked primary wins,
+        then the member no other member points at (and that carries no
+        ``same_box_as`` of its own), then the first alphabetically.
+        """
+        if not group:
+            return ""
+        if len(group) == 1:
+            return group[0]
+        lower = {a.strip().lower(): a for a in group}
+        # An explicit same_box_as naming a member of this group.
+        for a in sorted(group):
+            link = self.same_box_as(a).strip().lower()
+            if link and link in lower:
+                return lower[link]
+        # Otherwise the member without a same_box_as of its own.
+        unlinked = [a for a in sorted(group) if not self.same_box_as(a)]
+        return (unlinked or sorted(group))[0]
 
     # ----------------------------------------------- observed endpoints ----
 
@@ -941,6 +1156,20 @@ class MachineRegistry:
         cn = str(ent.get("computer_name") or "").strip()
         if cn:
             info["computer_name"] = cn
+        # Same-box aliasing: say when this entry is a second registration
+        # of another box, and name the siblings, so a listing shows at a
+        # glance why two aliases answer as one machine.
+        sbx = str(ent.get("same_box_as") or "").strip()
+        if sbx:
+            info["same_box_as"] = sbx
+        try:
+            group = next((g for g in self.same_box_groups()
+                          if key in g or any(m.lower() == lower for m in g)),
+                         [])
+            if len(group) > 1:
+                info["same_box_group"] = group
+        except Exception:  # noqa: BLE001 — a listing must never fail on this
+            pass
         alt = ent.get("alt_hosts") or (
             list(mcfg.alt_hosts) if isinstance(mcfg, MachineConfig) else [])
         if alt:

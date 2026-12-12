@@ -44,8 +44,14 @@ class EtwMixin:
                         keywords_any: int = 0, keywords_all: int = 0,
                         level: int = 0, buffer_size_kb: int = 0,
                         min_buffers: int = 0, max_buffers: int = 0,
-                        ring_capacity: int = 0) -> dict[str, Any]:
-        """Start a private kernel ETW session + ProcessTrace consumer."""
+                        ring_capacity: int = 0,
+                        pid_filter: list[int] | None = None) -> dict[str, Any]:
+        """Start a private kernel ETW session + ProcessTrace consumer.
+
+        ``pid_filter`` is applied in the kernel via EVENT_FILTER_TYPE_PID
+        for manifest/GUID providers (<=8 pids); an old agent that
+        predates the proto field simply ignores it, so the orchestrator
+        still needs its client-side fallback."""
         if getattr(self, "etw", None) is None:
             return self._etw_absent()
         req = pb.EtwStartRequest(
@@ -54,6 +60,7 @@ class EtwMixin:
             level=int(level), buffer_size_kb=int(buffer_size_kb),
             min_buffers=int(min_buffers), max_buffers=int(max_buffers),
             ring_capacity=int(ring_capacity),
+            pid_filter=[int(p) for p in (pid_filter or [])],
         )
         msg = await self._call(self.etw.Start, req)
         return {

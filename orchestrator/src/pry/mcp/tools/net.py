@@ -130,22 +130,15 @@ def _is_kernel_name(name: str) -> bool:
 
 
 def _kernel_pin_can_route(ctx, name: str) -> bool:
-    """Fix-05 follow-up: an explicit ``.kernel`` pin is let through when
-    the targeted view's linked sibling (its ``AgentClient.fallback`` —
-    the same-machine ``.user`` view) is connected and routing.auto_fallback
-    is on. The call then reaches the client-level UNIMPLEMENTED fallback
-    and the envelope reports ``routed_via``; when either condition fails
-    the umagent-only refusal stands."""
-    try:
-        c = ctx.session.clients.get(ctx.session.resolve_view_name(name))
-        if c is None or getattr(c, "fallback", None) is None:
-            return False
-        if not bool(getattr(c, "auto_fallback", True)):
-            return False
-        return bool(getattr(getattr(ctx.cfg, "routing", None),
-                            "auto_fallback", True))
-    except Exception:  # noqa: BLE001 — a guard must never crash the call
-        return False
+    """Thin alias for the shared helper in ``_runtime/driver_gate``.
+
+    This check lived in three copies (``svc``/``tls``/``net``); the
+    driver preflight needs the same answer, so the implementation moved
+    to ``driver_gate.can_route_to_sibling``. Kept as a name here because
+    the call sites and their comments reference it.
+    """
+    from ._runtime.driver_gate import can_route_to_sibling
+    return can_route_to_sibling(ctx, name)
 
 
 def _list_row(r: dict, *, verbosity: str) -> dict:

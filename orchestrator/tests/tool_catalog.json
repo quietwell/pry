@@ -9,6 +9,7 @@
         "audit",
         "callgraph",
         "caps",
+        "caves",
         "cfg",
         "chain_check",
         "diff",
@@ -16,6 +17,7 @@
         "entropy",
         "exports",
         "funcs",
+        "functions",
         "gadget_check",
         "gadgets",
         "hashes",
@@ -130,7 +132,10 @@
     {
       "actions": [
         "actions",
+        "arm_crash_dumps",
+        "collect_crash",
         "create_kernel_dump",
+        "disarm_crash_dumps",
         "latest",
         "parse",
         "process_snapshot",
@@ -170,6 +175,7 @@
       "actions": [
         "actions",
         "etw_events",
+        "etw_presets",
         "etw_providers",
         "etw_sessions",
         "etw_start",
@@ -285,10 +291,12 @@
     {
       "actions": [
         "actions",
+        "link",
         "list",
         "prune",
         "register",
         "set",
+        "unlink",
         "unregister"
       ],
       "alias_of": null,
@@ -311,6 +319,7 @@
         "heap_attrib",
         "heap_info",
         "heaps",
+        "inject",
         "iocs",
         "leak_scan",
         "next_scan",
@@ -515,6 +524,7 @@
       "actions": [
         "actions",
         "boot_recover",
+        "capabilities",
         "connect",
         "crash_state",
         "disconnect",

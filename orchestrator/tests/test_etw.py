@@ -59,12 +59,14 @@ class _FakeAgentClient:
                         keywords_any: int = 0, keywords_all: int = 0,
                         level: int = 0, buffer_size_kb: int = 0,
                         min_buffers: int = 0, max_buffers: int = 0,
-                        ring_capacity: int = 0) -> dict[str, Any]:
+                        ring_capacity: int = 0,
+                        pid_filter: list[int] | None = None) -> dict[str, Any]:
         self.calls.append({"op": "etw_start", "session_name": session_name,
                             "providers": list(providers),
                             "keywords_any": int(keywords_any),
                             "level": int(level),
-                            "ring_capacity": int(ring_capacity)})
+                            "ring_capacity": int(ring_capacity),
+                            "pid_filter": list(pid_filter or [])})
         return {"ok": True, "error": "", "session_name": session_name,
                 "session_handle": 0x1234,
                 "ring_capacity": ring_capacity or 16384,
@@ -321,3 +323,93 @@ async def test_etw_actions_help_bundle(tmp_path, monkeypatch):
                   "etw_sessions", "etw_providers",
                   "etw_tail", "etw_events", "etw_stats"):
         assert verb in bundle, (verb, list(bundle))
+
+
+# --------------------------------------------------------------------------- #
+# Gap 6b — session-level pid filter: kernel-side for manifest/GUID
+# providers, client-side fallback for classic ones and for old agents.
+# --------------------------------------------------------------------------- #
+
+
+class _PidFilterAgent(_FakeAgentClient):
+    """Reports etw_pid_filter_version=1 and records the pid_filter it is
+    handed, so the session-vs-client decision can be asserted."""
+
+    async def status(self) -> dict[str, Any]:
+        return {"ok": True, "etw_pid_filter_version": 1}
+
+
+class _OldPidFilterAgent(_FakeAgentClient):
+    async def status(self) -> dict[str, Any]:
+        return {"ok": True, "etw_pid_filter_version": 0}
+
+
+async def _start(server, providers, pid_filter):
+    return await _call(server, "event_manage",
+                       {"action": "etw_start",
+                        "etw_session_name": "s",
+                        "etw_providers": providers,
+                        "etw_level": 4,
+                        "pid_filter": pid_filter})
+
+
+async def test_pid_filter_session_level_for_manifest_providers(
+        tmp_path, monkeypatch):
+    ctx, server = await _server(tmp_path, monkeypatch,
+                                client_cls=_PidFilterAgent)
+    await _connect(server)
+    body = await _start(server, ["dns_client"], [1234])
+    assert body["ok"] is True, body
+    assert body["pid_filter_applied"] == "session"
+    # The agent actually received the filter.
+    client = ctx.session.clients[next(iter(ctx.session.clients))]
+    start = next(c for c in client.calls if c["op"] == "etw_start")
+    assert start["pid_filter"] == [1234]
+
+
+async def test_pid_filter_client_side_for_classic_providers(
+        tmp_path, monkeypatch):
+    ctx, server = await _server(tmp_path, monkeypatch,
+                                client_cls=_PidFilterAgent)
+    await _connect(server)
+    body = await _start(server, ["image", "process"], [1234])
+    assert body["pid_filter_applied"] == "client"
+    # Classic providers never take a kernel filter, so none was sent.
+    client = ctx.session.clients[next(iter(ctx.session.clients))]
+    start = next(c for c in client.calls if c["op"] == "etw_start")
+    assert start["pid_filter"] == []
+    assert "classic" in body["pid_filter_note"]
+
+
+async def test_pid_filter_mixed_providers(tmp_path, monkeypatch):
+    ctx, server = await _server(tmp_path, monkeypatch,
+                                client_cls=_PidFilterAgent)
+    await _connect(server)
+    body = await _start(server, ["image", "dns_client"], [1234])
+    assert body["pid_filter_applied"] == "mixed"
+    note = body["pid_filter_note"]
+    assert "kernel" in note and "after the ring" in note
+
+
+async def test_pid_filter_old_agent_falls_back_to_client(
+        tmp_path, monkeypatch):
+    ctx, server = await _server(tmp_path, monkeypatch,
+                                client_cls=_OldPidFilterAgent)
+    await _connect(server)
+    body = await _start(server, ["dns_client"], [1234])
+    assert body["pid_filter_applied"] == "client"
+    client = ctx.session.clients[next(iter(ctx.session.clients))]
+    start = next(c for c in client.calls if c["op"] == "etw_start")
+    assert start["pid_filter"] == []
+    assert "predates" in body["pid_filter_note"]
+
+
+async def test_session_pid_filter_over_eight_is_bad_arg(
+        tmp_path, monkeypatch):
+    ctx, server = await _server(tmp_path, monkeypatch,
+                                client_cls=_PidFilterAgent)
+    await _connect(server)
+    body = await _start(server, ["dns_client"], list(range(1, 10)))
+    assert body["ok"] is False
+    assert body["kind"] == "bad_arg"
+    assert "8 pids" in body["error"]

@@ -155,4 +155,137 @@ def classify(
     return "unknown"
 
 
-__all__ = ["classify"]
+# ---------------------------------------------------------------------------
+# Per-section rollup
+# ---------------------------------------------------------------------------
+
+#: Sampling modes, as ``ImageCoherencyRequest.Mode`` names them. Only
+#: ``full`` compares every byte of SizeOfImage, so only ``full`` supports
+#: an honest per-section ratio.
+_FULL_MODES = frozenset({"full", "2", "FULL"})
+
+
+def rollup(mismatches: list[dict[str, Any]],
+           sections: list[dict[str, Any]] | None = None,
+           *, mode: str = "normal",
+           bytes_compared: int = 0,
+           bytes_mismatched: int = 0) -> dict[str, Any]:
+    """Per-section coherency breakdown from the data the agent already sends.
+
+    ``ImageCoherencyResponse`` carries the section layout (``sections``)
+    and labels every mismatch run with its ``section``, so this is a pure
+    orchestrator-side rollup — no extra RPC.
+
+    The honesty constraint: on a **sampled** run (``quick`` / ``normal``)
+    the agent compares a per-section share of a fixed budget — ~192 KiB
+    for ``quick``, 40 MiB proportionally for ``normal`` — and does not
+    report that share per section. Dividing mismatched bytes by the
+    section's *size* would then understate the mismatch rate, sometimes by
+    orders of magnitude. So on a sampled run ``bytes_compared`` and
+    ``coherency`` come back ``None`` with a ``sampled`` flag, and only
+    ``mode='full'`` gets a ratio. A null is honest; a wrong ratio is the
+    kind of number someone acts on.
+
+    Returns ``{per_section, sampled, mode, coverage_limits}``. Sections
+    are ordered by mismatched bytes descending, so the interesting one is
+    first.
+    """
+    sections = list(sections or [])
+    sampled = str(mode or "").strip().lower() not in _FULL_MODES
+
+    stats: dict[str, dict[str, Any]] = {}
+    for sec in sections:
+        name = str(sec.get("name") or "").strip()
+        if not name:
+            continue
+        try:
+            size = int(sec.get("size", sec.get("vsize", 0)) or 0)
+            va = int(sec.get("va", 0) or 0)
+        except (TypeError, ValueError):
+            size, va = 0, 0
+        stats[name.lower()] = {
+            "name": name,
+            "va": va,
+            "size": size,
+            "characteristics": int(sec.get("characteristics", 0) or 0),
+            "bytes_mismatched": 0,
+            "mismatch_ranges": 0,
+        }
+
+    outside = {"name": "", "va": 0, "size": 0, "characteristics": 0,
+               "bytes_mismatched": 0, "mismatch_ranges": 0}
+
+    for m in mismatches or []:
+        try:
+            rva = int(m.get("rva", 0) or 0)
+            length = int(m.get("length", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if length <= 0:
+            continue
+        name = str(m.get("section") or "").strip().lower()
+        if not name:
+            # The classifier does the same fallback: resolve from the
+            # echoed layout when the agent left the label empty.
+            sec = _section_for_rva(rva, sections)
+            name = str((sec or {}).get("name") or "").strip().lower()
+        row = stats.get(name) if name else None
+        if row is None:
+            row = outside
+        row["bytes_mismatched"] += length
+        row["mismatch_ranges"] += 1
+
+    per_section: list[dict[str, Any]] = []
+    for row in stats.values():
+        out = dict(row)
+        if sampled:
+            out["bytes_compared"] = None
+            out["coherency"] = None
+            out["sampled"] = True
+        else:
+            out["bytes_compared"] = out["size"]
+            out["coherency"] = (
+                round(1.0 - out["bytes_mismatched"] / out["size"], 6)
+                if out["size"] else None)
+            out["sampled"] = False
+        per_section.append(out)
+
+    per_section.sort(key=lambda r: (-r["bytes_mismatched"],
+                                    r["name"].lower()))
+
+    res: dict[str, Any] = {
+        "per_section": per_section,
+        "sampled": sampled,
+        "mode": str(mode or ""),
+    }
+    if outside["mismatch_ranges"]:
+        # Mismatches outside every section (header, gaps) are real and
+        # must not vanish into a section's tally.
+        res["outside_sections"] = {
+            "bytes_mismatched": outside["bytes_mismatched"],
+            "mismatch_ranges": outside["mismatch_ranges"],
+            "note": "mismatch runs outside every section span — PE "
+                    "headers or inter-section padding",
+        }
+    limits: list[str] = []
+    if sampled:
+        limits.append("per_section_sampled")
+    if bytes_compared and bytes_mismatched:
+        total_ranged = sum(r["bytes_mismatched"] for r in per_section) \
+            + outside["bytes_mismatched"]
+        if total_ranged < bytes_mismatched:
+            # max_mismatch_ranges clipped the run list, so the per-section
+            # tallies are lower bounds. Say so.
+            limits.append("mismatch_ranges_capped")
+            res["ranges_capped"] = {
+                "bytes_in_ranges": total_ranged,
+                "bytes_mismatched_total": bytes_mismatched,
+                "note": "the response's mismatch-range list was capped, so "
+                        "per-section byte counts are lower bounds",
+            }
+    if limits:
+        res["coverage_limits"] = limits
+    return res
+
+
+__all__ = ["classify", "rollup"]

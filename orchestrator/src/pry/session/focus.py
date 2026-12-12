@@ -142,9 +142,91 @@ class SessionFocusMixin:
         f = self._focus_get(client_id)
         return dict(f) if f else None
 
+    def _same_box_groups(self, machines: list[str]) -> list[list[str]]:
+        """Group connected machine labels by physical box.
+
+        The registry's stored links / ``computer_name`` / endpoint
+        evidence first; then the live ``computer_name`` each view reported
+        through ``note_machine_identity``, which covers a machine the
+        registry has no entry for. Groups of one mean "distinct".
+        """
+        groups: list[list[str]] | None = None
+        reg = None
+        try:
+            reg = self._reg()
+        except Exception:  # noqa: BLE001 — resolution must not depend on it
+            reg = None
+        if reg is not None:
+            try:
+                groups = reg.same_box_groups(list(machines))
+            except Exception:  # noqa: BLE001
+                groups = None
+        if groups is None:
+            groups = [[m] for m in sorted(machines)]
+        # Merge further on the live computer_name the views reported: the
+        # registry may not know a machine that connected by bare host.
+        by_cn: dict[str, list[str]] = {}
+        loose: list[list[str]] = []
+        for g in groups:
+            cn = ""
+            for m in g:
+                for view in (self.machines().get(m) or []):
+                    cn = (self.machine_label(view) or {}).get(
+                        "computer_name") or ""
+                    if cn:
+                        break
+                if cn:
+                    break
+            if cn:
+                by_cn.setdefault(cn.strip().lower(), []).extend(g)
+            else:
+                loose.append(g)
+        merged = [sorted(set(g)) for g in by_cn.values()] + \
+                 [sorted(set(g)) for g in loose]
+        merged.sort(key=lambda g: g[0] if g else "")
+        return merged
+
+    def _primary_of(self, group: list[str]) -> str:
+        """Which alias of a same-box group a bare selector lands on.
+
+        The registry decides when it can (an explicit link wins); with no
+        registry, connect order — the first connected member — so the
+        answer is stable within a session.
+        """
+        if not group:
+            return ""
+        if len(group) == 1:
+            return group[0]
+        try:
+            reg = self._reg()
+            if reg is not None:
+                pick = reg.primary_of(list(group))
+                if pick in group:
+                    return pick
+        except Exception:  # noqa: BLE001
+            pass
+        for m in self.machines():          # dict order == connect order
+            if m in group:
+                return m
+        return sorted(group)[0]
+
     def _default_machine(self, client_id: str | None) -> str | None:
         """Which machine an empty selector lands on for *client_id*:
-        their focus, the only connected machine, or AmbiguousTargetError."""
+        their focus, the only connected machine, the one physical box
+        several registrations point at, or AmbiguousTargetError.
+
+        Two registrations of ONE box (``desktop-0qqhnkh`` and
+        ``desktop-0qqhnkh-agent2``, same ``computer_name``) used to make
+        every bare call fail, asking the caller to choose between two
+        names for the same machine. They now collapse to the group's
+        primary and the envelope is stamped with which one it got — the
+        caller must still be told, silence here would be worse than the
+        error.
+
+        Genuinely different boxes still raise: only a collapse that
+        accounts for EVERY connected machine resolves, so the fail-closed
+        property this module exists for is intact.
+        """
         cid = client_id or current_client_id()
         f = self._focus_get(cid)
         if f is not None:
@@ -154,7 +236,10 @@ class SessionFocusMixin:
             return next(iter(machines))
         if not machines:
             return None
-        raise AmbiguousTargetError(sorted(machines))
+        groups = self._same_box_groups(sorted(machines))
+        if len(groups) == 1:
+            return self._primary_of(groups[0])
+        raise AmbiguousTargetError(sorted(machines), groups=groups)
 
     def resolve_view_name(self, name: str = "",
                           client_id: str | None = None) -> str:

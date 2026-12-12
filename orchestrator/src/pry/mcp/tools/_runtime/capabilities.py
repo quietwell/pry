@@ -100,6 +100,11 @@ class Capability:
     help: str = ""
     deprecated: str | None = None
     implemented: bool = False
+    #: True when the verb cannot answer without the pry driver loaded on
+    #: the target. Consumed by the driver preflight so the gated list is
+    #: declared here once instead of hard-coded at each call site, and by
+    #: ``target_manage(action='capabilities')`` to explain a refusal.
+    needs_driver: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +136,11 @@ _READ_SPACES = frozenset({"user", "kernel", "physical"})
 _BOTH_VIEWS = frozenset({"kernel", "user"})
 _USER_ONLY = frozenset({"user"})
 _KERNEL_ONLY = frozenset({"kernel"})
+#: Verbs that touch no target at all — orchestrator-local work
+#: (artifact reads, spill greps, pure compute). Getting this right stops
+#: a caller spending a ``use`` on a verb that never needed a view, and
+#: stops the driver preflight refusing one.
+_NO_VIEW: frozenset[str] = frozenset()
 
 
 _CAPABILITIES: dict[tuple[str, str], Capability] = {}
@@ -420,6 +430,7 @@ _bulk([
     Capability(tool="kernel_manage", action="pool_scan", domain="kernel", object="pool",
                views=_KERNEL_ONLY,
                help="pattern pool scan (shared scan registry)",
+               needs_driver=True,
                aliases=(("memory_manage", "pool_scan"),)),
     Capability(tool="kernel_manage", action="scan_status", domain="kernel", object="pool",
                views=_KERNEL_ONLY,
@@ -440,7 +451,13 @@ _bulk([
     Capability(tool="kernel_manage", action="idt", domain="kernel", object="idt",
                views=_KERNEL_ONLY,
                help="per-CPU IDT dump (slice 03 pattern-free surface)",
+               needs_driver=True,
                aliases=(("memory_manage", "idt"),)),
+    Capability(tool="kernel_manage", action="struct_read", domain="kernel",
+               object="struct", views=_KERNEL_ONLY, needs_driver=True,
+               required=("type_name",),
+               help="live read of a named kernel struct, decoded against "
+                    "the real PDB layout"),
     Capability(tool="kernel_manage", action="actions", domain="kernel", object="idt",
                help="per-verb discovery"),
 ])
@@ -677,6 +694,343 @@ _bulk([
                domain="event", object="etw",
                help="ETW session inventory (consolidated from device_manage)",
                aliases=(("device_manage", "etw_sessions"),)),
+])
+
+
+# ---------------------------------------------------------------------------
+# Gap-4 additions: the tools the capability matrix most needs to describe.
+# ---------------------------------------------------------------------------
+#
+# The registry covered 14 of the 38 registered tools, which is why a
+# caller still discovered gaps by having a call fail. The blocks below
+# add the ones whose view / driver / gate story actually differs:
+#
+# * ``exec_manage`` — including ``call``, the strongest actuator in the
+#   stack and the verb the AppContainer shellcode session leaned on;
+# * ``file_manage`` — three of its verbs touch NO view at all
+#   (``_NO_VIEW``), so a caller should never spend a ``use`` on them;
+# * ``bin_manage`` / ``symbols_manage`` — artifact-side, view-independent;
+# * ``dump_manage`` — one view-only verb plus the new crash-capture ones;
+# * the driver-backed tools (``bp``/``cpu``/``device``/``kernel``/
+#   ``selfprot``/``watchdog``/``trace``) — ``needs_driver=True`` so the
+#   preflight reads the gated list off the registry instead of a
+#   hard-coded set.
+#
+# Verbs still absent from the registry are reported by
+# ``target_manage(action='capabilities')`` as ``unclassified`` rather
+# than silently assumed available; ``tests/test_gap04_capabilities.py``
+# ratchets that count down.
+
+_bulk([
+    # ---- exec_manage ------------------------------------------------
+    Capability(tool="exec_manage", action="run_exe", domain="exec",
+               object="process", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               help="spawn an executable and capture stdout/stderr"),
+    Capability(tool="exec_manage", action="run_cmd", domain="exec",
+               object="process", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               help="run a cmd.exe command line"),
+    Capability(tool="exec_manage", action="run_powershell", domain="exec",
+               object="process", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               help="run a PowerShell command"),
+    Capability(tool="exec_manage", action="run_script", domain="exec",
+               object="process", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               help="upload a script and run it (blessed path for "
+                    "anything non-trivial)"),
+    Capability(tool="exec_manage", action="start_shell", domain="exec",
+               object="process", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               help="open a persistent interactive shell session"),
+    Capability(tool="exec_manage", action="write_console", domain="exec",
+               object="process", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               required=("session_id",),
+               help="write a line into a persistent shell"),
+    Capability(tool="exec_manage", action="read_console", domain="exec",
+               object="process", required=("session_id",),
+               help="read buffered output from a persistent shell"),
+    Capability(tool="exec_manage", action="stop_shell", domain="exec",
+               object="process", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               required=("session_id",), help="close a shell session"),
+    Capability(tool="exec_manage", action="shells", domain="exec",
+               object="process", help="list live shell sessions"),
+    # The strongest actuator in the stack. Served on BOTH views —
+    # umagent's UmExecSvc implements CallFunction for user space via the
+    # shared call_user.cpp — but space='kernel' needs the driver-backed
+    # view, which `spaces` records and the handler enforces.
+    Capability(tool="exec_manage", action="call", domain="exec",
+               object="process", mutating=True,
+               gate="security.allow_function_call",
+               spaces=frozenset({"user", "kernel"}),
+               required=("address",),
+               help="in-context function call (remote thread for user "
+                    "space, driver work item for kernel space)"),
+    Capability(tool="exec_manage", action="run_detached", domain="exec",
+               object="process", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               help="spawn a child that outlives the call; poll by handle"),
+    Capability(tool="exec_manage", action="detached_status", domain="exec",
+               object="process", required=("handle_id",),
+               help="running/exit state of a detached job"),
+    Capability(tool="exec_manage", action="detached_tail", domain="exec",
+               object="process", required=("handle_id",),
+               help="tail a detached job's captured output"),
+    Capability(tool="exec_manage", action="detached_follow", domain="exec",
+               object="process", required=("handle_id",),
+               help="detached_status + a change-notify follow on its logs"),
+    Capability(tool="exec_manage", action="detached_kill", domain="exec",
+               object="process", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               required=("handle_id",), help="terminate a detached job"),
+    Capability(tool="exec_manage", action="actions", domain="exec",
+               object="process", views=_NO_VIEW,
+               help="per-verb discovery"),
+])
+
+
+_bulk([
+    # ---- file_manage ------------------------------------------------
+    Capability(tool="file_manage", action="upload", domain="file",
+               object="file", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               help="local file -> remote path on the target"),
+    Capability(tool="file_manage", action="download", domain="file",
+               object="file", help="remote file -> local artifacts dir"),
+    Capability(tool="file_manage", action="read", domain="file",
+               object="file",
+               help="ranged read of remote file bytes (side='orchestrator' "
+                    "reads a local artifact instead)"),
+    Capability(tool="file_manage", action="tail", domain="file",
+               object="file", help="last N bytes of a remote file"),
+    Capability(tool="file_manage", action="hash", domain="file",
+               object="file", help="hash a remote file without pulling it"),
+    Capability(tool="file_manage", action="list_dir", domain="file",
+               object="file", help="remote directory listing"),
+    Capability(tool="file_manage", action="delete", domain="file",
+               object="file", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               help="delete (or trash) a remote file"),
+    Capability(tool="file_manage", action="dump_module", domain="file",
+               object="module",
+               help="VA-layout PE dump of a loaded module"),
+    Capability(tool="file_manage", action="yara", domain="file",
+               object="file", help="YARA scan a local or remote file"),
+    Capability(tool="file_manage", action="follow_start", domain="file",
+               object="file", help="tail -f a remote file into a ring"),
+    Capability(tool="file_manage", action="follow_poll", domain="file",
+               object="file", required=("follow_id",),
+               help="drain buffered follow chunks"),
+    Capability(tool="file_manage", action="follow_stop", domain="file",
+               object="file", required=("follow_id",),
+               help="stop a follow session"),
+    Capability(tool="file_manage", action="follow_list", domain="file",
+               object="file", help="list active follow sessions"),
+    Capability(tool="file_manage", action="ingest", domain="file",
+               object="file", views=_NO_VIEW,
+               help="copy a local file into artifacts/ for analysis"),
+    # These three never touch a target: they are pure artifacts-dir
+    # work and answer on an orchestrator with nothing connected.
+    Capability(tool="file_manage", action="read_artifact", domain="file",
+               object="artifact", views=_NO_VIEW,
+               help="read back a spilled response payload (ranged, paged "
+                    "or from the end via tail_lines)"),
+    Capability(tool="file_manage", action="grep_artifact", domain="file",
+               object="artifact", views=_NO_VIEW,
+               help="regex with context over a spilled artifact"),
+    Capability(tool="file_manage", action="list_artifacts", domain="file",
+               object="artifact", views=_NO_VIEW,
+               help="list everything under the local artifacts dir"),
+    Capability(tool="file_manage", action="actions", domain="file",
+               object="file", views=_NO_VIEW, help="per-verb discovery"),
+])
+
+
+_bulk([
+    # ---- dump_manage -----------------------------------------------
+    Capability(tool="dump_manage", action="parse", domain="dump",
+               object="dump", help="parse a crash dump"),
+    Capability(tool="dump_manage", action="latest", domain="dump",
+               object="dump",
+               help="pull and parse the newest dump from the target"),
+    Capability(tool="dump_manage", action="stack", domain="dump",
+               object="dump", help="walk a dump's saved stack"),
+    # Crash capture for a process we perturb (gap 2). Orchestrator-side
+    # compositions over reg/file verbs, so both views serve them.
+    Capability(tool="dump_manage", action="arm_crash_dumps", domain="dump",
+               object="dump", mutating=True, gate="min_trust_actuator",
+               help="arm WER LocalDumps for an image so a crash leaves a "
+                    "dump behind (machine-wide HKLM write)"),
+    Capability(tool="dump_manage", action="disarm_crash_dumps",
+               domain="dump", object="dump", mutating=True,
+               gate="min_trust_actuator",
+               help="restore the LocalDumps state arm_crash_dumps saved"),
+    Capability(tool="dump_manage", action="collect_crash", domain="dump",
+               object="dump",
+               help="fetch + parse the newest crash dump for an image, "
+                    "with exception record and faulting module/RVA"),
+    Capability(tool="dump_manage", action="process_snapshot",
+               domain="dump", object="dump", mutating=True,
+               gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               help="live process minidump via PssCaptureSnapshot + "
+                    "MiniDumpWriteDump (non-PP targets)"),
+    Capability(tool="dump_manage", action="actions", domain="dump",
+               object="dump", views=_NO_VIEW, help="per-verb discovery"),
+])
+
+
+_bulk([
+    # ---- driver-backed tools: needs_driver, so the preflight reads the
+    # gated list off the registry instead of a hard-coded set.
+    Capability(tool="bp_manage", action="add", domain="debug",
+               object="breakpoint", mutating=True,
+               gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+               views=_KERNEL_ONLY,
+               needs_driver=True, help="install a breakpoint"),
+    Capability(tool="bp_manage", action="remove", domain="debug",
+               object="breakpoint", mutating=True,
+               gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+               views=_KERNEL_ONLY,
+               needs_driver=True, help="remove a breakpoint"),
+    Capability(tool="bp_manage", action="list", domain="debug",
+               object="breakpoint", views=_KERNEL_ONLY, needs_driver=True,
+               help="list installed breakpoints"),
+    Capability(tool="bp_manage", action="enable", domain="debug",
+               object="breakpoint", mutating=True,
+               gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+               views=_KERNEL_ONLY,
+               needs_driver=True, help="re-arm a disabled breakpoint"),
+    Capability(tool="bp_manage", action="disable", domain="debug",
+               object="breakpoint", mutating=True,
+               gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+               views=_KERNEL_ONLY,
+               needs_driver=True, help="disarm without removing"),
+    Capability(tool="bp_manage", action="events", domain="debug",
+               object="breakpoint", views=_KERNEL_ONLY, needs_driver=True,
+               help="drain breakpoint-hit events"),
+    Capability(tool="bp_manage", action="actions", domain="debug",
+               object="breakpoint", views=_NO_VIEW,
+               help="per-verb discovery"),
+    Capability(tool="cpu_manage", action="msr_read", domain="cpu",
+               object="cpu", views=_KERNEL_ONLY, needs_driver=True,
+               help="read a model-specific register"),
+    Capability(tool="cpu_manage", action="cpuid", domain="cpu",
+               object="cpu", views=_KERNEL_ONLY, needs_driver=True,
+               help="CPUID leaf readout from kernel context"),
+    Capability(tool="cpu_manage", action="list_known_msrs", domain="cpu",
+               object="cpu", views=_NO_VIEW,
+               help="the MSR name/number table this build knows"),
+    Capability(tool="cpu_manage", action="actions", domain="cpu",
+               object="cpu", views=_NO_VIEW, help="per-verb discovery"),
+    Capability(tool="device_manage", action="ioctl", domain="device",
+               object="device", mutating=True, gate="min_trust_actuator",
+               views=_KERNEL_ONLY, needs_driver=True,
+               help="send an IOCTL to a device object"),
+    Capability(tool="device_manage", action="actions", domain="device",
+               object="device", views=_NO_VIEW,
+               help="per-verb discovery"),
+    Capability(tool="selfprot_manage", action="config", domain="kernel",
+               object="driver", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               views=_KERNEL_ONLY, needs_driver=True,
+               help="configure driver self-protection"),
+    Capability(tool="selfprot_manage", action="status", domain="kernel",
+               object="driver", views=_KERNEL_ONLY, needs_driver=True,
+               help="driver self-protection counters"),
+    Capability(tool="watchdog_manage", action="arm", domain="kernel",
+               object="driver", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               views=_KERNEL_ONLY, needs_driver=True,
+               help="arm the driver watchdog"),
+    Capability(tool="watchdog_manage", action="disarm", domain="kernel",
+               object="driver", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               views=_KERNEL_ONLY, needs_driver=True,
+               help="disarm the driver watchdog"),
+    Capability(tool="watchdog_manage", action="kick", domain="kernel",
+               object="driver", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               views=_KERNEL_ONLY, needs_driver=True,
+               help="kick the watchdog so it does not fire"),
+    Capability(tool="watchdog_manage", action="list", domain="kernel",
+               object="driver", views=_KERNEL_ONLY, needs_driver=True,
+               help="armed watchdogs + their deadlines"),
+    Capability(tool="watchdog_manage", action="auto_kick", domain="kernel",
+               object="driver", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               views=_KERNEL_ONLY, needs_driver=True,
+               help="start an orchestrator-side auto-kick loop"),
+    Capability(tool="watchdog_manage", action="auto_stop", domain="kernel",
+               object="driver", mutating=True, gate=None,  # handler is unguarded today; declaring a gate here
+               # would newly gate it via guard._ACTUATOR_PAIRS
+              
+               views=_KERNEL_ONLY, needs_driver=True,
+               help="stop the auto-kick loop"),
+    Capability(tool="watchdog_manage", action="auto_status",
+               domain="kernel", object="driver", views=_NO_VIEW,
+               help="auto-kick loop state (orchestrator-side)"),
+    Capability(tool="watchdog_manage", action="actions", domain="kernel",
+               object="driver", views=_NO_VIEW,
+               help="per-verb discovery"),
+])
+
+
+_bulk([
+    # ---- artifact-side analysis: no view needed at all -------------
+    Capability(tool="bin_manage", action="info", domain="binary",
+               object="artifact",
+               help="PE headers; module+pid pulls a LIVE image through "
+                    "the connected view"),
+    Capability(tool="bin_manage", action="sections", domain="binary",
+               object="artifact",
+               help="section table + per-section entropy (works on a "
+                    "live module with module+pid, no driver)"),
+    Capability(tool="bin_manage", action="functions", domain="binary",
+               object="artifact",
+               help="function extents from the exception directory; "
+                    "gaps=true returns the uncovered spans"),
+    Capability(tool="bin_manage", action="caves", domain="binary",
+               object="artifact",
+               help="padding-only code caves with a purity percentage "
+                    "and .pdata gap cross-reference"),
+    Capability(tool="bin_manage", action="actions", domain="binary",
+               object="artifact", views=_NO_VIEW,
+               help="per-verb discovery"),
+])
+
+
+_bulk([
+    # ---- target_manage: the capability matrix itself ---------------
+    Capability(tool="target_manage", action="capabilities", domain="target",
+               object="view", views=_NO_VIEW,
+               help="which verbs each CONNECTED view can actually serve, "
+                    "and why not when it cannot (view kind, driver state, "
+                    "agent feature version, config gate, trust)"),
 ])
 
 

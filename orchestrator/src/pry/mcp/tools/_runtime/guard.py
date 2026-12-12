@@ -424,6 +424,15 @@ async def _guard_body(ctx, tool: str, action: str, args: dict[str, Any],
                                 received_args=args)
             env["kind"] = exc.kind
             env["machines"] = exc.machines
+            # Connected machines grouped by physical box. A group with
+            # more than one member names registrations of the SAME box,
+            # so a caller reading the error is not left comparing two
+            # names for one machine.
+            if getattr(exc, "groups", None):
+                env["machine_groups"] = exc.groups
+                sibs = [g for g in exc.groups if len(g) > 1]
+                if sibs:
+                    env["same_box"] = sibs
             env.setdefault("error", {})
             if isinstance(env["error"], dict):
                 env["error"]["kind"] = exc.kind

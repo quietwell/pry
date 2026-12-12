@@ -143,6 +143,13 @@ KNOWN_KINDS: frozenset[str] = frozenset({
     "call_failed",         # call transport error (non-UNIMPLEMENTED)
     "not_connected",       # require_client(name) found no live view
 
+    # ------ bin_manage PE-structure payload kinds ------
+    # Success kinds, like "analysis_ready" below: the envelope's `kind`
+    # names the payload shape, not a failure.
+    "functions",           # .pdata RUNTIME_FUNCTION extents
+    "function_gaps",       # spans NOT covered by any function
+    "caves",               # padding-only code caves + purity
+
     # ------ bin_manage async analysis engine ------
     "analysis_running",    # job accepted; poll bin_manage(job=...)
     "analysis_ready",      # job finished; result payload returned

@@ -343,12 +343,12 @@ _PARAM_RATCHET: dict[str, int] = {
     # memory/debug/object were over their rows while this lint read the
     # non-existent ``inputSchema`` attribute and so checked nothing;
     # pinned at their real counts so they can only shrink from here.
-    "memory_manage": 118,    # TODO: break up (scan / pointer-map / dissect); 116 -> 118 for read's hash/compare_hash
+    "memory_manage": 127,    # TODO: break up (scan / pointer-map / dissect); 116 -> 118 for read's hash/compare_hash; 118 -> 127 for action='inject' (sha256, entry_offset, arg, timeout_ms, kill_on_timeout, free_on_exit, keep_on_failure, direct_entry, force) — strongest argument yet for splitting this tool
     "debug_manage": 42,      # TODO: access_trace_* could move out
     "object_manage": 31,     # TODO: one over the new-tool budget
-    "target_manage": 43,     # session + machine registry + driver verbs; 40 -> 43 for the fix-13 health-watch params (watch_id, since_seq, check_event_log, check_dumps)
+    "target_manage": 46,     # session + machine registry + driver verbs; 40 -> 43 for the fix-13 health-watch params (watch_id, since_seq, check_event_log, check_dumps); 43 -> 46 for action='capabilities' (tool, available_only, verbosity). TODO: the capability matrix is self-contained and could be its own tool
     "file_manage": 46,       # file + artifact ops; 45 -> 46 for upload's create_parents
-    "bin_manage": 45,        # static analysis surface
+    "bin_manage": 46,        # static analysis surface; 45 -> 46 for the functions/caves knobs (gaps, min_size, fill_bytes, min_purity, align, include_section_slack — `sections` was already there). TODO: the cave scanner's knobs could collapse into one spec string
     "knowledge_manage": 40,
     "exec_manage": 50,       # process + shell + remote-call verbs
     "watchdog_manage": 32,

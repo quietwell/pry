@@ -36,6 +36,52 @@ async def do_machines_prune(ctx, *, dry_run: bool) -> str:
                              "with the shells removed")})
 
 
+async def do_machines_link(ctx, *, machine: str, primary: str,
+                           unlink: bool = False) -> str:
+    """Record (or drop) a ``same_box_as`` link between two registrations
+    of one physical machine.
+
+    Two entries for one box — the reported case was ``desktop-0qqhnkh``
+    and ``desktop-0qqhnkh-agent2``, same ``computer_name`` — made every
+    bare target call fail with ``ambiguous_target``. A link makes the
+    collapse explicit rather than inferred.
+    """
+    if not machine:
+        return _j({"ok": False, "kind": "bad_arg",
+                   "error": "link: machine= is required",
+                   "hint": "machines_manage(action='link', "
+                           "machine='<second entry>', "
+                           "primary='<canonical entry>')"})
+    try:
+        if unlink:
+            dropped = ctx.registry.unlink_same_box(machine)
+            return _j({"ok": True, "action": "machines_unlink",
+                       "machine": machine, "unlinked": bool(dropped),
+                       "note": ("the entry carried no same_box_as link"
+                                if not dropped else
+                                "bare calls will treat it as its own "
+                                "machine again")})
+        if not primary:
+            return _j({"ok": False, "kind": "bad_arg",
+                       "error": "link: primary= is required",
+                       "hint": "primary is the canonical alias bare calls "
+                               "should land on"})
+        res = ctx.registry.link_same_box(machine, primary)
+        return _j({"ok": True, "action": "machines_link", **res,
+                   "note": ("bare target calls now resolve to "
+                            f"{res['same_box_as']!r} instead of failing "
+                            "with ambiguous_target while both are "
+                            "connected")})
+    except ValueError as exc:
+        return _j({"ok": False, "kind": "bad_arg", "error": str(exc)})
+    except Exception as exc:  # noqa: BLE001 — registry may be read-only
+        # RegistryReadOnly and friends: the link was not persisted.
+        return _j({"ok": False, "kind": "write_failed", "error": str(exc),
+                   "hint": "artifacts/targets.json could not be written — "
+                           "check machines_manage(action='list') for the "
+                           "registry's read-only reason"})
+
+
 async def do_machines_cmd(ctx, *, action: str, name: str, machine: str,
                            host: str, port: int, user_port: int, token: str,
                            trust: str, purpose: str, note: str,
@@ -140,6 +186,28 @@ async def do_machines_cmd(ctx, *, action: str, name: str, machine: str,
                         f"machine={live_label!r}, host=...) "
                         "instead of a fresh alias — multiple "
                         "aliases for one box fragment history")
+    # Same-box warning: an entry whose identity matches one already
+    # registered. Never a refusal — the operator may genuinely want two
+    # entries (a second agent service on one rig is the reported case) —
+    # but it names action='link' so bare calls do not start failing with
+    # ambiguous_target once both are connected.
+    same_box_hint = ""
+    if action == "machines_register":
+        try:
+            cands = reg.same_box_candidates(alias, computer_name=cn,
+                                            host=host, port=port)
+        except Exception:  # noqa: BLE001 — advisory only
+            cands = []
+        if cands:
+            same_box_hint = (
+                f"{alias!r} looks like the same physical box as "
+                f"{', '.join(repr(c) for c in cands)} (matching "
+                "computer_name or endpoint). That is fine, but while two "
+                "of them are connected every bare target call would fail "
+                "with ambiguous_target — run machines_manage("
+                f"action='link', machine={alias!r}, primary="
+                f"{cands[0]!r}) to make bare calls resolve to "
+                f"{cands[0]!r}")
     try:
         if action == "machines_register":
             info = reg.register(
@@ -170,6 +238,7 @@ async def do_machines_cmd(ctx, *, action: str, name: str, machine: str,
         return _j({"ok": False, "kind": "bad_arg",
                    "error": str(exc)})
     out: dict[str, Any] = {"ok": True, "machine_info": info}
-    if dup_hint:
-        out["warnings"] = [dup_hint]
+    warnings = [w for w in (dup_hint, same_box_hint) if w]
+    if warnings:
+        out["warnings"] = warnings
     return _j(out)

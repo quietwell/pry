@@ -216,6 +216,20 @@ def register(mcp, ctx: Context) -> None:
         vas: list[int] | None = None,
         refresh: bool = False,
         va: int | str = 0,
+        # --- action='inject' ---
+        # The blob comes from data_hex= (inline) or sha256= (a stored
+        # artifact); it must be POSITION-INDEPENDENT. entry_offset is
+        # its entry's byte offset; arg is the single uint64 handed to
+        # the entry (rcx, per the LPTHREAD_START_ROUTINE contract).
+        sha256: str = "",
+        entry_offset: int = 0,
+        arg: int = 0,
+        timeout_ms: int = 0,
+        kill_on_timeout: bool = False,
+        free_on_exit: bool = True,
+        keep_on_failure: bool = False,
+        direct_entry: bool = True,
+        force: bool = False,
         name: str = "",
     ) -> str:
         """Canonical memory R/W, allocator, scan + forensics surface.
@@ -320,6 +334,11 @@ def register(mcp, ctx: Context) -> None:
             min_instances_for_class=min_instances_for_class,
             # Wave 3 P2: HeapAttrib kwargs forwarded through.
             vas=vas, refresh=refresh, va=va,
+            # action='inject' kwargs forwarded through.
+            sha256=sha256, entry_offset=entry_offset, arg=arg,
+            timeout_ms=timeout_ms, kill_on_timeout=kill_on_timeout,
+            free_on_exit=free_on_exit, keep_on_failure=keep_on_failure,
+            direct_entry=direct_entry, force=force,
             name=name,
         )
         return _pin_tool_name(res)
