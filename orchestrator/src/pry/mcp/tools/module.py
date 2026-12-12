@@ -34,11 +34,17 @@ _MODULE_ACTION_HELP = {
             "key_args": "pid, module",
             "example": "module_manage(action='get', pid=4812, "
                        "module='ntdll.dll')"},
-    "imports": {"one_liner": "PE import table walk",
+    "imports": {"one_liner": "PE import table walk over the LIVE image "
+                             "(PE32 and PE32+; a 32-bit module needs an "
+                             "agent built after the PE32 fix, else the "
+                             "walk fails with kind='pe_parse' naming "
+                             "dump_module + bin_manage as the way round)",
                 "key_args": "pid, module",
                 "example": "module_manage(action='imports', pid=4812, "
                            "module='kernel32.dll')"},
-    "exports": {"one_liner": "PE export table walk",
+    "exports": {"one_liner": "PE export table walk over the LIVE image "
+                             "(PE32 and PE32+ — see imports for the "
+                             "32-bit caveat)",
                 "key_args": "pid, module",
                 "example": "module_manage(action='exports', pid=4812, "
                            "module='ntdll.dll')"},

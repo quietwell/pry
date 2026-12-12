@@ -105,7 +105,7 @@ TOOL_PURPOSE: dict[str, str] = {
     'emulate_manage':
         'CPU-emulation sessions (speakeasy default, unicorn escape hatch; codegen extra): create, load_shellcode / load_pe, run, step, regs / set_regs, mem_read / mem_write / map / unmap, hook_add / hook_remove, snapshot / restore, seed_from_target, list, close.',
     'bin_manage':
-        'Static binary analysis without IDA — artifact `path`/`sha256` or a live module image (`source="memory"`). Parse: info, sections, imports, exports, hashes, imphash, sec, caps. Byte surface: strings, iocs, entropy, scan. Engine: funcs, disasm_func, cfg, xrefs, paths, callgraph — images over ~512 KiB exec background the inventory build (`analyze`, `analyze_status`, `analyze_list`; re-issue once `done`, it hits the warm cache). Drivers: irp_surface, ioctl_surface. Plus audit, diff, pseudo and the ROP passes gadgets, gadget_check, chain_check.',
+        'Static binary analysis without IDA — artifact `path`/`sha256` or a live module image (`source="memory"`). Parse: info, sections, imports, exports, hashes, imphash, sec, caps. Byte surface: strings, iocs, entropy, scan (built-in signatures), pattern_scan (IDA-style wildcard byte pattern over the artifact itself — hits located by file offset / RVA / VA / section; the live-memory twin is memory_manage pattern_scan). Engine: funcs, disasm_func, cfg, xrefs, paths, callgraph — images over ~512 KiB exec background the inventory build (`analyze`, `analyze_status`, `analyze_list`; re-issue once `ready` and it hits the warm cache, and if that cache aged out the re-issue says `analysis_incomplete` instead of queueing another build). Recovery is seeded from .pdata + exports + entry, so on an image with no exception directory a small function count means not-reached, not not-present. Drivers: irp_surface, ioctl_surface. Plus audit, diff, pseudo and the ROP passes gadgets, gadget_check, chain_check.',
     'reconstruct_manage':
         'Reconstruct-and-verify one function: compile a C reconstruction into a DLL (host MSVC or clang-cl, x64 or x86; gated by `security.allow_host_compile`), then verify it against the original under Unicorn — explicit + boundary + coverage-guided inputs, every declared output compared, the original\'s block coverage reported. toolchains, compile, call (one run, no gate), verify. A pass is bounded by its inputs and coverage.',
     'symbols_manage':
@@ -121,7 +121,7 @@ TOOL_PURPOSE: dict[str, str] = {
     'script_manage':
         'Plugins under `plugins/` (local `scripts_user/` overlay shadows them): list, run, history.',
     'knowledge_manage':
-        'Shared cross-agent knowledge base: record, update, list, add_evidence, sessions, about, search (FTS), annotate, link, mark_stale, artifacts, export_json.',
+        'Shared cross-agent knowledge base: record, update, list, add_evidence, sessions, about, search (FTS), annotate, link, mark_stale, artifacts, export_json. Every list-returning verb narrows by the selectors it documents (list: session_id/status/finding_id/artifact_sha/alias/module/address/function/agent/severity/target, ANDed) and reports any selector it cannot apply in warnings, so an unfiltered answer is never silent; filter={field: value} reaches any other column. record(supersedes=<id>) is provenance only and does not mark that finding stale \u2014 mark_stale does.',
     'machines_manage':
         "Machine registry CRUD: register / set / unregister / list / prune. Persists machine host/ports/token + purpose/note/trust/tags in `artifacts/targets.json`; usable immediately, no restart. `trust` gates actuator verbs via `security.min_trust_actuator`; YAML-defined machines keep their config-sourced endpoints (metadata-only unless `force=true`).",
     'selfprot_manage':
@@ -143,7 +143,7 @@ TOOL_PURPOSE: dict[str, str] = {
     'kernel_manage':
         "Kernel structures: pool_scan (pool tag / content scan), idt, struct_read (named struct, decoded). Not generic kernel memory — use memory_manage(space='kernel') for raw bytes.",
     'memory_manage':
-        "Memory R/W + address-space + scan/forensics surface: read / write / alloc / free / protect, vad / heaps / heap_info, pattern & value scans (scan_start + scan_*, next_scan), pointer maps / pointer scans, dissect / dissect_compare / heap_attrib, walk_list, follow_chain, leak_scan, watch, disasm / assemble. Verbs with a canonical home elsewhere answer with a `moved` pointer.",
+        "Memory R/W + address-space + scan/forensics surface: read / write / alloc / free / protect, vad / heaps / heap_info, pattern & value scans (scan_start + scan_*, next_scan), pointer maps / pointer scans, dissect / dissect_compare / heap_attrib, walk_list, follow_chain, leak_scan, watch, disasm / assemble. resolve takes module!symbol via a local image's PDB or, failing that, the live module's export table. inject on a 32-bit (WOW64) target runs only with direct_entry=true (the x64 marshalling stub cannot execute there) and is refused up front otherwise, before anything is allocated. Verbs with a canonical home elsewhere answer with a `moved` pointer.",
     'desktop_manage':
         "Desktop/window inspection: capture / displays / windows / window_props / window_tree / window_by_thread; SendInput click / type / key (actuator-trust gated).",
     'token_manage':

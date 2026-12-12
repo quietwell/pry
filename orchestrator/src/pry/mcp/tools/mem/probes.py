@@ -107,16 +107,58 @@ async def handle_va_translate(ctx, c, *, pid: int, addr: int,
     return _j(r)
 
 
+def _pe_walk_error(action: str, module: str, pid: int, msg: str) -> dict:
+    """Classify an agent-side live-image PE walk failure.
+
+    ``mem_imports`` / ``mem_exports`` raise ``RuntimeError(status.error)``,
+    and letting that escape turned every one of them into
+    ``kind='unknown'`` / ``class='internal'`` — including the one that
+    said ``not PE32+``, i.e. "this module is 32-bit", which is a plain
+    fact about the target and not an orchestrator bug.
+    """
+    low = msg.lower()
+    hint = ""
+    if "pe32" in low or "optional-header magic" in low:
+        kind = "pe_parse"
+        hint = ("the module is 32-bit (PE32) and the deployed agent's "
+                "live-image walker only accepted PE32+. Rebuild and "
+                "redeploy the agent/umagent; meanwhile pull the module "
+                "with file_manage(action='dump_module', "
+                f"module={module!r}, pid={pid}) and read it with "
+                "bin_manage(action='exports'|'imports'), which has "
+                "always parsed PE32")
+    elif "not found" in low or "no module" in low:
+        kind = "module_not_found"
+        hint = (f"memory_manage(action='modules', pid={pid}, "
+                "filter=…) to browse the loaded names")
+    elif ("dos" in low or "nt signature" in low or "e_lfanew" in low
+            or "sizeofimage" in low or "header" in low):
+        kind = "pe_parse"
+        hint = ("the mapped headers did not parse — the image may be "
+                "paged out or deliberately malformed")
+    else:
+        kind = "read_failed"
+    out = {"ok": False, "kind": kind,
+           "error": f"{action}: {msg}", "module": module, "pid": pid}
+    if hint:
+        out["hint"] = hint
+    return out
+
+
 async def handle_imports(ctx, c, *, pid: int, module: str, name: str,
                          kernel_lookup: bool, filter: Any, summary: bool,
                          fields: list[str] | None, limit: int, offset: int,
                          max_results: int) -> str:
     if not module:
-        return _j({"ok": False, "error": "imports requires 'module'"})
+        return _j({"ok": False, "kind": "bad_arg",
+                   "error": "imports requires 'module'"})
     if kernel_lookup:
         guard = await _require_driver(ctx, "memory_manage", "imports", name)
         if guard: return _j(guard)
-    ents = await c.mem_imports(pid, module, kernel_lookup)
+    try:
+        ents = await c.mem_imports(pid, module, kernel_lookup)
+    except RuntimeError as exc:
+        return _j(_pe_walk_error("imports", module, pid, str(exc)))
     hooked = sum(1 for e in ents if e.get("hooked"))
     eff_limit = limit or max_results
     env = _list_envelope(
@@ -137,11 +179,15 @@ async def handle_exports(ctx, c, *, pid: int, module: str, name: str,
                          fields: list[str] | None, limit: int, offset: int,
                          max_results: int) -> str:
     if not module:
-        return _j({"ok": False, "error": "exports requires 'module'"})
+        return _j({"ok": False, "kind": "bad_arg",
+                   "error": "exports requires 'module'"})
     if kernel_lookup:
         guard = await _require_driver(ctx, "memory_manage", "exports", name)
         if guard: return _j(guard)
-    ents = await c.mem_exports(pid, module, kernel_lookup)
+    try:
+        ents = await c.mem_exports(pid, module, kernel_lookup)
+    except RuntimeError as exc:
+        return _j(_pe_walk_error("exports", module, pid, str(exc)))
     eff_limit = limit or max_results
     env = _list_envelope(
         ents, tool="memory_manage", action="exports",

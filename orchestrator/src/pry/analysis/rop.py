@@ -454,7 +454,11 @@ def build_index(view: ImageView, *, endings: Any = None,
     layer maps that to the ``codegen_extra_missing`` envelope).
     """
     want = ending_selector(endings)
-    dec = _Decoder()
+    # Decoder width from the image, not a hardcoded 64. A pe32/x86 image
+    # decoded in 64-bit mode still yields "gadgets" — they are just the
+    # wrong instructions at the wrong lengths, which is worse than an
+    # empty index because every row looks plausible.
+    dec = _Decoder(view.bits)
     t0 = time.time()
     idx = GadgetIndex(base_va=view.base_va)
     idx.ranges = scan_ranges(view)

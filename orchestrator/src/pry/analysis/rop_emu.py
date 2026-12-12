@@ -160,6 +160,20 @@ def _prepare_engine(view: ImageView) -> _EmuCtx:
     scratch regions, seeded GPRs, and trace/write/fault hooks."""
     from ..emulate.unicorn_engine import _UnicornEngine
 
+    # The validator is x64 end to end: the engine mode, the rsp/rip
+    # register names, the 8-byte sentinel qwords and the qword chain
+    # layout. Decoding was fixed to follow the image (see _disasm_at),
+    # but EMULATING a 32-bit image here would produce a confident
+    # verdict about instructions that were never executed. Refuse.
+    if view.bits != 64:
+        raise ValueError(
+            "gadget emulation is x64-only, and this source is "
+            f"{view.bits}-bit: the synthetic stack, the seeded registers "
+            "and the chain layout are all qword-based. Gadget "
+            "DISCOVERY (bin_manage action='gadgets') does follow the "
+            "image's width; only the emulated validation "
+            "(gadget_check / chain_check) is out of scope here")
+
     eng = _UnicornEngine("x64")
     uc = _load_unicorn()
     ctx = _EmuCtx(eng=eng, uc=uc, view=view)
@@ -238,7 +252,8 @@ def _disasm_at(view: ImageView, va: int, max_ins: int = 16) -> list[str]:
     from .engine import _Decoder
     from .rop import _ending_of
 
-    dec = _Decoder()
+    # Same width rule as rop.build_index: ask the image.
+    dec = _Decoder(view.bits)
     data = view.read(va, 15 * max_ins)
     if not data:
         return []

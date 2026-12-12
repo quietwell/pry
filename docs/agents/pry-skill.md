@@ -179,6 +179,16 @@ Memory, processes, and kernel structure:
   resolve_range (dps)/dt/walk_list/follow_chain, strings/iocs/entropy,
   heaps/vad, the memory scanner (value_scan/next_scan, dissect/dissect_compare,
   heap_attrib/heap_info), pointer maps, and watch/watch_stop.
+  `resolve` takes `module!symbol`: the PDB of a local image when there is
+  one, otherwise the LIVE module's export table (`symbol_source` says
+  which, and an export-only answer warns — no internal names, and a
+  forwarded export points at its forwarder string).
+  **`inject` on a 32-bit (WOW64) target needs `direct_entry=true`**: the
+  argument-marshalling stub is x64 code and cannot run there, so the
+  stub path is refused up front with `kind='wow64_unsupported'` and
+  nothing is allocated. direct_entry takes at most one arg (it becomes
+  the thread parameter) and captures no return value — `exit_code` is
+  the result. It needs an agent reporting `inject_version >= 2`.
 - `process_manage` — process inventory: list/get/hidden/kill/suspend/
   resume/mitigations.
 - `thread_manage` — thread inventory: list/get/stack (APC-delivered
@@ -247,7 +257,13 @@ Debug, emulate, and binary analysis:
   load_shellcode/load_pe, run/step, regs, mem_*, hooks, snapshot/restore,
   seed_from_target.
 - `bin_manage` — static analysis without IDA: info/sections/imports/
-  exports/hashes, strings/iocs/entropy/scan, `functions` (.pdata
+  exports/hashes, strings/iocs/entropy/scan, `pattern_scan` (IDA-style
+  wildcard byte pattern over the artifact itself — `'55 8B EC 83 EC ?? 53'`,
+  `?`/`??` per wildcard byte; each hit carries file offset, RVA, VA,
+  containing section and whether it is executable, and a zero-hit answer
+  reports the longest matching prefix so a stale signature shows where it
+  diverged. `memory_manage(action='pattern_scan')` is the LIVE-memory
+  twin — this one needs no target), `functions` (.pdata
   RUNTIME_FUNCTION extents, `gaps=true` for the spans no function
   covers), `caves` (padding-only code caves, each row carrying its
   purity percentage and whether it sits in a .pdata gap), the engine
@@ -295,12 +311,30 @@ Devices, telemetry, dumps, and files:
 - `file_manage` — upload/download (recursive mirror), read (inline ranged
   bytes), dump_module (user + kernel PE), hash/list_dir/delete/yara/tail/
   follow_*, and the orchestrator-side artifact store (read_artifact/
-  grep_artifact/list_artifacts/ingest).
+  grep_artifact/list_artifacts/ingest). `download` with no `local_path`
+  lands on the remote file's own basename under `artifacts/` and never
+  overwrites: identical bytes reuse the file, different bytes land on
+  `<stem>_<sha8><ext>`; the response's `path`/`abs_path` is always what
+  was actually written. `yara` needs the extra for full YARA
+  (`pip install 'pry[yara]'`); without it a built-in fallback still runs
+  rules whose strings are hex byte patterns with an
+  any/all/N-of-them condition, and the response names the `engine` that
+  served it.
 
 Knowledge and plugins:
 
 - `knowledge_manage` — shared cross-agent KB: about/search/record/update/
   annotate/add_evidence/link/mark_stale/artifacts/sessions/export_json.
+  `list` narrows by every selector you pass, ANDed — `session_id`,
+  `status`, `finding_id`, `artifact_sha`, `alias`, `module`, `address`,
+  `function`, `agent`, `severity`, `target` — and `filter={field: value}`
+  reaches any other column (`{'stale': 1}`). `search` takes the same
+  scope keys (`module=`, `artifact_sha=`, …) and each hit carries its
+  own scope. A selector a verb cannot apply comes back in `warnings`,
+  so an unfiltered answer is never silent; likewise `fields=` reports a
+  column that does not exist, and one that exists but is empty on every
+  row. `record(supersedes=<finding_id>)` records provenance only — it
+  does **not** mark that finding stale; `mark_stale` does.
 - `script_manage` — packaged `plugins/`: list/run/params + the submit/
   status/cancel/jobs async surface.
 - `value_manage` — pure-compute, target-less value ops (see the ground
@@ -349,7 +383,18 @@ Engine passes (`funcs`, `cfg`, `xrefs`, `callgraph`, `audit`) build the
 function inventory first; on images over ~512 KiB of exec bytes the first
 call returns `analysis_running` + an `analyze_id` — poll
 `bin_manage(action='analyze_status', job_id='aNNNN')` and re-issue once
-`status='done'` (it hits the warm cache).
+`status='ready'` (it hits the warm cache). `analyze_status` also reports
+`result_held`: `status='ready'` with `result_held=false` means the
+inventory aged out of the cache, and a re-issue then answers
+`analysis_incomplete` (rebuild with `refresh=true`) rather than queueing
+another build behind your back.
+
+That inventory is **seeded** — `.pdata` starts, exports, entry — and
+followed by flow. An image with no exception directory (every pe32/x86
+binary) is therefore covered only as far as those seeds call, so a small
+`functions` count means "not reached", not "not present", and
+`disasm_func` on an address outside it says so. To find such a function,
+locate it by bytes with `bin_manage(action='pattern_scan')`.
 
 **2 — Read & scan memory.** Kernel addresses only via the kernel view;
 user view with `name='user'`.

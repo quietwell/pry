@@ -53,7 +53,11 @@ _MEMORY_ACTION_HELP = {
                              "scopes=['kernel_pool','module_data'])"},
     "resolve": {"one_liner": "VA <-> module+offset, and "
                              "module!symbol(+addend) -> VA via the "
-                             "PDB (needs a dumped/local image)",
+                             "PDB when a local image exists, else out "
+                             "of the LIVE module's export table "
+                             "(symbol_source says which; an export-only "
+                             "answer carries the degradation warning "
+                             "and cannot see internal names)",
                 "key_args": "value, pid, space, path",
                 "example": "memory_manage(action='resolve', space='kernel', "
                            "value='ntoskrnl.exe!PsLoadedModuleList')"},

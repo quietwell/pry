@@ -1,6 +1,16 @@
 """``resolve`` verb body (VA <-> module+offset <-> module!symbol).
 
 Phase R5 move — lifted verbatim from ``mem.py``'s ``register()`` closure.
+
+``module!symbol`` resolves through the module's PDB when a local image
+exists, and falls back to the LIVE module's export table when it does
+not. That fallback is the fix for a refusal that made no sense from the
+caller's side: ``resolve(pid=…, value='kernel32!LoadLibraryA')`` pointed
+at a process with kernel32 mapped came back ``module_not_found`` — "no
+local image under artifacts/" — for a symbol that is an ordinary export
+sitting in the mapped image. Export-only resolution is weaker (no
+internal names, no types), so every such answer says
+``symbol_source: "export"`` and carries the degradation warning.
 """
 
 from __future__ import annotations
@@ -10,6 +20,68 @@ from typing import Any
 
 from .._runtime.addrs import _addr, _addr_resolve
 from .._runtime.response import _j, _j_hex
+
+
+async def _resolve_live_export(c, *, pid: int, kernel: bool, module: dict,
+                               mod_name: str, sym_name: str, base: int,
+                               add: int, image_error: str) -> str:
+    """``module!symbol`` out of the mapped module's export table.
+
+    Called only when no local image resolved, so the error it returns
+    has to name BOTH paths: the export table did not have the symbol
+    either, and here is how to get PDB-grade symbols if the name is an
+    internal one.
+    """
+    # The agent's walker names the module the way the module list does.
+    want = (str(module.get("name") or mod_name)).strip() or mod_name
+    try:
+        ents = await c.mem_exports(pid, want, kernel)
+    except Exception as exc:  # noqa: BLE001 — classified below
+        return _j({"ok": False, "kind": "module_not_found",
+                   "error": (f"resolve: no local image for {mod_name!r} "
+                             f"({image_error}), and the live export walk "
+                             f"failed: {type(exc).__name__}: {exc}"),
+                   "hint": "memory_manage(action='exports', "
+                           f"pid={pid}, module={want!r}) for the raw "
+                           "failure"})
+    low = sym_name.lower()
+    hit = next((e for e in ents
+                if isinstance(e, dict)
+                and str(e.get("name") or "").lower() == low), None)
+    if hit is None:
+        return _j({"ok": False, "kind": "symbol_not_found",
+                   "error": (f"resolve: {sym_name!r} is not an export of "
+                             f"the live {want!r} ({len(ents)} exports "
+                             f"walked), and there is no local image to "
+                             f"read a PDB from ({image_error})"),
+                   "hint": ("an INTERNAL symbol needs the PDB: "
+                            "file_manage(action='dump_module', "
+                            f"module={want!r}, pid={pid}) then "
+                            "symbols_manage(action='resolve', "
+                            f"module={want!r}, name={sym_name!r})")})
+    rva_raw = hit.get("rva", 0)
+    rva = int(rva_raw, 0) if isinstance(rva_raw, str) else int(rva_raw or 0)
+    out = {"ok": True,
+           "va": base + rva + add,
+           "module": want, "symbol": sym_name,
+           "rva": rva, "module_base": base, "addend": add,
+           "resolved_from": "module!export (live image)",
+           "symbol_source": "export",
+           "warnings": [
+               "resolved from the live module's EXPORT TABLE, not a PDB: "
+               "internal names and types are unavailable, and a forwarded "
+               "export points at its forwarder string rather than code"],
+           }
+    fwd = str(hit.get("forwarder") or "")
+    if fwd:
+        out["forwarder"] = fwd
+        out["warnings"].append(
+            f"{sym_name!r} is a FORWARDER to {fwd!r} — the va is the "
+            "forwarder string inside the export directory, not code. "
+            f"Resolve {fwd!r} instead")
+    if hit.get("ordinal") is not None:
+        out["ordinal"] = hit.get("ordinal")
+    return _j_hex(out)
 
 
 async def handle_resolve(ctx, c, *, pid: int, value: str, address: Any,
@@ -67,8 +139,16 @@ async def handle_resolve(ctx, c, *, pid: int, value: str, address: Any,
         try:
             img, img_name = _resolve_image(ctx, mod_name, path)
         except _sym.SymbolError as exc:
-            return _j({"ok": False, "kind": "module_not_found",
-                       "error": str(exc)})
+            # No local image for the PDB lookup — but the module is
+            # MAPPED in the pid we were handed, and its export table is
+            # right there. Refusing with "dump it first" was the wrong
+            # answer for the common case (`kernel32!LoadLibraryA`): an
+            # exported symbol needs no PDB at all.
+            live = await _resolve_live_export(
+                c, pid=pid, kernel=use_kernel, module=hit_mod,
+                mod_name=mod_name, sym_name=sym_name, base=base_i,
+                add=add, image_error=str(exc))
+            return live
         try:
             rvas = await asyncio.to_thread(
                 _sym.resolve_rvas, img, [sym_name],
@@ -107,9 +187,9 @@ async def handle_resolve(ctx, c, *, pid: int, value: str, address: Any,
         return _j({"ok": False,
                     "error": f"resolve: {v!r} not a hex/decimal address, "
                               "module+offset, or module!symbol notation",
-                    "hint": "module!symbol needs a local image — "
-                            "file_manage(action='dump_module') or "
-                            "symbols_manage(action='resolve')"})
+                    "hint": "module!symbol resolves through the PDB of a "
+                            "local image, or the live module's export "
+                            "table when there is none"})
     mods = await c.mem_modules(pid, use_kernel)
     for m in mods:
         b = m.get("base", 0)

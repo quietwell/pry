@@ -39,6 +39,25 @@ stub installs no SEH, so **an unhandled fault in injected code takes the
 whole process down through WerFault**. That is why ``arm_crash_capture``
 defaults on — see :mod:`..dump` — so a faulting injection returns the
 fault location in the same call that caused it.
+
+**WOW64 (32-bit) targets.** The marshalling stub is x64 machine code, so
+only ``direct_entry`` can serve a 32-bit process: the WOW64 layer brings
+a ``CreateRemoteThread`` thread up in 32-bit mode at the entry, which is
+the contract ``direct_entry`` already requires. This verb decides that
+BEFORE it allocates (``_is_wow64``) and refuses the stub path, or an
+agent older than ``inject_version=2``, with ``kind='wow64_unsupported'``
+and nothing left behind in the target.
+
+**And whatever the agent says, the caller hears.** Every step used to
+stamp itself ``ok`` from local state only — the call step looked at
+``timed_out`` and nothing else — so an agent that refused the call
+(``"call: WOW64 pid not supported"``, emitted since the first commit)
+produced six ok steps and then a bare ``ok: false`` with no ``kind`` and
+no ``error``, which the envelope builder rendered as *"unknown error" /
+class=internal*. Four escalating payloads, one of them a 6-byte
+``mov eax,0x1337; ret``, were debugged against that for a session
+before it was clear nothing had ever executed. The call step now
+reflects the agent's own ``ok``, and its message is the error.
 """
 
 from __future__ import annotations
@@ -179,6 +198,35 @@ async def _dynamic_code_blocked(c, pid: int) -> tuple[bool, dict[str, Any]]:
     return (prohibit and not opt_out), info
 
 
+#: Module-path marker that identifies a WOW64 (32-bit) process. A 64-bit
+#: process never maps anything out of SysWOW64; a WOW64 one maps its
+#: whole 32-bit DLL set from there (alongside the 64-bit ntdll).
+_WOW64_DIR = "\\syswow64\\"
+
+
+async def _is_wow64(c, pid: int) -> tuple[bool | None, str]:
+    """``(is_wow64, how)`` for *pid*, or ``(None, why)`` when unknown.
+
+    ``ProcessInfo`` carries no arch field, so this reads the module list
+    — one existing, driver-free RPC — and looks for a SysWOW64 path.
+    Unknown is never treated as "64-bit": the caller proceeds and lets
+    the agent's own ``IsWow64Process`` check be the backstop, so a probe
+    failure costs a worse error message, never a wrong decision.
+    """
+    try:
+        mods = await c.mem_modules(pid)
+    except Exception as exc:  # noqa: BLE001 — advisory preflight
+        return None, f"module list unavailable ({type(exc).__name__}: {exc})"
+    if not mods:
+        return None, "the module list came back empty"
+    for m in mods:
+        if not isinstance(m, dict):
+            continue
+        if _WOW64_DIR in str(m.get("path") or "").lower():
+            return True, f"{m.get('name') or m.get('path')} is under SysWOW64"
+    return False, "no module maps out of SysWOW64"
+
+
 async def _direct_entry_supported(c) -> tuple[bool, int]:
     """Does this view honour ``CallFunctionRequest.flags`` bit2?
 
@@ -267,6 +315,51 @@ async def handle_inject(ctx, c, *, pid: int, data_hex: str = "",
                 "private RX page (0x2000) appears in the target "
                 "alongside the blob. Rebuild the agent/umagent to get "
                 "the single-allocation path")
+
+    # ---- preflight: WOW64 ---------------------------------------------
+    # A 32-bit target can only be served by direct_entry: the agent's
+    # 107-byte argument-marshalling stub is x64 code and cannot execute
+    # in a WOW64 process. Decide BEFORE allocating, for the same reason
+    # the dynamic-code preflight exists — a refusal must not leave three
+    # mutations behind in the target.
+    t0 = time.monotonic()
+    wow64, wow_how = await _is_wow64(c, pid)
+    _step("wow64", True, t0, wow64=wow64, detail=wow_how)
+    wow64_hint = (
+        "a 32-bit target runs only on the direct_entry path: pass "
+        "direct_entry=true with at most one arg (arg= becomes the "
+        "thread parameter, the 32-bit LPTHREAD_START_ROUTINE contract) "
+        "and give it 32-bit shellcode. No return value is captured "
+        "there — exit_code is the result")
+    if wow64 and not eff_direct:
+        return _fail(
+            "wow64_unsupported",
+            "inject: pid is a WOW64 (32-bit) process and the "
+            "argument-marshalling stub is x64 code, so it cannot run "
+            "there",
+            hint=wow64_hint, wow64=True, wow64_detail=wow_how)
+    # inject_version is only probed on the direct_entry path (the stub
+    # path refuses WOW64 at any version, just above), so this branch can
+    # only be reached with a known version.
+    if wow64 and eff_direct and inject_version < 2:
+        return _fail(
+            "wow64_unsupported",
+            f"inject: pid is a WOW64 (32-bit) process and this view "
+            f"reports inject_version={inject_version}, whose CallFunction "
+            "refuses every WOW64 pid before it starts a thread",
+            hint="rebuild and redeploy the agent/umagent (inject_version "
+                 ">= 2 serves a WOW64 target on the direct_entry path). "
+                 "Nothing was allocated in the target",
+            wow64=True, wow64_detail=wow_how,
+            inject_version=inject_version)
+    if wow64:
+        warnings.append(
+            "target is a WOW64 (32-bit) process: the blob must be 32-bit "
+            "code and the page must land below 4 GiB. " + wow64_hint)
+    elif wow64 is None:
+        warnings.append(
+            f"could not tell whether the target is WOW64 ({wow_how}); "
+            "if it is 32-bit, the call step is where that shows up")
 
     # ---- preflight: do not mutate a target that will refuse the call --
     t0 = time.monotonic()
@@ -367,8 +460,41 @@ async def handle_inject(ctx, c, *, pid: int, data_hex: str = "",
                            if kind == "agent_old" else ""))
     timed_out = bool(r.get("timed_out"))
     exception = bool(r.get("exception"))
-    _step("call", not timed_out, t0, exit_code=r.get("exit_code"),
-          tid=r.get("thread_tid"))
+    call_ok = bool(r.get("ok", True))
+    call_err = str(r.get("error") or "")
+    _step("call", call_ok and not timed_out, t0,
+          exit_code=r.get("exit_code"), tid=r.get("thread_tid"),
+          **({"error": call_err} if call_err else {}))
+
+    # The agent said the mechanism did not run. Report THAT, with its own
+    # words: this step used to stamp itself ok (it only looked at
+    # timed_out) and the envelope then fell through to a bare ok=false
+    # with no kind and no error, which the builder rendered as
+    # "unknown error" / kind=unknown / class=internal. A WOW64 refusal —
+    # the one the agent has emitted since the first commit — reached the
+    # operator as all-steps-ok plus a generic internal error, and cost a
+    # whole session chasing shellcode that had never been executed.
+    if not call_ok:
+        low = call_err.lower()
+        if "wow64" in low:
+            kind, hint = "wow64_unsupported", wow64_hint
+        elif "not executable" in low:
+            kind, hint = "call_failed", (
+                "the page was not executable when the call was made — "
+                "pass protect=0x20/0x40 (this verb already does) and "
+                "check the protect step above")
+        elif "direct_entry takes at most 1 arg" in low:
+            kind, hint = "bad_arg", ("drop direct_entry for a call that "
+                                     "needs more than one argument")
+        else:
+            kind, hint = "call_failed", ""
+        freed = await _cleanup("call_refused")
+        detail = call_err or "the agent reported the call did not run"
+        return _fail(kind, f"inject: call: {detail}",
+                     address=hex(address), freed=freed, hint=hint,
+                     wow64=wow64, entry_va=hex(entry_va),
+                     direct_entry=eff_direct, stub_used=not eff_direct,
+                     inject_version=inject_version)
 
     # ---- free ---------------------------------------------------------
     # A timed-out call without kill_on_timeout leaves a LIVE THREAD
@@ -387,10 +513,14 @@ async def handle_inject(ctx, c, *, pid: int, data_hex: str = "",
             _step("free", False, t0, error=str(exc))
 
     out: dict[str, Any] = {
-        "ok": bool(r.get("ok", True)) and not timed_out,
+        # call_ok is true here (the !call_ok branch above returned), so
+        # this can only be the timeout case — and a timeout has its own
+        # kind-bearing hint below.
+        "ok": not timed_out,
         "status": ("timeout" if timed_out
                    else "exception" if exception else "completed"),
         "pid": pid,
+        "wow64": wow64,
         "address": hex(address),
         "entry_va": hex(entry_va),
         "entry_offset": entry_offset,
@@ -424,6 +554,13 @@ async def handle_inject(ctx, c, *, pid: int, data_hex: str = "",
         out["return_value_valid"] = True
 
     if timed_out:
+        # ok=false needs a kind and an error of its own, or the envelope
+        # builder renders it as "unknown error" / class=internal — the
+        # same hole the refused-call branch above closed.
+        out["kind"] = "wait_timeout"
+        out["error"] = (
+            f"inject: the thread did not finish within "
+            f"{timeout_ms or 30000} ms")
         out["hint"] = (
             "thread terminated and the page freed (kill_on_timeout)"
             if r.get("killed") else

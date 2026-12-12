@@ -147,8 +147,10 @@ async def test_steps_trace_is_returned():
     """One readable answer instead of four correlated calls."""
     body = await _inject(_Client())
     steps = [s["step"] for s in body["steps"]]
-    assert steps == ["mitigations", "alloc", "write", "protect", "call",
-                     "free"]
+    # 'wow64' joined the preflights when inject learned to serve (and to
+    # refuse) a 32-bit target before mutating it — see test_gap13.
+    assert steps == ["wow64", "mitigations", "alloc", "write", "protect",
+                     "call", "free"]
     assert all("ms" in s for s in body["steps"])
 
 
