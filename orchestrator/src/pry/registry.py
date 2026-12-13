@@ -643,13 +643,13 @@ class MachineRegistry:
                     # Without a boot epoch, a shared host:port could be a
                     # recycled DHCP lease. Not enough to merge on.
                     continue
-                key = (str(o.get("host") or ""), int(o.get("port") or 0), boot)
-                if not key[0] or not key[1]:
+                tri_key = (str(o.get("host") or ""), int(o.get("port") or 0), boot)
+                if not tri_key[0] or not tri_key[1]:
                     continue
-                if key in tri_seen:
-                    union(tri_seen[key], n)
+                if tri_key in tri_seen:
+                    union(tri_seen[tri_key], n)
                 else:
-                    tri_seen[key] = n
+                    tri_seen[tri_key] = n
 
         groups: dict[str, list[str]] = {}
         for n in names:
