@@ -77,11 +77,22 @@ class _VadClient:
         return list(self._rows)
 
 
+def _as_env(res):
+    """Handlers answer a dict envelope (the guard finalizes it) or, on the
+    early bad_arg paths, a JSON string — accept both."""
+    if isinstance(res, dict):
+        return res
+    sc = getattr(res, "structured_content", None)
+    if isinstance(sc, dict):
+        return sc
+    return json.loads(res)
+
+
 def _vad_env(rows, **kw):
     args = dict(pid=1, filter="", summary=False, fields=None, limit=0,
                 offset=0, max_results=0, addr=0)
     args.update(kw)
-    return json.loads(_run(_vad.handle_vad(_Ctx(), _VadClient(rows), **args)))
+    return _as_env(_run(_vad.handle_vad(_Ctx(), _VadClient(rows), **args)))
 
 
 # ------------------------------------------------------------ mem_type ----
@@ -259,7 +270,7 @@ def _regions_env(client, **kw):
     args = dict(pid=1, addr=0, size=0, filter="", want_names=False,
                 summary=False, fields=None, limit=0, offset=0, max_results=0)
     args.update(kw)
-    return json.loads(_run(_regions.handle_regions(_Ctx(), client, **args)))
+    return _as_env(_run(_regions.handle_regions(_Ctx(), client, **args)))
 
 
 def test_regions_rows_decoded_and_typed():
