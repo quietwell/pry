@@ -225,7 +225,18 @@ class DebugMixin:
         _maybe_set_include_context(req, include_context)
         msg = await self._call(self.debug.Status, req)
         out = status_dict(msg.status)
-        return _attach_state(out, msg)
+        out = _attach_state(out, msg)
+        # which dbgeng the agent loaded + whether extension DLLs (!peb,
+        # !address ...) are available; absent fields (older agent) -> no key.
+        path = getattr(msg, "dbgeng_path", "")
+        if path or getattr(msg, "dbgeng_source", ""):
+            out["dbgeng"] = {
+                "path": path,
+                "source": msg.dbgeng_source,
+                "extensions_found": bool(msg.dbgeng_extensions_found),
+                "extension_path": msg.dbgeng_extension_path,
+            }
+        return out
 
     async def debug_pause(self, timeout_ms: int = 5000,
                           include_context: bool = False) -> dict[str, Any]:

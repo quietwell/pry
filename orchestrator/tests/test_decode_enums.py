@@ -129,3 +129,24 @@ def test_decode_functions_never_raise_on_garbage():
                 decode_mem_state, decode_mem_type):
         assert isinstance(fn("not-a-number"), str)
         assert isinstance(fn(None), str)
+
+
+def test_attach_decoded_vad_alloc_protect_and_region_allocation_protect():
+    row = {"start": 0x1000, "end": 0x2000, "alloc_protect": 0x04, "vad_type": 0}
+    out = attach_decoded(row, context="vad")
+    assert out["alloc_protect_decoded"] == "PAGE_READWRITE"
+    reg = {"base": 0x1000, "allocation_protect": 0x20, "protect": 0x40,
+           "state": 0x1000, "type": 0x1000000}
+    out = attach_decoded(reg, context="region")
+    assert out["allocation_protect_decoded"] == "PAGE_EXECUTE_READ"
+    assert out["protect_decoded"] == "PAGE_EXECUTE_READWRITE"
+    assert out["type_decoded"] == "MEM_IMAGE"
+
+
+def test_vad_mem_type_labels():
+    from pry.mcp._decode_enums import vad_mem_type
+    assert vad_mem_type(2, None, False) == "image"
+    assert vad_mem_type(0, True, True) == "private"
+    assert vad_mem_type(0, False, True) == "mapped"
+    assert vad_mem_type(0, None, False) == "private_or_mapped"
+    assert vad_mem_type(7, False, True) == "VadLargePageSection"

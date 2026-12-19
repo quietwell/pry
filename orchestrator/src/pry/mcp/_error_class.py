@@ -41,7 +41,10 @@ _EXACT: dict[str, str] = {
     "undefined_name": "bad_arg", "unsafe_default": "bad_arg",
     "view_mismatch": "bad_arg", "wrong_machine": "bad_arg",
     "create_process_e_invalidarg": "bad_arg", "self_pid": "bad_arg",
+    # not_found: the pid/tid the call named is gone (exited / never valid)
+    "process_gone": "not_found", "process_exiting": "not_found",
     # unavailable
+    "dbg_extension_unavailable": "unavailable",
     "driver_absent": "unavailable", "driver_absent_or_stale": "unavailable",
     "no_driver": "unavailable", "no_target": "unavailable",
     "not_connected": "unavailable", "channel_unavailable": "unavailable",

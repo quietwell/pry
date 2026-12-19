@@ -265,11 +265,11 @@ def register(mcp, ctx: Context) -> None:
                 "space='user'")
 
         # Space narrowing: brief §5.3 restricts vad / heaps to user.
-        if action in ("vad", "heaps") and space not in ("", "user"):
+        if action in ("vad", "regions", "heaps") and space not in ("", "user"):
             return _space_err(
                 action,
-                f"memory_manage.{action}: space must be 'user' (VAD / heap "
-                "live in user address space) — drop space= or pass "
+                f"memory_manage.{action}: space must be 'user' (VAD / region / "
+                "heap live in user address space) — drop space= or pass "
                 "space='user'")
 
         from .mem import _MEMORY_MANAGE_FN

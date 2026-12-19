@@ -201,6 +201,12 @@ def test_memory_vad_is_user_only() -> None:
     assert validate_space("memory_manage", "heap_info", "user") is True
 
 
+def test_memory_regions_is_user_only() -> None:
+    """regions (VirtualQueryEx) is a user-address-space verb like vad."""
+    assert validate_space("memory_manage", "regions", "user") is True
+    assert validate_space("memory_manage", "regions", "kernel") is False
+
+
 def test_memory_read_accepts_every_space() -> None:
     for space in ("user", "kernel", "physical"):
         assert validate_space("memory_manage", "read", space) is True

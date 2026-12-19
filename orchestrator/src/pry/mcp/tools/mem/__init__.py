@@ -59,6 +59,7 @@ from . import scan as _mem_scan
 from . import stack_walk as _mem_stack_walk
 from . import threads as _mem_threads
 from . import vad as _mem_vad
+from . import regions as _mem_regions
 from . import watch as _mem_watch
 from . import write as _mem_write
 from ._common import (  # noqa: F401 — referenced inside ``register()``
@@ -94,7 +95,7 @@ _MEMORY_ACTIONS_MASTER = ["read", "write", "alloc", "free", "protect",
                # exec_manage call, which it composes).
                "inject",
                "modules",
-               "process_list", "pattern_scan", "vad", "handles",
+               "process_list", "pattern_scan", "vad", "regions", "handles",
                "imports", "exports", "heaps", "probe_va",
                "phys_ranges", "pool_scan",
                # v7 additions (ABI v7 agent required):
@@ -530,6 +531,11 @@ def register(mcp, ctx: Context) -> None:
             # so the driver preflight must not refuse it.
             if action == "inject":
                 _driver_free.add("inject")
+            # regions is a VirtualQueryEx walk in the agent; the driver is
+            # only the VAD fallback for processes it cannot open (PPL), and
+            # that path reports its own error when the driver is absent.
+            if action == "regions":
+                _driver_free.add("regions")
             if ctx.session.view_kind_of(name) != "user" \
                     and action not in _driver_free:
                 guard = await _require_driver(ctx, "memory_manage", action, name)
@@ -872,7 +878,13 @@ def register(mcp, ctx: Context) -> None:
                 return await _mem_vad.handle_vad(
                     ctx, c, pid=pid, filter=filter, summary=summary,
                     fields=fields, limit=limit, offset=offset,
-                    max_results=max_results,
+                    max_results=max_results, addr=addr,
+                )
+            if action == "regions":
+                return await _mem_regions.handle_regions(
+                    ctx, c, pid=pid, addr=addr, size=size, filter=filter,
+                    want_names=want_names, summary=summary, fields=fields,
+                    limit=limit, offset=offset, max_results=max_results,
                 )
             if action == "handles":
                 return await _mem_handles.handle_handles(

@@ -446,3 +446,127 @@ def test_resolve_scope_heap_intersects_with_base_range():
     # heaps ∩ vad = [0x15000, 0x25000) + [0x30000, 0x40000)
     # ∩ [0x14000, 0x1C000) = [0x15000, 0x1C000) size 0x7000
     assert spans == [(0x15000, 0x7000)]
+
+
+# ------------------------------------- regions RPC vs VAD fallback (new) ----
+
+MEM_COMMIT = 0x1000
+MEM_PRIVATE = 0x20000
+MEM_MAPPED = 0x40000
+MEM_IMAGE = 0x1000000
+
+
+class RegionsMockClient(MockClient):
+    """MockClient that also serves Memory.QueryRegions."""
+    def __init__(self, *, regions=None, source="virtualquery",
+                 region_exc=None, **kw):
+        super().__init__(**kw)
+        self._regions = regions
+        self._source = source
+        self._region_exc = region_exc
+        self.region_calls = 0
+
+    async def query_regions(self, pid, **kw):
+        self.region_calls += 1
+        if self._region_exc is not None:
+            raise self._region_exc
+        return {"regions": list(self._regions or []), "source": self._source,
+                "source_reason": "", "total": len(self._regions or [])}
+
+
+def _region(base, size, protect, typ, state=MEM_COMMIT):
+    return {"base": str(base), "size": str(size), "protect": protect,
+            "state": state, "type": typ, "allocation_protect": PAGE_READWRITE}
+
+
+def test_resolve_executable_uses_current_protection_from_regions():
+    """A page allocated RW then VirtualProtect'ed to RX is executable NOW
+    but its VAD still says RW: the regions path must see it, the VAD path
+    cannot."""
+    regions = [
+        _region(0x10000, 0x1000, PAGE_EXECUTE_READ, MEM_PRIVATE),  # was RW
+        _region(0x20000, 0x1000, PAGE_READWRITE, MEM_PRIVATE),
+    ]
+    vads = [{"start": 0x10000, "end": 0x11000, "protect": PAGE_READWRITE,
+             "vad_type": 0},
+            {"start": 0x20000, "end": 0x21000, "protect": PAGE_READWRITE,
+             "vad_type": 0}]
+    c = RegionsMockClient(regions=regions, vads=vads)
+    spans, info, err = _run(resolve_spans(
+        c, pid=1, space="user", kernel_lookup=False, executable=True))
+    assert err is None
+    assert spans == [(0x10000, 0x1000)]
+    assert info["region_source"] == "virtualquery"
+    assert "region_filter_alloc_protect_only" not in info["notes"]
+    assert c.region_calls == 1
+
+
+def test_resolve_mapped_label_uses_mem_type_from_regions():
+    regions = [
+        _region(0x10000, 0x1000, PAGE_READWRITE, MEM_PRIVATE),
+        _region(0x20000, 0x1000, PAGE_READWRITE, MEM_MAPPED),
+        _region(0x30000, 0x1000, PAGE_EXECUTE_READ, MEM_IMAGE),
+    ]
+    c = RegionsMockClient(regions=regions)
+    spans, _info, err = _run(resolve_spans(
+        c, pid=1, space="user", kernel_lookup=False, writable=True,
+        mem_types=["mapped"]))
+    assert err is None
+    assert spans == [(0x20000, 0x1000)]
+
+
+def test_resolve_regions_skip_non_committed_rows():
+    regions = [_region(0x10000, 0x1000, 0, MEM_PRIVATE, state=0x2000),
+               _region(0x20000, 0x1000, PAGE_READWRITE, MEM_PRIVATE)]
+    c = RegionsMockClient(regions=regions)
+    spans, _i, err = _run(resolve_spans(
+        c, pid=1, space="user", kernel_lookup=False, writable=True))
+    assert err is None and spans == [(0x20000, 0x1000)]
+
+
+@pytest.mark.parametrize("kw", [
+    {"region_exc": RuntimeError("unimplemented")},   # old agent / RPC refused
+    {"source": "vad"},                               # agent fell back itself
+])
+def test_resolve_falls_back_to_vad_with_note(kw):
+    vads = [{"start": 0x10000, "end": 0x11000, "protect": PAGE_READWRITE,
+             "vad_type": 0}]
+    c = RegionsMockClient(regions=[], vads=vads, **kw)
+    spans, info, err = _run(resolve_spans(
+        c, pid=1, space="user", kernel_lookup=False, writable=True))
+    assert err is None
+    assert spans == [(0x10000, 0x1000)]
+    assert "region_filter_alloc_protect_only" in info["notes"]
+    assert info["region_source"] == "vad"
+
+
+def test_resolve_vad_fallback_distinguishes_private_from_mapped_when_ext_valid():
+    vads = [
+        {"start": 0x10000, "end": 0x11000, "protect": PAGE_READWRITE,
+         "vad_type": 0, "ext_valid": True, "private_memory": True},
+        {"start": 0x20000, "end": 0x21000, "protect": PAGE_READWRITE,
+         "vad_type": 0, "ext_valid": True, "private_memory": False},
+    ]
+    c = MockClient(vads=vads)  # no query_regions at all (old client)
+    spans, info, err = _run(resolve_spans(
+        c, pid=1, space="user", kernel_lookup=False, writable=True,
+        mem_types=["mapped"]))
+    assert err is None and spans == [(0x20000, 0x1000)]
+    assert "mem_type_private_vs_mapped_unknown" not in info["notes"]
+
+
+def test_resolve_vad_fallback_old_driver_mapped_label_is_overinclusive():
+    vads = [{"start": 0x10000, "end": 0x11000, "protect": PAGE_READWRITE,
+             "vad_type": 0}]
+    c = MockClient(vads=vads)
+    spans, info, err = _run(resolve_spans(
+        c, pid=1, space="user", kernel_lookup=False, writable=True,
+        mem_types=["mapped"]))
+    assert err is None and spans == [(0x10000, 0x1000)]
+    assert "mem_type_private_vs_mapped_unknown" in info["notes"]
+
+
+def test_mem_types_to_ints_accepts_mapped_label():
+    notes: list[str] = []
+    assert _mem_types_to_ints(["mapped"], notes) == {0}
+    assert notes == []

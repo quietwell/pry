@@ -141,7 +141,10 @@ Useful cold-start / post-flap probes (no connected view required):
   `transient` | `needs_confirm` | `failed` | `internal`) and
   `error.retryable`. A `bad_arg` for an unknown param names the closest
   valid ones (`did_you_mean`) and the verb's key args; `unavailable` means
-  fix the setup first (e.g. `driver_absent_or_stale` → `driver_load`).
+  fix the setup first (e.g. `driver_absent_or_stale` → `driver_load`);
+  `not_found` includes `process_gone` / `process_exiting` (the pid exited or
+  never existed — re-resolve with `process_manage(action='list')`, it is not
+  a driver fault).
 - **Background jobs hand you the next call.** A job start (scan_start,
   find, run_detached, follow_start, submit, subscribe, access_trace_start,
   pointer_map_create, analyze) returns `next: {poll|result|cancel: {tool,
@@ -178,7 +181,9 @@ Memory, processes, and kernel structure:
   surface: read/write/alloc/free/protect, disasm/assemble, pattern_scan and
   the async scan lifecycle (scan_start/scan_status/scan_result/scan_cancel),
   resolve_range (dps)/dt/walk_list/follow_chain, strings/iocs/entropy,
-  heaps/vad, the memory scanner (value_scan/next_scan, dissect/dissect_compare,
+  heaps/vad/regions (vad = ALLOCATION-time protection + image/private/mapped;
+  regions = VirtualQueryEx current protection/state/type — use it for "is
+  this page RX now / image vs private"), the memory scanner (value_scan/next_scan, dissect/dissect_compare,
   heap_attrib/heap_info), pointer maps, and watch/watch_stop.
   `resolve` takes `module!symbol`: the PDB of a local image when there is
   one, otherwise the LIVE module's export table (`symbol_source` says

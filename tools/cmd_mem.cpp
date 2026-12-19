@@ -240,9 +240,12 @@ int CmdVad(UINT32 pid)
     printf("%zu VADs\n", vads.size());
     size_t n = vads.size() < 10 ? vads.size() : 10;
     for (size_t i = 0; i < n; i++) {
-        printf("  %012llx-%012llx %08x type=%u\n",
+        // Protect is the ALLOCATION-time protection (not the live one);
+        // flags bit0 = driver reports the fixed table + private bit.
+        printf("  %012llx-%012llx alloc=%08x type=%u flags=%x%s\n",
                (unsigned long long)vads[i].Start, (unsigned long long)vads[i].End,
-               vads[i].Protect, vads[i].VadType);
+               vads[i].Protect, vads[i].VadType, vads[i].Flags,
+               (vads[i].Flags & PRY_VAD_F_PRIVATE) ? " private" : "");
     }
     if (vads.size() > n) {
         printf("  ... %zu more\n", vads.size() - n);

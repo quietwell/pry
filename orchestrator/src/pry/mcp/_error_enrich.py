@@ -100,6 +100,26 @@ HINT_RULES: list[tuple[re.Pattern[str], str, str]] = [
      "I/O-inaccessible). memory_manage(action='va_translate') gives the PA; for "
      "BAR-backed pages read via space='physical' at that PA instead"),
 
+    # --- Dead / invalid pid ---
+    # The driver's PsLookupProcessByProcessId answers STATUS_INVALID_CID
+    # (0xC000000B) for a pid that has exited or never existed, and the agent
+    # wraps it in "driver: DeviceIoControl gle=87 nt=0xc000000b" — the same
+    # prefix a genuinely absent driver gets. These MUST precede the driver
+    # catch-all below or a gone process reads as "run driver_load". The
+    # driver-free user view reports the same fact as OpenProcess ... gle 87.
+    (re.compile(r"nt=0x[cC]000000[bB]\b|STATUS_INVALID_CID|"
+                r"OpenProcess\b[^\n]*\bgle[ =]87\b"),
+     "process_gone",
+     "the pid/tid no longer exists (the process exited, or the id was never "
+     "valid) — this is NOT a driver problem. Re-resolve it with "
+     "process_manage(action='list') (pids are reused; match on image name / "
+     "create time)"),
+    (re.compile(r"nt=0x[cC]000010[aA]\b|STATUS_PROCESS_IS_TERMINATING"),
+     "process_exiting",
+     "the process is terminating — it is already past the point where its "
+     "address space can be inspected. Re-resolve with "
+     "process_manage(action='list'); NOT a driver problem"),
+
     # --- Driver / device state ---
     # CreateFile on the PryDrv device failing with gle=2 means the agent
     # could not open the driver - it is not loaded. Must win over the generic

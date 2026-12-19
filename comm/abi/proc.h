@@ -93,19 +93,38 @@ typedef struct _PRY_PROC_LIST_HDR {
 } PRY_PROC_LIST_HDR, *PPRY_PROC_LIST_HDR;
 
 // VAD enumeration (driver walks EPROCESS->VadRoot; build-gated offsets)
-#define PRY_VAD_TYPE_NONE 0
-#define PRY_VAD_TYPE_MAPPED 1
-#define PRY_VAD_TYPE_SECTION 2
-#define PRY_VAD_TYPE_SUBSECTION 3
-#define PRY_VAD_TYPE_LARGE_PAGES 4
+//
+// VadType mirrors nt!_MI_VAD_TYPE (bits 4..6 of _MMVAD_FLAGS). NOTE: this is
+// NOT a private-vs-mapped discriminator - private allocations and file-backed
+// data views are both VadNone; see PRY_VAD_F_PRIVATE below.
+#define PRY_VAD_TYPE_NONE 0 // VadNone: private memory OR a mapped data view
+#define PRY_VAD_TYPE_DEVICE_PHYSICAL_MEMORY 1
+#define PRY_VAD_TYPE_IMAGE_MAP 2 // VadImageMap: SEC_IMAGE view (loaded image)
+#define PRY_VAD_TYPE_AWE 3
+#define PRY_VAD_TYPE_WRITE_WATCH 4
+#define PRY_VAD_TYPE_LARGE_PAGES 5
+#define PRY_VAD_TYPE_ROTATE_PHYSICAL 6
+#define PRY_VAD_TYPE_LARGE_PAGE_SECTION 7
+
+// PRY_VAD_ENTRY.Flags (was the UINT64 Reserved; layout/size unchanged).
+// Old drivers leave Reserved == 0, i.e. no EXT_VALID: consumers must then
+// treat Protect as coming from the legacy (wrong) table and private/mapped as
+// unknown.
+#define PRY_VAD_F_EXT_VALID 0x00000001  // set by new drivers: Protect uses the fixed
+                                        // table; PRIVATE/MEM_COMMIT/RawProtection valid
+#define PRY_VAD_F_PRIVATE 0x00000002    // _MMVAD_FLAGS.PrivateMemory
+#define PRY_VAD_F_MEM_COMMIT 0x00000004 // _MMVAD_FLAGS1.MemCommit (u1 bit 31)
 
 typedef struct _PRY_VAD_ENTRY {
     UINT64 StartVA;   // inclusive
     UINT64 EndVA;     // exclusive
-    UINT32 Protect;   // Win32 PAGE_* (guard/nocache variants included)
-    UINT32 VadType;   // PRY_VAD_TYPE_*
-    UINT64 CommitCharge;
-    UINT64 Reserved;
+    UINT32 Protect;   // Win32 PAGE_* decoded from the ALLOCATION-time MI
+                      // protection (guard/nocache/writecombine variants
+                      // included). Never the live per-page protection.
+    UINT32 VadType;   // PRY_VAD_TYPE_* (nt!_MI_VAD_TYPE)
+    UINT64 CommitCharge; // pages, masked to 31 bits (+ CommitChargeHigh)
+    UINT32 Flags;     // PRY_VAD_F_* (0 from drivers predating EXT_VALID)
+    UINT32 RawProtection; // 5-bit MI protection index (valid with EXT_VALID)
 } PRY_VAD_ENTRY, *PPRY_VAD_ENTRY;
 
 typedef struct _PRY_VAD_IN {

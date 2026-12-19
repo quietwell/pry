@@ -118,6 +118,7 @@ DEFAULT_LIMITS: dict[tuple[str, str], int] = {
     # entries covers both paths.
     ("memory_manage", "modules"):       64,
     ("memory_manage", "vad"):           128,
+    ("memory_manage", "regions"):       128,
     ("memory_manage", "handles"):       128,
     ("memory_manage", "process_list"):  64,
     ("memory_manage", "pool_scan"):     64,

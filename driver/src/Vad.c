@@ -9,7 +9,8 @@
 //     +0x018 StartingVpn u32, +0x01c EndingVpn u32 (inclusive)
 //     +0x020 StartingVpnHigh u8, +0x021 EndingVpnHigh u8, +0x022 CommitChargeHigh u8
 //     +0x030 u.LongFlags u32: VadType bits 4..6, Protection bits 7..11
-//     +0x034 CommitCharge u32
+//     +0x034 u1.LongFlags1 u32: CommitCharge bits 0..30, MemCommit bit 31
+//            (22000+; the whole word was previously read as commit charge)
 // PsGetProcessVadRoot is NOT exported on 24H2+ — read EPROCESS.VadRoot via the
 // build-keyed offset (dynamic resolution first for older builds).
 
@@ -28,29 +29,34 @@
 #define PRY_VAD_FLAG_PROT_SHIFT 7
 #define PRY_VAD_FLAG_PROT_MASK  0x1F
 
+#define PRY_VAD_COMMIT_MASK     0x7FFFFFFFu // CommitCharge:31 (bit 31 is MemCommit)
+
 #define PRY_VAD_MAX_ENTRIES 8192
 #define PRY_VAD_MAX_DEPTH 128
 
-// per-build EPROCESS.VadRoot offset (RTL_AVL_TREE: Root pointer at +0x00)
+// per-build layout (RTL_AVL_TREE: Root pointer at +0x00).
+//   EprocVadRootOff  EPROCESS.VadRoot
+//   PrivateMemoryBit bit index of _MMVAD_FLAGS.PrivateMemory inside u.LongFlags
+//                    (+0x30). Build-dependent: PreferredNode is 6 bits on
+//                    19041-era layouts (PrivateMemory = bit 20) and 7 bits on
+//                    newer ones (bit 21). MUST be verified per build with
+//                    `dt nt!_MMVAD_FLAGS` on the lab kernel; a wrong bit makes
+//                    PRY_VAD_F_PRIVATE report garbage.
+//   MemCommitBit     bit index of _MMVAD_FLAGS1.MemCommit inside u1.LongFlags1
+//                    (+0x34). CommitCharge:31 / MemCommit:1 on 22000+, so the
+//                    commit charge is masked to the low 31 bits.
+// The protection index -> Win32 decode lives in comm/abi/vad_prot.h
+// (PryVadMmProtectToWin32). The VAD protection is the ALLOCATION-time one.
 typedef struct _PRY_VAD_LAYOUT {
     UINT32 EprocVadRootOff;
+    UINT32 PrivateMemoryBit;
+    UINT32 MemCommitBit;
 } PRY_VAD_LAYOUT;
 
-static const PRY_VAD_LAYOUT PryVadLayout_26100 = { 0x558 }; // 26100/26200 (verified live)
-static const PRY_VAD_LAYOUT PryVadLayout_Legacy = { 0x7C8 }; // 22000-22621 (verify with kd)
-
-// MmProtectToValue-style mapping: MI protection index -> Win32 PAGE_*
-// (index 0-7 base, 0x10-0x17 guard, 0x18-0x1F nocache; 0x08-0x0F reserved)
-static const ULONG PryVadProtectToWin32[32] = {
-    PAGE_NOACCESS,                 PAGE_READONLY,             PAGE_EXECUTE,            PAGE_READWRITE,
-    PAGE_WRITECOPY,                PAGE_EXECUTE_READ,         PAGE_EXECUTE_READWRITE,  PAGE_EXECUTE_WRITECOPY,
-    PAGE_NOACCESS,                 PAGE_READONLY,             PAGE_EXECUTE,            PAGE_READWRITE,
-    PAGE_WRITECOPY,                PAGE_EXECUTE_READ,         PAGE_EXECUTE_READWRITE,  PAGE_EXECUTE_WRITECOPY,
-    PAGE_NOACCESS | PAGE_GUARD,    PAGE_READONLY | PAGE_GUARD,    PAGE_EXECUTE | PAGE_GUARD,       PAGE_READWRITE | PAGE_GUARD,
-    PAGE_WRITECOPY | PAGE_GUARD,   PAGE_EXECUTE_READ | PAGE_GUARD, PAGE_EXECUTE_READWRITE | PAGE_GUARD, PAGE_EXECUTE_WRITECOPY | PAGE_GUARD,
-    PAGE_NOACCESS | PAGE_NOCACHE,  PAGE_READONLY | PAGE_NOCACHE,  PAGE_EXECUTE | PAGE_NOCACHE,     PAGE_READWRITE | PAGE_NOCACHE,
-    PAGE_WRITECOPY | PAGE_NOCACHE, PAGE_EXECUTE_READ | PAGE_NOCACHE, PAGE_EXECUTE_READWRITE | PAGE_NOCACHE, PAGE_EXECUTE_WRITECOPY | PAGE_NOCACHE,
-};
+// 26100/26200: VadRoot verified live; PrivateMemory/MemCommit bits UNVERIFIED
+static const PRY_VAD_LAYOUT PryVadLayout_26100 = { 0x558, 21, 31 };
+// 22000-22621: all fields UNVERIFIED - check with kd
+static const PRY_VAD_LAYOUT PryVadLayout_Legacy = { 0x7C8, 20, 31 };
 
 static const PRY_VAD_LAYOUT* PryVadLayoutForBuild(VOID)
 {
@@ -152,7 +158,7 @@ NTSTATUS PryVadList(_In_ UINT64 Pid, _Out_writes_bytes_(CapacityBytes) PVOID Buf
                 node = *(PVOID*)((PUCHAR)node + PRY_VAD_LEFT_OFF);
             } else {
                 UINT64 vpnStart, vpnEnd, commit;
-                UINT32 flags;
+                UINT32 flags, flags1, ext;
 
                 node = stack[--sp];
                 vpnStart = *(UINT32*)((PUCHAR)node + PRY_VAD_START_VPN_OFF) |
@@ -160,18 +166,27 @@ NTSTATUS PryVadList(_In_ UINT64 Pid, _Out_writes_bytes_(CapacityBytes) PVOID Buf
                 vpnEnd = *(UINT32*)((PUCHAR)node + PRY_VAD_END_VPN_OFF) |
                          ((UINT64)*(UCHAR*)((PUCHAR)node + PRY_VAD_END_HIGH_OFF) << 32);
                 flags = *(UINT32*)((PUCHAR)node + PRY_VAD_FLAGS_OFF);
-                commit = *(UINT32*)((PUCHAR)node + PRY_VAD_COMMIT_OFF) |
+                flags1 = *(UINT32*)((PUCHAR)node + PRY_VAD_COMMIT_OFF);
+                commit = (flags1 & PRY_VAD_COMMIT_MASK) |
                          ((UINT64)*(UCHAR*)((PUCHAR)node + PRY_VAD_COMMIT_HIGH_OFF) << 32);
+                ext = PRY_VAD_F_EXT_VALID;
+                if ((flags >> layout->PrivateMemoryBit) & 1) {
+                    ext |= PRY_VAD_F_PRIVATE;
+                }
+                if ((flags1 >> layout->MemCommitBit) & 1) {
+                    ext |= PRY_VAD_F_MEM_COMMIT;
+                }
                 if (vpnEnd >= vpnStart) {
                     if (cap && written < cap && out) {
                         PPRY_VAD_ENTRY o = &out[written];
                         UINT32 prot = (flags >> PRY_VAD_FLAG_PROT_SHIFT) & PRY_VAD_FLAG_PROT_MASK;
                         o->StartVA = vpnStart << 12;
                         o->EndVA = (vpnEnd + 1) << 12; // EndingVpn is inclusive
-                        o->Protect = PryVadProtectToWin32[prot & 0x1F];
+                        o->Protect = PryVadMmProtectToWin32(prot);
                         o->VadType = (flags >> PRY_VAD_FLAG_TYPE_SHIFT) & PRY_VAD_FLAG_TYPE_MASK;
                         o->CommitCharge = commit;
-                        o->Reserved = 0;
+                        o->Flags = ext;
+                        o->RawProtection = prot;
                         written++;
                     }
                     total++;

@@ -88,7 +88,7 @@ _TABLE: dict[str, dict[str, str]] = {
         "actions": _TRUSTED,
         "read": _TARGET, "write": _TARGET, "alloc": _TARGET,
         "free": _TARGET, "protect": _TARGET, "pattern_scan": _TARGET,
-        "vad": _TARGET,
+        "vad": _TARGET, "regions": _TARGET,
         "heaps": _TARGET, "heap_info": _TARGET,
         "probe_va": _TARGET, "phys_ranges": _TARGET,
         "va_translate": _TARGET, "watch": _TARGET,

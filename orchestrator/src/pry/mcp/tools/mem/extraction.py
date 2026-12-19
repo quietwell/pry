@@ -99,10 +99,13 @@ async def handle_entropy(ctx, c, *, pid: int, addr: int, size: int,
     rows = []
     skipped = 0
     for e in vads:
+        # VAD protection is the ALLOCATION-time protection (VirtualProtect
+        # never updates it): this sweep samples regions *allocated*
+        # executable, not regions currently executable.
         prot = int(e.get("protect", 0))
         start = int(e.get("start", 0))
         end = int(e.get("end", 0))
-        if prot & 0xF0 not in (0x10, 0x20, 0x40, 0x80):
+        if (prot & 0xF0) not in (0x10, 0x20, 0x40, 0x80):
             continue  # EXECUTE/_READ/_READWRITE/_WRITECOPY
         try:
             sample = await c.mem_read(
@@ -119,7 +122,7 @@ async def handle_entropy(ctx, c, *, pid: int, addr: int, size: int,
             continue
         em = entropy_map(sample)
         rows.append({"start": start, "end": end,
-                     "protect": prot,
+                     "alloc_protect": prot,
                      "entropy": em["mean_entropy"],
                      "packed": em["packed"],
                      "sampled": len(sample)})
@@ -131,7 +134,10 @@ async def handle_entropy(ctx, c, *, pid: int, addr: int, size: int,
         filter=filter if isinstance(filter, str) else "",
         summary=summary,
         global_cap=ctx.cfg.mcp_max_items(),
-        extras={"mode": "vad_sweep", "pid": pid},
+        extras={"mode": "vad_sweep", "pid": pid,
+                "note": "alloc_protect is the VAD allocation-time protection, "
+                        "not the live page protection (see "
+                        "memory_manage(action='regions'))"},
     )
     env["coverage"] = _coverage(
         "enumeration",

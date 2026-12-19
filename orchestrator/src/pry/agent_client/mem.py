@@ -410,6 +410,34 @@ class MemMixin:
             raise RuntimeError(msg.status.error)
         return [proto_to_dict(e) for e in msg.entries]
 
+    async def query_regions(self, pid: int, *, address: int = 0, size: int = 0,
+                            include_free: bool = False,
+                            include_reserve: bool = False,
+                            want_names: bool = False, limit: int = 0,
+                            offset: int = 0) -> dict[str, Any]:
+        """VirtualQueryEx-equivalent region walk (Memory.QueryRegions).
+
+        Returns ``{"regions": [...], "source": "virtualquery"|"vad",
+        "source_reason": str, "total": int}``. ``source == "vad"`` means the
+        agent could not open the process and answered from the driver's VAD
+        rows: ``allocation_protect`` only, ``protect``/``type`` are NOT live.
+        Agents predating the RPC raise an UNIMPLEMENTED error (callers test
+        with ``agent_client._errors.is_unimplemented``)."""
+        msg = await self._call(
+            self.memory.QueryRegions,
+            pb.QueryRegionsRequest(pid=pid, address=address, size=size,
+                                   include_free=include_free,
+                                   include_reserve=include_reserve,
+                                   want_names=want_names, limit=limit,
+                                   offset=offset),
+        )
+        if not msg.status.ok:
+            raise RuntimeError(msg.status.error)
+        return {"regions": [proto_to_dict(r) for r in msg.regions],
+                "source": msg.source or "virtualquery",
+                "source_reason": msg.source_reason,
+                "total": int(msg.total)}
+
     async def handle_list(self, pid: int, want_names: bool = False,
                           *, limit: int = 0, offset: int = 0) -> list[dict[str, Any]]:
         """Handle table of pid; names resolved only when want_names (slow)."""

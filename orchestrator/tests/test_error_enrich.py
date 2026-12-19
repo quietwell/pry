@@ -183,3 +183,59 @@ def test_enrich_error_survives_non_string_input():
     r = enrich_error("tool", "action", 42)      # int
     assert r["tool"] == "tool"
     assert "error" in r
+
+
+# ---- dead pid must not read as a missing driver ----------------------------
+
+@pytest.mark.parametrize("msg", [
+    "driver: DeviceIoControl gle=87 nt=0xc000000b",
+    "driver: DeviceIoControl gle=87 nt=0xC000000B (STATUS_INVALID_CID)",
+    "read failed: STATUS_INVALID_CID",
+])
+def test_classify_dead_pid_is_process_gone_not_driver(msg):
+    kind, hint = classify(msg)
+    assert kind == "process_gone"
+    assert "process_manage" in hint and "NOT a driver" in hint
+    assert "driver_load" not in hint
+
+
+def test_classify_dead_pid_user_view_open_process_gle_87():
+    kind, _ = classify(
+        "OpenProcess pid 4242 failed: VM_READ|QUERY(gle 87) "
+        "VM_READ|QUERY_LIMITED(gle 87) VM_READ(gle 87)")
+    assert kind == "process_gone"
+
+
+@pytest.mark.parametrize("msg", [
+    "driver: DeviceIoControl gle=1359 nt=0xc000010a",
+    "STATUS_PROCESS_IS_TERMINATING",
+])
+def test_classify_process_exiting(msg):
+    kind, hint = classify(msg)
+    assert kind == "process_exiting"
+    assert "driver_load" not in hint
+
+
+def test_enrich_error_dead_pid_end_to_end():
+    out = enrich_error("memory_manage", "read",
+                       "driver: DeviceIoControl gle=87 nt=0xc000000b")
+    assert out["kind"] == "process_gone"
+
+
+def test_real_driver_failures_still_classify_as_driver():
+    kind, hint = classify("driver: DeviceIoControl gle=2")
+    assert kind == "driver_absent_or_stale"
+    assert "driver_load" in hint
+    # an unrelated OpenProcess failure is not a dead pid
+    kind, _ = classify("OpenProcess pid 4 failed: VM_READ(gle 5)")
+    assert kind != "process_gone"
+
+
+def test_process_gone_kinds_registered_and_classed():
+    from pry.mcp._error_class import classify as classify_kind
+    from pry.mcp.error_maps import KNOWN_KINDS
+    for k in ("process_gone", "process_exiting"):
+        assert k in KNOWN_KINDS
+        assert classify_kind(k) == ("not_found", False)
+    assert "dbg_extension_unavailable" in KNOWN_KINDS
+    assert classify_kind("dbg_extension_unavailable") == ("unavailable", False)

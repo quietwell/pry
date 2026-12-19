@@ -14,6 +14,7 @@
 #include "abi/version.h"
 #include "abi/mem.h"
 #include "abi/proc.h"
+#include "abi/vad_prot.h"
 #include "abi/bp.h"
 #include "abi/call.h"
 #include "abi/notify.h"

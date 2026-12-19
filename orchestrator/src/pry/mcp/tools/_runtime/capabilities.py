@@ -292,7 +292,12 @@ _bulk([
                help="change page protection"),
     Capability(tool="memory_manage", action="vad",        domain="memory", object="memory",
                spaces=_USER_ONLY, required=("pid",),
-               help="VAD tree walk (user address space only)"),
+               help="VAD tree walk: allocation-time protection + "
+                    "image/private/mapped (user address space only)"),
+    Capability(tool="memory_manage", action="regions",    domain="memory", object="memory",
+               spaces=_USER_ONLY, required=("pid",),
+               help="VirtualQueryEx region map: CURRENT protection, state, "
+                    "MEM_IMAGE/MAPPED/PRIVATE (user address space only)"),
     Capability(tool="memory_manage", action="heaps",      domain="memory", object="heap",
                spaces=_USER_ONLY, required=("pid",),
                help="per-heap summary (handle / flags / base / blocks)"),

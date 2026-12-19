@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <mutex>
+#include <string>
+#include <vector>
 
 namespace pry {
 
@@ -17,18 +20,158 @@ static T* As(void** pp)
     return reinterpret_cast<T*>(*pp);
 }
 
-static PFN_DebugCreate GetDebugCreate()
+// ---- dbgeng resolution ----------------------------------------------------
+// The inbox System32\dbgeng.dll ships NO extension DLLs: ext.dll / exts.dll
+// (!peb, !address, !analyze, ...) live in a Debugging Tools for Windows
+// install (winext\ next to its dbgeng.dll), and nothing ever pointed the
+// engine at them. Resolution order:
+//   1. env PRY_DBGENG_DIR                    (dir containing dbgeng.dll)
+//   2. Windows Kits "Debuggers/x64" via the registry value KitsRoot10 under
+//      HKLM SOFTWARE/Microsoft/Windows Kits/Installed Roots (64-bit view,
+//      then the WOW6432Node view)
+//   3. System32 (inbox; no extensions)
+// A kit dir is loaded by full path with LOAD_WITH_ALTERED_SEARCH_PATH so its
+// own dbghelp/dbgmodel/dbgcore win, and _NT_DEBUGGER_EXTENSION_PATH is set
+// (winext;winxp;root) before DebugCreate unless the operator already set it.
+
+static bool FileExistsW(const std::wstring& p)
 {
-    static PFN_DebugCreate fn = nullptr;
-    static bool done = false;
-    if (!done) {
-        done = true;
-        HMODULE h = LoadLibraryW(L"dbgeng.dll");
-        if (h) {
-            fn = (PFN_DebugCreate)GetProcAddress(h, "DebugCreate");
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static std::wstring JoinPath(std::wstring dir, const wchar_t* leaf)
+{
+    if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') {
+        dir += L'\\';
+    }
+    return dir + leaf;
+}
+
+static std::string NarrowUtf8(const std::wstring& w)
+{
+    if (w.empty()) {
+        return {};
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string o((size_t)(n > 0 ? n : 0), '\0');
+    if (n > 0) {
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), o.data(), n, nullptr, nullptr);
+    }
+    return o;
+}
+
+static std::wstring KitsDebuggersDir()
+{
+    const REGSAM views[] = {KEY_WOW64_64KEY, KEY_WOW64_32KEY};
+    for (REGSAM view : views) {
+        HKEY k = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                          L"SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots", 0,
+                          KEY_READ | view, &k) != ERROR_SUCCESS) {
+            continue;
+        }
+        wchar_t buf[MAX_PATH] = {};
+        DWORD cb = sizeof(buf) - sizeof(wchar_t), type = 0;
+        LONG rc = RegQueryValueExW(k, L"KitsRoot10", nullptr, &type, (LPBYTE)buf, &cb);
+        RegCloseKey(k);
+        if (rc == ERROR_SUCCESS && type == REG_SZ && buf[0]) {
+            std::wstring dir = JoinPath(buf, L"Debuggers");
+            dir = JoinPath(dir, L"x64");
+            if (FileExistsW(JoinPath(dir, L"dbgeng.dll"))) {
+                return dir;
+            }
         }
     }
+    return L"";
+}
+
+static DbgEngInfo& MutableDbgEngInfo()
+{
+    static DbgEngInfo info;
+    return info;
+}
+
+static std::mutex& DbgEngMutex()
+{
+    static std::mutex m;
+    return m;
+}
+
+static PFN_DebugCreate GetDebugCreate()
+{
+    std::lock_guard<std::mutex> lk(DbgEngMutex());
+    static PFN_DebugCreate fn = nullptr;
+    static bool done = false;
+    if (done) {
+        return fn;
+    }
+    done = true;
+    DbgEngInfo& info = MutableDbgEngInfo();
+
+    struct Cand {
+        std::wstring dir;
+        const char* source;
+    };
+    std::vector<Cand> cands;
+    wchar_t envDir[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"PRY_DBGENG_DIR", envDir, MAX_PATH) > 0 && envDir[0] &&
+        FileExistsW(JoinPath(envDir, L"dbgeng.dll"))) {
+        cands.push_back({envDir, "env"});
+    }
+    std::wstring kit = KitsDebuggersDir();
+    if (!kit.empty()) {
+        cands.push_back({kit, "windows_kits"});
+    }
+    wchar_t sys[MAX_PATH] = {};
+    if (GetSystemDirectoryW(sys, MAX_PATH)) {
+        cands.push_back({sys, "system32"});
+    }
+
+    for (const auto& c : cands) {
+        std::wstring dll = JoinPath(c.dir, L"dbgeng.dll");
+        std::wstring winext = JoinPath(c.dir, L"winext");
+        bool ext = FileExistsW(JoinPath(winext, L"ext.dll")) ||
+                   FileExistsW(JoinPath(winext, L"exts.dll"));
+        if (ext && std::string(c.source) != "system32") {
+            // only when the operator did not already pin one
+            if (GetEnvironmentVariableW(L"_NT_DEBUGGER_EXTENSION_PATH", nullptr, 0) == 0) {
+                std::wstring p = winext + L";" + JoinPath(c.dir, L"winxp") + L";" + c.dir;
+                SetEnvironmentVariableW(L"_NT_DEBUGGER_EXTENSION_PATH", p.c_str());
+                info.extDir = NarrowUtf8(p);
+            }
+        }
+        HMODULE h = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!h) {
+            continue;
+        }
+        fn = (PFN_DebugCreate)GetProcAddress(h, "DebugCreate");
+        if (fn) {
+            info.loaded = true;
+            info.path = NarrowUtf8(dll);
+            info.source = c.source;
+            info.extFound = ext;
+            return fn;
+        }
+    }
+    // last resort: whatever the loader finds (keeps the old behaviour)
+    HMODULE h = LoadLibraryW(L"dbgeng.dll");
+    if (h) {
+        fn = (PFN_DebugCreate)GetProcAddress(h, "DebugCreate");
+        info.loaded = fn != nullptr;
+        info.path = "dbgeng.dll";
+        info.source = "loader_search";
+    }
     return fn;
+}
+
+DbgEngInfo GetDbgEngInfo()
+{
+    // Resolve (loads dbgeng.dll once) so capabilities can report the path
+    // before any launch/attach; cheap after the first call.
+    GetDebugCreate();
+    std::lock_guard<std::mutex> lk(DbgEngMutex());
+    return MutableDbgEngInfo();
 }
 
 DbgSession& DbgSession::Instance()

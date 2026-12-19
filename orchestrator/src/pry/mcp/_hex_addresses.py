@@ -22,7 +22,7 @@ from typing import Any, Iterable
 # axis and easier to eyeball as hex).
 HEX_ADDRESS_KEYS: frozenset[str] = frozenset({
     # Memory / VA / PA
-    "base", "va", "address", "addr",
+    "base", "va", "address", "addr", "allocation_base",
     "start", "end", "start_va", "end_va", "source_va",
     "handle", "object", "handle_value",
     "pa", "physical_address",

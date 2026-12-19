@@ -18,6 +18,19 @@
 
 namespace pry {
 
+// Which dbgeng.dll the agent loaded and whether debugger extension DLLs
+// (ext.dll/exts.dll: !peb, !address, !analyze ...) are available next to it.
+// The inbox System32 copy has none; install Debugging Tools for Windows on
+// the target or set PRY_DBGENG_DIR to get them.
+struct DbgEngInfo {
+    bool loaded = false;
+    std::string path;      // full path of the loaded dbgeng.dll
+    std::string source;    // env | windows_kits | system32 | loader_search
+    bool extFound = false; // winext/ext.dll or exts.dll present beside it
+    std::string extDir;    // _NT_DEBUGGER_EXTENSION_PATH the agent set ("" = not set by us)
+};
+DbgEngInfo GetDbgEngInfo();
+
 struct DebugEventRec {
     UINT64 seq = 0;
     // bp_sw | bp_hw | exception | process_exit | thread_create | thread_exit |

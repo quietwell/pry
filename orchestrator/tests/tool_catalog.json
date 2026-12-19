@@ -341,6 +341,7 @@
         "read_ansi_string",
         "read_qwords",
         "read_unicode_string",
+        "regions",
         "resolve",
         "resolve_range",
         "scan_cancel",

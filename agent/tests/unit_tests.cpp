@@ -18,6 +18,7 @@
 
 #include "grpc_auth.hpp"
 #include "pattern_scan.hpp"
+#include "region_query.hpp"
 #include "pry_comm.h"
 #include "pry_comm_idle.h"
 #include "src/driver_svc.hpp"
@@ -61,6 +62,7 @@ static_assert(sizeof(PRY_WDG_ENTRY) == 48 + PRY_WDG_MAX_LABEL, "watchdog entry A
 static_assert(sizeof(PRY_MEM_WRITE_IN) == 48, "mem write ext ABI");
 static_assert(sizeof(PRY_MEM_WRITE_OUT) == 16, "mem write out ABI");
 static_assert(PRY_ABI_VERSION == 19, "agent built against ABI v19");
+static_assert(sizeof(PRY_VAD_ENTRY) == 40, "vad entry ABI (Flags/RawProtection replace Reserved)");
 
 namespace {
 
@@ -458,6 +460,88 @@ void TestQuoteArgRoundTrip()
         }
     }
     LocalFree(argv);
+}
+
+// ------------------------------------- VAD MI protection -> Win32 table ----
+
+void TestVadProtectTable()
+{
+    // base indices 0..7: NOACCESS READONLY EXECUTE EXECUTE_READ READWRITE
+    // WRITECOPY EXECUTE_READWRITE EXECUTE_WRITECOPY (the old table swapped 3/4/5)
+    CHECK(PryVadMmProtectToWin32(0) == PAGE_NOACCESS);
+    CHECK(PryVadMmProtectToWin32(1) == PAGE_READONLY);
+    CHECK(PryVadMmProtectToWin32(2) == PAGE_EXECUTE);
+    CHECK(PryVadMmProtectToWin32(3) == PAGE_EXECUTE_READ);
+    CHECK(PryVadMmProtectToWin32(4) == PAGE_READWRITE);
+    CHECK(PryVadMmProtectToWin32(5) == PAGE_WRITECOPY);
+    CHECK(PryVadMmProtectToWin32(6) == PAGE_EXECUTE_READWRITE);
+    CHECK(PryVadMmProtectToWin32(7) == PAGE_EXECUTE_WRITECOPY);
+    // 8..15 = | NOCACHE (8 alone is NOACCESS)
+    CHECK(PryVadMmProtectToWin32(8) == PAGE_NOACCESS);
+    CHECK(PryVadMmProtectToWin32(12) == (PAGE_READWRITE | PAGE_NOCACHE));
+    // 16..23 = | GUARD (16 is MM_DECOMMIT = NOACCESS)
+    CHECK(PryVadMmProtectToWin32(16) == PAGE_NOACCESS);
+    CHECK(PryVadMmProtectToWin32(17) == (PAGE_READONLY | PAGE_GUARD));
+    CHECK(PryVadMmProtectToWin32(20) == (PAGE_READWRITE | PAGE_GUARD));
+    // 24..31 = | WRITECOMBINE (24 alone NOACCESS)
+    CHECK(PryVadMmProtectToWin32(24) == PAGE_NOACCESS);
+    CHECK(PryVadMmProtectToWin32(27) == (PAGE_EXECUTE_READ | PAGE_WRITECOMBINE));
+    CHECK(PryVadMmProtectToWin32(0x24) == PAGE_READWRITE); // index masked to 5 bits
+}
+
+// ----------------------------------------- VirtualQueryEx region walker ----
+
+void TestRegionWalker()
+{
+    using pry::regionq::QRegion;
+    using pry::regionq::WalkOptions;
+    using pry::regionq::WalkRegions;
+    void* p = VirtualAlloc(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(p != nullptr);
+    if (!p) {
+        return;
+    }
+    WalkOptions opt;
+    opt.window_start = (std::uint64_t)(uintptr_t)p;
+    opt.window_size = 1; // region containing the address
+    std::vector<QRegion> rows;
+    DWORD gle = 0;
+    CHECK(WalkRegions(GetCurrentProcess(), opt, &rows, &gle));
+    CHECK(rows.size() == 1);
+    if (!rows.empty()) {
+        CHECK(rows[0].base == (std::uint64_t)(uintptr_t)p);
+        CHECK(rows[0].size == 0x2000);
+        CHECK(rows[0].state == MEM_COMMIT);
+        CHECK(rows[0].type == MEM_PRIVATE);
+        CHECK(rows[0].protect == PAGE_READWRITE);
+        CHECK(rows[0].alloc_protect == PAGE_READWRITE);
+        CHECK(rows[0].alloc_base == (std::uint64_t)(uintptr_t)p);
+    }
+    // VirtualProtect changes the live protection but never the allocation one
+    DWORD old = 0;
+    CHECK(VirtualProtect(p, 0x2000, PAGE_EXECUTE_READ, &old));
+    rows.clear();
+    CHECK(WalkRegions(GetCurrentProcess(), opt, &rows, &gle));
+    if (!rows.empty()) {
+        CHECK(rows[0].protect == PAGE_EXECUTE_READ);
+        CHECK(rows[0].alloc_protect == PAGE_READWRITE);
+    }
+    // reserved-only rows appear only with include_reserve
+    void* r = VirtualAlloc(nullptr, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(r != nullptr);
+    if (r) {
+        WalkOptions ro;
+        ro.window_start = (std::uint64_t)(uintptr_t)r;
+        ro.window_size = 1;
+        rows.clear();
+        WalkRegions(GetCurrentProcess(), ro, &rows, &gle);
+        CHECK(rows.empty());
+        ro.include_reserve = true;
+        WalkRegions(GetCurrentProcess(), ro, &rows, &gle);
+        CHECK(rows.size() == 1 && rows[0].state == MEM_RESERVE && rows[0].protect == 0);
+        VirtualFree(r, 0, MEM_RELEASE);
+    }
+    VirtualFree(p, 0, MEM_RELEASE);
 }
 
 // --------------------------------------------------- ABI gate list ----
@@ -1076,6 +1160,8 @@ int main()
     TestScanIds();
     TestQuoteArgRoundTrip();
     TestAbiGateList();
+    TestVadProtectTable();
+    TestRegionWalker();
     TestWideCharsInByteBuffer();
     TestVirtualizationClassification();
     TestTlsRingDecode();

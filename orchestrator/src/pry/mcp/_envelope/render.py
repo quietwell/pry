@@ -126,9 +126,30 @@ def _text_line_handles(rows: list) -> list[str]:
     return out
 
 
+def _decoded_or_hex(r: dict, key: str) -> str:
+    """Prefer the ``<key>_decoded`` sibling; else decode the raw value;
+    else fall back to hex. Keeps the compact line readable without a
+    second lookup (``0x4`` -> ``PAGE_READWRITE``)."""
+    dec = r.get(f"{key}_decoded")
+    if dec:
+        return str(dec)
+    v = r.get(key)
+    if v in (None, ""):
+        return ""
+    try:
+        from .._decode_enums import decode_protect
+        return decode_protect(v)
+    except Exception:  # noqa: BLE001 - keep the row printable
+        return _fmt_hex_or_int(v)
+
+
 def _text_line_vad(rows: list) -> list[str]:
-    """``{start, end, protect, vad_type, commit_charge}`` →
-    ``"0x1234-0x5678  protect=0x40  type=2  commit=4096"``."""
+    """``{start, end, alloc_protect, vad_type, mem_type, commit_charge}`` →
+    ``"0x1234-0x5678  alloc=PAGE_READWRITE  type=image(VadImageMap)  private  commit=4096"``.
+
+    Legacy rows (``protect`` key, no ``mem_type``) still render, with the
+    VadType decoded instead of the raw int."""
+    from .._decode_enums import decode_vad_type
     out: list[str] = []
     for r in rows:
         if not isinstance(r, dict):
@@ -136,12 +157,41 @@ def _text_line_vad(rows: list) -> list[str]:
             continue
         s = _fmt_hex_or_int(r.get("start") or 0)
         e = _fmt_hex_or_int(r.get("end") or 0)
-        protect = _fmt_hex_or_int(r.get("protect") or 0)
-        vt = r.get("vad_type", 0)
+        key = "alloc_protect" if "alloc_protect" in r else "protect"
+        prot = _decoded_or_hex(r, key) or _fmt_hex_or_int(r.get(key) or 0)
+        vt_raw = r.get("vad_type", 0)
+        vt = r.get("vad_type_decoded") or decode_vad_type(vt_raw)
+        mt = r.get("mem_type")
+        tstr = f"{mt}({vt})" if mt else str(vt)
+        parts = [f"{s}-{e}", f"alloc={prot}", f"type={tstr}"]
+        if r.get("private") is True:
+            parts.append("private")
         cc = r.get("commit_charge", 0)
-        out.append(
-            f"{s}-{e}  protect={protect}  type={vt}  commit={cc}"
-        )
+        parts.append(f"commit={cc}")
+        out.append("  ".join(parts))
+    return out
+
+
+def _text_line_regions(rows: list) -> list[str]:
+    """Region rows → ``"0x…-0x…  prot=PAGE_EXECUTE_READ  alloc=…  COMMIT  image  file"``."""
+    out: list[str] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            out.append(str(r))
+            continue
+        s = _fmt_hex_or_int(r.get("base") or 0)
+        e = _fmt_hex_or_int(r.get("end") or 0)
+        parts = [f"{s}-{e}"]
+        if "protect" in r:
+            parts.append(f"prot={_decoded_or_hex(r, 'protect') or '-'}")
+        parts.append(f"alloc={_decoded_or_hex(r, 'allocation_protect') or '-'}")
+        if r.get("state_decoded"):
+            parts.append(str(r["state_decoded"]).replace("MEM_", ""))
+        if r.get("mem_type"):
+            parts.append(str(r["mem_type"]))
+        if r.get("mapped_file"):
+            parts.append(str(r["mapped_file"]))
+        out.append("  ".join(parts))
     return out
 
 
@@ -263,6 +313,7 @@ COMPACT_TRANSFORMS: dict[tuple[str, str], tuple[str, Any]] = {
     ("memory_manage", "disasm"):  ("items",   _text_line_disasm),
     ("memory_manage", "handles"): ("items",   _text_line_handles),
     ("memory_manage", "vad"):     ("items",   _text_line_vad),
+    ("memory_manage", "regions"): ("items",   _text_line_regions),
     ("memory_manage", "heaps"):   ("heaps",   _text_line_heaps),
     ("memory_manage", "exports"): ("items",   _text_line_exports),
     ("memory_manage", "imports"): ("items",   _text_line_imports),

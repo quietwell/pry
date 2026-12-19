@@ -407,6 +407,11 @@ public:
         std::string err = DbgSession::Instance().Status(&rec, req->include_context());
         FillStatus(resp, err);
         FillPbStopInfo(rec, resp->mutable_state());
+        const DbgEngInfo ei = GetDbgEngInfo();
+        resp->set_dbgeng_path(ei.path);
+        resp->set_dbgeng_source(ei.source);
+        resp->set_dbgeng_extensions_found(ei.extFound);
+        resp->set_dbgeng_extension_path(ei.extDir);
         return grpc::Status::OK;
     }
 

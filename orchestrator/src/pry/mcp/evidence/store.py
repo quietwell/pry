@@ -49,7 +49,7 @@ _HEAVY_MEMORY_ACTIONS: frozenset[str] = frozenset({
     # scans
     "pattern_scan", "scan_result", "strings", "iocs", "entropy",
     # inventory
-    "modules", "process_list", "vad", "handles", "imports", "exports",
+    "modules", "process_list", "vad", "regions", "handles", "imports", "exports",
     "heaps", "phys_ranges", "pool_scan", "threads", "obj_enum",
 })
 

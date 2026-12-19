@@ -18,6 +18,7 @@
 #include "../pe/heap_walker.hpp"
 #include "../watch.hpp"
 #include "pattern_scan.hpp"
+#include "region_query.hpp"
 
 #include <tlhelp32.h>
 #include <fstream>
@@ -553,20 +554,12 @@ private:
     {
         HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
         if (h) {
-            std::uint64_t addr = 0;
-            MEMORY_BASIC_INFORMATION mbi{};
-            while (VirtualQueryEx(h, (LPCVOID)(uintptr_t)addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
-                if (mbi.State == MEM_COMMIT) {
-                    out->push_back({(std::uint64_t)(uintptr_t)mbi.BaseAddress,
-                                    (std::uint64_t)mbi.RegionSize, mbi.Protect});
-                }
-                std::uint64_t next = (std::uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
-                if (next <= addr) {
-                    break;
-                }
-                addr = next;
-            }
+            std::vector<regionq::QRegion> rows;
+            regionq::WalkRegions(h, {}, &rows); // committed rows only
             CloseHandle(h);
+            for (const auto& r : rows) {
+                out->push_back({r.base, r.size, r.protect});
+            }
             return true;
         }
         DWORD gle = GetLastError();
@@ -1211,6 +1204,98 @@ public:
             e->set_protect(v.Protect);
             e->set_vad_type(v.VadType);
             e->set_commit_charge(v.CommitCharge);
+            e->set_flags(v.Flags);
+            e->set_raw_protection(v.RawProtection);
+            e->set_ext_valid((v.Flags & PRY_VAD_F_EXT_VALID) != 0);
+            e->set_private_memory((v.Flags & PRY_VAD_F_PRIVATE) != 0);
+            e->set_mem_commit((v.Flags & PRY_VAD_F_MEM_COMMIT) != 0);
+        }
+        FillStatus(resp, "");
+        return grpc::Status::OK;
+    }
+
+    // VirtualQueryEx walk with current protection / state / type. When the
+    // process cannot be opened (PPL etc.) the driver's VAD rows answer with
+    // source = "vad": allocation protection only, protect/type NOT live.
+    grpc::Status QueryRegions(::grpc::ServerContext* ctx, const QueryRegionsRequest* req,
+                              QueryRegionsResponse* resp) override
+    {
+        auto auth = CheckAuth(ctx, cfg_.token);
+        if (!auth.ok()) {
+            return auth;
+        }
+        if (req->pid() == 0) {
+            FillStatus(resp, "query_regions: pid required");
+            return grpc::Status::OK;
+        }
+        std::vector<regionq::QRegion> rows;
+        std::vector<VadRecord> vads;             // fallback rows (vad source only)
+        std::vector<const VadRecord*> vadKept;   // parallel to rows (vad source only)
+        std::string reason;
+        HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, req->pid());
+        if (h) {
+            regionq::WalkOptions opt;
+            opt.window_start = req->address();
+            opt.window_size = req->size();
+            opt.include_free = req->include_free();
+            opt.include_reserve = req->include_reserve();
+            opt.want_names = req->want_names();
+            DWORD gle = 0;
+            bool ok = regionq::WalkRegions(h, opt, &rows, &gle);
+            CloseHandle(h);
+            if (!ok) {
+                FillStatus(resp, "VirtualQueryEx failed gle=" + std::to_string(gle));
+                return grpc::Status::OK;
+            }
+            resp->set_source("virtualquery");
+        } else {
+            DWORD gle = GetLastError();
+            reason = "OpenProcess(PROCESS_QUERY_INFORMATION) gle=" + std::to_string(gle);
+            if (!drv_.Comm().Open() || !drv_.Comm().VadList(req->pid(), vads)) {
+                FillStatus(resp, "query_regions: " + reason + "; driver VAD fallback: " +
+                                     drv_.Comm().LastError());
+                return grpc::Status::OK;
+            }
+            const std::uint64_t wEnd = req->size() ? req->address() + req->size() : ~0ull;
+            for (const auto& v : vads) {
+                if (v.End <= v.Start || v.End <= req->address() || v.Start >= wEnd) {
+                    continue;
+                }
+                regionq::QRegion r;
+                r.base = v.Start;
+                r.size = v.End - v.Start;
+                r.alloc_base = v.Start;
+                vadKept.push_back(&v);
+                r.alloc_protect = v.Protect;
+                r.state = MEM_COMMIT; // a VAD says nothing about per-page commit
+                rows.push_back(std::move(r));
+            }
+            resp->set_source("vad");
+            resp->set_source_reason(reason);
+        }
+        resp->set_total((uint32_t)rows.size());
+        const size_t off = static_cast<size_t>(req->offset() > 0 ? req->offset() : 0);
+        const int32_t lim = req->limit();
+        const size_t start = off < rows.size() ? off : rows.size();
+        const size_t end = (lim > 0) ? std::min(rows.size(), start + static_cast<size_t>(lim))
+                                     : rows.size();
+        for (size_t i = start; i < end; ++i) {
+            const auto& r = rows[i];
+            auto* o = resp->add_regions();
+            o->set_base(r.base);
+            o->set_size(r.size);
+            o->set_allocation_base(r.alloc_base);
+            o->set_allocation_protect(r.alloc_protect);
+            o->set_protect(r.protect);
+            o->set_state(r.state);
+            o->set_type(r.type);
+            o->set_mapped_file(r.mapped_file);
+            if (i < vadKept.size()) {
+                const VadRecord& v = *vadKept[i];
+                o->set_vad_type(v.VadType);
+                o->set_private_memory((v.Flags & PRY_VAD_F_PRIVATE) != 0);
+                o->set_ext_valid((v.Flags & PRY_VAD_F_EXT_VALID) != 0);
+            }
         }
         FillStatus(resp, "");
         return grpc::Status::OK;

@@ -35,9 +35,11 @@ struct ProcessEntry {
 struct VadRecord {
     UINT64 Start;
     UINT64 End; // exclusive
-    UINT32 Protect; // Win32 PAGE_*
+    UINT32 Protect; // Win32 PAGE_* (ALLOCATION-time protection, not live)
     UINT32 VadType;
     UINT64 CommitCharge;
+    UINT32 Flags = 0;         // PRY_VAD_F_* (0 = driver predates EXT_VALID)
+    UINT32 RawProtection = 0; // 5-bit MI protection index (with EXT_VALID)
 };
 
 struct HandleRecord {

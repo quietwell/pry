@@ -10,6 +10,8 @@ Every symbol the closure closes over is re-exported by ``.common`` —
 
 from __future__ import annotations
 
+import re
+
 from ..common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from ..context import Context
 from ..follow import (  # noqa: F401 — file_manage closure calls these directly
@@ -42,6 +44,39 @@ from .access_trace import (  # noqa: F401
 # added later (`run`, `run_to`, `wait`, `pause`, `status`,
 # `step_out`, `disasm`, `resolve`, `dump`, `modules`, `exception`) all
 # go through the same dispatcher.
+_DBG_NO_EXPORT_RE = re.compile(r"No export (\S+) found")
+
+
+def _dbg_missing_extension(output: str) -> str:
+    """Name of the extension dbgeng reported missing ("No export X found"),
+    or ""."""
+    m = _DBG_NO_EXPORT_RE.search(output or "")
+    return m.group(1).lstrip("!") if m else ""
+
+
+def _dbg_extension_hint(name: str) -> str:
+    """Actionable next step for a missing dbgeng extension command."""
+    n = name.lower()
+    if n == "address":
+        return ("the inbox dbgeng has no extension DLLs; for an address-space "
+                "map use memory_manage(action='regions', pid=<pid>) "
+                "(VirtualQueryEx: current protection + image/mapped/private). "
+                "For !address itself install Debugging Tools for Windows on "
+                "the target or set PRY_DBGENG_DIR on the agent")
+    if n == "vad":
+        return ("!vad is a KERNEL-debugger extension (kdexts) and can never "
+                "run in a user-mode dbgeng session; use "
+                "memory_manage(action='vad', pid=<pid>) (allocation-time "
+                "protection) or memory_manage(action='regions', pid=<pid>) "
+                "(current protection)")
+    return ("this dbgeng has no debugger-extension DLLs (the inbox System32 "
+            "copy ships none). Install Debugging Tools for Windows on the "
+            "target, or set PRY_DBGENG_DIR to its Debuggers\\x64 directory "
+            "and restart the agent; debug_manage(action='status') reports "
+            "dbgeng.path / extensions_found. Built-in commands (r, k, u, dd, "
+            "lm, bp, .reload ...) always work")
+
+
 DEBUG_ACTIONS = [
     "launch", "attach", "detach",
     "continue", "step_into", "step_over", "step_out",
@@ -214,9 +249,14 @@ def register(mcp, ctx: Context) -> None:
                                 "replay",
                    "key_args": "from_seq",
                    "example": "debug_manage(action='events', from_seq=0)"},
-        "cmd": {"one_liner": "raw dbgeng command passthrough",
+        "cmd": {"one_liner": "raw dbgeng command passthrough (built-ins work "
+                             "everywhere; !extension commands such as !peb/"
+                             "!address need Debugging Tools for Windows on "
+                             "the target or PRY_DBGENG_DIR — otherwise "
+                             "kind='dbg_extension_unavailable'; !vad is "
+                             "kernel-debugger-only)",
                 "key_args": "command",
-                "example": "debug_manage(action='cmd', command='!peb')"},
+                "example": "debug_manage(action='cmd', command='lm')"},
         "cancel": {"one_liner": "abort the in-flight engine op "
                                  "(SetInterrupt + release lease)",
                     "key_args": "pid (default: current session)",
@@ -675,6 +715,22 @@ def register(mcp, ctx: Context) -> None:
                 # `cmd` responses that land on an exception stop get
                 # the crash context for free; other cmd stops don't.
                 output = await c.debug_cmd(command)
+                raw_out = (output.get("output", "") if isinstance(output, dict)
+                           else str(output or ""))
+                # dbgeng answers a missing extension with "No export X
+                # found" as ordinary output: surface it as an error rather
+                # than an ok result that merely contains the text.
+                missing = _dbg_missing_extension(raw_out)
+                if missing:
+                    envelope = {"ok": False,
+                                "kind": "dbg_extension_unavailable",
+                                "error": (f"dbgeng has no '!{missing}' "
+                                          "extension loaded"),
+                                "hint": _dbg_extension_hint(missing),
+                                "output": raw_out}
+                    if isinstance(output, dict):
+                        _attach_state(envelope, output)
+                    return _j(envelope)
                 if isinstance(output, dict):
                     envelope = {"ok": bool(output.get("ok", True)),
                                 "output": output.get("output", "")}

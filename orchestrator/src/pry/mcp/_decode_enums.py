@@ -72,7 +72,7 @@ def decode_protect(v: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
-# VAD types (from _MMVAD.VadType, mirrored in comm/pry_abi.h)
+# VAD types (nt!_MI_VAD_TYPE, mirrored in comm/abi/proc.h PRY_VAD_TYPE_*)
 # ---------------------------------------------------------------------------
 
 VAD_TYPES: dict[int, str] = {
@@ -91,6 +91,28 @@ def decode_vad_type(v: Any) -> str:
     n = _as_int(v)
     if n is None:
         return f"UNKNOWN({v!r})"
+    return VAD_TYPES.get(n, f"UNKNOWN({n})")
+
+
+def vad_mem_type(vad_type: Any, private: Any = None, ext_valid: bool = True) -> str:
+    """Derive an ``image | private | mapped`` label for a VAD row.
+
+    * VadImageMap (2)              -> ``image``
+    * VadNone (0) + PrivateMemory  -> ``private``
+    * VadNone (0) + !PrivateMemory -> ``mapped`` (file/pagefile-backed data view)
+    * VadNone (0), driver without the PrivateMemory bit
+      (``ext_valid`` false / ``private`` None) -> ``private_or_mapped``
+    * anything else                -> the VadType name (``VadLargePages`` ...)
+    """
+    n = _as_int(vad_type)
+    if n is None:
+        return f"UNKNOWN({vad_type!r})"
+    if n == 2:
+        return "image"
+    if n == 0:
+        if not ext_valid or private is None:
+            return "private_or_mapped"
+        return "private" if private else "mapped"
     return VAD_TYPES.get(n, f"UNKNOWN({n})")
 
 
@@ -224,6 +246,8 @@ def decode_mem_type(v: Any) -> str:
 DECODERS: dict[str, Callable] = {
     "protect":         decode_protect,
     "old_protect":     decode_protect,
+    "alloc_protect":   decode_protect,
+    "allocation_protect": decode_protect,
     "vad_type":        decode_vad_type,
     "start":           decode_service_start,     # only sensible on service dicts
     "type":            decode_service_type,      # only sensible on service dicts
@@ -246,6 +270,7 @@ CONTEXT_MAPS: dict[str, dict[str, Callable]] = {
     },
     "vad": {
         "protect": decode_protect,
+        "alloc_protect": decode_protect,
         "vad_type": decode_vad_type,
     },
     "handle": {
@@ -256,6 +281,8 @@ CONTEXT_MAPS: dict[str, dict[str, Callable]] = {
     },
     "region": {
         "protect": decode_protect,
+        "allocation_protect": decode_protect,
+        "vad_type": decode_vad_type,
         "state":   decode_mem_state,
         "type":    decode_mem_type,
     },

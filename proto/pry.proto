@@ -802,9 +802,20 @@ message PatternScanChunk {
 message VadEntry {
   uint64 start = 1;          // inclusive VA
   uint64 end = 2;            // exclusive VA
-  uint32 protect = 3;        // Win32 PAGE_* (guard/nocache variants included)
-  uint32 vad_type = 4;
+  // Win32 PAGE_* decoded from the VAD's ALLOCATION-time protection (guard/
+  // nocache/writecombine variants included). NOT the live per-page
+  // protection: VirtualProtect never updates the VAD. Use Memory.QueryRegions
+  // for the current protection. With ext_valid == false (older driver) this
+  // came from a legacy table that mis-decoded several MI indices.
+  uint32 protect = 3;
+  uint32 vad_type = 4;       // nt!_MI_VAD_TYPE (0 None, 2 ImageMap, ...)
   uint64 commit_charge = 5;
+  // ---- additive (agent/driver with PRY_VAD_F_EXT_VALID) ----
+  uint32 flags = 6;          // raw PRY_VAD_F_* bits
+  uint32 raw_protection = 7; // 5-bit MI protection index
+  bool private_memory = 8;   // _MMVAD_FLAGS.PrivateMemory (valid iff ext_valid)
+  bool ext_valid = 9;        // driver filled flags/raw_protection/private_memory
+  bool mem_commit = 10;      // _MMVAD_FLAGS1.MemCommit (valid iff ext_valid)
 }
 message VadRequest {
   uint32 pid = 1;
@@ -814,6 +825,40 @@ message VadRequest {
 message VadResponse {
   OpStatus status = 1;
   repeated VadEntry entries = 2;
+}
+
+message QueryRegionsRequest {
+  uint32 pid = 1;
+  uint64 address = 2;          // window start (0 with size == 0 = whole space)
+  uint64 size = 3;             // window length; 0 = to the end of the space
+  bool include_free = 4;       // MEM_FREE rows
+  bool include_reserve = 5;    // MEM_RESERVE rows (committed always returned)
+  bool want_names = 6;         // GetMappedFileNameW for image/mapped regions
+  int32 limit = 7;             // 0 = no cap
+  int32 offset = 8;
+}
+message QueryRegion {
+  uint64 base = 1;
+  uint64 size = 2;
+  uint64 allocation_base = 3;
+  uint32 allocation_protect = 4; // PAGE_* at VirtualAlloc/MapView time
+  uint32 protect = 5;            // CURRENT PAGE_* (0 for reserve/free; unknown when source == "vad")
+  uint32 state = 6;              // MEM_COMMIT / MEM_RESERVE / MEM_FREE
+  uint32 type = 7;               // MEM_IMAGE / MEM_MAPPED / MEM_PRIVATE (0 for free)
+  string mapped_file = 8;        // NT device path, only when want_names
+  // only when source == "vad":
+  uint32 vad_type = 9;
+  bool private_memory = 10;
+  bool ext_valid = 11;
+}
+message QueryRegionsResponse {
+  OpStatus status = 1;
+  repeated QueryRegion regions = 2;
+  // "virtualquery" (live, protect is current) or "vad" (driver VAD rows:
+  // allocation protection only, protect/type are NOT live values).
+  string source = 3;
+  string source_reason = 4;      // why the fallback was taken (e.g. OpenProcess gle=5)
+  uint32 total = 5;              // rows before limit/offset
 }
 
 message HandleEntry {
@@ -1145,6 +1190,10 @@ service Memory {
   rpc Scan(PatternScanRequest) returns (PatternScanResponse);
   rpc ListProcesses(ListProcessesRequest) returns (ListProcessesResponse);
   rpc VadList(VadRequest) returns (VadResponse);
+  // VirtualQueryEx walk (current protection, state, MEM_IMAGE/MAPPED/PRIVATE).
+  // Falls back to the driver VAD rows (source = "vad") when the process
+  // cannot be opened. Older agents answer UNIMPLEMENTED.
+  rpc QueryRegions(QueryRegionsRequest) returns (QueryRegionsResponse);
   rpc HandleList(HandleListRequest) returns (HandleListResponse);
   rpc ModuleImports(ModuleImportsRequest) returns (ModuleImportsResponse);
   rpc ModuleExports(ModuleExportsRequest) returns (ModuleExportsResponse);
@@ -1537,6 +1586,14 @@ message DebugStatusRequest {
 message DebugStatusResponse {
   OpStatus status = 1;
   StopInfo state = 2;
+  // ---- additive: which dbgeng the agent resolved ----
+  // The inbox System32 dbgeng.dll has no extension DLLs (!peb/!address
+  // /!analyze fail with "No export ... found"); install Debugging Tools for
+  // Windows on the target or set PRY_DBGENG_DIR to get them.
+  string dbgeng_path = 3;            // full path of the loaded dbgeng.dll ("" = not loaded)
+  string dbgeng_source = 4;          // env | windows_kits | system32 | loader_search
+  bool dbgeng_extensions_found = 5;  // winext\ext.dll / exts.dll beside it
+  string dbgeng_extension_path = 6;  // _NT_DEBUGGER_EXTENSION_PATH the agent set ("" = unchanged)
 }
 
 message PauseRequest {

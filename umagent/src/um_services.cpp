@@ -12,6 +12,7 @@
 #include "../agent/src/scan/pointer_map_service.hpp"
 #include "../agent/src/scan/dissect_service.hpp"
 #include "pattern_scan.hpp"
+#include "region_query.hpp"
 
 #include <tlhelp32.h>
 
@@ -427,6 +428,60 @@ public:
             mi->set_base(m.base);
             mi->set_size(m.size);
             mi->set_kernel(false);
+        }
+        FillStatus(resp, "");
+        return grpc::Status::OK;
+    }
+
+    // VirtualQueryEx walk: current protection, state, MEM_IMAGE/MAPPED/PRIVATE.
+    // The user view has no driver, so there is no VAD fallback: a process we
+    // cannot open is a plain error (source stays "virtualquery").
+    grpc::Status QueryRegions(grpc::ServerContext* ctx, const pry::QueryRegionsRequest* req,
+                              pry::QueryRegionsResponse* resp) override
+    {
+        auto auth = CheckAuth(ctx, cfg_.token);
+        if (!auth.ok()) {
+            return auth;
+        }
+        uint32_t pid = req->pid() ? req->pid() : GetCurrentProcessId();
+        std::string err;
+        HANDLE h = um::OpenRead(pid, &err);
+        if (!h) {
+            FillStatus(resp, err);
+            return grpc::Status::OK;
+        }
+        pry::regionq::WalkOptions opt;
+        opt.window_start = req->address();
+        opt.window_size = req->size();
+        opt.include_free = req->include_free();
+        opt.include_reserve = req->include_reserve();
+        opt.want_names = req->want_names();
+        std::vector<pry::regionq::QRegion> rows;
+        DWORD gle = 0;
+        bool ok = pry::regionq::WalkRegions(h, opt, &rows, &gle);
+        CloseHandle(h);
+        if (!ok) {
+            FillStatus(resp, um::WinError("VirtualQueryEx", gle));
+            return grpc::Status::OK;
+        }
+        resp->set_source("virtualquery");
+        resp->set_total((uint32_t)rows.size());
+        const size_t off = static_cast<size_t>(req->offset() > 0 ? req->offset() : 0);
+        const int32_t lim = req->limit();
+        const size_t start = off < rows.size() ? off : rows.size();
+        const size_t end = (lim > 0) ? std::min(rows.size(), start + static_cast<size_t>(lim))
+                                     : rows.size();
+        for (size_t i = start; i < end; ++i) {
+            const auto& r = rows[i];
+            auto* o = resp->add_regions();
+            o->set_base(r.base);
+            o->set_size(r.size);
+            o->set_allocation_base(r.alloc_base);
+            o->set_allocation_protect(r.alloc_protect);
+            o->set_protect(r.protect);
+            o->set_state(r.state);
+            o->set_type(r.type);
+            o->set_mapped_file(r.mapped_file);
         }
         FillStatus(resp, "");
         return grpc::Status::OK;

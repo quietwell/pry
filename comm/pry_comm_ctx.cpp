@@ -100,7 +100,8 @@ bool Driver::VadList(UINT32 pid, std::vector<VadRecord>& out)
         }
         auto* e = reinterpret_cast<PRY_VAD_ENTRY*>(buf.data() + sizeof(PRY_VAD_HDR));
         for (UINT32 i = 0; i < hdr->Count; i++) {
-            out.push_back({e[i].StartVA, e[i].EndVA, e[i].Protect, e[i].VadType, e[i].CommitCharge});
+            out.push_back({e[i].StartVA, e[i].EndVA, e[i].Protect, e[i].VadType, e[i].CommitCharge,
+                           e[i].Flags, e[i].RawProtection});
         }
         return true;
     }

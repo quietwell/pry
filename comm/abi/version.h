@@ -159,6 +159,13 @@ extern "C" {
 //     START of a syscall-class session. PRY_TRACE_STATS_OUT grows from 256 to
 //     312 bytes: the Syscall* counters sit at 256..311. Offsets 0..255 are
 //     unchanged; the M1..M6 IOCTLs and records are unchanged.
+//     VAD_LIST (no bump, layout-compatible): PRY_VAD_ENTRY.Reserved (UINT64)
+//     is now {UINT32 Flags; UINT32 RawProtection}; sizeof stays 40. Drivers
+//     predating this leave both 0, so the agent/orchestrator gate on
+//     PRY_VAD_F_EXT_VALID (set only by new drivers) before trusting Protect
+//     (fixed MI->Win32 table, comm/abi/vad_prot.h) or the PRIVATE/MEM_COMMIT
+//     bits. CommitCharge is now masked to 31 bits (MemCommit no longer leaks
+//     in). The PRY_VAD_TYPE_* names were corrected to nt!_MI_VAD_TYPE.
 #define PRY_ABI_VERSION 19
 
 #define PRY_DEVICE_TYPE 0x00008325

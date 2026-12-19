@@ -133,8 +133,12 @@ async def _capture_vad_summary(sdk, pid_include: list[int],
     """Per-process VAD stat rollup — cheap enough for a snapshot.
 
     Returns one row per pid: total VAD count, count of PAGE_EXECUTE_*, count
-    of Private (no backing file). Callers who want the full VAD list should
-    use mem_rw(action='vad', pid=N) directly.
+    of Private (no backing file). The protection counts come from the VAD's
+    ALLOCATION-time protection (VirtualProtect never updates it); ``private``
+    is only counted from drivers that report the PrivateMemory bit (without
+    it, VadNone rows are ``private_or_mapped`` and counted separately).
+    Callers who want the full VAD list should use
+    memory_manage(action='vad', pid=N) directly.
     """
     kernel_view = sdk.mem.view("kernel")
     client = kernel_view.client
@@ -147,7 +151,7 @@ async def _capture_vad_summary(sdk, pid_include: list[int],
     out: list[dict] = []
     for pid in pids:
         try:
-            entries = await client.mem_vad(pid)
+            entries = await client.vad_list(pid)
         except Exception as exc:
             out.append({"pid": pid, "error": str(exc)})
             continue
@@ -156,6 +160,7 @@ async def _capture_vad_summary(sdk, pid_include: list[int],
         rwx = 0
         exec_read = 0
         private = 0
+        private_or_mapped = 0
         for e in entries:
             protect = int(e.get("protect", 0))
             vad_type = int(e.get("vad_type", 0))
@@ -164,10 +169,14 @@ async def _capture_vad_summary(sdk, pid_include: list[int],
                 rwx += 1
             if base == 0x20:                # PAGE_EXECUTE_READ
                 exec_read += 1
-            if vad_type == 0:               # private
-                private += 1
+            if vad_type == 0:               # VadNone: private OR mapped
+                if e.get("ext_valid"):
+                    private += 1 if e.get("private_memory") else 0
+                else:
+                    private_or_mapped += 1
         out.append({"pid": pid, "total_vad": total, "rwx": rwx,
-                    "exec_read": exec_read, "private": private})
+                    "exec_read": exec_read, "private": private,
+                    "private_or_mapped": private_or_mapped})
     out.sort(key=lambda r: r["pid"])
     return out
 

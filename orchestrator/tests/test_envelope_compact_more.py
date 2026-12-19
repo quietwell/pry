@@ -154,16 +154,30 @@ def test_compact_handles_on_at_normal():
 
 def test_compact_vad():
     env = _mk("memory_manage", "vad", {"items": [
-        {"start": 0x10000, "end": 0x20000, "protect": 0x40,
-         "vad_type": 2, "commit_charge": 4096},
+        {"start": 0x10000, "end": 0x20000, "alloc_protect": 0x40,
+         "alloc_protect_decoded": "PAGE_EXECUTE_READWRITE",
+         "vad_type": 2, "vad_type_decoded": "VadImageMap",
+         "mem_type": "image", "private": False, "commit_charge": 4096},
     ]})
     _finalize_compact(env)
     (line,) = env["data"]["items"]
     assert isinstance(line, str)
     assert "0x10000-0x20000" in line
-    assert "protect=0x40" in line
-    assert "type=2" in line
+    # decoded names, not the raw 0x40 / type=2 that read as "mapped"
+    assert "alloc=PAGE_EXECUTE_READWRITE" in line
+    assert "type=image(VadImageMap)" in line
     assert "commit=4096" in line
+
+
+def test_compact_vad_legacy_rows_still_render():
+    env = _mk("memory_manage", "vad", {"items": [
+        {"start": 0x10000, "end": 0x20000, "protect": 0x40,
+         "vad_type": 2, "commit_charge": 4096},
+    ]})
+    _finalize_compact(env)
+    (line,) = env["data"]["items"]
+    assert "alloc=PAGE_EXECUTE_READWRITE" in line
+    assert "type=VadImageMap" in line
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +346,7 @@ def test_compact_transforms_registry_completeness():
         ("memory_manage", "disasm"),
         ("memory_manage", "handles"),
         ("memory_manage", "vad"),
+        ("memory_manage", "regions"),
         ("memory_manage", "heaps"),
         ("memory_manage", "exports"),
         ("memory_manage", "imports"),

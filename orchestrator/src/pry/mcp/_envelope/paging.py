@@ -89,6 +89,41 @@ def apply_page_opts(
     return sliced, len(sliced), filtered_total, next_offset, next_offset > 0
 
 
+def _looks_hex(needle: str) -> bool:
+    """``0x…`` with at least one hex digit and nothing else."""
+    if len(needle) < 3 or not needle.startswith("0x"):
+        return False
+    try:
+        int(needle, 16)
+    except ValueError:
+        return False
+    return True
+
+
+def _hex_row_match(row: Any, needle: str) -> bool:
+    """Substring match over ``str(row)`` PLUS the hex rendering of every
+    integer field value. Rows are filtered while addresses are still
+    decimal ints (hexify runs later), so ``filter='0x7ff6…'`` would
+    otherwise never match ``start: 140699…``. A hex needle matches the
+    ``0x…`` rendering of any int (substring), at any dict nesting depth
+    of plain dicts/lists."""
+    if needle in str(row).lower():
+        return True
+
+    def _walk(v: Any) -> bool:
+        if isinstance(v, bool):
+            return False
+        if isinstance(v, int):
+            return v >= 0 and needle in f"0x{v:x}"
+        if isinstance(v, dict):
+            return any(_walk(x) for x in v.values())
+        if isinstance(v, (list, tuple)):
+            return any(_walk(x) for x in v)
+        return False
+
+    return _walk(row)
+
+
 def _filter_rows(rows: list, spec: Any) -> list:
     """Filter `rows` by a substring/predicate spec. Str -> substring match
     over `str(row)`. Dict -> AND of {field: needle} where needle can be a
@@ -97,6 +132,8 @@ def _filter_rows(rows: list, spec: Any) -> list:
         return rows
     if isinstance(spec, str):
         needle = spec.lower()
+        if _looks_hex(needle):
+            return [r for r in rows if _hex_row_match(r, needle)]
         return [r for r in rows if needle in str(r).lower()]
     if isinstance(spec, dict):
         import re as _re

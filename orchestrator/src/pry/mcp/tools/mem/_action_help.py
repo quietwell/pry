@@ -120,9 +120,35 @@ _MEMORY_ACTION_HELP = {
                      "example": "memory_manage(action='pattern_scan', pid=1234, "
                                 "base='ntoskrnl.exe', "
                                 "pattern='4C 8B ?? 15')"},
-    "vad": {"one_liner": "VAD / memory-region map for a process",
-            "key_args": "pid, filter",
-            "example": "memory_manage(action='vad', pid=1234)"},
+    "vad": {"one_liner": "VAD tree for a process: ALLOCATION-time protection "
+                         "(alloc_protect — VirtualProtect never updates it), "
+                         "vad_type + mem_type (image|private|mapped), "
+                         "commit_charge. For current protection use regions. "
+                         "filter dict keys: address (containing VAD), "
+                         "start/end/range (overlap), mem_type, vad_type, "
+                         "alloc_protect, min_size — unknown keys are a "
+                         "bad_arg; a string filter is a substring match "
+                         "(0x… needles also match integer fields). "
+                         "address= returns the containing VAD",
+            "key_args": "pid, filter, address, summary",
+            "example": "memory_manage(action='vad', pid=1234, "
+                       "filter={'mem_type': 'image'})"},
+    "regions": {"one_liner": "VirtualQueryEx region map: CURRENT protection "
+                             "(protect), allocation_protect, state "
+                             "(MEM_COMMIT/RESERVE/FREE), type "
+                             "(MEM_IMAGE/MAPPED/PRIVATE) + mem_type label. "
+                             "Answers 'image RX vs private RX' (the VAD "
+                             "cannot). Falls back to driver VAD rows with "
+                             "source='vad' + a warning when the process "
+                             "cannot be opened. filter dict keys: address, "
+                             "start/end/range, mem_type|type, state, "
+                             "protect (e.g. 'EXECUTE'), alloc_protect, "
+                             "min_size, include_free, include_reserve; "
+                             "want_names=true adds mapped_file (NT path)",
+                "key_args": "pid, address, size, filter, want_names, summary",
+                "example": "memory_manage(action='regions', pid=1234, "
+                           "filter={'protect': 'EXECUTE', 'mem_type': "
+                           "'private'})"},
     "handles": {"one_liner": "MOVED → object_manage(action='handles'). "
                              "handle table for a pid (pid=4 = kernel "
                              "objects; prefer summary=true under load)",
