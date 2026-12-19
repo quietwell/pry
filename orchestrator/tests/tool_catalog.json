@@ -202,6 +202,7 @@
         "detached_kill",
         "detached_status",
         "detached_tail",
+        "detached_wait",
         "read_console",
         "run_cmd",
         "run_detached",
@@ -236,6 +237,7 @@
         "read_artifact",
         "tail",
         "upload",
+        "write",
         "yara"
       ],
       "alias_of": null,
@@ -435,7 +437,8 @@
         "list",
         "mitigations",
         "resume",
-        "suspend"
+        "suspend",
+        "wait"
       ],
       "alias_of": null,
       "readonly": false,

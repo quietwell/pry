@@ -26,6 +26,103 @@ from ._common import (
 _HASH_BY_DIGEST_LEN = {64: "sha256", 40: "sha1", 32: "md5"}
 _HASH_ALGOS = ("sha256", "sha1", "md5")
 
+# STATUS_PARTIAL_COPY / ERROR_PARTIAL_COPY: the driver's
+# MmCopyVirtualMemory copied 0 bytes (a short copy completes as success).
+_PARTIAL_COPY_MARKERS = ("GLE=299", "PARTIAL_COPY", "0X8000000D")
+#: one retry after this pause — a protection flip / VAD change / page in
+#: transition on the target settles in well under it.
+_USER_READ_RETRY_S = 0.03
+
+
+def _looks_partial_copy(msg: str) -> bool:
+    m = (msg or "").upper()
+    return any(t in m for t in _PARTIAL_COPY_MARKERS)
+
+
+async def _user_read_retry(c, pid: int, addr: int, n: int, *,
+                           allow_fault: bool, timeout_s: float
+                           ) -> tuple[bytes, dict[str, Any]]:
+    """User-space read with ONE automatic retry on a 0-byte partial copy.
+
+    A committed, previously readable page can refuse one
+    MmCopyVirtualMemory (guard/noaccess flip by the target, page in
+    transition, a suspended process's compressed page). Re-reading once
+    after a short pause clears the transient case; a second failure
+    raises for the caller's diagnostic path. Returns ``(data, meta)``
+    with the agent's ``read_path`` / ``driver_error`` when it reports
+    them (user_read_fallback_version >= 1) and ``retried: 1`` when the
+    retry was needed."""
+    import asyncio as _asyncio
+
+    async def _once() -> tuple[bytes, dict[str, Any]]:
+        try:
+            got = await c.mem_read(pid, addr, n, "user",
+                                   allow_fault=allow_fault,
+                                   timeout=timeout_s or None,
+                                   want_meta=True)
+        except TypeError:
+            # a client (or test double) without the meta kwarg
+            got = await c.mem_read(pid, addr, n, "user",
+                                   allow_fault=allow_fault,
+                                   timeout=timeout_s or None)
+        if isinstance(got, tuple):
+            data, meta = got
+            return bytes(data), dict(meta or {})
+        return bytes(got), {}
+
+    try:
+        return await _once()
+    except Exception as exc:  # noqa: BLE001 - only the partial-copy class retries
+        if not _looks_partial_copy(str(exc)):
+            raise
+    await _asyncio.sleep(_USER_READ_RETRY_S)
+    data, meta = await _once()
+    meta["retried"] = 1
+    return data, meta
+
+
+async def _user_partial_copy_err(ctx, c, *, pid: int, addr: int, size: int,
+                                 exc: Exception) -> dict[str, Any]:
+    """Error envelope for a user read that refused twice — with the
+    region the address sits in, so guard/noaccess/decommit is visible,
+    and the driver-free sibling view as the next try."""
+    out: dict[str, Any] = {
+        "ok": False, "kind": "partial_read",
+        "error": f"read: {exc}",
+        "address": hex(addr), "pid": pid, "size": size, "retried": 1,
+        "hint": ("the page refused the read twice (0 bytes copied): it is "
+                 "not readable right now — guard/noaccess protection, a "
+                 "decommit, or a page in transition. Check `region` below; "
+                 "memory_manage(action='vad', pid=…) shows the map. "
+                 "partial=true does not help on a 0-byte copy."),
+    }
+    try:
+        rows = await c.vad_list(pid)
+    except Exception:  # noqa: BLE001 - the diagnostic is best-effort
+        rows = []
+    for r in rows or []:
+        try:
+            lo = int(r.get("start") or r.get("base") or 0)
+            hi = int(r.get("end") or 0) or lo + int(r.get("size") or 0)
+        except (TypeError, ValueError):
+            continue
+        if lo <= addr < hi:
+            out["region"] = {k: r.get(k) for k in
+                             ("start", "end", "base", "size", "protect",
+                              "state", "type", "vad_type", "commit")
+                             if r.get(k) not in (None, "")}
+            break
+    try:
+        from .._runtime.driver_gate import sibling_view
+        sib = sibling_view(ctx, "", kind="user")
+    except Exception:  # noqa: BLE001
+        sib = ""
+    if sib:
+        out["sibling_view"] = sib
+        out["hint"] += (f" The driver-free view reads through "
+                        f"ReadProcessMemory: retry with name={sib!r}.")
+    return out
+
 
 def _apply_hash(payload: dict, data: bytes, algo: str, compare: str) -> None:
     """Replace the raw bytes with a digest (plan fix #6).
@@ -314,6 +411,7 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
                   else []))}
         _apply_hash(payload, data, hash, compare_hash)
         return _j(payload)
+    _user_meta: dict[str, Any] = {}
     try:
         # vNEXT T3.1 (PR#5): allow_mmio opts the physical read
         # out of the default-deny guard. want_meta=True surfaces
@@ -326,12 +424,20 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
                 allow_fault=allow_fault, want_meta=True,
                 allow_mmio=True,
                 timeout=timeout_s or None)
+        elif space == "user":
+            _mmio_meta = {}
+            data, _user_meta = await _user_read_retry(
+                c, pid, addr, n, allow_fault=allow_fault,
+                timeout_s=timeout_s)
         else:
             _mmio_meta = {}
             data = await c.mem_read(pid, addr, n, space,
                                     allow_fault=allow_fault,
                                     timeout=timeout_s or None)
     except Exception as exc:  # noqa: BLE001 - point kernel-read INVALID_ADDRESS at dt/decode
+        if space == "user" and _looks_partial_copy(str(exc)):
+            return _j(await _user_partial_copy_err(
+                ctx, c, pid=pid, addr=addr, size=n, exc=exc))
         # vNEXT T3.1 (PR#5): STATUS_ACCESS_DENIED on a physical
         # read without allow_mmio means the driver guard tripped
         # on an out-of-RAM address. Surface the dedicated kind
@@ -357,6 +463,10 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
     payload: dict[str, Any] = {"address": hex(addr),
                                 "size": len(data),
                                 "hex": data.hex()}
+    if space == "user":
+        for k in ("read_path", "driver_error", "retried"):
+            if _user_meta.get(k):
+                payload[k] = _user_meta[k]
     # vNEXT T3.1 (PR#5): warn when allow_mmio was asked but
     # this orchestrator was built against pre-T3.1 proto
     # bindings. The agent cannot see the flag so the read

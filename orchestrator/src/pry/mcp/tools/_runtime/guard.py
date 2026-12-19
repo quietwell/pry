@@ -409,7 +409,11 @@ async def _guard_body(ctx, tool: str, action: str, args: dict[str, Any],
         ctx.session.assert_allowed(tool, action, args)
         # Fix-05 item 3: a fresh cross-view routing log per tool call.
         ROUTED_VIA.set(None)
-        result = await fn()
+        # A read-only verb that hit a driver which vanished mid-session
+        # is loaded-and-retried ONCE on a machine tagged auto_driver_load
+        # (driver_gate.call_with_driver_recovery); otherwise a plain call.
+        from .driver_gate import call_with_driver_recovery as _cwdr
+        result = await _cwdr(ctx, tool, action, args, fn)
         outcome.update(ok=True, error="", status="ok")
     except (PermissionError, TargetNotAllowedError, IdaBridgeError,
             GhidraBridgeError, PluginError) as exc:

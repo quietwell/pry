@@ -85,6 +85,14 @@ class MemMixin:
         if want_meta:
             meta = {"read_bytes": msg.read_bytes,
                     "first_bad_offset": getattr(msg, "first_bad_offset", 0)}
+            # user_read_fallback_version >= 1: which path served a user
+            # read ("driver" | "rpm" | "rpm_after_driver_error").
+            rp = str(getattr(msg, "read_path", "") or "")
+            if rp:
+                meta["read_path"] = rp
+                de = str(getattr(msg, "driver_error", "") or "")
+                if de:
+                    meta["driver_error"] = de
             if allow_mmio and not has_field:
                 # Caller asked for the opt-in but this orchestrator was
                 # built against pre-T3.1 proto bindings — the agent will

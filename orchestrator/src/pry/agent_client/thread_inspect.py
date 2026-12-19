@@ -157,3 +157,66 @@ class ThreadInspectMixin:
             "error": err or (msg.status.error if not msg.status.ok else ""),
             "has_fiber_data": bool(msg.has_fiber_data),
         }
+
+    async def thread_columns(self, tids: list[int],
+                             mask: int) -> dict[int, dict[str, Any]] | None:
+        """Batched user-view columns (``ThreadInspect.Columns``,
+        ``thread_columns_version >= 1``). ``mask`` bits: 1 impersonation,
+        2 com_apartment, 4 rpc_usage, 8 power_throttling, 16 fiber.
+
+        Returns ``{tid: {column: <the same dict the per-tid wrapper
+        returns>}}``, or ``None`` when this agent does not serve the RPC
+        (older agent or stub) — the caller then falls back to the per-tid
+        fan-out. Never raises for an RPC-level refusal."""
+        if self._ti_stub() is None or not hasattr(pb, "ThreadColumnsRequest") \
+                or not hasattr(self.thread_inspect, "Columns"):
+            return None
+        try:
+            msg = await self._call(
+                self.thread_inspect.Columns,
+                pb.ThreadColumnsRequest(tids=[int(t) for t in tids],
+                                        mask=int(mask)))
+        except Exception as exc:  # noqa: BLE001 - UNIMPLEMENTED et al.
+            if "UNIMPLEMENTED" in str(exc) or "unimplemented" in str(exc).lower():
+                return None
+            raise
+        if not msg.status.ok:
+            return None
+
+        def _base(sub) -> dict[str, Any]:
+            err = (sub.error or "").strip()
+            return {"ok": bool(sub.status.ok and not err),
+                    "error": err or (sub.status.error
+                                     if not sub.status.ok else "")}
+
+        out: dict[int, dict[str, Any]] = {}
+        for row in msg.rows:
+            cols: dict[str, Any] = {}
+            if mask & 1 and row.HasField("impersonation"):
+                m = row.impersonation
+                cols["impersonation"] = {
+                    **_base(m), "present": bool(m.present),
+                    "user": str(m.user or ""), "level": str(m.level or ""),
+                    "is_self": bool(m.is_self), "sid": str(m.sid or "")}
+            if mask & 2 and row.HasField("com_apartment"):
+                m = row.com_apartment
+                cols["com_apartment"] = {
+                    **_base(m), "type": str(m.type or ""),
+                    "flags": list(m.flags), "teb_rfo": int(m.teb_rfo)}
+            if mask & 4 and row.HasField("rpc_usage"):
+                m = row.rpc_usage
+                cols["rpc_usage"] = {
+                    **_base(m), "in_rpc_call": bool(m.in_rpc_call),
+                    "server": str(m.server or ""),
+                    "chain_length": int(m.chain_length)}
+            if mask & 8 and row.HasField("power_throttling"):
+                m = row.power_throttling
+                cols["power_throttling"] = {
+                    **_base(m), "control_mask": int(m.control_mask),
+                    "state_mask": int(m.state_mask)}
+            if mask & 16 and row.HasField("fiber"):
+                m = row.fiber
+                cols["fiber"] = {**_base(m),
+                                 "has_fiber_data": bool(m.has_fiber_data)}
+            out[int(row.tid)] = cols
+        return out

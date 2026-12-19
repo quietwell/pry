@@ -75,7 +75,11 @@ _BIN_ACTION_HELP = {
                           "include_section_slack",
               "example": "bin_manage(action='caves', "
                          "module='ntdll.dll', pid=4812, min_size=32)"},
-    "imports": {"one_liner": "import table grouped by DLL",
+    "imports": {"one_liner": "flat import rows (dll, name|ordinal, "
+                             "thunk_va; live source adds iat_value = the "
+                             "bound slot content) — filter={'dll': …} "
+                             "narrows; module_manage(action='imports') "
+                             "adds the resolved module + hook check",
                 "key_args": "path | sha256 | module+pid",
                 "example": "bin_manage(action='imports', sha256='...')"},
     "exports": {"one_liner": "export table",
@@ -134,7 +138,12 @@ _BIN_ACTION_HELP = {
     "funcs": {"one_liner": "function inventory (paged)",
               "key_args": "path | sha256 | module+pid, limit, offset",
               "example": "bin_manage(action='funcs', sha256='...')"},
-    "disasm_func": {"one_liner": "disassemble one function",
+    "disasm_func": {"one_liner": "disassemble one function (a big "
+                                 "image with a cold cache recovers just "
+                                 "this function inline, mode="
+                                 "'single_function'; a raw live range: "
+                                 "memory_manage(action='disasm', "
+                                 "address, size))",
                     "key_args": "path | sha256 | module+pid, func",
                     "example": "bin_manage(action='disasm_func', "
                                "sha256='...', func='0x1000')"},
@@ -217,6 +226,7 @@ _MAX_SOURCE_BYTES = 256 * 1024 * 1024  # refuse to ingest past this
 # scalar values.)
 _BIN_ADDR_KEYS = frozenset({
     "entry_va", "handler_va", "site_va", "function_va", "thunk_va",
+    "iat_value",
     "fastio_dispatch_va", "image_base", "driver_start", "driver_object",
     "expected_rva", "live", "rva", "from", "to", "target", "driver_size",
     # Gadget scan / emulation validation surfaces.
@@ -378,6 +388,14 @@ def register(mcp, ctx: Context) -> None:
                         return _jh(out)
                     return _jh(_be.ajob_status(job["analyze_id"],
                                                current_client_id()))
+                # disasm_func / cfg on one function: recover just that
+                # function inline instead of queueing a whole-image job.
+                fast = await asyncio.to_thread(
+                    _be.single_function_fast_path, action, data, img,
+                    img_base, func, budget, refresh=refresh, sha=data_sha)
+                if fast is not None:
+                    fast["origin"] = origin
+                    return _jh(fast)
                 gated = _be.maybe_start_job(
                     action, data, img, img_base, budget, origin,
                     current_client_id(), refresh=refresh, sha=data_sha)
@@ -419,6 +437,8 @@ def register(mcp, ctx: Context) -> None:
                                  include_section_slack=(
                                      include_section_slack),
                                  origin=origin,
+                                 live_pid=int(pid or 0),
+                                 live_module=str(module or ""),
                                  data_sha=data_sha)
 
         return await _guard(ctx, "bin_manage", action, args, run)
@@ -935,7 +955,8 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
                   align: int = 0, sections: str = "",
                   include_section_slack: bool = False,
                   origin: str = "",
-                  salvage: dict | None = None, data_sha: str = "") -> str:
+                  salvage: dict | None = None, data_sha: str = "",
+                  live_pid: int = 0, live_module: str = "") -> str:
     """Route one bin_manage action to its analysis pass."""
     from ...analysis import caps as _caps
     from ...analysis import entropy as _entropy
@@ -1083,16 +1104,36 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
                            "cannot be told from one between functions")
         return _jh(res)
     if action == "imports":
+        # A live image (source='memory', image layout) holds the BOUND IAT:
+        # the slot value is the resolved target, already in the pulled
+        # buffer — read it here at zero RPC cost. A file-layout artifact's
+        # slot holds the unbound hint/name RVA, which would mislead, so the
+        # column is live-only.
+        live = str(origin).startswith("memory:") and img.layout == "image"
+        ptr = 8 if img.pe32_plus else 4
         rows = []
         for d in img.imports:
             for e in d["entries"]:
-                rows.append({
+                row = {
                     "dll": d["dll"], "delayed": d["delayed"],
                     "name": e["name"],
                     "ordinal": e["ordinal"],
                     "thunk_va": img_base + e["thunk_rva"],
-                })
-        return _jh(_list_envelope(rows, kind="imports", **list_kw))
+                }
+                if live:
+                    raw = img.read_rva(e["thunk_rva"], ptr)
+                    if len(raw) == ptr:
+                        row["iat_value"] = int.from_bytes(raw, "little")
+                rows.append(row)
+        extras = None
+        if live:
+            extras = {"see_also": {
+                "tool": "module_manage", "action": "imports",
+                "args": {"pid": live_pid, "module": live_module},
+                "why": ("resolved module per slot + hook check "
+                        "(iat_value here is the raw slot content)")}}
+        return _jh(_list_envelope(rows, kind="imports", extras=extras,
+                                  **list_kw))
     if action == "exports":
         rows = [dict(e) for e in img.exports]
         # For source="memory" the parse-time `va` used the header's
@@ -1240,6 +1281,11 @@ def _info(img) -> dict:
         "sections": len(img.sections),
         "imports_dlls": len(img.imports),
         "imports_total": sum(len(d["entries"]) for d in img.imports),
+        # delay-load entries are in imports_total but not in the loader's
+        # bound IAT walk (module_manage imports), which is why the two
+        # totals differ by this much.
+        "imports_delayed": sum(len(d["entries"]) for d in img.imports
+                               if d.get("delayed")),
         "exports_total": len(img.exports),
         "signed": bool(img.cert_size),
         "cert_size": img.cert_size,

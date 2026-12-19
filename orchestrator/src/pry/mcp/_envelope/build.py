@@ -57,8 +57,6 @@ def envelope_ok(
         env["tool"] = tool
     if action:
         env["action"] = action
-    env["data"] = data
-
     summary: dict[str, Any] = {}
     if elapsed_ms is not None:
         summary["elapsed_ms"] = int(elapsed_ms)
@@ -72,8 +70,13 @@ def envelope_ok(
         summary["next_cursor"] = str(next_cursor)
     if next_page is not None:
         summary["next_page"] = int(next_page)
+    # ``summary`` goes BEFORE ``data``: on a long list the page counters
+    # (item_total, truncated, next_cursor) used to be the last thing in
+    # the response, after every row, where a reader skimming 64 rows
+    # concluded the list was simply truncated with no cursor.
     if summary:
         env["summary"] = summary
+    env["data"] = data
 
     warn_list = [str(w) for w in warnings]
     if warn_list:
@@ -397,4 +400,26 @@ def finalize(env: dict, *, opts: EnvelopeOpts | None = None) -> dict:
     except (TypeError, ValueError):
         # A payload we can't serialize will surface elsewhere; don't mask.
         pass
+    _summary_before_data(env)
     return env
+
+
+def _summary_before_data(env: dict) -> None:
+    """Re-seat ``summary`` ahead of ``data`` (in place, order only).
+
+    ``envelope_ok`` already builds it that way, but a summary created
+    later (``setdefault`` above, spill, coercion) lands at the end — after
+    every row of a long list, where nobody reads it."""
+    if "summary" not in env or "data" not in env:
+        return
+    keys = list(env)
+    if keys.index("summary") < keys.index("data"):
+        return
+    items = list(env.items())
+    env.clear()
+    for k, v in items:
+        if k == "data":
+            env["summary"] = dict(items)["summary"]
+            env["data"] = v
+        elif k != "summary":
+            env[k] = v

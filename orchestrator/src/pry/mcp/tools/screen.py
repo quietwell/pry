@@ -54,19 +54,25 @@ _DESKTOP_ACTION_HELP_INTERNAL = {
                              "rects, placement, z-order, pid/tid, flags, "
                              "dpi); include_children recurses "
                              "EnumChildWindows, include_props attaches "
-                             "an EnumPropsExW walk per node",
+                             "an EnumPropsExW walk per node (both need "
+                             "agent window_walk_version>=1; older agents "
+                             "answer top-level only, with a warning)",
                 "key_args": "pid, process_name, query, include_hidden, "
                             "include_details, include_children, "
-                            "include_props",
+                            "include_props, limit, offset|cursor, fields "
+                            "(any of the last three -> flat pageable "
+                            "window rows instead of process groups)",
                 "example": "desktop_manage(action='windows', "
-                           "include_hidden=True)"},
+                           "include_hidden=True, limit=50, "
+                           "fields=['hwnd','pid','title'])"},
     "displays": {"one_liner": "list attached displays (device name, "
                               "primary, active, rects)",
                  "key_args": "none",
                  "example": "desktop_manage(action='displays')"},
     "window_props": {"one_liner": "EnumPropsExW walk on one HWND; "
                                    "message-free, safe against hung UI "
-                                   "threads",
+                                   "threads (agent window_walk_version"
+                                   ">=1; older agents: not_implemented)",
                       "key_args": "hwnd, include_values",
                       "example": "desktop_manage(action='window_props', "
                                  "hwnd='0x10234')"},
@@ -169,7 +175,65 @@ def _lean_window(w: dict) -> dict:
     Keys absent in ``w`` are omitted (not defaulted) so the serialized
     envelope keeps the same "populated-only" shape it had before,
     apart from the dropped Win32-plumbing fields."""
-    return {k: w[k] for k in _LEAN_WINDOW_FIELDS if k in w}
+    out = {k: w[k] for k in _LEAN_WINDOW_FIELDS if k in w}
+    # ``children`` / ``props`` only exist when include_children /
+    # include_props asked for them (agent window_walk_version >= 1) — keep
+    # them on the lean path too; children are projected recursively.
+    for k in ("children", "props"):
+        if k in w:
+            out[k] = w[k]
+    if isinstance(out.get("children"), list):
+        out["children"] = [_lean_window(ch) if isinstance(ch, dict) else ch
+                           for ch in out["children"]]
+    return out
+
+
+def _filter_procs_by_pid(procs: list, pid: int) -> list:
+    """Keep only ``pid``'s group / windows. The agent's session-1 worker
+    forced pid to 0 in list mode (window_walk_version 0), so ``windows``
+    and ``window_by_thread`` returned EVERY process's windows for
+    ``pid=``; filtering here makes old agents correct and is a no-op on a
+    fixed one."""
+    if not pid:
+        return procs or []
+    out: list = []
+    for g in procs or ():
+        if int(g.get("pid") or 0) == int(pid):
+            out.append(g)
+            continue
+        wins = [w for w in (g.get("windows") or ())
+                if int(w.get("pid") or 0) == int(pid)]
+        if wins:
+            out.append(dict(g, windows=wins))
+    return out
+
+
+def _flat_window_rows(procs: list) -> list[dict]:
+    """``processes[].windows[]`` → one row per window, each carrying its
+    ``pid`` / ``process_name`` — the pageable shape behind limit/offset/
+    fields."""
+    rows: list[dict] = []
+    for g in procs or ():
+        for w in g.get("windows") or ():
+            r = dict(w)
+            r.setdefault("pid", g.get("pid"))
+            r.setdefault("process_name", g.get("process_name"))
+            rows.append(r)
+    return rows
+
+
+async def _window_walk_version(c) -> int:
+    """``StatusResponse.window_walk_version`` (0 when absent/unknown)."""
+    try:
+        st = await c.status()
+        return int(st.get("window_walk_version") or 0)
+    except Exception:  # noqa: BLE001 - unknown == not implemented
+        return 0
+
+
+_WALK_MISSING = ("this agent predates window_walk_version (top-level "
+                 "windows only): {flags} {verb} not implemented and "
+                 "returned nothing for {it} — redeploy the agent")
 
 
 def _project_windows_procs(procs: list, include_details: bool) -> list:
@@ -247,7 +311,10 @@ def register(mcp, ctx: Context) -> None:
                             key: str = "",
                             repeat: int = 1,
                             force: bool = False,
-                            name: str = "") -> str:
+                            name: str = "",
+                            limit: int = 0,
+                            offset: int = 0,
+                            fields: list[str] | None = None) -> str:
         """Visual screen inspection of the target: capture screenshots
         (desktop via DXGI, window via WGC) for multimodal analysis, enumerate
         windows grouped by process with full metadata (class, style/exstyle,
@@ -288,15 +355,45 @@ def register(mcp, ctx: Context) -> None:
                                "error": res.get("error") or "list_windows_failed"})
                 data = _parse_windows_json(res)
                 procs = _project_windows_procs(
-                    data.get("processes") or [], include_details)
+                    _filter_procs_by_pid(data.get("processes") or [], pid),
+                    include_details)
                 total = sum(len(g.get("windows") or []) for g in procs)
-                return _j({"ok": True, "kind": "windows",
-                           "total_windows": total,
-                           "include_hidden": include_hidden,
-                           "include_details": include_details,
-                           "include_children": bool(include_children),
-                           "include_props": bool(include_props),
-                           "processes": procs})
+                warnings: list[str] = []
+                if include_children or include_props:
+                    if await _window_walk_version(c) < 1:
+                        flags = [f for f, on in (
+                            ("include_children", include_children),
+                            ("include_props", include_props)) if on]
+                        warnings.append(_WALK_MISSING.format(
+                            flags="/".join(flags), verb="is",
+                            it="any window"))
+                if limit or offset or fields:
+                    # Pageable flat rows: one per window, no spill of a
+                    # nested process-group payload with 8 preview rows.
+                    env = _list_envelope(
+                        _flat_window_rows(procs),
+                        tool="desktop_manage", action="windows",
+                        limit=limit, offset=offset, fields=fields or (),
+                        global_cap=ctx.cfg.mcp_max_items(),
+                        extras={"include_hidden": include_hidden,
+                                "include_details": include_details},
+                        warnings=warnings)
+                    if warnings:
+                        env["coverage"] = {"status": "partial",
+                                           "limits": ["not_implemented"]}
+                    return _j(env)
+                out = {"ok": True, "kind": "windows",
+                       "total_windows": total,
+                       "include_hidden": include_hidden,
+                       "include_details": include_details,
+                       "include_children": bool(include_children),
+                       "include_props": bool(include_props),
+                       "processes": procs}
+                if warnings:
+                    out["warnings"] = warnings
+                    out["coverage"] = {"status": "partial",
+                                       "limits": ["not_implemented"]}
+                return _j(out)
             if action == "window_props":
                 # EnumPropsExW walk on one
                 # HWND. Message-free (GetProp), safe against hung UI
@@ -307,6 +404,21 @@ def register(mcp, ctx: Context) -> None:
                                "error": "window_props: hwnd required"})
                 res = await c.list_window_props(
                     hwnd=hwnd_val, include_values=bool(include_values))
+                # An agent before window_walk_version 1 answers ok with an
+                # empty list for EVERY window — that reads as "no props".
+                # Refuse the empty answer from such an agent instead.
+                if res.get("ok") and not (res.get("props") or []) \
+                        and await _window_walk_version(c) < 1:
+                    return _j({"ok": False, "kind": "not_implemented",
+                               "error": ("window_props: this agent answers "
+                                         "an empty prop list for every "
+                                         "window (EnumPropsExW is not "
+                                         "implemented before "
+                                         "window_walk_version 1)"),
+                               "hwnd": hwnd_val,
+                               "hint": ("redeploy the agent "
+                                        "(scripts/update_target.py "
+                                        "--component agent)")})
                 if not res.get("ok"):
                     env = {"ok": False,
                            "kind": res.get("kind") or "window_props_failed",
@@ -358,7 +470,8 @@ def register(mcp, ctx: Context) -> None:
                     return _j({"ok": False, "kind": "error",
                                "error": res.get("error") or "list_windows_failed"})
                 data = _parse_windows_json(res)
-                procs = data.get("processes") or []
+                procs = _filter_procs_by_pid(data.get("processes") or [],
+                                             pid)
                 by_tid: dict[int, dict] = {}
                 for g in procs:
                     g_pid = int(g.get("pid") or 0)

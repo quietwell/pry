@@ -148,6 +148,15 @@ Useful cold-start / post-flap probes (no connected view required):
   find, run_detached, follow_start, submit, subscribe, access_trace_start,
   pointer_map_create, analyze) returns `next: {poll|result|cancel: {tool,
   action, args}}` — call those as given instead of guessing the verb.
+  Wait server-side instead of sleep-polling:
+  `exec_manage(action='detached_wait', handle_id=…, grep='READY')` and
+  `process_manage(action='wait', pid=…|filter='<image>')` block up to
+  `timeout_s` (cap 50 s).
+- **A sync run is not transactional.** `run_exe`/`run_cmd`/
+  `run_powershell`/`run_script` kill the whole process tree when
+  `timeout_ms` expires **or the call is aborted/deadline-exceeded** —
+  mid-action, no rollback. Anything with side effects belongs on
+  `run_detached`.
 - **Trust gate.** Actuator verbs on a machine below
   `security.min_trust_actuator` refuse until you pass `force=true`.
   Re-grade a machine with `machines_manage(action='set', machine='<m>',

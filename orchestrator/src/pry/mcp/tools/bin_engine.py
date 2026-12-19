@@ -616,6 +616,84 @@ def _resolve_func(analysis, view, func: Any):
     return analysis.function_at(va)
 
 
+#: actions the single-function fast path can serve without an inventory
+_FAST_ACTIONS = frozenset({"disasm_func", "cfg"})
+
+
+def _fast_func_va(view, func: Any) -> int:
+    """Resolve ``func`` to a VA WITHOUT a function inventory: an int / hex
+    string (an RVA when it is below the image size), or an export/PDB
+    name from the view. 0 = cannot resolve here."""
+    if func is None or func == "":
+        return 0
+    if isinstance(func, int):
+        va = func
+    else:
+        s = str(func).strip()
+        try:
+            va = int(s, 0)
+        except ValueError:
+            for st, nm in view.names.items():
+                if nm == s:
+                    return st
+            return 0
+    img = getattr(view, "img", None)
+    size = int(getattr(img, "size_of_image", 0) or 0)
+    base = int(getattr(view, "base_va", 0) or 0)
+    if va and size and va < size and base:
+        va += base                       # an RVA
+    return va if view.is_exec(va) else 0
+
+
+def single_function_fast_path(action: str, data: bytes, img, img_base: int,
+                              func: Any, budget: int, *, refresh: bool,
+                              sha: str = "") -> dict | None:
+    """``disasm_func`` / ``cfg`` on a big image with a cold cache: recover
+    just the one function (``Engine.recover_function`` — no image-wide
+    sweep, .pdata starts bound the walk as tail calls) instead of queueing
+    a whole-image inventory job and answering ``analysis_running``.
+
+    Returns the rendered response dict, or ``None`` to fall through to the
+    normal path (small image, warm cache, ``refresh=true``, an
+    unresolvable name, or a non-exec address)."""
+    if action not in _FAST_ACTIONS or refresh:
+        return None
+    from ...analysis import engine as _eng
+    view = _engine_view(None, data, img, img_base)
+    exec_bytes = sum(e - s for s, e in view.exec_ranges())
+    if exec_bytes <= _ENGINE_SYNC_MAX:
+        return None
+    key = (_sha(data, sha), view.base_va, int(budget))
+    with _CACHE_LOCK:
+        if key in _ANALYSIS_CACHE:
+            return None                  # warm — the full path is instant
+    va = _fast_func_va(view, func)
+    if not va:
+        return None
+    eng = _eng.Engine(view, budget=min(int(budget or 200_000), 200_000))
+    fn = eng.recover_function(va, other_starts=view.pdata_starts)
+    if fn is None or not fn.blocks:
+        return None
+    note = ("single-function mode: only this function was decoded (no "
+            "image-wide inventory) — call targets are named from exports/"
+            "PDB only and there are no inbound xrefs; "
+            "bin_manage(action='analyze', …) builds the full inventory")
+    if action == "disasm_func":
+        out = _render_function(eng.result, view, fn)
+    else:
+        nodes = [f"0x{a:X}" for a in sorted(fn.blocks)]
+        edges = []
+        for b in fn.blocks.values():
+            for dst, kind in b.edges:
+                if isinstance(dst, int) and dst in fn.blocks:
+                    edges.append({"from": b.start, "to": dst, "kind": kind})
+        out = {"function": fn.name, "start": fn.start,
+               "nodes": nodes, "edges": edges}
+    out.update({"ok": True, "kind": action, "mode": "single_function",
+                "truncated": bool(eng.result.truncated), "note": note})
+    return out
+
+
 def _render_function(analysis, view, fn) -> dict:
     """Function-bounded labeled listing — the `disasm_func` output shape."""
     lines = []

@@ -272,14 +272,59 @@ _ADDR_KEYS: frozenset[str] = frozenset({
 })
 
 
+def _kv_scalar(k: str, v: Any) -> str | None:
+    """One ``k=v`` token for a scalar, or ``None`` when the compact line
+    omits it (empties, a False flag). Address-ish ints render as hex."""
+    if v is None or v == "":
+        return None
+    if isinstance(v, bool):
+        return str(k) if v else None
+    if isinstance(v, int) and k.rsplit(".", 1)[-1] in _ADDR_KEYS:
+        return f"{k}={hex(v)}"
+    return f"{k}={v}"
+
+
+def _kv_tokens(k: str, v: Any) -> list[str]:
+    """Tokens for one row field. Scalars → ``k=v``. A one-level dict
+    (the thread include_* columns, small nested records) is flattened to
+    ``k.sub=v`` — or ``k=!reason`` when it is an ``{error: reason}``
+    sentinel — instead of being dropped: dropping it made opt-in columns
+    vanish from the default rendering after one RPC per row was spent on
+    them. A list of scalars → ``k=a|b|c``. Deeper nesting is still dropped
+    (re-request at verbosity='full')."""
+    if isinstance(v, dict):
+        if not v:
+            return []
+        if "error" in v and isinstance(v.get("error"), str) and v["error"]:
+            return [f"{k}=!{v['error']}"]
+        out: list[str] = []
+        for sk, sv in v.items():
+            if isinstance(sv, (dict, list)):
+                if isinstance(sv, list) and sv and all(
+                        not isinstance(x, (dict, list)) for x in sv):
+                    out.append(f"{k}.{sk}=" + "|".join(str(x) for x in sv))
+                continue
+            tok = _kv_scalar(f"{k}.{sk}", sv)
+            if tok:
+                out.append(tok)
+        return out
+    if isinstance(v, list):
+        if v and all(not isinstance(x, (dict, list)) for x in v):
+            return [f"{k}=" + "|".join(str(x) for x in v)]
+        return []
+    tok = _kv_scalar(k, v)
+    return [tok] if tok else []
+
+
 def _text_line_kv(rows: list) -> list[str]:
     """Generic row → ``"k=v k=v ..."`` renderer for list actions without a
     bespoke renderer. Lossless for scalar fields (every non-empty scalar is
-    kept); nested dict/list values are dropped (re-request at
-    verbosity="full"/"raw" to get them). Int values whose key names an
-    address/handle render as hex. Booleans render as a bare flag name when
-    true and are omitted when false. Much cheaper than a JSON row and
-    scannable in a terminal."""
+    kept); one-level dict values flatten to ``k.sub=v`` (``k=!reason`` for
+    an error sentinel) and scalar lists to ``k=a|b``; deeper nesting is
+    dropped (re-request at verbosity="full"/"raw" to get it). Int values
+    whose key names an address/handle render as hex. Booleans render as a
+    bare flag name when true and are omitted when false. Much cheaper than
+    a JSON row and scannable in a terminal."""
     out: list[str] = []
     for r in rows:
         if not isinstance(r, dict):
@@ -287,16 +332,59 @@ def _text_line_kv(rows: list) -> list[str]:
             continue
         parts: list[str] = []
         for k, v in r.items():
-            if isinstance(v, (dict, list)) or v is None or v == "":
+            parts.extend(_kv_tokens(str(k), v))
+        out.append(" ".join(parts))
+    return out
+
+
+# Keys the thread line prints itself (in a fixed order) — everything
+# else on the row follows through the generic kv rendering.
+_THREAD_LINE_OWN = frozenset({
+    "tid", "pid", "state", "state_name", "wait_reason", "wait_reason_name",
+    "base_priority", "start_va", "win32_start_va", "teb", "in_module",
+    "module", "attributed_on",
+    # the with_context register dump is ~20 keys per row: it stays a
+    # verbosity='full' payload rather than bloating every line.
+    "context_regs",
+})
+
+
+def _text_line_threads(rows: list) -> list[str]:
+    """Thread row → ``tid=… pid=… state=Waiting wait=UserRequest(6) prio=8
+    start=0x… w32=0x… [ntdll.dll] …include columns…``. The decoded names
+    come from ``state_name`` / ``wait_reason_name`` (set by the thread
+    handler); a bare number is printed when no name is known."""
+    out: list[str] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            out.append(str(r))
+            continue
+        parts: list[str] = []
+        for k in ("tid", "pid"):
+            if r.get(k) not in (None, ""):
+                parts.append(f"{k}={r[k]}")
+        if "state" in r or "state_name" in r:
+            parts.append(f"state={r.get('state_name') or r.get('state')}")
+        if "wait_reason" in r or "wait_reason_name" in r:
+            num = r.get("wait_reason")
+            nm = r.get("wait_reason_name")
+            parts.append(f"wait={nm}({num})" if nm and str(nm) != str(num)
+                         else f"wait={num}")
+        if r.get("base_priority") not in (None, ""):
+            parts.append(f"prio={r['base_priority']}")
+        for k, lbl in (("start_va", "start"), ("win32_start_va", "w32"),
+                       ("teb", "teb")):
+            v = r.get(k)
+            if v not in (None, "", 0, "0x0"):
+                parts.append(f"{lbl}={_fmt_hex_or_int(v)}")
+        if r.get("in_module") is True:
+            parts.append(f"[{r.get('module') or 'in_module'}]")
+        elif r.get("in_module") is False:
+            parts.append("[no_module]")
+        for k, v in r.items():
+            if k in _THREAD_LINE_OWN:
                 continue
-            if isinstance(v, bool):
-                if v:
-                    parts.append(str(k))
-                continue
-            if isinstance(v, int) and k in _ADDR_KEYS:
-                parts.append(f"{k}={hex(v)}")
-            else:
-                parts.append(f"{k}={v}")
+            parts.extend(_kv_tokens(str(k), v))
         out.append(" ".join(parts))
     return out
 
@@ -319,7 +407,7 @@ COMPACT_TRANSFORMS: dict[tuple[str, str], tuple[str, Any]] = {
     ("memory_manage", "imports"): ("items",   _text_line_imports),
     # generic kv-collapse for the other high-volume list actions.
     ("memory_manage", "process_list"):     ("items",  _text_line_kv),
-    ("memory_manage", "threads"):          ("items",  _text_line_kv),
+    ("memory_manage", "threads"):          ("items",  _text_line_threads),
     ("debug_manage", "threads"):    ("items",  _text_line_kv),
     ("debug_manage", "stacktrace"): ("items",  _text_line_kv),
     ("debug_manage", "regions"):    ("items",  _text_line_kv),

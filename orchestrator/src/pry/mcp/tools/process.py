@@ -28,7 +28,7 @@ from .._coverage import coverage as _coverage
 
 
 PROCESS_ACTIONS = [
-    "list", "get", "mitigations", "hidden",
+    "list", "get", "mitigations", "hidden", "wait",
     "kill", "suspend", "resume",
     "actions",
 ]
@@ -73,10 +73,88 @@ def _rewrite_process_get_taxonomy(result: Any) -> Any:
     return result
 
 
+#: process_manage(action='wait') budget cap — below the MCP deadline.
+_PROCESS_WAIT_MAX_S = 50.0
+_PROCESS_WAIT_POLL_S = 0.5
+
+
+async def _process_wait(c, *, pid: int, image: str,
+                        timeout_s: float) -> dict[str, Any]:
+    """Server-side wait, so a caller needs no sleep/poll loop:
+
+    * ``pid=N``  — until that process exits;
+    * ``filter='<image substring>'`` (no pid) — until a process whose
+      image name contains it appears that was NOT running when the wait
+      began (a (re)start), case-insensitive.
+
+    Polls the process list every 0.5 s within ``timeout_s`` (default 30,
+    cap 50). ``met: false`` = the budget ran out first."""
+    import time as _t
+    if not pid and not image:
+        return {"ok": False, "kind": "bad_arg",
+                "error": "wait: pid=<pid> (wait for exit) or "
+                         "filter='<image name>' (wait for a new process)"}
+    budget = min(float(timeout_s or 30.0), _PROCESS_WAIT_MAX_S)
+    needle = (image or "").lower()
+
+    async def _rows() -> list[dict]:
+        res = await c.mem_processes(full=True)
+        rows = (res.get("processes") if isinstance(res, dict) else res) or []
+        return [r for r in rows if isinstance(r, dict)]
+
+    def _name(r: dict) -> str:
+        return str(r.get("image_name") or r.get("name") or "").lower()
+
+    t0 = _t.monotonic()
+    polls = 0
+    baseline: set[int] = set()
+    if not pid:
+        baseline = {int(r.get("pid") or 0) for r in await _rows()
+                    if needle in _name(r)}
+        polls += 1
+    found: list[dict] = []
+    while True:
+        rows = await _rows()
+        polls += 1
+        if pid:
+            if not any(int(r.get("pid") or 0) == pid for r in rows):
+                break
+        else:
+            found = [{"pid": int(r.get("pid") or 0),
+                      "image_name": r.get("image_name") or r.get("name")}
+                     for r in rows if needle in _name(r)
+                     and int(r.get("pid") or 0) not in baseline]
+            if found:
+                break
+        if _t.monotonic() - t0 + _PROCESS_WAIT_POLL_S > budget:
+            break
+        await asyncio.sleep(_PROCESS_WAIT_POLL_S)
+    met = bool(found) if not pid else not any(
+        int(r.get("pid") or 0) == pid for r in rows)
+    out: dict[str, Any] = {
+        "ok": True, "condition": "exit" if pid else "spawn",
+        "met": met, "timed_out": not met,
+        "waited_s": round(_t.monotonic() - t0, 2), "polls": polls}
+    if pid:
+        out["pid"] = pid
+    else:
+        out["image"] = image
+        out["new_processes"] = found
+        out["already_running"] = sorted(baseline)
+    return out
+
+
 _PROCESS_ACTION_HELP = {
     "actions": {"one_liner": "this list — per-verb help",
                 "key_args": "none",
                 "example": "process_manage(action='actions')"},
+    "wait": {"one_liner": ("server-side wait (no sleep loop needed): "
+                           "pid=N until it exits, or filter='<image>' "
+                           "until a NEW process of that image appears; "
+                           "timeout_s default 30, cap 50"),
+             "key_args": "pid | filter, timeout_s",
+             "example": "process_manage(action='wait', filter='notepad.exe', "
+                        "timeout_s=45)"},
     "list": {"one_liner": ("process inventory + optional cmdline/context + "
                            "opt-in mitigations enrichment "
                            "(verify_mitigations=true fans out one "
@@ -492,10 +570,17 @@ def register(mcp, ctx: Context) -> None:
                 # helper stays shared.
                 result = await _mem_processes.handle_process_list(
                     ctx, c, with_cmdline=with_cmdline,
-                    filter={"pid": pid}, fields=fields, summary=False,
-                    limit=0, offset=0, max_results=1,
+                    filter="", fields=fields, summary=False,
+                    limit=0, offset=0, max_results=1, exact_pid=int(pid),
                 )
+                if isinstance(result, dict) and result.get("ok") is False:
+                    return _j(result)
                 return _rewrite_process_get_taxonomy(result)
+            if action == "wait":
+                return _j(await _process_wait(
+                    c, pid=int(pid or 0),
+                    image=filter if isinstance(filter, str) else "",
+                    timeout_s=timeout_s))
             if action == "hidden":
                 return await _mem_hidden_proc.handle_hidden_proc(
                     ctx, c, modes=modes,

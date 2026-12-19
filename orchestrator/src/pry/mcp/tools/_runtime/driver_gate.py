@@ -8,6 +8,8 @@ into the response so callers don't need a second round-trip.
 
 from __future__ import annotations
 
+from typing import Any
+
 from ..._error_enrich import enrich_error as _enrich_error
 from . import capabilities as _caps
 
@@ -140,6 +142,12 @@ async def _require_driver(ctx, tool: str, action: str,
                 "kind": "status_probe_failed",
                 "hint": "check target_manage(action='status')"}
     ds = str(st.get("driver_state", ""))
+    try:
+        note_driver_state(ctx, ctx.session.resolve_view_name(name),
+                          ds, present=bool(st.get("driver_present", False)),
+                          source=f"{tool}.{action} preflight")
+    except Exception:  # noqa: BLE001 - bookkeeping never fails a call
+        pass
     # driver_state is a string on the LLM side; the driver-absent
     # envelope wraps each flag as {value, confidence, source}. Accept both
     # legacy scalars and the new envelope shape.
@@ -186,7 +194,162 @@ async def _require_driver(ctx, tool: str, action: str,
     return None
 
 
+_LOADED_STATES = ("loaded", "DRIVER_SERVICE", "DRIVER_MANUAL_MAPPED")
+#: transitions kept per session (all views), newest last
+_DRIVER_LOG_CAP = 200
+
+
+def note_driver_state(ctx, view: str, state: str, *, present: bool = False,
+                      source: str = "") -> None:
+    """Remember the last driver state seen per view and log a transition
+    (loaded <-> absent) with when and what observed it, so a driver that
+    "dropped mid-session" can be placed on target_manage(action=
+    'timeline') next to the ops around it (a peer's driver_unload, an
+    agent restart, a reboot)."""
+    import time as _time
+    sess = ctx.session
+    last = getattr(sess, "_driver_state_last", None)
+    if last is None:
+        last = {}
+        setattr(sess, "_driver_state_last", last)
+    log = getattr(sess, "driver_state_log", None)
+    if log is None:
+        log = []
+        setattr(sess, "driver_state_log", log)
+    loaded = str(state) in _LOADED_STATES or bool(present)
+    prev = last.get(view)
+    last[view] = loaded
+    if prev is None or prev == loaded:
+        return
+    log.append({"ts": _time.time(), "view": view,
+                "from": "loaded" if prev else "absent",
+                "to": "loaded" if loaded else "absent",
+                "state": str(state), "observed_by": source})
+    del log[:-_DRIVER_LOG_CAP]
+
+
+#: Machine tag that opts ONE machine into driver auto-load (preflight,
+#: post-failure retry, new_boot reconnect) without flipping the global
+#: ``routing.auto_driver_load``. Set it on a lab box with
+#: ``machines_manage(action='set', machine=…, tags='lab,auto_driver_load')``
+#: — persisted in artifacts/targets.json, no restart. The trust gate
+#: (security.min_trust_actuator) still applies to the load itself.
+AUTO_DRIVER_LOAD_TAG = "auto_driver_load"
+
+
+def machine_opted_in(ctx, name: str = "") -> bool:
+    """Does the machine behind view *name* carry the auto-load tag?"""
+    try:
+        view = ctx.session.resolve_view_name(name)
+        machine = ctx.session.machine_of(view)
+        reg = getattr(ctx, "registry", None)
+        info = reg.describe(machine, ctx.cfg) if reg is not None else None
+    except Exception:  # noqa: BLE001 - unknown machine: not opted in
+        return False
+    tags = [str(t).strip().lower() for t in ((info or {}).get("tags") or [])]
+    return AUTO_DRIVER_LOAD_TAG in tags
+
+
+_DRIVER_GONE_MARKERS = ("PRYDRV", "DRIVER NOT LOADED", "DRIVER NOT PRESENT",
+                        "DRIVER_ABSENT")
+
+
+def looks_driver_gone(text: str) -> bool:
+    r"""The error text of a call that hit a vanished driver — the agent's
+    ``CreateFile(\\.\PryDrv) gle=2`` family (see _error_enrich)."""
+    t = (text or "").upper()
+    return any(m in t for m in _DRIVER_GONE_MARKERS)
+
+
+async def autoload_and_retry(ctx, tool: str, action: str, name: str,
+                             result: Any, rerun) -> Any:
+    """Post-call recovery: when a READ-ONLY verb failed because the driver
+    vanished mid-session (preflight passed, then the device was gone) and
+    the machine opted in, load the driver once and re-run the verb once.
+    Mutating verbs are never retried. Returns the (possibly new) result
+    with ``driver_autoload`` attached; *result* unchanged otherwise."""
+    cap = _caps.canonical(tool, action)
+    if cap is not None and getattr(cap, "mutating", False):
+        return result
+    body = result
+    if not isinstance(body, dict):
+        try:
+            import json as _json
+            body = _json.loads(body) if isinstance(body, str) else None
+        except ValueError:
+            body = None
+        if body is None:
+            sc = getattr(result, "structured_content", None)
+            body = sc if isinstance(sc, dict) else None
+    if not isinstance(body, dict) or body.get("ok") is not False:
+        return result
+    err = body.get("error")
+    text = " ".join(str(x) for x in (
+        err.get("message") if isinstance(err, dict) else err,
+        err.get("kind") if isinstance(err, dict) else "",
+        body.get("kind") or "") if x)
+    if not looks_driver_gone(text):
+        return result
+    if not machine_opted_in(ctx, name):
+        return result
+    load = await try_autoload_driver(ctx, tool, action, name=name)
+    if not load or not load.get("ok"):
+        if load:
+            # annotate in place when the body IS the returned object
+            # (a dict, or a ToolResult's structured_content)
+            body["driver_autoload"] = load
+        return result
+    new = await rerun()
+    nb = new if isinstance(new, dict) else getattr(
+        new, "structured_content", None)
+    if isinstance(nb, dict):
+        nb.setdefault("driver_autoload", {**load, "retried": True})
+    return new
+
+
+def is_read_only(tool: str, action: str) -> bool:
+    cap = _caps.canonical(tool, action)
+    return not (cap is not None and getattr(cap, "mutating", False))
+
+
+async def call_with_driver_recovery(ctx, tool: str, action: str,
+                                    args: dict, fn) -> Any:
+    """Run a tool body; on a vanished-driver failure of a read-only verb
+    on an opted-in machine, load the driver once and run it once more.
+    ``target_manage`` is exempt (it owns driver_load/unload itself)."""
+    name = str((args or {}).get("name") or "")
+    # Cheapest checks first: this sits on every tool call's path, so a
+    # machine that did not opt in pays one registry lookup and nothing
+    # else (no re-parse of the response).
+    if tool in ("target_manage", "machines_manage") \
+            or not is_read_only(tool, action) \
+            or not machine_opted_in(ctx, name):
+        return await fn()
+    try:
+        result = await fn()
+    except Exception as exc:  # noqa: BLE001 - re-raised unless recovered
+        if not (looks_driver_gone(str(exc)) and machine_opted_in(ctx, name)):
+            raise
+        load = await try_autoload_driver(ctx, tool, action, name=name)
+        if not load or not load.get("ok"):
+            raise
+        new = await fn()
+        nb = new if isinstance(new, dict) else getattr(
+            new, "structured_content", None)
+        if isinstance(nb, dict):
+            nb.setdefault("driver_autoload", {**load, "retried": True})
+        return new
+    return await autoload_and_retry(ctx, tool, action, name, result, fn)
+
+
 __all__ = [
+    "AUTO_DRIVER_LOAD_TAG",
+    "autoload_and_retry",
+    "note_driver_state",
+    "call_with_driver_recovery",
+    "is_read_only",
+    "looks_driver_gone",
+    "machine_opted_in",
     "_merge_driver_state",
     "_require_driver",
     "can_route_to_sibling",
@@ -215,8 +378,10 @@ async def try_autoload_driver(ctx, tool: str, action: str, *,
     error with this nested inside: the caller asked for the verb, not for
     the load.
     """
-    allowed = bool(explicit) or bool(getattr(
-        getattr(ctx.cfg, "routing", None), "auto_driver_load", False))
+    allowed = (bool(explicit)
+               or bool(getattr(getattr(ctx.cfg, "routing", None),
+                               "auto_driver_load", False))
+               or machine_opted_in(ctx, name))
     if not allowed:
         return None
     import time as _time

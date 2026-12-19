@@ -160,6 +160,18 @@ async def handle_imports(ctx, c, *, pid: int, module: str, name: str,
     except RuntimeError as exc:
         return _j(_pe_walk_error("imports", module, pid, str(exc)))
     hooked = sum(1 for e in ents if e.get("hooked"))
+    warnings: list[str] = []
+    # iat_hook_check_version >= 1 agents fill hook_reason/expected and
+    # compare against the export the loader would bind. Older agents flag
+    # any slot whose owning module's basename differs from the import's
+    # DLL — every API-set (api-ms-win-* -> KERNELBASE) and forwarded
+    # (KERNEL32 -> ntdll) import reads as hooked there.
+    if hooked and not any(e.get("hook_reason") for e in ents):
+        warnings.append(
+            "hooked uses the agent's basename heuristic (agent predates "
+            "iat_hook_check_version) — API-set and forwarded imports are "
+            "false positives; treat only resolved_module='' (outside every "
+            "module) as a strong signal")
     eff_limit = limit or max_results
     env = _list_envelope(
         ents, tool="memory_manage", action="imports",
@@ -169,9 +181,12 @@ async def handle_imports(ctx, c, *, pid: int, module: str, name: str,
         summary=summary,
         global_cap=ctx.cfg.mcp_max_items(),
         extras={"module": module, "hooked": hooked},
+        warnings=warnings,
     )
     env["coverage"] = _coverage("enumeration", "complete")
-    return _hexify_dict(env, add_int_mirror=True)
+    from ..._hex_addresses import HEX_ADDRESS_KEYS as _HAK
+    return _hexify_dict(env, add_int_mirror=True,
+                        addr_keys=_HAK | {"iat_slot", "resolved", "expected"})
 
 
 async def handle_exports(ctx, c, *, pid: int, module: str, name: str,

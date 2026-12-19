@@ -165,6 +165,7 @@ KNOWN_KINDS: frozenset[str] = frozenset({
 
     # ------ bin_manage async analysis engine ------
     "analysis_running",    # job accepted; poll bin_manage(job=...)
+    "driver_state_change",  # timeline event: driver loaded <-> absent
     "analysis_ready",      # job finished; result payload returned
     "analysis_incomplete", # the inventory cannot answer: it is truncated,
                            # or a finished job's result is no longer held

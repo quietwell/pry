@@ -75,6 +75,11 @@ async def do_timeline(ctx, *, name: str, since_iso: str, until_iso: str,
             "destructive": call.destructive,
             "error": call.error if not call.ok else "",
         })
+    # Driver state transitions observed by preflights (loaded <-> absent).
+    for tr in list(getattr(ctx.session, "driver_state_log", None) or []):
+        if tr.get("view") != view or not _in_window(float(tr.get("ts") or 0)):
+            continue
+        events.append({"kind": "driver_state_change", **tr})
     # Watchdog state (live).
     try:
         client = ctx.session.clients.get(view)
@@ -115,7 +120,9 @@ async def do_timeline(ctx, *, name: str, since_iso: str, until_iso: str,
         "count": len(events),
         "events": events,
         "hint": ("timeline merges boot_identity, orchestrator "
-                 "op log, watchdog state, and pending boot "
+                 "op log (driver_load/driver_unload calls included), "
+                 "driver_state_change transitions seen by preflights, "
+                 "watchdog state, and pending boot "
                  "notices. Use target_manage(action="
                  "'crash_state') for full post-crash detail."),
     })

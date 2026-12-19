@@ -94,6 +94,11 @@ def register(mcp, ctx: Context) -> None:
         repeat: int = 1,
         force: bool = False,
         name: str = "",
+        # windows: any of these switches to flat, pageable window rows
+        # (cursor= comes with offset via the shared surface).
+        limit: int = 0,
+        offset: int = 0,
+        fields: list[str] | None = None,
     ) -> str:
         """Desktop/window inspection: capture screenshots (desktop via
         DXGI, window via WGC), enumerate windows grouped by process
@@ -132,5 +137,8 @@ def register(mcp, ctx: Context) -> None:
             key=str(key or ""),
             repeat=int(repeat or 1),
             force=bool(force),
+            limit=int(limit or 0),
+            offset=int(offset or 0),
+            fields=list(fields or []),
         )
         return _rewrite_response(res, action)

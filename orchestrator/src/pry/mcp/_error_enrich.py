@@ -70,9 +70,13 @@ HINT_RULES: list[tuple[re.Pattern[str], str, str]] = [
     # reordered per the operational-review plan.
     (re.compile(r"gle=299|ERROR_PARTIAL_COPY|STATUS_PARTIAL_COPY|0x8000000D"),
      "partial_read",
-     "kernel page not fully resident; retry with partial=true for a walk-past-holes read "
-     "that returns the valid prefix (allow_fault=true is refused unless "
-     "security.allow_kernel_softfault is enabled — soft-faulting pages has wedged the VM)"),
+     "page(s) refused the copy. KERNEL space: not fully resident — retry with "
+     "partial=true for a walk-past-holes read that returns the valid prefix "
+     "(allow_fault=true is refused unless security.allow_kernel_softfault is "
+     "enabled — soft-faulting pages has wedged the VM). USER space: the page is "
+     "not readable right now (guard/noaccess protection, decommit, page in "
+     "transition) — retry once, check memory_manage(action='vad', pid=…), or "
+     "read through the driver-free '<machine>.user' view (ReadProcessMemory)"),
 
     (re.compile(r"gle=1450|ERROR_NO_SYSTEM_RESOURCES|MmMapIoSpace failed"),
      "phys_map_denied",

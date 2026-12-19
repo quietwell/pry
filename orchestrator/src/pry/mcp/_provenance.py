@@ -172,11 +172,13 @@ _TABLE: dict[str, dict[str, str]] = {
         "call": _TARGET, "run_detached": _TARGET,
         "detached_status": _TARGET, "detached_tail": _TARGET,
         "detached_kill": _TARGET, "detached_follow": _TARGET,
+        "detached_wait": _TARGET,
         "run_script": _TARGET,
     },
     "file_manage": {
         "actions": _TRUSTED,
-        "upload": _TARGET, "download": _TARGET, "read": _TARGET,
+        "upload": _TARGET, "write": _TARGET, "download": _TARGET,
+        "read": _TARGET,
         "dump_module": _TARGET, "hash": _TARGET, "list_dir": _TARGET,
         "delete": _TARGET, "yara": _TARGET, "tail": _TARGET,
         "follow_start": _TARGET, "follow_poll": _TARGET,
@@ -360,7 +362,7 @@ _TABLE: dict[str, dict[str, str]] = {
     "process_manage": {
         "actions": _TRUSTED,
         "list": _TARGET, "get": _TARGET, "mitigations": _TARGET,
-        "hidden": _TARGET,
+        "hidden": _TARGET, "wait": _TARGET,
         "kill": _TARGET, "suspend": _TARGET, "resume": _TARGET,
     },
     "thread_manage": {

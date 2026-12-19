@@ -183,6 +183,11 @@ _bulk([
         aliases=(("memory_manage", "hidden_proc"),),
     ),
     Capability(
+        tool="process_manage", action="wait", domain="process", object="process",
+        help="server-side wait for a process to exit or an image to spawn "
+             "(<= 50 s)",
+    ),
+    Capability(
         tool="process_manage", action="kill", domain="process", object="process",
         mutating=True, gate="min_trust_actuator",
         required=("pid",),
@@ -789,6 +794,10 @@ _bulk([
     Capability(tool="exec_manage", action="detached_status", domain="exec",
                object="process", required=("handle_id",),
                help="running/exit state of a detached job"),
+    Capability(tool="exec_manage", action="detached_wait", domain="exec",
+               object="process", required=("handle_id",),
+               help="server-side wait for a detached job's exit or log "
+                    "pattern (<= 50 s)"),
     Capability(tool="exec_manage", action="detached_tail", domain="exec",
                object="process", required=("handle_id",),
                help="tail a detached job's captured output"),
@@ -813,6 +822,9 @@ _bulk([
                # would newly gate it via guard._ACTUATOR_PAIRS
               
                help="local file -> remote path on the target"),
+    Capability(tool="file_manage", action="write", domain="file",
+               object="file", mutating=True, gate=None,  # mirrors upload
+               help="inline content -> remote file (no local temp file)"),
     Capability(tool="file_manage", action="download", domain="file",
                object="file", help="remote file -> local artifacts dir"),
     Capability(tool="file_manage", action="read", domain="file",

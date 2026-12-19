@@ -239,6 +239,68 @@ def decode_mem_type(v: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Thread scheduler state (KTHREAD_STATE) and wait reason (KWAIT_REASON).
+# Unlike the `_decoded` siblings above (stripped at the default verbosity),
+# thread rows carry these as real `state_name` / `wait_reason_name` columns:
+# a bare `wait_reason=6` is not triage-able.
+# ---------------------------------------------------------------------------
+
+THREAD_STATE: dict[int, str] = {
+    0: "Initialized", 1: "Ready", 2: "Running", 3: "Standby",
+    4: "Terminated", 5: "Waiting", 6: "Transition", 7: "DeferredReady",
+    8: "GateWaitObsolete", 9: "WaitingForProcessInSwap",
+}
+
+WAIT_REASON: dict[int, str] = {
+    0: "Executive", 1: "FreePage", 2: "PageIn", 3: "PoolAllocation",
+    4: "DelayExecution", 5: "Suspended", 6: "UserRequest",
+    7: "WrExecutive", 8: "WrFreePage", 9: "WrPageIn",
+    10: "WrPoolAllocation", 11: "WrDelayExecution", 12: "WrSuspended",
+    13: "WrUserRequest", 14: "WrSpare0", 15: "WrQueue",
+    16: "WrLpcReceive", 17: "WrLpcReply", 18: "WrVirtualMemory",
+    19: "WrPageOut", 20: "WrRendezvous", 21: "WrKeyedEvent",
+    22: "WrTerminated", 23: "WrProcessInSwap", 24: "WrCpuRateControl",
+    25: "WrCalloutStack", 26: "WrKernel", 27: "WrResource",
+    28: "WrPushLock", 29: "WrMutex", 30: "WrQuantumEnd",
+    31: "WrDispatchInt", 32: "WrPreempted", 33: "WrYieldExecution",
+    34: "WrFastMutex", 35: "WrGuardedMutex", 36: "WrRundown",
+    37: "WrAlertByThreadId", 38: "WrDeferredPreempt",
+    39: "WrPhysicalFault", 40: "WrIoRing", 41: "WrMdlCache", 42: "WrRcu",
+}
+
+
+def decode_thread_state(v: Any) -> str:
+    """KTHREAD_STATE name; the bare number for an unknown value."""
+    n = _as_int(v)
+    if n is None:
+        return f"UNKNOWN({v!r})"
+    return THREAD_STATE.get(n, str(n))
+
+
+def decode_wait_reason(v: Any) -> str:
+    """KWAIT_REASON name; the bare number for an unknown value."""
+    n = _as_int(v)
+    if n is None:
+        return f"UNKNOWN({v!r})"
+    return WAIT_REASON.get(n, str(n))
+
+
+def name_thread_row(row: dict) -> dict:
+    """Add ``state_name`` / ``wait_reason_name`` next to a thread row's
+    numeric ``state`` / ``wait_reason`` (in place; returns the row). Only
+    for keys that are present — a row without them is left alone."""
+    if not isinstance(row, dict):
+        return row
+    if "state" in row and "state_name" not in row:
+        row["state_name"] = decode_thread_state(row["state"])
+    if "thread_state" in row and "thread_state_name" not in row:
+        row["thread_state_name"] = decode_thread_state(row["thread_state"])
+    if "wait_reason" in row and "wait_reason_name" not in row:
+        row["wait_reason_name"] = decode_wait_reason(row["wait_reason"])
+    return row
+
+
+# ---------------------------------------------------------------------------
 # Convenience: attach a `_decoded` sibling to every recognized field in a
 # dict tree. Called once per tool response.
 # ---------------------------------------------------------------------------

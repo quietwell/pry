@@ -20,6 +20,7 @@ from typing import Any
 from ..common import *  # noqa: F401,F403 — closure helpers (_j, _guard, ...)
 from ....session import VIEW_KINDS
 
+from .._runtime.driver_gate import machine_opted_in as _machine_opted_in
 from ._plumbing import (
     _attach_machine_info,
     _auto_prepare,
@@ -102,6 +103,15 @@ async def do_connect(ctx, *, machine: str, name: str, views: str,
                 "this boot." +
                 (" Reload the driver before kernel ops."
                  if change["kind"] == "new_boot" else "")]
+            if change["kind"] == "new_boot" \
+                    and ctx.session.view_kind_of(view) == "kernel":
+                # The driver service is demand-start: after a reboot it is
+                # absent until driver_load. Name the call, not just the
+                # chore (a machine tagged auto_driver_load gets it run by
+                # the connect itself — see do_connect).
+                status["next"] = {"driver_load": {
+                    "tool": "target_manage", "action": "driver_load",
+                    "args": {"name": view}}}
         if change and change.get("kind") == "new_boot":
             # _shared contract: a service-loaded driver survives
             # the reboot the caller just reconnected through —
@@ -246,7 +256,12 @@ async def do_connect(ctx, *, machine: str, name: str, views: str,
             else:
                 out["focus"] = kview
         # T2.7 (PR#2): auto_prepare on 'both' applies to the
-        # kernel view (where driver_load belongs).
+        # kernel view (where driver_load belongs). A machine tagged
+        # auto_driver_load gets it without asking.
+        if (not auto_prepare and kview and kst.get("ok")
+                and _machine_opted_in(ctx, kview)):
+            auto_prepare = True
+            out["auto_prepare_reason"] = "machine tag auto_driver_load"
         if auto_prepare and out.get("ok"):
             prep = await _auto_prepare(
                 ctx, cid, machine=sel,
@@ -268,6 +283,12 @@ async def do_connect(ctx, *, machine: str, name: str, views: str,
         out_payload = _compact_connect_status(status)
         if "machine_info" in status:
             out_payload["machine_info"] = status["machine_info"]
+    _cview = str(status.get("view") or "")
+    _opted = False
+    if (not auto_prepare and out_payload.get("ok") and _cview
+            and ctx.session.view_kind_of(_cview) == "kernel"
+            and _machine_opted_in(ctx, _cview)):
+        auto_prepare = _opted = True
     if auto_prepare and out_payload.get("ok"):
         prep = await _auto_prepare(
             ctx, cid,
@@ -275,10 +296,13 @@ async def do_connect(ctx, *, machine: str, name: str, views: str,
                 str(status.get("view") or ""))),
             view=str(status.get("view") or ""),
             method=method, verbose=verbose)
-        return _j({"ok": True, "action": "connect",
-                   "connect": out_payload,
-                   "use": prep.get("use"),
-                   "driver_load": prep.get("driver_load")})
+        resp = {"ok": True, "action": "connect",
+                "connect": out_payload,
+                "use": prep.get("use"),
+                "driver_load": prep.get("driver_load")}
+        if _opted:
+            resp["auto_prepare_reason"] = "machine tag auto_driver_load"
+        return _j(resp)
     return _j(out_payload)
 
 

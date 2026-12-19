@@ -61,6 +61,21 @@ class FilesMixin:
         ignore the field and fail as before).
         """
         data, local_sha = await asyncio.to_thread(_read_and_hash, local_path)
+        return await self.file_upload_bytes(data, remote_path,
+                                            timeout_s=timeout_s,
+                                            create_parents=create_parents,
+                                            local_sha=local_sha)
+
+    async def file_upload_bytes(self, data: bytes, remote_path: str, *,
+                                timeout_s: float | None = None,
+                                create_parents: bool = True,
+                                local_sha: str = "") -> dict[str, Any]:
+        """Stream an in-memory buffer to *remote_path* — the body of
+        :meth:`file_upload` (same Upload RPC, same integrity check), and
+        what ``file_manage(action='write')`` uses so a 20-byte command file
+        no longer needs a temp file on the dev host."""
+        if not local_sha:
+            local_sha = hashlib.sha256(data).hexdigest()
         size = len(data)
 
         async def gen():

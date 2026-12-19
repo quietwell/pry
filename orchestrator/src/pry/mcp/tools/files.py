@@ -190,7 +190,62 @@ def _grep_file(p, pattern: str, context: int) -> list[dict]:
     return hits
 
 
-FILE_ACTIONS = ["upload", "download", "read", "dump_module", "hash",
+#: inline write cap — a bigger body belongs on upload (streamed from disk)
+_WRITE_MAX_BYTES = 1 << 20
+_WRITE_ENCODINGS = ("utf-8", "utf-16le", "ascii", "hex", "base64")
+
+
+def _encode_write_content(content: str, encoding: str) -> bytes:
+    """``content`` → bytes per ``content_encoding``. utf-16le carries no BOM
+    (prepend '\ufeff' to content for one). Raises ValueError on a bad
+    encoding name or undecodable hex/base64."""
+    enc = (encoding or "utf-8").strip().lower().replace("_", "-")
+    if enc in ("utf8", "utf-8"):
+        return content.encode("utf-8")
+    if enc in ("utf-16le", "utf16le", "utf-16-le"):
+        return content.encode("utf-16-le")
+    if enc == "ascii":
+        return content.encode("ascii")
+    if enc == "hex":
+        return bytes.fromhex("".join(content.split()))
+    if enc in ("base64", "b64"):
+        import base64 as _b64
+        return _b64.b64decode("".join(content.split()), validate=True)
+    raise ValueError(f"content_encoding must be one of {_WRITE_ENCODINGS}")
+
+
+async def _do_write(c, remote_path: str, content: str, encoding: str, *,
+                    create_parents: bool) -> dict:
+    """``file_manage(action='write')``: encode, cap, stream via the Upload
+    RPC (integrity-checked like upload)."""
+    if not remote_path:
+        return {"ok": False, "kind": "bad_arg",
+                "error": "write: remote_path=<target file> is required"}
+    try:
+        data = _encode_write_content(content or "", encoding)
+    except (ValueError, UnicodeEncodeError) as exc:
+        return {"ok": False, "kind": "bad_arg",
+                "error": f"write: cannot encode content as "
+                         f"{encoding!r}: {exc}",
+                "hint": f"content_encoding: one of {list(_WRITE_ENCODINGS)}"}
+    if len(data) > _WRITE_MAX_BYTES:
+        return {"ok": False, "kind": "bad_arg",
+                "error": (f"write: {len(data)} bytes is over the "
+                          f"{_WRITE_MAX_BYTES}-byte inline cap"),
+                "hint": "write it locally and use action='upload'"}
+    res = await c.file_upload_bytes(data, remote_path,
+                                    create_parents=create_parents)
+    if isinstance(res, dict):
+        if res.get("error") == "":
+            res.pop("error", None)
+        if res.get("local_sha256") == res.get("sha256"):
+            res.pop("local_sha256", None)
+        res.setdefault("remote_path", remote_path)
+        res.setdefault("encoding", encoding)
+    return res
+
+
+FILE_ACTIONS = ["upload", "write", "download", "read", "dump_module", "hash",
                 "list_dir", "delete", "yara", "tail",
                 "follow_start", "follow_poll", "follow_stop",
                 "follow_list",
@@ -213,6 +268,15 @@ _FILE_ACTION_HELP = {
                "example": "file_manage(action='upload', "
                           "local_path='x.exe', "
                           "remote_path='C:\\\\Temp\\\\x.exe')"},
+    "write": {"one_liner": "inline content -> remote file (overwrite; no "
+                           "local temp file needed). content_encoding: "
+                           "utf-8 (default) | utf-16le | ascii | hex | "
+                           "base64; 1 MiB cap — bigger files use upload",
+              "key_args": "remote_path, content, content_encoding, "
+                          "create_parents",
+              "example": "file_manage(action='write', "
+                         "remote_path='C:\\\\Temp\\\\cmd.txt', "
+                         "content='inject 1234')"},
     "download": {"one_liner": "remote file -> local artifacts dir. With no "
                               "local_path it lands on the remote file's own "
                               "basename under artifacts/ and NEVER "
@@ -328,6 +392,10 @@ def register(mcp, ctx: Context) -> None:
                           # maps their opaque "cannot open temp file" error
                           # to kind=parent_missing when the parent is gone.
                           create_parents: bool = True,
+                          # action='write': inline file body + how to
+                          # turn it into bytes (see _encode_write_content).
+                          content: str = "",
+                          content_encoding: str = "utf-8",
                           module: str = "", pid: int = 0, path: str = "",
                           recursive: bool = False, no_trash: bool = False,
                           side: str = "", decode: Any = "",
@@ -524,6 +592,10 @@ def register(mcp, ctx: Context) -> None:
             c = (None if action in ("read_artifact", "grep_artifact")
                  or (action == "read" and (side or "").lower() == "orchestrator")
                  else ctx.session.require_client(name))
+            if action == "write":
+                return _j(await _do_write(c, remote_path or path, content,
+                                          content_encoding,
+                                          create_parents=create_parents))
             if action == "upload":
                 res = await c.file_upload(local_path, remote_path,
                                           create_parents=create_parents)

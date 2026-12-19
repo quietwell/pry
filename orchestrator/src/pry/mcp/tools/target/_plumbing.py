@@ -130,6 +130,8 @@ def _compact_connect_status(status: dict) -> dict:
     warnings = status.get("warnings")
     if warnings:
         out["warnings"] = list(warnings)
+    if status.get("next"):
+        out["next"] = status["next"]
     # machine_info is carried on the parent response's banner slot, not
     # inside the per-view compact dict — leave it to the caller to lift.
     return out

@@ -536,6 +536,18 @@ def register(mcp, ctx: Context) -> None:
             # that path reports its own error when the driver is absent.
             if action == "regions":
                 _driver_free.add("regions")
+            # A user-space read on an agent with the ReadProcessMemory
+            # fallback (user_read_fallback_version >= 1) no longer needs
+            # the driver — do not refuse it while the driver is absent
+            # (e.g. after every reboot: the service is demand-start).
+            if action == "read" and space == "user" and not reads \
+                    and ctx.session.view_kind_of(name) != "user":
+                try:
+                    _st = await c.status()
+                    if int(_st.get("user_read_fallback_version") or 0) >= 1:
+                        _driver_free.add("read")
+                except Exception:  # noqa: BLE001 - keep today's preflight
+                    pass
             if ctx.session.view_kind_of(name) != "user" \
                     and action not in _driver_free:
                 guard = await _require_driver(ctx, "memory_manage", action, name)
@@ -1015,6 +1027,7 @@ def register(mcp, ctx: Context) -> None:
                     include_rpc_usage=bool(include_rpc_usage),
                     include_power_throttling=bool(include_power_throttling),
                     include_fiber=bool(include_fiber),
+                    name=name,
                 )
             if action == "obj_enum":
                 return await _mem_obj_browse.handle_obj_enum(

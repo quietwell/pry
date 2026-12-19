@@ -353,7 +353,8 @@ _PARAM_RATCHET: dict[str, int] = {
     "debug_manage": 42,      # TODO: access_trace_* could move out
     "object_manage": 31,     # TODO: one over the new-tool budget
     "target_manage": 46,     # session + machine registry + driver verbs; 40 -> 43 for the fix-13 health-watch params (watch_id, since_seq, check_event_log, check_dumps); 43 -> 46 for action='capabilities' (tool, available_only, verbosity). TODO: the capability matrix is self-contained and could be its own tool
-    "file_manage": 46,       # file + artifact ops; 45 -> 46 for upload's create_parents
+    "file_manage": 48,       # file + artifact ops; 45 -> 46 for upload's create_parents; 46 -> 48 for action='write' (content, content_encoding)
+    "desktop_manage": 31,    # 28 -> 31 for windows paging (limit, offset, fields) — the 133-window desktop spilled with no way to page it
     "bin_manage": 47,        # static analysis surface; 45 -> 46 for the functions/caves knobs (gaps, min_size, fill_bytes, min_purity, align, include_section_slack — `sections` was already there); 46 -> 47 for action='pattern_scan' (pattern). TODO: the cave scanner's knobs could collapse into one spec string
     "knowledge_manage": 40,
     "exec_manage": 50,       # process + shell + remote-call verbs

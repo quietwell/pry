@@ -124,11 +124,94 @@ async def _exec_deadline(coro, timeout_s: float):
     return await asyncio.wait_for(coro, timeout=timeout_s)
 
 
+_KILL_TREE_NOTE = (". WARNING: timeout_ms expiry OR an aborted / "
+                   "deadline-exceeded call kills the WHOLE process tree "
+                   "mid-action — no rollback, side effects already done "
+                   "stay done, and processes started outside the job "
+                   "(COM/AppX activation, services) survive unlisted. "
+                   "Anything with side effects (install, inject, restart "
+                   "an app/service) belongs on run_detached")
+
+_SIDE_EFFECTS_NOTE = ("unknown — the child was killed mid-action; inspect "
+                      "the target (process_manage list, files it writes) "
+                      "before retrying. Processes it started outside its "
+                      "job (COM/AppX activation, services) are not killed "
+                      "and not listed in survivors")
+
+#: detached_wait budget cap — below the MCP host deadline, same rule as
+#: target_manage(action='wait_connectable').
+_DETACHED_WAIT_MAX_S = 50.0
+_DETACHED_WAIT_POLL_S = 0.5
+
+
 def _deadline_err(action: str, timeout_s: float, hint: str) -> str:
-    return _j({"ok": False, "kind": "deadline_exceeded",
-               "error": (f"{action}: no response within "
-                         f"timeout_s={timeout_s}"),
-               "hint": hint})
+    out: dict[str, Any] = {
+        "ok": False, "kind": "deadline_exceeded",
+        "error": (f"{action}: no response within "
+                  f"timeout_s={timeout_s}"),
+        "hint": hint}
+    if action in ("run_exe", "run_powershell", "run_cmd", "run_script"):
+        # the orchestrator's deadline cancels the gRPC call, and the
+        # agent's drain loop kills the child's job on cancel.
+        out["child_killed"] = "likely"
+        out["side_effects"] = _SIDE_EFFECTS_NOTE
+    return _j(out)
+
+
+async def _detached_wait(ctx, c, view: str, handle_id: str, *,
+                         timeout_s: float, pattern: str,
+                         tail_bytes: int) -> dict[str, Any]:
+    """``exec_manage(action='detached_wait')`` — server-side wait on a
+    detached job: until it exits, or (``pattern``) until its log matches.
+    Polls ``detached_status`` (+ ``detached_tail`` for a pattern) every
+    0.5 s within a budget capped below the MCP deadline. ``met: false``
+    with ``timed_out: true`` means the budget ran out first."""
+    import asyncio as _asyncio
+    import re as _re
+    rx = None
+    if pattern:
+        try:
+            rx = _re.compile(pattern)
+        except _re.error as exc:
+            return {"ok": False, "kind": "bad_arg",
+                    "error": f"detached_wait: grep is not a valid regex: "
+                             f"{exc}"}
+    budget = min(float(timeout_s or 30.0), _DETACHED_WAIT_MAX_S)
+    t0 = _time.monotonic()
+    polls = 0
+    match = None
+    st: dict[str, Any] = {}
+    while True:
+        st = await c.detached_status(handle_id)
+        polls += 1
+        if rx is not None:
+            t = await c.detached_tail(handle_id, int(tail_bytes or 65536),
+                                      stderr_too=True)
+            text = f"{t.get('stdout_tail') or ''}\n{t.get('stderr_tail') or ''}"
+            m = rx.search(text)
+            if m:
+                match = m.group(0)
+        if match is not None or not st.get("running"):
+            break
+        if _time.monotonic() - t0 + _DETACHED_WAIT_POLL_S > budget:
+            break
+        await _asyncio.sleep(_DETACHED_WAIT_POLL_S)
+    met = match is not None if rx is not None else not st.get("running")
+    await _maybe_cleanup_script(ctx, c, view, handle_id,
+                                finished=not st.get("running"))
+    out: dict[str, Any] = {
+        "ok": True, "handle_id": handle_id,
+        "condition": "pattern" if rx is not None else "exit",
+        "met": bool(met), "timed_out": not met and bool(st.get("running")),
+        "running": st.get("running"), "exit_code": st.get("exit_code"),
+        "pid": st.get("pid"),
+        "waited_s": round(_time.monotonic() - t0, 2), "polls": polls,
+    }
+    if match is not None:
+        out["match"] = match
+    if rx is not None and not met and not st.get("running"):
+        out["note"] = "the job exited before the pattern appeared"
+    return out
 
 
 _DETACHED_DEADLINE_HINT = ("spawn may have succeeded — check detached "
@@ -360,6 +443,7 @@ def _sync_run_result(action: str, r: Any, eff_ms: int,
                 out["partial_stderr"] = r.pop("stderr")
         survivors = r.pop("survivor_pids", None) or []
         out.update({k: v for k, v in r.items() if v is not None})
+        out["side_effects"] = _SIDE_EFFECTS_NOTE
         if survivors:
             out["survivors"] = list(survivors)
             out["hint"] = ("processes outlived the kill (blocked in the "
@@ -395,6 +479,7 @@ EXEC_ACTIONS = ["run_exe", "run_powershell", "run_cmd", "start_shell",
                 # v15: remote function call (gate: security.allow_function_call)
                 "call",
                 "run_detached", "detached_status", "detached_tail",
+                "detached_wait",
                 "detached_kill", "detached_follow",
                 "run_script",
                 # discoverability:
@@ -540,7 +625,25 @@ def register(mcp, ctx: Context) -> None:
                        "key_args": "local_path | script, preserve_clixml",
                        "example": "exec_manage(action='run_script', "
                                   "local_path='scripts/x.ps1')"},
+        "detached_wait": {"one_liner": "block server-side until a detached "
+                                       "job exits — or, with grep=, until "
+                                       "its log matches the regex (also "
+                                       "returns on exit) — for up to "
+                                       "timeout_s (default 30, cap "
+                                       f"{int(_DETACHED_WAIT_MAX_S)}); "
+                                       "replaces sleep/poll loops",
+                          "key_args": "handle_id, timeout_s, grep, "
+                                      "tail_bytes",
+                          "example": "exec_manage(action='detached_wait', "
+                                     "handle_id='h1', grep='READY', "
+                                     "timeout_s=45)"},
     }
+    # Say LOUDLY that a sync run is not
+    # transactional. timeout_ms expiry kills the job tree, and so does a
+    # cancelled / deadline-exceeded MCP call (the gRPC cancel reaches the
+    # agent's drain loop) — mid-action, with no rollback.
+    for _v in ("run_exe", "run_powershell", "run_cmd", "run_script"):
+        _EXEC_ACTION_HELP[_v]["one_liner"] += _KILL_TREE_NOTE
 
     @mcp.tool(annotations=READONLY_FALSE, output_schema=None)
     async def exec_manage(action: Annotated[str, Field(json_schema_extra={"enum": EXEC_ACTIONS})],
@@ -1194,8 +1297,10 @@ def register(mcp, ctx: Context) -> None:
                                "delay writes — the agent can't flush another "
                                "process's stdio")
                 return _j(out)
-            if action in ("detached_status", "detached_tail", "detached_kill"):
-                if not hasattr(c, action):
+            if action in ("detached_status", "detached_tail", "detached_kill",
+                          "detached_wait"):
+                if not hasattr(c, "detached_status" if action == "detached_wait"
+                               else action):
                     return _j({"ok": False, "error": "agent < v7"})
                 if not handle_id:
                     return _j({"ok": False, "kind": "bad_arg",
@@ -1218,6 +1323,10 @@ def register(mcp, ctx: Context) -> None:
                                     "pass force=true to override or coordinate "
                                     "with the owner",
                         })
+                if action == "detached_wait":
+                    return _j(await _detached_wait(
+                        ctx, c, view, handle_id, timeout_s=timeout_s,
+                        pattern=grep, tail_bytes=tail_bytes))
                 if action == "detached_status":
                     r = await c.detached_status(handle_id)
                     await _maybe_cleanup_script(

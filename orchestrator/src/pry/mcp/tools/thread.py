@@ -40,6 +40,11 @@ from .common import *  # noqa: F401,F403 — closures rely on module-scope helpe
 from .context import Context
 from .mem import stack_walk as _mem_stack_walk
 from .mem import threads as _mem_threads
+from .._coverage import coverage as _coverage
+from .._decode_enums import (decode_thread_state as _decode_thread_state,
+                             decode_wait_reason as _decode_wait_reason)
+from ._runtime.envelope import _list_envelope
+from ._runtime.response import _j_hex
 
 
 THREAD_ACTIONS = [
@@ -207,6 +212,10 @@ def _inspect_payload(action: str, res: dict[str, Any]) -> dict[str, Any]:
             "wait_mode": int(res.get("wait_mode") or 0),
             "wait_status": int(res.get("wait_status") or 0),
             "thread_state": int(res.get("thread_state") or 0),
+            "wait_reason_name": _decode_wait_reason(
+                int(res.get("wait_reason") or 0)),
+            "thread_state_name": _decode_thread_state(
+                int(res.get("thread_state") or 0)),
         }
     if action == "irp":
         return dict(_mem_threads._column_from_irp(res) or {})
@@ -347,18 +356,38 @@ def register(mcp, ctx: Context) -> None:
                     include_rpc_usage=include_rpc_usage,
                     include_power_throttling=include_power_throttling,
                     include_fiber=include_fiber,
+                    name=name,
                 )
             if action == "get":
                 if not tid:
                     return _j({"ok": False, "kind": "bad_arg",
                                "error": "thread_manage.get: tid= is required"})
-                return await _mem_threads.handle_threads(
+                # Exact tid match. This used to ride list's filter=
+                # {'tid': tid}, which the list path dropped, so get
+                # answered with the FIRST thread of the list.
+                rows = await _mem_threads.handle_threads(
                     ctx, c, pid=pid, kernel=kernel,
-                    with_context=with_context,
-                    filter={"tid": tid},
-                    summary=False, fields=fields, limit=0,
-                    offset=0, max_results=1,
-                )
+                    with_context=with_context, filter="",
+                    summary=False, fields=None, limit=0,
+                    offset=0, max_results=0, name=name, rows_only=True)
+                if not isinstance(rows, list):
+                    return rows          # enumeration error envelope
+                hit = [r for r in rows
+                       if int(r.get("tid") or 0) == int(tid)]
+                if not hit:
+                    return _j({"ok": False, "kind": "not_found",
+                               "error": (f"thread_manage.get: tid {tid} not "
+                                         "found"
+                                         + (f" in pid {pid}" if pid else "")),
+                               "hint": ("the thread may have exited; "
+                                        "thread_manage(action='list', "
+                                        "pid=…) shows the live tids")})
+                env = _list_envelope(
+                    hit, tool="memory_manage", action="threads",
+                    limit=1, offset=0, fields=fields or (),
+                    global_cap=ctx.cfg.mcp_max_items())
+                env["coverage"] = _coverage("enumeration", "complete")
+                return _j_hex(env)
             if action == "stack":
                 if not tid:
                     return _j({"ok": False, "kind": "bad_arg",
