@@ -279,7 +279,8 @@ def _kv_scalar(k: str, v: Any) -> str | None:
         return None
     if isinstance(v, bool):
         return str(k) if v else None
-    if isinstance(v, int) and k.rsplit(".", 1)[-1] in _ADDR_KEYS:
+    leaf = k.rsplit(".", 1)[-1]
+    if isinstance(v, int) and (leaf in _ADDR_KEYS or leaf.endswith("_hex")):
         return f"{k}={hex(v)}"
     return f"{k}={v}"
 

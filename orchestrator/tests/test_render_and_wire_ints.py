@@ -81,3 +81,8 @@ def test_finalize_reseats_a_late_summary():
     finalize(env, opts=EnvelopeOpts())
     keys = list(env)
     assert keys.index("summary") < keys.index("data")
+
+
+def test_kv_hex_suffix_columns_render_as_hex():
+    (line,) = _text_line_kv([{"com": {"type": "STA", "teb_rfo_hex": 0x137E0C0}}])
+    assert "com.teb_rfo_hex=0x137e0c0" in line

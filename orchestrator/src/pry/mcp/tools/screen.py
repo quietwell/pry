@@ -430,8 +430,12 @@ def register(mcp, ctx: Context) -> None:
                                         "newer RPC)")
                     return _j(env)
                 return _j({"ok": True, "kind": "window_props",
-                           "hwnd": int(res.get("hwnd") or hwnd_val),
-                           "props": res.get("props") or []})
+                           "hwnd": hex(int(res.get("hwnd") or hwnd_val)),
+                           "props": [
+                               dict(p, data=hex(int(p["data"])))
+                               if isinstance(p, dict)
+                               and isinstance(p.get("data"), int) else p
+                               for p in (res.get("props") or [])]})
             if action == "window_tree":
                 # parent/child/owner tree
                 # builder. hwnd=0 roots at GetDesktopWindow();

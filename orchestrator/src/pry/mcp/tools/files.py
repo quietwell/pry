@@ -1067,7 +1067,19 @@ def register(mcp, ctx: Context) -> None:
                 # file_manage(action='list_artifacts') instead.
                 return _j({"entries": await c.file_list_dir(path, recursive)})
             if action == "delete":
-                return _j(await c.file_delete(path, no_trash))
+                # remote_path is the documented key (key_args above, and what
+                # upload/write/read take); path is kept as an alias. Reading
+                # only `path` sent an EMPTY path to the agent for a
+                # remote_path= call, which failed as a baffling
+                # "MoveFile(trash) (3)".
+                target = (remote_path or path or "").strip()
+                if not target:
+                    return _j({"ok": False, "kind": "bad_arg",
+                               "error": "delete: remote_path=<target file> "
+                                        "is required",
+                               "hint": "file_manage(action='delete', "
+                                       "remote_path='C:\\\\Temp\\\\x.exe')"})
+                return _j(await c.file_delete(target, no_trash))
             if action == "grep_artifact":
                 import re as _re
                 from pathlib import Path as _P

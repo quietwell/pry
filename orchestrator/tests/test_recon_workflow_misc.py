@@ -271,3 +271,28 @@ async def test_process_get_is_an_exact_pid_match():
         ctx, _C(), with_cmdline=False, filter="", fields=None,
         summary=False, limit=0, offset=0, max_results=1, exact_pid=99)
     assert miss["kind"] == "not_found"
+
+
+async def test_delete_honours_remote_path(tmp_path):
+    from test_bin_manage import _ctx
+
+    seen = {}
+
+    class _C:
+        async def file_delete(self, path, no_trash=False):
+            seen["path"] = path
+            return {"ok": True, "error": ""}
+
+    ctx, server = await _ctx(tmp_path)
+    ctx.session.require_client = lambda _n="", _c=_C(): _c  # type: ignore[assignment]
+    from pry.caller import CLIENT_ID
+    tok = CLIENT_ID.set("peer-del")
+    try:
+        await server.call_tool("file_manage", {
+            "action": "delete", "remote_path": r"C:\Temp\x.txt"})
+        res = await server.call_tool("file_manage", {"action": "delete"})
+    finally:
+        CLIENT_ID.reset(tok)
+    assert seen["path"] == r"C:\Temp\x.txt"
+    body = res.structured_content or json.loads(res.content[0].text)
+    assert body["ok"] is False

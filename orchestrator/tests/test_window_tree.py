@@ -145,8 +145,9 @@ async def test_window_props_round_trips_props(tmp_path, monkeypatch):
     body = await _call(server, {"action": "window_props",
                                  "hwnd": "0x1000", "name": "user"})
     assert body.get("ok") is True, body
-    assert body["hwnd"] == 0x1000
+    assert body["hwnd"] == "0x1000"
     assert body["props"][0]["name"] == "FooProp"
+    assert body["props"][0]["data"] == "0x4242"
 
 
 async def test_window_tree_default_root_desktop(tmp_path, monkeypatch):

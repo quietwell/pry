@@ -718,8 +718,14 @@ def _render_function(analysis, view, fn) -> dict:
                     nm = view.name_for(tgt)
                     if nm:
                         row["text"] = f"{ins.mnemonic} {nm}"
-                    elif tgt in analysis.functions:
+                    elif tgt in analysis.functions \
+                            and analysis.functions[tgt].name:
                         row["text"] = f"{ins.mnemonic} {analysis.functions[tgt].name}"
+                    else:
+                        # unnamed target (single-function mode registers
+                        # .pdata starts as nameless placeholders): print
+                        # the address, never an empty operand
+                        row["text"] = f"{ins.mnemonic} 0x{tgt:X}"
             xr = analysis.xrefs_to.get(ins.addr)
             if xr:
                 row["xrefs"] = xr
