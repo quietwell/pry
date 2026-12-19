@@ -175,6 +175,18 @@ public:
         // EtwStartRequest.pid_filter is honoured (EVENT_FILTER_TYPE_PID
         // for manifest/GUID providers).
         resp->set_etw_pid_filter_version(1);
+        // Memory.Read user space falls back to ReadProcessMemory when the
+        // driver is absent/refuses/copies nothing (read_path, driver_error).
+        resp->set_user_read_fallback_version(1);
+        // ModuleImports.hooked checks the slot against the export the
+        // loader would bind (pe/iat_hook.cpp): hook_reason / expected.
+        resp->set_iat_hook_check_version(1);
+        // ListWindows honours pid + include_children/include_props;
+        // ListWindowProps / GetWindowTree are real (session-1 worker).
+        resp->set_window_walk_version(1);
+        // thread_columns_version stays 0 here: ThreadInspect.Columns is a
+        // user-view RPC (umagent); this view answers UNIMPLEMENTED.
+        resp->set_driver_load_on_start(cfg_.loadDriverOnStart);
         if (info.loaded) {
             // PRY_FLAG_MANUAL_MAPPED is authoritative for the load route;
             // fall back to the old inference (loaded, no SCM service) for
@@ -801,6 +813,14 @@ public:
         if (!auth.ok()) {
             return auth;
         }
+        // props / tree are agent-internal worker modes: their payload is a
+        // serialized proto, not UTF-8 JSON, and must never ride out in the
+        // windows_json string field.
+        if (request->mode() == "props" || request->mode() == "tree") {
+            FillStatus(resp, "CaptureScreen: mode '" + request->mode() +
+                                 "' is internal — use ListWindowProps / GetWindowTree");
+            return grpc::Status::OK;
+        }
         screen::DispatchScreenCapture(*request, resp);
         return grpc::Status::OK;
     }
@@ -823,14 +843,13 @@ public:
         scrReq.set_query(request->query());
         scrReq.set_include_hidden(request->include_hidden());
         scrReq.set_include_details(request->include_details());
-        // include_children / include_props are
-        // accepted but NOT implemented by the session-1 worker yet
-        // (host/window_enum.cpp walks top-level windows only). They used
-        // to ride in as a "[feat8:chpr] " prefix on `query`, which nothing
-        // stripped — the worker substring-matched the tag against every
-        // title/class and returned an EMPTY list (mechanics audit P1).
-        // The query is now passed through untouched; the flags are a
-        // no-op until the worker grows EnumChildWindows / EnumPropsExW.
+        // window_walk_version=1: the worker nests a depth-capped child
+        // tree (GetWindow GW_CHILD/GW_HWNDNEXT, message-free) and an
+        // EnumPropsExW list per node into windows_json, and honours pid
+        // in list mode. (These flags once rode in as a query prefix that
+        // nothing stripped — the query stays untouched.)
+        scrReq.set_include_children(request->include_children());
+        scrReq.set_include_props(request->include_props());
         ScreenCaptureResponse scrResp;
         screen::DispatchScreenCapture(scrReq, &scrResp);
 
@@ -858,20 +877,33 @@ public:
             return auth;
         }
         resp->set_hwnd(request->hwnd());
-        // Phase 0 shell: ride the session-1 worker through the existing
-        // dispatcher, which doesn't yet know about EnumPropsExW. The
-        // worker-side EnumPropsExW walk lands with the host/window_enum
-        // extension in a follow-up; this build ships the capability wiring
-        // + the honest empty-props envelope so clients can enumerate
-        // the verb via desktop_manage(action='actions').
-        resp->mutable_status()->set_ok(true);
+        // window_walk_version=1: EnumPropsExW runs in the session-1 worker
+        // (props mode), which ships a serialized ListWindowPropsResponse
+        // through the payload slot.
+        ScreenCaptureRequest scrReq;
+        scrReq.set_mode("props");
+        scrReq.set_hwnd(request->hwnd());
+        scrReq.set_include_values(request->include_values());
+        ScreenCaptureResponse scrResp;
+        screen::DispatchScreenCapture(scrReq, &scrResp);
+        if (!scrResp.status().ok()) {
+            FillStatus(resp, scrResp.status().error());
+            return grpc::Status::OK;
+        }
+        ListWindowPropsResponse parsed;
+        if (!parsed.ParseFromString(scrResp.windows_json())) {
+            FillStatus(resp, "window_props: worker payload did not parse");
+            return grpc::Status::OK;
+        }
+        parsed.set_hwnd(request->hwnd());
+        *resp = std::move(parsed);
         return grpc::Status::OK;
     }
 
-    // parent/child/owner tree builder. Same
-    // Phase 0 shape as ListWindowProps — surface wiring is live, the
-    // depth-capped EnumChildWindows recursion rides a session-1 worker
-    // follow-up.
+    // parent/child/owner tree builder. window_walk_version=1: the
+    // depth-capped walk runs in the session-1 worker (tree mode) and comes
+    // back as a serialized GetWindowTreeResponse. hwnd=0 roots at the
+    // desktop; pid narrows the first level below the root.
     grpc::Status GetWindowTree(::grpc::ServerContext* grpcCtx,
                                 const GetWindowTreeRequest* request,
                                 GetWindowTreeResponse* resp) override
@@ -880,10 +912,25 @@ public:
         if (!auth.ok()) {
             return auth;
         }
-        auto* root = resp->mutable_root();
-        root->set_hwnd(request->hwnd());
-        root->set_pid(request->pid());
-        resp->mutable_status()->set_ok(true);
+        ScreenCaptureRequest scrReq;
+        scrReq.set_mode("tree");
+        scrReq.set_hwnd(request->hwnd());
+        scrReq.set_pid(request->pid());
+        scrReq.set_max_depth(request->max_depth());
+        scrReq.set_include_props(request->include_props());
+        scrReq.set_include_values(true);
+        ScreenCaptureResponse scrResp;
+        screen::DispatchScreenCapture(scrReq, &scrResp);
+        if (!scrResp.status().ok()) {
+            FillStatus(resp, scrResp.status().error());
+            return grpc::Status::OK;
+        }
+        GetWindowTreeResponse parsed;
+        if (!parsed.ParseFromString(scrResp.windows_json())) {
+            FillStatus(resp, "window_tree: worker payload did not parse");
+            return grpc::Status::OK;
+        }
+        *resp = std::move(parsed);
         return grpc::Status::OK;
     }
 

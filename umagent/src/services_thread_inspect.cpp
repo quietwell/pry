@@ -22,6 +22,7 @@
 #include <wct.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <cwchar>
@@ -603,6 +604,114 @@ public:
         }
         resp->set_has_fiber_data((flags & kTebHasFiberDataMask) != 0);
         FillStatus(resp, "");
+        return grpc::Status::OK;
+    }
+
+    // thread_columns_version=1: the five user-view columns for many tids
+    // in one call, so `thread_manage list include_*` is one round trip
+    // instead of one per thread per column. Each row reuses the per-tid
+    // handler above verbatim (none of them touch the ServerContext), so
+    // the answers are byte-identical to the single-tid verbs — tid 0 too
+    // (its row carries error="no_thread"). Rows run on a small worker
+    // pool. Bounds: 4096 tids (256 when the rpc column is asked for —
+    // RpcUsage may wait up to 2 s per tid) and a 20 s total deadline; a
+    // tid that is not started in time gets no row. Either bound leaves
+    // status.ok=true with the rows already done and names itself in
+    // status.kind ("truncated" — tid cap; "deadline" — time ran out;
+    // "cancelled"), so a partial answer is never mistaken for a full one.
+    grpc::Status Columns(::grpc::ServerContext* ctx,
+                         const pry::ThreadColumnsRequest* req,
+                         pry::ThreadColumnsResponse* resp) override {
+        constexpr uint32_t kImp = 1, kCom = 2, kRpc = 4, kPow = 8, kFib = 16;
+        constexpr int kMaxTids = 4096;
+        constexpr int kMaxTidsWithRpc = 256;
+        constexpr ULONGLONG kDeadlineMs = 20000;
+        constexpr unsigned kWorkers = 16;
+        const uint32_t mask = req->mask();
+        const int cap = (mask & kRpc) ? kMaxTidsWithRpc : kMaxTids;
+        const int n = (std::min)(req->tids_size(), cap);
+        const ULONGLONG deadline = GetTickCount64() + kDeadlineMs;
+        std::vector<pry::ThreadColumnsRow> rows((size_t)n);
+        std::vector<char> done((size_t)n, 0);
+        std::atomic<int> next{0};
+        std::atomic<bool> timedOut{false};
+        auto work = [&]() {
+            for (;;) {
+                if (ctx && ctx->IsCancelled()) {
+                    return;
+                }
+                if (GetTickCount64() >= deadline) {
+                    timedOut.store(true);
+                    return;
+                }
+                const int i = next.fetch_add(1);
+                if (i >= n) {
+                    return;
+                }
+                const uint32_t tid = req->tids(i);
+                pry::ThreadColumnsRow& row = rows[(size_t)i];
+                row.set_tid(tid);
+                if (mask & kImp) {
+                    pry::ThreadImpersonationRequest r;
+                    r.set_tid(tid);
+                    Impersonation(nullptr, &r, row.mutable_impersonation());
+                }
+                if (mask & kCom) {
+                    pry::ThreadComApartmentRequest r;
+                    r.set_tid(tid);
+                    ComApartment(nullptr, &r, row.mutable_com_apartment());
+                }
+                if (mask & kRpc) {
+                    pry::ThreadRpcUsageRequest r;
+                    r.set_tid(tid);
+                    RpcUsage(nullptr, &r, row.mutable_rpc_usage());
+                }
+                if (mask & kPow) {
+                    pry::ThreadPowerThrottlingRequest r;
+                    r.set_tid(tid);
+                    PowerThrottling(nullptr, &r, row.mutable_power_throttling());
+                }
+                if (mask & kFib) {
+                    pry::ThreadFiberRequest r;
+                    r.set_tid(tid);
+                    Fiber(nullptr, &r, row.mutable_fiber());
+                }
+                done[(size_t)i] = 1;   // each index is written by one worker only
+            }
+        };
+        const unsigned nw = (std::min)(kWorkers, (unsigned)(std::max)(n, 1));
+        std::vector<std::thread> pool;
+        pool.reserve(nw);
+        try {
+            for (unsigned w = 0; w < nw; ++w) {
+                pool.emplace_back(work);
+            }
+        } catch (const std::system_error&) {
+            // Fewer workers than asked for still drains the queue; with
+            // none started, run it on this thread.
+            if (pool.empty()) {
+                work();
+            }
+        }
+        for (auto& th : pool) {
+            th.join();
+        }
+        int emitted = 0;
+        for (int i = 0; i < n; ++i) {
+            if (done[(size_t)i]) {
+                *resp->add_rows() = std::move(rows[(size_t)i]);
+                ++emitted;
+            }
+        }
+        auto* st = resp->mutable_status();
+        st->set_ok(true);
+        if (ctx && ctx->IsCancelled()) {
+            st->set_kind("cancelled");
+        } else if (timedOut.load() && emitted < n) {
+            st->set_kind("deadline");
+        } else if (req->tids_size() > cap) {
+            st->set_kind("truncated");
+        }
         return grpc::Status::OK;
     }
 

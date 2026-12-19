@@ -15,6 +15,7 @@
 #include "../files.hpp"
 #include "../host/host_info.hpp"
 #include "../pe/pe_reader.hpp"
+#include "../pe/iat_hook.hpp"
 #include "../pe/heap_walker.hpp"
 #include "../watch.hpp"
 #include "pattern_scan.hpp"
@@ -225,6 +226,50 @@ struct SPI_THREAD {
 };
 #pragma pack(pop)
 
+// Fill win32_start_va / teb on a user-mode ThreadList row — SPI_THREAD
+// carries neither, and StartAddress is RtlUserThreadStart for nearly every
+// user thread, so the injected-thread heuristic needs Win32StartAddress.
+// Both come from NtQueryInformationThread in this (SYSTEM) process: class 9
+// ThreadQuerySetWin32StartAddress needs THREAD_QUERY_INFORMATION, class 0
+// ThreadBasicInformation (TebBaseAddress) the limited right. Best effort: a
+// protected or exited thread keeps 0 (= unknown), never a guess.
+static void FillThreadStartAndTeb(DWORD tid, SysThreadInfo* row)
+{
+    using NtQIT_t = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static NtQIT_t qit = []() {
+        HMODULE m = GetModuleHandleW(L"ntdll.dll");
+        return m ? (NtQIT_t)GetProcAddress(m, "NtQueryInformationThread") : nullptr;
+    }();
+    if (!qit || tid == 0) {
+        return;
+    }
+    struct ThreadBasicInfo {
+        NTSTATUS ExitStatus;
+        PVOID TebBaseAddress;
+        struct { HANDLE UniqueProcess; HANDLE UniqueThread; } ClientId;
+        ULONG_PTR AffinityMask;
+        LONG Priority;
+        LONG BasePriority;
+    };
+    HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, tid);
+    if (h) {
+        PVOID start = nullptr;
+        if (qit(h, 9 /*ThreadQuerySetWin32StartAddress*/, &start, sizeof(start), nullptr) >= 0) {
+            row->set_win32_start_va((UINT64)(ULONG_PTR)start);
+        }
+    } else {
+        h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+    }
+    if (!h) {
+        return;
+    }
+    ThreadBasicInfo tbi{};
+    if (qit(h, 0 /*ThreadBasicInformation*/, &tbi, sizeof(tbi), nullptr) >= 0) {
+        row->set_teb((UINT64)(ULONG_PTR)tbi.TebBaseAddress);
+    }
+    CloseHandle(h);
+}
+
 // Fills resp->threads(); returns a Win32 gle (0 = ok). pid 0 = every process.
 UINT32 CollectThreadList(DWORD want_pid, ThreadListResponse* resp, bool* truncated)
 {
@@ -267,6 +312,9 @@ UINT32 CollectThreadList(DWORD want_pid, ThreadListResponse* resp, bool* truncat
                     row->set_state(ti->ThreadState);
                     row->set_wait_reason(ti->WaitReason);
                     row->set_base_priority(ti->BasePriority);
+                    if (pi->UniqueProcessId) {   // pid 0 = idle: no TEBs
+                        FillThreadStartAndTeb((DWORD)(ULONG_PTR)ti->ClientThreadId, row);
+                    }
                     if (resp->threads_size() >= THREADLIST_MAX) {
                         *truncated = true;
                         return 0;
@@ -579,6 +627,58 @@ private:
     }
 
 public:
+    // User-space read for Memory.Read: driver first, ReadProcessMemory as
+    // the fallback. Returns true with *got > 0 on success (a short *got is
+    // a partial read, same contract as the driver path). On failure fills
+    // resp's status with both paths' errors and returns false.
+    bool ReadUserWithFallback(UINT32 pid, UINT64 addr, void* dst, SIZE_T len, SIZE_T* got,
+                              UINT32 flags, MemoryReadResponse* resp)
+    {
+        *got = 0;
+        std::string drvErr;
+        const bool drvUp = drv_.Comm().Open();
+        if (drvUp) {
+            SIZE_T n = 0;
+            const bool drvOk = drv_.Comm().MemRead(Space::User, pid, addr, dst, len, &n, flags);
+            if (drvOk && n > 0) {
+                *got = n;
+                resp->set_read_path("driver");
+                return true;
+            }
+            drvErr = drvOk ? std::string("driver copied 0 bytes") : drv_.Comm().LastError();
+        }
+        SIZE_T n = 0;
+        DWORD gle = 0;
+        HANDLE h = OpenProcess(PROCESS_VM_READ, FALSE, pid);
+        const bool opened = h != nullptr;
+        if (opened) {
+            // ERROR_PARTIAL_COPY still reports the valid prefix in n.
+            if (!ReadProcessMemory(h, (LPCVOID)(uintptr_t)addr, dst, len, &n)) {
+                gle = GetLastError();
+            }
+            CloseHandle(h);
+        } else {
+            gle = GetLastError();
+        }
+        if (n > 0) {
+            *got = n;
+            resp->set_read_path(drvUp ? "rpm_after_driver_error" : "rpm");
+            if (drvUp) {
+                resp->set_driver_error(drvErr);
+            }
+            return true;
+        }
+        const std::string rpmErr = opened ? Win32ErrorString("ReadProcessMemory", gle)
+                                     : Win32ErrorString("OpenProcess(PROCESS_VM_READ)", gle);
+        if (drvUp) {
+            resp->set_driver_error(drvErr);
+            FillStatus(resp, "driver: " + drvErr + "; rpm fallback: " + rpmErr);
+        } else {
+            FillStatus(resp, "driver absent; rpm: " + rpmErr);
+        }
+        return false;
+    }
+
     grpc::Status Read(::grpc::ServerContext* ctx, const MemoryReadRequest* req, MemoryReadResponse* resp) override
     {
         auto auth = CheckAuth(ctx, cfg_.token);
@@ -620,8 +720,20 @@ public:
                                      (SIZE_T)effective_size, &got, flags);
             break;
         default:
-            ok = drv_.Comm().MemRead(Space::User, req->pid(), req->address(), resp->mutable_data()->data(),
-                                     (SIZE_T)effective_size, &got);
+            // user_read_fallback_version=1: driver first, ReadProcessMemory
+            // when the driver is absent, refuses, or copies nothing — the
+            // same policy as UserMemReadFn / the scan reader. A 0-byte
+            // MmCopyVirtualMemory (STATUS_PARTIAL_COPY, gle=299) on a page
+            // that is merely guard/transition/being reprotected used to
+            // surface as a hard error with no second opinion. read_path
+            // says which path served the bytes.
+            ok = ReadUserWithFallback(req->pid(), req->address(), resp->mutable_data()->data(),
+                                      (SIZE_T)effective_size, &got, flags, resp);
+            if (!ok) {
+                // ReadUserWithFallback filled the combined status text.
+                resp->mutable_data()->clear();
+                return grpc::Status::OK;
+            }
             break;
         }
         // v6 PARTIAL: STATUS_PARTIAL_COPY surfaces at the driver layer as
@@ -911,6 +1023,15 @@ public:
         const size_t off = static_cast<size_t>(req->offset() > 0 ? req->offset() : 0);
         const size_t lim = static_cast<size_t>(req->limit() > 0 ? req->limit() : 0);
         const size_t end = lim ? std::min(rows.size(), off + lim) : rows.size();
+        // iat_hook_check_version=1: hooked = slot != the export the loader
+        // would have bound (API-set host + forwarder aware), not the old
+        // basename comparison that flagged every api-ms-* / forwarded import.
+        std::vector<pry::pe::LoadedModule> lmods;
+        lmods.reserve(mods.size());
+        for (const auto& m : mods) {
+            lmods.push_back({WideToUtf8(m.Name), WideToUtf8(m.Path), m.Base, m.Size});
+        }
+        pry::pe::IatHookChecker hooks(std::move(lmods), reader, req->module(), base);
         for (size_t i = off; i < end; ++i) {
             const auto& r = rows[i];
             auto* ie = resp->add_entries();
@@ -919,13 +1040,11 @@ public:
             ie->set_ordinal(r.ordinal);
             ie->set_iat_slot(r.iat_slot);
             ie->set_resolved(r.resolved);
-            std::string owning = FindOwningModule(mods, r.resolved);
-            ie->set_resolved_module(owning);
-            // owning empty (pointer outside every loaded module) is almost
-            // always a trampoline — flag it. Otherwise compare basenames.
-            bool hooked = owning.empty() ||
-                          BasenameLower(owning) != BasenameLower(r.dll);
-            ie->set_hooked(hooked);
+            ie->set_resolved_module(FindOwningModule(mods, r.resolved));
+            const pry::pe::HookVerdict v = hooks.Check(r);
+            ie->set_hooked(v.hooked);
+            ie->set_hook_reason(v.reason);
+            ie->set_expected(v.expected);
         }
         FillStatus(resp, "");
         return grpc::Status::OK;

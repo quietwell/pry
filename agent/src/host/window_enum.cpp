@@ -9,7 +9,14 @@
 // against other-process windows (kernel-side caption cache / non-sending
 // getters), so enumerating hidden windows cannot hang on a wedged app. Do NOT
 // swap GetWindowTextW for SendMessageTimeout(WM_GETTEXT) — that WOULD hang.
+//
+// window_walk_version=1: the child tree is walked with GetWindow(GW_CHILD /
+// GW_HWNDNEXT) and properties with EnumPropsExW — both read kernel-side
+// window state without sending a message, so the same hang-safety holds.
+// Both walks are capped (depth, nodes, props per window) because a busy
+// desktop with include_hidden has tens of thousands of child HWNDs.
 #include "screen_common.hpp"
+#include "pry.pb.h"
 
 #include <dwmapi.h>
 #include <psapi.h>
@@ -21,6 +28,266 @@
 
 namespace pry {
 namespace screen {
+
+namespace {
+
+constexpr int kDefaultMaxDepth = 12;
+constexpr int kMaxWalkNodes = 20000;         // per request, all depths
+constexpr size_t kMaxPropsPerWindow = 256;
+constexpr size_t kMaxChildrenPerWindow = 4096;
+
+// Node budget for one request. `truncated` is set only when a node was
+// actually skipped (budget spent with children still to visit, or a
+// window with more than kMaxChildrenPerWindow children) — a walk that
+// ends exactly on the budget is complete.
+struct WalkState {
+    int budget = kMaxWalkNodes;
+    bool truncated = false;
+};
+
+struct PropRow {
+    std::wstring name;
+    uint32_t atom = 0;      // 0 when the prop was set by string name
+    uint64_t data = 0;
+};
+
+BOOL CALLBACK PropEnumCb(HWND, LPWSTR str, HANDLE data, ULONG_PTR lp)
+{
+    auto* out = reinterpret_cast<std::vector<PropRow>*>(lp);
+    if (out->size() >= kMaxPropsPerWindow) {
+        return FALSE;
+    }
+    PropRow r;
+    if (IS_INTRESOURCE(str)) {
+        r.atom = (uint32_t)(ULONG_PTR)str;
+        wchar_t buf[256]{};
+        const UINT n = GlobalGetAtomNameW((ATOM)r.atom, buf, 256);
+        if (n) {
+            r.name.assign(buf, n);
+        }
+    } else if (str) {
+        r.name = str;
+    }
+    r.data = (uint64_t)(ULONG_PTR)data;
+    out->push_back(std::move(r));
+    return TRUE;
+}
+
+std::vector<PropRow> CollectProps(HWND hwnd)
+{
+    std::vector<PropRow> out;
+    EnumPropsExW(hwnd, PropEnumCb, reinterpret_cast<LPARAM>(&out));
+    return out;
+}
+
+// Direct children in Z order. GetWindow can loop if the tree mutates under
+// us — the cap bounds that.
+std::vector<HWND> DirectChildren(HWND parent, WalkState* w)
+{
+    std::vector<HWND> out;
+    HWND c = GetWindow(parent, GW_CHILD);
+    while (c && out.size() < kMaxChildrenPerWindow) {
+        out.push_back(c);
+        c = GetWindow(c, GW_HWNDNEXT);
+    }
+    if (c) {
+        w->truncated = true;   // more siblings than the per-window cap
+    }
+    return out;
+}
+
+void AppendPropsJson(std::ostringstream& ss, HWND hwnd, bool includeValues)
+{
+    ss << ",\"props\":[";
+    bool first = true;
+    for (const auto& p : CollectProps(hwnd)) {
+        if (!first) ss << ",";
+        first = false;
+        ss << "{\"name\":\"" << JsonEscape(p.name) << "\",\"atom\":" << p.atom;
+        if (includeValues) {
+            ss << ",\"data\":\"0x" << std::hex << p.data << "\"" << std::dec;
+        }
+        ss << "}";
+    }
+    ss << "]";
+}
+
+// Lean child node: identity + geometry + visibility, then the optional
+// props and grandchildren. Children of a hidden top-level window are
+// listed whatever their own visibility (the caller asked for the tree).
+void AppendChildrenJson(std::ostringstream& ss, HWND parent, int depth, int maxDepth,
+                        bool includeProps, WalkState* w)
+{
+    ss << ",\"children\":[";
+    if (depth < maxDepth) {
+        bool first = true;
+        for (HWND c : DirectChildren(parent, w)) {
+            if (w->budget <= 0) {
+                w->truncated = true;   // a node is being skipped
+                break;
+            }
+            --w->budget;
+            if (!first) ss << ",";
+            first = false;
+            wchar_t title[512]{};
+            GetWindowTextW(c, title, 512);
+            wchar_t cls[256]{};
+            GetClassNameW(c, cls, 256);
+            RECT rc{};
+            GetWindowRect(c, &rc);
+            DWORD pid = 0;
+            const DWORD tid = GetWindowThreadProcessId(c, &pid);
+            ss << "{\"hwnd\":\"0x" << std::hex << (unsigned long long)c << "\"" << std::dec
+               << ",\"title\":\"" << JsonEscape(title) << "\""
+               << ",\"class_name\":\"" << JsonEscape(cls) << "\""
+               << ",\"rect\":{\"x\":" << rc.left << ",\"y\":" << rc.top
+               << ",\"width\":" << (rc.right - rc.left)
+               << ",\"height\":" << (rc.bottom - rc.top) << "}"
+               << ",\"visible\":" << (IsWindowVisible(c) ? "true" : "false")
+               << ",\"pid\":" << pid << ",\"tid\":" << tid;
+            if (includeProps) {
+                AppendPropsJson(ss, c, true);
+            }
+            AppendChildrenJson(ss, c, depth + 1, maxDepth, includeProps, w);
+            ss << "}";
+        }
+    }
+    ss << "]";
+}
+
+void SetProtoRect(pry::WindowRect* r, const RECT& rc)
+{
+    r->set_x(rc.left);
+    r->set_y(rc.top);
+    r->set_width(rc.right - rc.left);
+    r->set_height(rc.bottom - rc.top);
+}
+
+void FillProps(google::protobuf::RepeatedPtrField<pry::WindowProp>* out, HWND hwnd,
+               bool includeValues)
+{
+    for (const auto& p : CollectProps(hwnd)) {
+        auto* wp = out->Add();
+        wp->set_name(ToUtf8(p.name));
+        wp->set_atom(p.atom);
+        if (includeValues) {
+            wp->set_data(p.data);
+        }
+    }
+}
+
+void FillDetail(pry::WindowDetail* d, HWND hwnd)
+{
+    d->set_hwnd((uint64_t)(ULONG_PTR)hwnd);
+    wchar_t title[512]{};
+    GetWindowTextW(hwnd, title, 512);
+    d->set_title(ToUtf8(title));
+    wchar_t cls[256]{};
+    GetClassNameW(hwnd, cls, 256);
+    d->set_class_name(ToUtf8(cls));
+    WINDOWINFO wi{ sizeof(wi) };
+    if (GetWindowInfo(hwnd, &wi)) {
+        SetProtoRect(d->mutable_rect(), wi.rcWindow);
+        SetProtoRect(d->mutable_client_rect(), wi.rcClient);
+        d->set_style(wi.dwStyle);
+        d->set_exstyle(wi.dwExStyle);
+        d->set_window_status(wi.dwWindowStatus);
+        d->set_window_type_atom(wi.atomWindowType);
+        d->set_topmost((wi.dwExStyle & WS_EX_TOPMOST) != 0);
+        d->set_layered((wi.dwExStyle & WS_EX_LAYERED) != 0);
+        d->set_tool_window((wi.dwExStyle & WS_EX_TOOLWINDOW) != 0);
+    }
+    d->set_parent((uint64_t)(ULONG_PTR)GetAncestor(hwnd, GA_PARENT));
+    d->set_owner((uint64_t)(ULONG_PTR)GetWindow(hwnd, GW_OWNER));
+    DWORD pid = 0;
+    d->set_tid(GetWindowThreadProcessId(hwnd, &pid));
+    d->set_pid(pid);
+    d->set_visible(IsWindowVisible(hwnd) != 0);
+    d->set_enabled(IsWindowEnabled(hwnd) != 0);
+    d->set_is_minimized(IsIconic(hwnd) != 0);
+    d->set_maximized(IsZoomed(hwnd) != 0);
+    int cloaked = 0;
+    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    d->set_cloaked(cloaked != 0);
+    d->set_dpi(GetDpiForWindow(hwnd));
+    d->set_is_foreground(hwnd == GetForegroundWindow());
+}
+
+void FillTree(pry::WindowDetail* d, HWND hwnd, DWORD pidFilter, int depth, int maxDepth,
+              bool includeProps, bool includeValues, WalkState* w)
+{
+    FillDetail(d, hwnd);
+    if (includeProps) {
+        FillProps(d->mutable_props(), hwnd, includeValues);
+    }
+    if (depth >= maxDepth) {
+        return;
+    }
+    int z = 0;
+    for (HWND c : DirectChildren(hwnd, w)) {
+        // pid narrows the first level under the root (top-level windows
+        // when rooted at the desktop); below that the subtree belongs to
+        // the window the caller selected. Filtered windows are not
+        // "skipped", so this runs before the budget check.
+        if (pidFilter && depth == 0) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(c, &pid);
+            if (pid != pidFilter) {
+                continue;
+            }
+        }
+        if (w->budget <= 0) {
+            w->truncated = true;   // a node is being skipped
+            return;
+        }
+        --w->budget;
+        auto* child = d->add_children();
+        FillTree(child, c, pidFilter, depth + 1, maxDepth, includeProps, includeValues, w);
+        child->set_z_order(z++);
+    }
+}
+
+} // namespace
+
+// props mode: serialized ListWindowPropsResponse.
+std::string WindowPropsProto(HWND hwnd, bool includeValues)
+{
+    pry::ListWindowPropsResponse resp;
+    resp.set_hwnd((uint64_t)(ULONG_PTR)hwnd);
+    if (!IsWindow(hwnd)) {
+        resp.mutable_status()->set_ok(false);
+        resp.mutable_status()->set_error("no_window: hwnd is not a window");
+        return resp.SerializeAsString();
+    }
+    FillProps(resp.mutable_props(), hwnd, includeValues);
+    resp.mutable_status()->set_ok(true);
+    return resp.SerializeAsString();
+}
+
+// tree mode: serialized GetWindowTreeResponse. hwnd=0 roots at the desktop.
+std::string WindowTreeProto(HWND root, DWORD pidFilter, int maxDepth, bool includeProps,
+                            bool includeValues)
+{
+    pry::GetWindowTreeResponse resp;
+    if (!root) {
+        root = GetDesktopWindow();
+    }
+    if (!IsWindow(root)) {
+        resp.mutable_status()->set_ok(false);
+        resp.mutable_status()->set_error("no_window: hwnd is not a window");
+        return resp.SerializeAsString();
+    }
+    WalkState w;
+    FillTree(resp.mutable_root(), root, pidFilter, 0,
+             maxDepth > 0 ? maxDepth : kDefaultMaxDepth, includeProps, includeValues, &w);
+    resp.mutable_status()->set_ok(true);
+    // ok stays clean (no error text); a skipped node is reported through
+    // OpStatus.kind so the caller can mark coverage partial.
+    if (w.truncated) {
+        resp.mutable_status()->set_kind("truncated");
+    }
+    return resp.SerializeAsString();
+}
 
 struct RawWindowEntry {
     HWND hwnd = nullptr;
@@ -120,8 +387,13 @@ static BOOL CALLBACK EnumWindowsCallback(HWND hwnd, LPARAM lParam)
 
 std::string EnumerateWindowsJson(DWORD filterPid, const std::wstring& filterName,
                                  const std::wstring& query,
-                                 bool includeHidden, bool includeDetails)
+                                 bool includeHidden, bool includeDetails,
+                                 bool includeChildren, bool includeProps, int maxDepth)
 {
+    WalkState walk;
+    if (maxDepth <= 0) {
+        maxDepth = kDefaultMaxDepth;
+    }
     EnumCtx c;
     c.include_hidden = includeHidden;
     c.include_details = includeDetails;
@@ -155,6 +427,8 @@ std::string EnumerateWindowsJson(DWORD filterPid, const std::wstring& filterName
     std::ostringstream ss;
     ss << "{\"include_hidden\":" << (includeHidden ? "true" : "false")
        << ",\"include_details\":" << (includeDetails ? "true" : "false")
+       << ",\"include_children\":" << (includeChildren ? "true" : "false")
+       << ",\"include_props\":" << (includeProps ? "true" : "false")
        << ",\"processes\":[";
     bool firstProc = true;
     for (DWORD pid : pidOrder) {
@@ -216,11 +490,21 @@ std::string EnumerateWindowsJson(DWORD filterPid, const std::wstring& filterName
                    << ",\"dpi\":" << w->dpi
                    << ",\"window_type_atom\":" << w->atomType;
             }
+            if (includeProps) {
+                AppendPropsJson(ss, w->hwnd, true);
+            }
+            if (includeChildren) {
+                AppendChildrenJson(ss, w->hwnd, 0, maxDepth, includeProps, &walk);
+            }
             ss << "}";
         }
         ss << "]}";
     }
-    ss << "]}";
+    ss << "]";
+    if (walk.truncated) {
+        ss << ",\"children_truncated\":true";
+    }
+    ss << "}";
     return ss.str();
 }
 

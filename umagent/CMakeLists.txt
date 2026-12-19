@@ -86,6 +86,7 @@ set(PRY_UMAGENT_SOURCES
     ../agent/src/host/token_lsa.cpp
     # build-independent PE walker shared with the agent (imports/exports)
     ../agent/src/pe/pe_reader.cpp
+    ../agent/src/pe/iat_hook.cpp
     # shared param-block trampoline call (CALL_USER) — same TU as the agent
     ../agent/src/exec/call_user.cpp
     # shared rotating log + listener self-test

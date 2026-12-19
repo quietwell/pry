@@ -65,16 +65,85 @@ std::string DriverMgr::LoadService()
             return err;
         }
     }
+    // Crash-loop guard: the marker goes down BEFORE the start, so a
+    // bugcheck inside DriverEntry is remembered too. A load (by hand, or
+    // the auto-load) ends any suppression from an earlier skip.
+    autoLoadSuppressed_.store(false);
+    WriteAutoLoadMarker();
     BOOL ok = StartServiceW(svc, 0, nullptr);
     DWORD gle = GetLastError();
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
     if (!ok && gle != ERROR_SERVICE_ALREADY_RUNNING) {
+        ClearAutoLoadMarker();   // nothing was loaded, nothing to guard
         return Win32ErrorString("StartService(PryDrv)", gle);
     }
     // Fresh handle + fresh ABI probe against the (possibly new) driver.
     drv_.Close();
     return GateAfterLoad();
+}
+
+void DriverMgr::WriteAutoLoadMarker()
+{
+    if (!cfg_.loadDriverOnStart || cfg_.driverLoadMarker.empty()) {
+        return;
+    }
+    HANDLE h = CreateFileW(cfg_.driverLoadMarker.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    static const char kText[] = "PryDrv loaded under --load-driver-on-start; removed on a clean "
+                                "agent stop. Present at agent start => auto-load skipped.\r\n";
+    DWORD n = 0;
+    WriteFile(h, kText, (DWORD)(sizeof(kText) - 1), &n, nullptr);
+    FlushFileBuffers(h);   // must survive the bugcheck it guards against
+    CloseHandle(h);
+}
+
+bool DriverMgr::AutoLoadMarkerPresent() const
+{
+    return !cfg_.driverLoadMarker.empty() &&
+           GetFileAttributesW(cfg_.driverLoadMarker.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+void DriverMgr::ClearAutoLoadMarker()
+{
+    if (!cfg_.driverLoadMarker.empty()) {
+        DeleteFileW(cfg_.driverLoadMarker.c_str());
+    }
+}
+
+void DriverMgr::ClearAutoLoadMarkerOnCleanStop()
+{
+    if (autoLoadSuppressed_.load()) {
+        return;   // skipped boot: keep guarding until a load by hand
+    }
+    ClearAutoLoadMarker();
+}
+
+std::string DriverMgr::AutoLoadOnStart()
+{
+    if (!cfg_.loadDriverOnStart) {
+        return "disabled";
+    }
+    if (!cfg_.allowDriverLoad) {
+        return "skipped: --no-driver-ops forbids driver loads";
+    }
+    SysInfo si = Query();
+    if (si.loaded) {
+        // Agent restart with the driver still up: keep guarding it.
+        WriteAutoLoadMarker();
+        return "";
+    }
+    if (AutoLoadMarkerPresent()) {
+        autoLoadSuppressed_.store(true);
+        return "skipped: the previous boot ended with PryDrv loaded and no clean agent stop "
+               "(bugcheck or power loss?) — load it by hand (target_manage "
+               "action='driver_load') after checking crash_state; auto-load stays off until "
+               "the driver has been loaded by hand";
+    }
+    return LoadService();
 }
 
 // the ABI gate re-runs after every load.
@@ -149,7 +218,13 @@ std::string DriverMgr::UnloadServiceNow(bool delete_service)
     WinPryService svc;
     UnloadOptions opt;
     opt.delete_service = delete_service;
-    return UnloadPryService(svc, [this] { drv_.Close(); }, opt, [](uint32_t ms) { Sleep(ms); });
+    std::string err = UnloadPryService(svc, [this] { drv_.Close(); }, opt,
+                                       [](uint32_t ms) { Sleep(ms); });
+    if (err.empty()) {
+        autoLoadSuppressed_.store(false);
+        ClearAutoLoadMarker();   // an unloaded driver cannot take the box down
+    }
+    return err;
 }
 
 // The mapper cleans up its helper on all of its own exit paths, but the

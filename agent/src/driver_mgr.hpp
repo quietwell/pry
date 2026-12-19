@@ -30,6 +30,17 @@ public:
 
     SysInfo Query();
     std::string LoadService();       // returns error or "" on success
+    // --load-driver-on-start: called once from a startup thread. "" when
+    // the driver is up afterwards; otherwise why it was skipped or failed
+    // (logged by the caller). No-op ("disabled") without the option.
+    std::string AutoLoadOnStart();
+    // Drop the crash-loop marker (driver unloaded / start failed).
+    void ClearAutoLoadMarker();
+    // Clean agent stop: drop the marker UNLESS this boot's auto-load was
+    // skipped because of it — that marker stays until the driver is loaded
+    // by hand (LoadService) or unloaded, so a crash loop is never retried
+    // on the boot after a clean-but-driverless one.
+    void ClearAutoLoadMarkerOnCleanStop();
     std::string UnloadService(bool delete_service = true);
     // Cold-map pry_driver.sys through the standalone driver_mapper.exe.
     // No already-loaded driver, no target process, no APC host: the image's
@@ -45,6 +56,8 @@ public:
 
 private:
     std::string GateAfterLoad();
+    void WriteAutoLoadMarker();
+    bool AutoLoadMarkerPresent() const;
     // The unload itself (service stop and delete). Runs on the helper thread of UnloadService.
     std::string UnloadServiceNow(bool delete_service);
 
@@ -53,6 +66,8 @@ private:
     std::function<size_t()> trace_armed_;
     // Held while an unload runs, including one the RPC has stopped waiting for (see RunUnloadBounded).
     std::shared_ptr<std::atomic<bool>> unload_busy_ = std::make_shared<std::atomic<bool>>(false);
+    // Set when AutoLoadOnStart skipped because the marker was present.
+    std::atomic<bool> autoLoadSuppressed_{false};
 };
 
 // executes the driver exerciser's selftest + ping matrix against the freshly

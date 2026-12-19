@@ -18,6 +18,20 @@ struct AgentConfig {
     std::wstring trashDir;         // default: <exedir>\.pry_trash
     bool allowDriverLoad = true;
     bool allowDriverUnload = true;
+    // --load-driver-on-start: load PryDrv (SCM route) when the agent
+    // service starts, so a reboot does not leave kernel verbs dark until
+    // someone calls driver_load. Off by default. Crash-loop guarded by
+    // driverLoadMarker: written whenever the driver is (or goes) up under
+    // this option and removed on a clean agent stop / driver unload. A
+    // marker still present at start means the previous boot ended with the
+    // driver loaded and without a clean stop (a bugcheck, power loss), and
+    // the auto-load is skipped until the driver is loaded by hand (a clean
+    // stop in such a skipped boot keeps the marker; a load by hand or an
+    // unload clears the suppression). The
+    // service itself stays SERVICE_DEMAND_START — Windows never boot-loads
+    // the test driver on its own.
+    bool loadDriverOnStart = false;
+    std::wstring driverLoadMarker; // default: <exedir>\.pry_driver_autoload.marker
     // --allow-delete: permits Files.Delete with no_trash=true (hard delete).
     // Without it a hard delete is refused with an explicit error and the
     // trash-safe delete (no_trash=false) keeps working. The default service

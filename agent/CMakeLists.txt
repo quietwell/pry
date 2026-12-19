@@ -72,6 +72,7 @@ set(PRY_AGENT_SOURCES
     src/host/screen_dispatch.cpp
     src/host/screen_worker.cpp
     src/pe/pe_reader.cpp
+    src/pe/iat_hook.cpp
     src/pe/heap_walker.cpp
     src/service/service_main.cpp
     src/grpc/services.cpp

@@ -35,7 +35,11 @@ param(
     # pass -AllowHardDelete:$false to make the agent refuse them too.
     [bool]$AllowHardDelete = $true,
     # Skip the install-directory ACL hardening (see Set-InstallDirAcl).
-    [switch]$SkipAclHardening
+    [switch]$SkipAclHardening,
+    # Load PryDrv when the agent service starts (--load-driver-on-start).
+    # Off by default. Crash-loop guarded: after a boot that ended with the
+    # driver loaded and no clean agent stop, the auto-load is skipped.
+    [switch]$LoadDriverOnStart
 )
 
 # Install the agent (and optional umagent) as Windows services with boot
@@ -121,6 +125,7 @@ if ($LegacyTokenInBinPath) {
     $authArg = "--token-file `"$TokenFile`""
 }
 $deleteArg = if ($AllowHardDelete) { " --allow-delete" } else { "" }
+$deleteArg += if ($LoadDriverOnStart) { " --load-driver-on-start" } else { "" }
 
 if (-not $LogPath) {
     $LogPath = Join-Path $dest "pry_agent.log"

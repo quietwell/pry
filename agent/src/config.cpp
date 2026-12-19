@@ -46,6 +46,10 @@ AgentConfig AgentConfig::FromArgs(int argc, char** argv)
             c.allowDelete = true;
         } else if (a == "--allow-hal-etw") {
             c.allowHalEtw = true;
+        } else if (a == "--load-driver-on-start") {
+            c.loadDriverOnStart = true;
+        } else if (a == "--driver-load-marker") {
+            c.driverLoadMarker = WideArg(next().c_str());
         } else if (a == "--no-driver-ops") {
             c.allowDriverLoad = false;
             c.allowDriverUnload = false;
@@ -88,6 +92,9 @@ AgentConfig AgentConfig::FromArgs(int argc, char** argv)
     }
     if (c.trashDir.empty()) {
         c.trashDir = ExeDir() + L"\\.pry_trash";
+    }
+    if (c.driverLoadMarker.empty()) {
+        c.driverLoadMarker = ExeDir() + L"\\.pry_driver_autoload.marker";
     }
     return c;
 }

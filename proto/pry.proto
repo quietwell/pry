@@ -150,6 +150,29 @@ message StatusResponse {
   //       pid_filter_applied="client".
   //   1 — honoured for non-classic providers.
   uint32 etw_pid_filter_version = 25;
+  // Memory.Read on user space falls back to ReadProcessMemory when the
+  // driver is absent, refuses, or copies 0 bytes; MemoryReadResponse
+  // carries read_path / driver_error. 0 = agent predates the fallback
+  // (user reads on the kernel view need the driver).
+  uint32 user_read_fallback_version = 26;
+  // ModuleImports.hooked compares the slot against the export the
+  // loader would have bound (API-set host + forwarder aware) and fills
+  // IatEntry.hook_reason / expected. 0 = basename heuristic only.
+  // Kernel-view imports (kernel=true) go through the same checker, but a
+  // forwarder chain the kernel module list cannot resolve (e.g. ntoskrnl
+  // forwarders) still ends in the heuristic (hook_reason "heuristic",
+  // expected 0).
+  uint32 iat_hook_check_version = 27;
+  // ListWindows honours pid in list mode and include_children /
+  // include_props; ListWindowProps returns real EnumPropsExW rows.
+  // 0 = top-level windows only and ListWindowProps answers empty.
+  uint32 window_walk_version = 28;
+  // ThreadInspect.Columns (batched per-thread columns) is served.
+  // 0 = per-tid RPCs only.
+  uint32 thread_columns_version = 29;
+  // The agent loads the driver on service start (agent config
+  // load_driver_on_start, crash-loop guarded). Informational.
+  bool driver_load_on_start = 30;
 }
 
 // Unauthenticated identity probe. The ONLY
@@ -476,6 +499,12 @@ message ScreenCaptureRequest {
   bool include_details = 10;   // full per-window metadata (default true)
   string process_name = 11;    // window mode: topmost window of this exe; list mode: filter
   string query = 12;           // list mode: substring across window titles/classes
+  // ---- window_walk_version >= 1 (agent-internal: ListWindows /
+  // ListWindowProps / GetWindowTree forward these to the worker) ----
+  bool include_children = 13;  // list/tree: nest child windows (depth-capped)
+  bool include_props = 14;     // list/tree: EnumPropsExW per node
+  uint32 max_depth = 15;       // list/tree: child recursion cap (0 = 12)
+  bool include_values = 16;    // props/tree: attach the HANDLE values
 }
 
 message ScreenCaptureResponse {
@@ -690,6 +719,10 @@ message MemoryReadResponse {
                                  // request where the walk stopped (== data.size()
                                  // when a hole was hit; 0 when the whole range
                                  // succeeded).
+  // user_read_fallback_version >= 1, user space only: which path served
+  // the bytes — "driver" | "rpm" (no driver) | "rpm_after_driver_error".
+  string read_path = 5;
+  string driver_error = 6;       // the driver's failure text when rpm took over
 }
 
 message MemoryWriteRequest {
@@ -915,7 +948,12 @@ message IatEntry {
   uint64 iat_slot = 4;         // VA of the FirstThunk slot in the caller image
   uint64 resolved = 5;         // pointer currently in the slot
   string resolved_module = 6;  // module owning `resolved`, empty if none
-  bool hooked = 7;             // basename(resolved_module) != basename(dll)
+  bool hooked = 7;             // iat_hook_check_version >= 1: resolved != expected;
+                               // older agents: basename(resolved_module) != basename(dll)
+  // iat_hook_check_version >= 1: "" (not hooked) | "target_mismatch" |
+  // "outside_modules" | "heuristic" (expected target not computable).
+  string hook_reason = 8;
+  uint64 expected = 9;         // export the loader would bind; 0 when unknown
 }
 message ModuleImportsRequest {
   uint32 pid = 1;
@@ -2431,8 +2469,11 @@ message SysThreadInfo {
   uint32 state = 4;        // KTHREAD_STATE
   uint32 wait_reason = 5;
   int32 base_priority = 6;
-  uint64 win32_start_va = 7;   // driver-backed only; 0 when unavailable
-  uint64 teb = 8;              // driver-backed only; 0 when unavailable
+  uint64 win32_start_va = 7;   // driver rows; user-mode rows too on current agents
+                               // (NtQueryInformationThread class 9); 0 = unknown
+  uint64 teb = 8;              // same availability as win32_start_va; 0 = unknown.
+                               // WOW64 threads report the 64-bit TEB; the 32-bit
+                               // TEB sits at teb + 0x2000.
   // v14: populated only when with_context was set and the thread could be
   // opened+suspended (empty map otherwise). Keys are CONTEXT register
   // names (rip, rsp, rbp, rax..r15, eflags, segs).
@@ -3870,6 +3911,25 @@ message ThreadFiberResponse {
   string error = 3;
 }
 
+// Column mask bits for ThreadColumnsRequest.mask.
+//   1 impersonation, 2 com_apartment, 4 rpc_usage, 8 power_throttling, 16 fiber
+message ThreadColumnsRequest {
+  repeated uint32 tids = 1;
+  uint32 mask = 2;
+}
+message ThreadColumnsRow {
+  uint32 tid = 1;
+  ThreadImpersonationResponse impersonation = 2;
+  ThreadComApartmentResponse com_apartment = 3;
+  ThreadRpcUsageResponse rpc_usage = 4;
+  ThreadPowerThrottlingResponse power_throttling = 5;
+  ThreadFiberResponse fiber = 6;
+}
+message ThreadColumnsResponse {
+  OpStatus status = 1;
+  repeated ThreadColumnsRow rows = 2;
+}
+
 service ThreadInspect {
   rpc WaitInfo(ThreadWaitInfoRequest) returns (ThreadWaitInfoResponse);
   rpc IrpList(ThreadIrpListRequest) returns (ThreadIrpListResponse);
@@ -3878,6 +3938,9 @@ service ThreadInspect {
   rpc RpcUsage(ThreadRpcUsageRequest) returns (ThreadRpcUsageResponse);
   rpc PowerThrottling(ThreadPowerThrottlingRequest) returns (ThreadPowerThrottlingResponse);
   rpc Fiber(ThreadFiberRequest) returns (ThreadFiberResponse);
+  // thread_columns_version >= 1: the user-view columns for many threads
+  // in one call (thread_manage list include_* fan-out).
+  rpc Columns(ThreadColumnsRequest) returns (ThreadColumnsResponse);
 }
 
 // ============================================================================

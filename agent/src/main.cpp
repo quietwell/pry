@@ -24,6 +24,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 
 using namespace pry;
 
@@ -169,6 +170,22 @@ static int AgentMain(int argc, char** argv)
                p.Flags);
     }
 
+    // --load-driver-on-start: off the startup path on purpose — a
+    // DriverEntry that hangs must not keep the listener from coming up.
+    // A concurrent DriverLoad RPC is harmless (StartService answers
+    // ALREADY_RUNNING to the loser). The thread borrows drvMgr/cfg (locals
+    // of this function), so it is joined — with a bounded wait — before
+    // AgentMain returns; see the shutdown block below.
+    auto autoLoadDone = std::make_shared<std::atomic<bool>>(false);
+    std::thread autoLoadThread;
+    if (cfg.loadDriverOnStart) {
+        autoLoadThread = std::thread([&drvMgr, autoLoadDone] {
+            const std::string r = drvMgr.AutoLoadOnStart();
+            srvlog::Logf("driver auto-load on start: %s", r.empty() ? "loaded" : r.c_str());
+            autoLoadDone->store(true);
+        });
+    }
+
     // generation loop. BuildAndStart failures (stale
     // instance still holding the port, transient WSAEADDRINUSE during NIC
     // churn) retry with backoff instead of exiting; the listenwatch probe
@@ -287,6 +304,10 @@ static int AgentMain(int argc, char** argv)
         watch.Stop();
         if (stop_requested.load()) {
             srvlog::Logf("stop requested — shutting down");
+            // Clean stop: the --load-driver-on-start crash-loop marker
+            // only has to outlive an unclean end of this boot (kept when
+            // this boot's auto-load was skipped because of it).
+            drvMgr.ClearAutoLoadMarkerOnCleanStop();
             break;
         }
         // Wedged listener or an unrequested Wait() return: same class of
@@ -309,6 +330,25 @@ static int AgentMain(int argc, char** argv)
         srvlog::Logf("%s — rebuilding (generation %d)", why, generation + 1);
         Sleep(1000);
         continue;
+    }
+
+    // Bounded join of the auto-load thread (it references drvMgr/cfg).
+    // StartService normally returns in well under a second; a DriverEntry
+    // still hung after 15 s gets the process ended here instead of a
+    // return that would leave the thread on dead stack objects — shutdown
+    // is never blocked indefinitely.
+    if (autoLoadThread.joinable()) {
+        for (int i = 0; i < 150 && !autoLoadDone->load(); ++i) {
+            Sleep(100);
+        }
+        if (autoLoadDone->load()) {
+            autoLoadThread.join();
+        } else {
+            srvlog::Logf("driver auto-load still running at stop after 15 s — exiting the "
+                         "process without unwinding");
+            srvlog::Close();
+            ExitProcess(3);
+        }
     }
 
     netPin.Stop();

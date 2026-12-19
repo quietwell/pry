@@ -900,6 +900,11 @@ class MemoryStub:
                 request_serializer=pry__pb2.VadRequest.SerializeToString,
                 response_deserializer=pry__pb2.VadResponse.FromString,
                 _registered_method=True)
+        self.QueryRegions = channel.unary_unary(
+                '/pry.Memory/QueryRegions',
+                request_serializer=pry__pb2.QueryRegionsRequest.SerializeToString,
+                response_deserializer=pry__pb2.QueryRegionsResponse.FromString,
+                _registered_method=True)
         self.HandleList = channel.unary_unary(
                 '/pry.Memory/HandleList',
                 request_serializer=pry__pb2.HandleListRequest.SerializeToString,
@@ -1030,6 +1035,15 @@ class MemoryServicer:
 
     def VadList(self, request, context):
         """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def QueryRegions(self, request, context):
+        """VirtualQueryEx walk (current protection, state, MEM_IMAGE/MAPPED/PRIVATE).
+        Falls back to the driver VAD rows (source = "vad") when the process
+        cannot be opened. Older agents answer UNIMPLEMENTED.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -1189,6 +1203,11 @@ def add_MemoryServicer_to_server(servicer, server):
                     servicer.VadList,
                     request_deserializer=pry__pb2.VadRequest.FromString,
                     response_serializer=pry__pb2.VadResponse.SerializeToString,
+            ),
+            'QueryRegions': grpc.unary_unary_rpc_method_handler(
+                    servicer.QueryRegions,
+                    request_deserializer=pry__pb2.QueryRegionsRequest.FromString,
+                    response_serializer=pry__pb2.QueryRegionsResponse.SerializeToString,
             ),
             'HandleList': grpc.unary_unary_rpc_method_handler(
                     servicer.HandleList,
@@ -1509,6 +1528,33 @@ class Memory:
             '/pry.Memory/VadList',
             pry__pb2.VadRequest.SerializeToString,
             pry__pb2.VadResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def QueryRegions(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pry.Memory/QueryRegions',
+            pry__pb2.QueryRegionsRequest.SerializeToString,
+            pry__pb2.QueryRegionsResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -7646,6 +7692,11 @@ class ThreadInspectStub:
                 request_serializer=pry__pb2.ThreadFiberRequest.SerializeToString,
                 response_deserializer=pry__pb2.ThreadFiberResponse.FromString,
                 _registered_method=True)
+        self.Columns = channel.unary_unary(
+                '/pry.ThreadInspect/Columns',
+                request_serializer=pry__pb2.ThreadColumnsRequest.SerializeToString,
+                response_deserializer=pry__pb2.ThreadColumnsResponse.FromString,
+                _registered_method=True)
 
 
 class ThreadInspectServicer:
@@ -7693,6 +7744,14 @@ class ThreadInspectServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Columns(self, request, context):
+        """thread_columns_version >= 1: the user-view columns for many threads
+        in one call (thread_manage list include_* fan-out).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ThreadInspectServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -7730,6 +7789,11 @@ def add_ThreadInspectServicer_to_server(servicer, server):
                     servicer.Fiber,
                     request_deserializer=pry__pb2.ThreadFiberRequest.FromString,
                     response_serializer=pry__pb2.ThreadFiberResponse.SerializeToString,
+            ),
+            'Columns': grpc.unary_unary_rpc_method_handler(
+                    servicer.Columns,
+                    request_deserializer=pry__pb2.ThreadColumnsRequest.FromString,
+                    response_serializer=pry__pb2.ThreadColumnsResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -7921,6 +7985,33 @@ class ThreadInspect:
             '/pry.ThreadInspect/Fiber',
             pry__pb2.ThreadFiberRequest.SerializeToString,
             pry__pb2.ThreadFiberResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Columns(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pry.ThreadInspect/Columns',
+            pry__pb2.ThreadColumnsRequest.SerializeToString,
+            pry__pb2.ThreadColumnsResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -6,6 +6,7 @@
 
 #include <dwmapi.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,7 +23,11 @@ bool CaptureWindowWgc(HWND hwnd, std::vector<uint8_t>& outPng,
 bool CaptureDisplaysJson(std::string& outJson);
 std::string EnumerateWindowsJson(DWORD filterPid, const std::wstring& filterName,
                                  const std::wstring& query,
-                                 bool includeHidden, bool includeDetails);
+                                 bool includeHidden, bool includeDetails,
+                                 bool includeChildren, bool includeProps, int maxDepth);
+std::string WindowPropsProto(HWND hwnd, bool includeValues);
+std::string WindowTreeProto(HWND root, DWORD pidFilter, int maxDepth, bool includeProps,
+                            bool includeValues);
 
 namespace {
 
@@ -100,6 +105,10 @@ int RunScreenWorkerCli(int argc, char** argv)
     std::wstring titleSubstr, procSubstr, query;
     bool includeHidden = false; // default = visible windows only
     bool includeDetails = true; // default = full metadata block
+    bool includeChildren = false;
+    bool includeProps = false;
+    bool includeValues = true;
+    int maxDepth = 0;           // 0 = window_enum's default (12)
 
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--pipe") && i + 1 < argc) {
@@ -122,6 +131,15 @@ int RunScreenWorkerCli(int argc, char** argv)
             includeHidden = true;
         } else if (!strcmp(argv[i], "--no-details")) {
             includeDetails = false;
+        } else if (!strcmp(argv[i], "--include-children")) {
+            includeChildren = true;
+        } else if (!strcmp(argv[i], "--include-props")) {
+            includeProps = true;
+        } else if (!strcmp(argv[i], "--no-values")) {
+            includeValues = false;
+        } else if (!strcmp(argv[i], "--max-depth") && i + 1 < argc) {
+            // Clamped: the walk recurses once per level.
+            maxDepth = (int)(std::min)(strtoul(argv[++i], nullptr, 10), 64ul);
         }
     }
 
@@ -150,16 +168,32 @@ int RunScreenWorkerCli(int argc, char** argv)
         }
     } else if (mode == "list") {
         ok = true;   // window listing only
+    } else if (mode == "props") {
+        // window_walk_version=1: the payload slot carries a serialized
+        // ListWindowPropsResponse, not JSON (the agent parses it back).
+        jsonMeta = WindowPropsProto(targetHwnd, includeValues);
+        ok = true;
+    } else if (mode == "tree") {
+        // Serialized GetWindowTreeResponse; hwnd 0 roots at the desktop.
+        jsonMeta = WindowTreeProto(targetHwnd, targetPid, maxDepth, includeProps,
+                                   includeValues);
+        ok = true;
     } else if (mode == "displays") {
         ok = CaptureDisplaysJson(jsonMeta);   // no pixels, topology JSON
     } else {
         ok = CaptureDesktopDxgi(displayArg, pngBytes, w, h);
     }
 
-    if (mode != "displays") {
-        jsonMeta = EnumerateWindowsJson(mode == "window" ? targetPid : 0,
-                                        procSubstr, query,
-                                        includeHidden, includeDetails);
+    if (mode != "displays" && mode != "props" && mode != "tree") {
+        // pid filters the listing in list mode too (it used to be forced
+        // to 0 there, so desktop_manage(windows, pid=…) returned every
+        // process's windows); a desktop capture still lists everything.
+        const DWORD listPid = (mode == "window" || mode == "list") ? targetPid : 0;
+        const bool walk = mode == "list";
+        jsonMeta = EnumerateWindowsJson(listPid, procSubstr, query,
+                                        includeHidden, includeDetails,
+                                        walk && includeChildren, walk && includeProps,
+                                        maxDepth);
     }
 
     ScreenIpcHeader hdr{};

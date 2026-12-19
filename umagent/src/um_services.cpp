@@ -7,6 +7,7 @@
 #include "um_services.hpp"
 #include "umem.hpp"
 #include "pe_reader.hpp"
+#include "iat_hook.hpp"
 #include "../agent/src/exec/call_user.hpp"
 #include "../agent/src/scan/scan_service.hpp"
 #include "../agent/src/scan/pointer_map_service.hpp"
@@ -248,6 +249,14 @@ public:
         // EtwStartRequest.pid_filter is honoured (EVENT_FILTER_TYPE_PID
         // for manifest/GUID providers).
         resp->set_etw_pid_filter_version(1);
+        // Memory.Read is ReadProcessMemory-backed here (read_path="rpm").
+        resp->set_user_read_fallback_version(1);
+        // ModuleImports.hooked compares against the export the loader
+        // would bind (pe/iat_hook.cpp) and fills hook_reason / expected.
+        resp->set_iat_hook_check_version(1);
+        // ThreadInspect.Columns (batched per-thread user columns).
+        resp->set_thread_columns_version(1);
+        // window_walk_version stays 0: ListWindows is an agent-view RPC.
         resp->mutable_status()->set_ok(true);
         return grpc::Status::OK;
     }
@@ -281,6 +290,48 @@ private:
 
 // ------------------------------------------------------------ Memory svc ----
 
+// win32_start_va / teb on a ThreadList row (the snapshot carries neither;
+// StartAddress is RtlUserThreadStart for almost every user thread). Same
+// best-effort NtQueryInformationThread probe as the agent's user-mode
+// path: classes 9 (needs THREAD_QUERY_INFORMATION) and 0 (limited right).
+// A thread this process cannot open keeps 0 = unknown.
+static void UmFillThreadStartAndTeb(uint32_t tid, pry::SysThreadInfo* row)
+{
+    using NtQIT_t = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static NtQIT_t qit = []() {
+        HMODULE m = GetModuleHandleW(L"ntdll.dll");
+        return m ? (NtQIT_t)GetProcAddress(m, "NtQueryInformationThread") : nullptr;
+    }();
+    if (!qit || tid == 0) {
+        return;
+    }
+    struct ThreadBasicInfo {
+        LONG ExitStatus;
+        PVOID TebBaseAddress;
+        struct { HANDLE UniqueProcess; HANDLE UniqueThread; } ClientId;
+        ULONG_PTR AffinityMask;
+        LONG Priority;
+        LONG BasePriority;
+    };
+    HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, (DWORD)tid);
+    if (h) {
+        PVOID start = nullptr;
+        if (qit(h, 9 /*ThreadQuerySetWin32StartAddress*/, &start, sizeof(start), nullptr) >= 0) {
+            row->set_win32_start_va((uint64_t)(ULONG_PTR)start);
+        }
+    } else {
+        h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)tid);
+    }
+    if (!h) {
+        return;
+    }
+    ThreadBasicInfo tbi{};
+    if (qit(h, 0 /*ThreadBasicInformation*/, &tbi, sizeof(tbi), nullptr) >= 0) {
+        row->set_teb((uint64_t)(ULONG_PTR)tbi.TebBaseAddress);
+    }
+    CloseHandle(h);
+}
+
 class UmMemorySvc final : public pry::Memory::Service {
 public:
     explicit UmMemorySvc(const Config& cfg) : cfg_(cfg) {}
@@ -310,6 +361,7 @@ public:
         }
         resp->mutable_data()->resize(got);
         resp->set_read_bytes(got);
+        resp->set_read_path("rpm");
         FillStatus(resp, got == req->size() ? "" : "partial read: " + std::to_string(got) + "/" +
                                                               std::to_string(req->size()));
         return grpc::Status::OK;
@@ -556,6 +608,7 @@ public:
             row->set_state(t.state);
             row->set_wait_reason(t.waitReason);
             row->set_base_priority(t.basePriority);
+            UmFillThreadStartAndTeb(t.tid, row);
         }
         resp->set_count(static_cast<uint32_t>(rows.size()));
         resp->set_source("umagent");
@@ -665,6 +718,13 @@ public:
             FillStatus(resp, "parse imports failed: " + (err.empty() ? "unknown" : err));
             return grpc::Status::OK;
         }
+        // iat_hook_check_version=1 — see agent ModuleImports.
+        std::vector<pry::pe::LoadedModule> lmods;
+        lmods.reserve(mods.size());
+        for (const auto& m : mods) {
+            lmods.push_back({m.name, m.path, m.base, m.size});
+        }
+        pry::pe::IatHookChecker hooks(std::move(lmods), read, req->module(), base);
         for (const auto& r : rows) {
             auto* ie = resp->add_entries();
             ie->set_dll(r.dll);
@@ -672,13 +732,11 @@ public:
             ie->set_ordinal(r.ordinal);
             ie->set_iat_slot(r.iat_slot);
             ie->set_resolved(r.resolved);
-            std::string owning = FindOwningModule(mods, r.resolved);
-            ie->set_resolved_module(owning);
-            // owning empty (pointer outside every loaded module) is almost
-            // always a trampoline — flag it. Otherwise compare basenames.
-            bool hooked = owning.empty() ||
-                          BasenameLower(owning) != BasenameLower(r.dll);
-            ie->set_hooked(hooked);
+            ie->set_resolved_module(FindOwningModule(mods, r.resolved));
+            const pry::pe::HookVerdict v = hooks.Check(r);
+            ie->set_hooked(v.hooked);
+            ie->set_hook_reason(v.reason);
+            ie->set_expected(v.expected);
         }
         FillStatus(resp, "");
         return grpc::Status::OK;

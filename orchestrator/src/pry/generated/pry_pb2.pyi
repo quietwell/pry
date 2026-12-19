@@ -111,7 +111,7 @@ class StatusRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class StatusResponse(_message.Message):
-    __slots__ = ("status", "agent_version", "os_version", "os_build", "testsigning", "hvci", "secureboot", "driver_state", "driver_version", "patchguard_expected", "agent_uptime_ms", "boot_epoch_ms", "agent_instance_id", "ipv4", "scan_service_version", "pointer_map_version", "dissect_version", "memory_heap_attrib_version", "driver_abi_version", "agent_abi_version", "driver_abi_ok", "patchguard_state", "inject_version", "crash_capture_version", "etw_pid_filter_version")
+    __slots__ = ("status", "agent_version", "os_version", "os_build", "testsigning", "hvci", "secureboot", "driver_state", "driver_version", "patchguard_expected", "agent_uptime_ms", "boot_epoch_ms", "agent_instance_id", "ipv4", "scan_service_version", "pointer_map_version", "dissect_version", "memory_heap_attrib_version", "driver_abi_version", "agent_abi_version", "driver_abi_ok", "patchguard_state", "inject_version", "crash_capture_version", "etw_pid_filter_version", "user_read_fallback_version", "iat_hook_check_version", "window_walk_version", "thread_columns_version", "driver_load_on_start")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     AGENT_VERSION_FIELD_NUMBER: _ClassVar[int]
     OS_VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -137,6 +137,11 @@ class StatusResponse(_message.Message):
     INJECT_VERSION_FIELD_NUMBER: _ClassVar[int]
     CRASH_CAPTURE_VERSION_FIELD_NUMBER: _ClassVar[int]
     ETW_PID_FILTER_VERSION_FIELD_NUMBER: _ClassVar[int]
+    USER_READ_FALLBACK_VERSION_FIELD_NUMBER: _ClassVar[int]
+    IAT_HOOK_CHECK_VERSION_FIELD_NUMBER: _ClassVar[int]
+    WINDOW_WALK_VERSION_FIELD_NUMBER: _ClassVar[int]
+    THREAD_COLUMNS_VERSION_FIELD_NUMBER: _ClassVar[int]
+    DRIVER_LOAD_ON_START_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     agent_version: str
     os_version: str
@@ -162,7 +167,12 @@ class StatusResponse(_message.Message):
     inject_version: int
     crash_capture_version: int
     etw_pid_filter_version: int
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., agent_version: _Optional[str] = ..., os_version: _Optional[str] = ..., os_build: _Optional[int] = ..., testsigning: _Optional[bool] = ..., hvci: _Optional[bool] = ..., secureboot: _Optional[bool] = ..., driver_state: _Optional[_Union[DriverState, str]] = ..., driver_version: _Optional[str] = ..., patchguard_expected: _Optional[bool] = ..., agent_uptime_ms: _Optional[int] = ..., boot_epoch_ms: _Optional[int] = ..., agent_instance_id: _Optional[str] = ..., ipv4: _Optional[_Iterable[_Union[AdapterInfo, _Mapping]]] = ..., scan_service_version: _Optional[int] = ..., pointer_map_version: _Optional[int] = ..., dissect_version: _Optional[int] = ..., memory_heap_attrib_version: _Optional[int] = ..., driver_abi_version: _Optional[int] = ..., agent_abi_version: _Optional[int] = ..., driver_abi_ok: _Optional[bool] = ..., patchguard_state: _Optional[str] = ..., inject_version: _Optional[int] = ..., crash_capture_version: _Optional[int] = ..., etw_pid_filter_version: _Optional[int] = ...) -> None: ...
+    user_read_fallback_version: int
+    iat_hook_check_version: int
+    window_walk_version: int
+    thread_columns_version: int
+    driver_load_on_start: bool
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., agent_version: _Optional[str] = ..., os_version: _Optional[str] = ..., os_build: _Optional[int] = ..., testsigning: _Optional[bool] = ..., hvci: _Optional[bool] = ..., secureboot: _Optional[bool] = ..., driver_state: _Optional[_Union[DriverState, str]] = ..., driver_version: _Optional[str] = ..., patchguard_expected: _Optional[bool] = ..., agent_uptime_ms: _Optional[int] = ..., boot_epoch_ms: _Optional[int] = ..., agent_instance_id: _Optional[str] = ..., ipv4: _Optional[_Iterable[_Union[AdapterInfo, _Mapping]]] = ..., scan_service_version: _Optional[int] = ..., pointer_map_version: _Optional[int] = ..., dissect_version: _Optional[int] = ..., memory_heap_attrib_version: _Optional[int] = ..., driver_abi_version: _Optional[int] = ..., agent_abi_version: _Optional[int] = ..., driver_abi_ok: _Optional[bool] = ..., patchguard_state: _Optional[str] = ..., inject_version: _Optional[int] = ..., crash_capture_version: _Optional[int] = ..., etw_pid_filter_version: _Optional[int] = ..., user_read_fallback_version: _Optional[int] = ..., iat_hook_check_version: _Optional[int] = ..., window_walk_version: _Optional[int] = ..., thread_columns_version: _Optional[int] = ..., driver_load_on_start: _Optional[bool] = ...) -> None: ...
 
 class IdentifyRequest(_message.Message):
     __slots__ = ()
@@ -567,7 +577,7 @@ class ProcessWindowGroup(_message.Message):
     def __init__(self, pid: _Optional[int] = ..., process_name: _Optional[str] = ..., windows: _Optional[_Iterable[_Union[WindowDetail, _Mapping]]] = ...) -> None: ...
 
 class ScreenCaptureRequest(_message.Message):
-    __slots__ = ("mode", "display_id", "hwnd", "pid", "window_title", "max_dimension", "format", "include_windows", "include_hidden", "include_details", "process_name", "query")
+    __slots__ = ("mode", "display_id", "hwnd", "pid", "window_title", "max_dimension", "format", "include_windows", "include_hidden", "include_details", "process_name", "query", "include_children", "include_props", "max_depth", "include_values")
     MODE_FIELD_NUMBER: _ClassVar[int]
     DISPLAY_ID_FIELD_NUMBER: _ClassVar[int]
     HWND_FIELD_NUMBER: _ClassVar[int]
@@ -580,6 +590,10 @@ class ScreenCaptureRequest(_message.Message):
     INCLUDE_DETAILS_FIELD_NUMBER: _ClassVar[int]
     PROCESS_NAME_FIELD_NUMBER: _ClassVar[int]
     QUERY_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_CHILDREN_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_PROPS_FIELD_NUMBER: _ClassVar[int]
+    MAX_DEPTH_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_VALUES_FIELD_NUMBER: _ClassVar[int]
     mode: str
     display_id: str
     hwnd: int
@@ -592,7 +606,11 @@ class ScreenCaptureRequest(_message.Message):
     include_details: bool
     process_name: str
     query: str
-    def __init__(self, mode: _Optional[str] = ..., display_id: _Optional[str] = ..., hwnd: _Optional[int] = ..., pid: _Optional[int] = ..., window_title: _Optional[str] = ..., max_dimension: _Optional[int] = ..., format: _Optional[str] = ..., include_windows: _Optional[bool] = ..., include_hidden: _Optional[bool] = ..., include_details: _Optional[bool] = ..., process_name: _Optional[str] = ..., query: _Optional[str] = ...) -> None: ...
+    include_children: bool
+    include_props: bool
+    max_depth: int
+    include_values: bool
+    def __init__(self, mode: _Optional[str] = ..., display_id: _Optional[str] = ..., hwnd: _Optional[int] = ..., pid: _Optional[int] = ..., window_title: _Optional[str] = ..., max_dimension: _Optional[int] = ..., format: _Optional[str] = ..., include_windows: _Optional[bool] = ..., include_hidden: _Optional[bool] = ..., include_details: _Optional[bool] = ..., process_name: _Optional[str] = ..., query: _Optional[str] = ..., include_children: _Optional[bool] = ..., include_props: _Optional[bool] = ..., max_depth: _Optional[int] = ..., include_values: _Optional[bool] = ...) -> None: ...
 
 class ScreenCaptureResponse(_message.Message):
     __slots__ = ("status", "image_data", "target_type", "target_name", "width", "height", "timestamp_unix_ms", "windows_json")
@@ -799,16 +817,20 @@ class MemoryReadRequest(_message.Message):
     def __init__(self, pid: _Optional[int] = ..., address: _Optional[int] = ..., size: _Optional[int] = ..., space: _Optional[_Union[MemSpace, str]] = ..., addr_width: _Optional[int] = ..., allow_fault: _Optional[bool] = ..., partial: _Optional[bool] = ..., allow_mmio: _Optional[bool] = ..., max_bytes: _Optional[int] = ...) -> None: ...
 
 class MemoryReadResponse(_message.Message):
-    __slots__ = ("status", "data", "read_bytes", "first_bad_offset")
+    __slots__ = ("status", "data", "read_bytes", "first_bad_offset", "read_path", "driver_error")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
     READ_BYTES_FIELD_NUMBER: _ClassVar[int]
     FIRST_BAD_OFFSET_FIELD_NUMBER: _ClassVar[int]
+    READ_PATH_FIELD_NUMBER: _ClassVar[int]
+    DRIVER_ERROR_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     data: bytes
     read_bytes: int
     first_bad_offset: int
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., data: _Optional[bytes] = ..., read_bytes: _Optional[int] = ..., first_bad_offset: _Optional[int] = ...) -> None: ...
+    read_path: str
+    driver_error: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., data: _Optional[bytes] = ..., read_bytes: _Optional[int] = ..., first_bad_offset: _Optional[int] = ..., read_path: _Optional[str] = ..., driver_error: _Optional[str] = ...) -> None: ...
 
 class MemoryWriteRequest(_message.Message):
     __slots__ = ("pid", "address", "data", "space", "addr_width", "allow_map_write", "cr3", "flags")
@@ -975,18 +997,28 @@ class PatternScanChunk(_message.Message):
     def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., addresses: _Optional[_Iterable[int]] = ..., bytes_scanned: _Optional[int] = ..., cursor: _Optional[int] = ..., done: _Optional[bool] = ...) -> None: ...
 
 class VadEntry(_message.Message):
-    __slots__ = ("start", "end", "protect", "vad_type", "commit_charge")
+    __slots__ = ("start", "end", "protect", "vad_type", "commit_charge", "flags", "raw_protection", "private_memory", "ext_valid", "mem_commit")
     START_FIELD_NUMBER: _ClassVar[int]
     END_FIELD_NUMBER: _ClassVar[int]
     PROTECT_FIELD_NUMBER: _ClassVar[int]
     VAD_TYPE_FIELD_NUMBER: _ClassVar[int]
     COMMIT_CHARGE_FIELD_NUMBER: _ClassVar[int]
+    FLAGS_FIELD_NUMBER: _ClassVar[int]
+    RAW_PROTECTION_FIELD_NUMBER: _ClassVar[int]
+    PRIVATE_MEMORY_FIELD_NUMBER: _ClassVar[int]
+    EXT_VALID_FIELD_NUMBER: _ClassVar[int]
+    MEM_COMMIT_FIELD_NUMBER: _ClassVar[int]
     start: int
     end: int
     protect: int
     vad_type: int
     commit_charge: int
-    def __init__(self, start: _Optional[int] = ..., end: _Optional[int] = ..., protect: _Optional[int] = ..., vad_type: _Optional[int] = ..., commit_charge: _Optional[int] = ...) -> None: ...
+    flags: int
+    raw_protection: int
+    private_memory: bool
+    ext_valid: bool
+    mem_commit: bool
+    def __init__(self, start: _Optional[int] = ..., end: _Optional[int] = ..., protect: _Optional[int] = ..., vad_type: _Optional[int] = ..., commit_charge: _Optional[int] = ..., flags: _Optional[int] = ..., raw_protection: _Optional[int] = ..., private_memory: _Optional[bool] = ..., ext_valid: _Optional[bool] = ..., mem_commit: _Optional[bool] = ...) -> None: ...
 
 class VadRequest(_message.Message):
     __slots__ = ("pid", "limit", "offset")
@@ -1005,6 +1037,66 @@ class VadResponse(_message.Message):
     status: OpStatus
     entries: _containers.RepeatedCompositeFieldContainer[VadEntry]
     def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., entries: _Optional[_Iterable[_Union[VadEntry, _Mapping]]] = ...) -> None: ...
+
+class QueryRegionsRequest(_message.Message):
+    __slots__ = ("pid", "address", "size", "include_free", "include_reserve", "want_names", "limit", "offset")
+    PID_FIELD_NUMBER: _ClassVar[int]
+    ADDRESS_FIELD_NUMBER: _ClassVar[int]
+    SIZE_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_FREE_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_RESERVE_FIELD_NUMBER: _ClassVar[int]
+    WANT_NAMES_FIELD_NUMBER: _ClassVar[int]
+    LIMIT_FIELD_NUMBER: _ClassVar[int]
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    pid: int
+    address: int
+    size: int
+    include_free: bool
+    include_reserve: bool
+    want_names: bool
+    limit: int
+    offset: int
+    def __init__(self, pid: _Optional[int] = ..., address: _Optional[int] = ..., size: _Optional[int] = ..., include_free: _Optional[bool] = ..., include_reserve: _Optional[bool] = ..., want_names: _Optional[bool] = ..., limit: _Optional[int] = ..., offset: _Optional[int] = ...) -> None: ...
+
+class QueryRegion(_message.Message):
+    __slots__ = ("base", "size", "allocation_base", "allocation_protect", "protect", "state", "type", "mapped_file", "vad_type", "private_memory", "ext_valid")
+    BASE_FIELD_NUMBER: _ClassVar[int]
+    SIZE_FIELD_NUMBER: _ClassVar[int]
+    ALLOCATION_BASE_FIELD_NUMBER: _ClassVar[int]
+    ALLOCATION_PROTECT_FIELD_NUMBER: _ClassVar[int]
+    PROTECT_FIELD_NUMBER: _ClassVar[int]
+    STATE_FIELD_NUMBER: _ClassVar[int]
+    TYPE_FIELD_NUMBER: _ClassVar[int]
+    MAPPED_FILE_FIELD_NUMBER: _ClassVar[int]
+    VAD_TYPE_FIELD_NUMBER: _ClassVar[int]
+    PRIVATE_MEMORY_FIELD_NUMBER: _ClassVar[int]
+    EXT_VALID_FIELD_NUMBER: _ClassVar[int]
+    base: int
+    size: int
+    allocation_base: int
+    allocation_protect: int
+    protect: int
+    state: int
+    type: int
+    mapped_file: str
+    vad_type: int
+    private_memory: bool
+    ext_valid: bool
+    def __init__(self, base: _Optional[int] = ..., size: _Optional[int] = ..., allocation_base: _Optional[int] = ..., allocation_protect: _Optional[int] = ..., protect: _Optional[int] = ..., state: _Optional[int] = ..., type: _Optional[int] = ..., mapped_file: _Optional[str] = ..., vad_type: _Optional[int] = ..., private_memory: _Optional[bool] = ..., ext_valid: _Optional[bool] = ...) -> None: ...
+
+class QueryRegionsResponse(_message.Message):
+    __slots__ = ("status", "regions", "source", "source_reason", "total")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    REGIONS_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_REASON_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    regions: _containers.RepeatedCompositeFieldContainer[QueryRegion]
+    source: str
+    source_reason: str
+    total: int
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., regions: _Optional[_Iterable[_Union[QueryRegion, _Mapping]]] = ..., source: _Optional[str] = ..., source_reason: _Optional[str] = ..., total: _Optional[int] = ...) -> None: ...
 
 class HandleEntry(_message.Message):
     __slots__ = ("object", "handle", "granted_access", "type_index", "type_name", "name")
@@ -1079,7 +1171,7 @@ class ListProcessesResponse(_message.Message):
     def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., processes: _Optional[_Iterable[_Union[ProcessInfo, _Mapping]]] = ..., source: _Optional[str] = ...) -> None: ...
 
 class IatEntry(_message.Message):
-    __slots__ = ("dll", "name", "ordinal", "iat_slot", "resolved", "resolved_module", "hooked")
+    __slots__ = ("dll", "name", "ordinal", "iat_slot", "resolved", "resolved_module", "hooked", "hook_reason", "expected")
     DLL_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     ORDINAL_FIELD_NUMBER: _ClassVar[int]
@@ -1087,6 +1179,8 @@ class IatEntry(_message.Message):
     RESOLVED_FIELD_NUMBER: _ClassVar[int]
     RESOLVED_MODULE_FIELD_NUMBER: _ClassVar[int]
     HOOKED_FIELD_NUMBER: _ClassVar[int]
+    HOOK_REASON_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_FIELD_NUMBER: _ClassVar[int]
     dll: str
     name: str
     ordinal: int
@@ -1094,7 +1188,9 @@ class IatEntry(_message.Message):
     resolved: int
     resolved_module: str
     hooked: bool
-    def __init__(self, dll: _Optional[str] = ..., name: _Optional[str] = ..., ordinal: _Optional[int] = ..., iat_slot: _Optional[int] = ..., resolved: _Optional[int] = ..., resolved_module: _Optional[str] = ..., hooked: _Optional[bool] = ...) -> None: ...
+    hook_reason: str
+    expected: int
+    def __init__(self, dll: _Optional[str] = ..., name: _Optional[str] = ..., ordinal: _Optional[int] = ..., iat_slot: _Optional[int] = ..., resolved: _Optional[int] = ..., resolved_module: _Optional[str] = ..., hooked: _Optional[bool] = ..., hook_reason: _Optional[str] = ..., expected: _Optional[int] = ...) -> None: ...
 
 class ModuleImportsRequest(_message.Message):
     __slots__ = ("pid", "module", "kernel", "limit", "offset")
@@ -1960,12 +2056,20 @@ class DebugStatusRequest(_message.Message):
     def __init__(self, include_context: _Optional[bool] = ...) -> None: ...
 
 class DebugStatusResponse(_message.Message):
-    __slots__ = ("status", "state")
+    __slots__ = ("status", "state", "dbgeng_path", "dbgeng_source", "dbgeng_extensions_found", "dbgeng_extension_path")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
+    DBGENG_PATH_FIELD_NUMBER: _ClassVar[int]
+    DBGENG_SOURCE_FIELD_NUMBER: _ClassVar[int]
+    DBGENG_EXTENSIONS_FOUND_FIELD_NUMBER: _ClassVar[int]
+    DBGENG_EXTENSION_PATH_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     state: StopInfo
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., state: _Optional[_Union[StopInfo, _Mapping]] = ...) -> None: ...
+    dbgeng_path: str
+    dbgeng_source: str
+    dbgeng_extensions_found: bool
+    dbgeng_extension_path: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., state: _Optional[_Union[StopInfo, _Mapping]] = ..., dbgeng_path: _Optional[str] = ..., dbgeng_source: _Optional[str] = ..., dbgeng_extensions_found: _Optional[bool] = ..., dbgeng_extension_path: _Optional[str] = ...) -> None: ...
 
 class PauseRequest(_message.Message):
     __slots__ = ("timeout_ms", "include_context")
@@ -5115,6 +5219,38 @@ class ThreadFiberResponse(_message.Message):
     has_fiber_data: bool
     error: str
     def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., has_fiber_data: _Optional[bool] = ..., error: _Optional[str] = ...) -> None: ...
+
+class ThreadColumnsRequest(_message.Message):
+    __slots__ = ("tids", "mask")
+    TIDS_FIELD_NUMBER: _ClassVar[int]
+    MASK_FIELD_NUMBER: _ClassVar[int]
+    tids: _containers.RepeatedScalarFieldContainer[int]
+    mask: int
+    def __init__(self, tids: _Optional[_Iterable[int]] = ..., mask: _Optional[int] = ...) -> None: ...
+
+class ThreadColumnsRow(_message.Message):
+    __slots__ = ("tid", "impersonation", "com_apartment", "rpc_usage", "power_throttling", "fiber")
+    TID_FIELD_NUMBER: _ClassVar[int]
+    IMPERSONATION_FIELD_NUMBER: _ClassVar[int]
+    COM_APARTMENT_FIELD_NUMBER: _ClassVar[int]
+    RPC_USAGE_FIELD_NUMBER: _ClassVar[int]
+    POWER_THROTTLING_FIELD_NUMBER: _ClassVar[int]
+    FIBER_FIELD_NUMBER: _ClassVar[int]
+    tid: int
+    impersonation: ThreadImpersonationResponse
+    com_apartment: ThreadComApartmentResponse
+    rpc_usage: ThreadRpcUsageResponse
+    power_throttling: ThreadPowerThrottlingResponse
+    fiber: ThreadFiberResponse
+    def __init__(self, tid: _Optional[int] = ..., impersonation: _Optional[_Union[ThreadImpersonationResponse, _Mapping]] = ..., com_apartment: _Optional[_Union[ThreadComApartmentResponse, _Mapping]] = ..., rpc_usage: _Optional[_Union[ThreadRpcUsageResponse, _Mapping]] = ..., power_throttling: _Optional[_Union[ThreadPowerThrottlingResponse, _Mapping]] = ..., fiber: _Optional[_Union[ThreadFiberResponse, _Mapping]] = ...) -> None: ...
+
+class ThreadColumnsResponse(_message.Message):
+    __slots__ = ("status", "rows")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    ROWS_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    rows: _containers.RepeatedCompositeFieldContainer[ThreadColumnsRow]
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., rows: _Optional[_Iterable[_Union[ThreadColumnsRow, _Mapping]]] = ...) -> None: ...
 
 class ScanSpan(_message.Message):
     __slots__ = ("va", "size")

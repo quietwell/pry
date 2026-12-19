@@ -122,6 +122,21 @@ bool DispatchScreenCapture(const ScreenCaptureRequest& req, ScreenCaptureRespons
     if (!req.include_details()) {
         cmd += L" --no-details";
     }
+    // window_walk_version=1 (ListWindows / ListWindowProps / GetWindowTree).
+    if (req.include_children()) {
+        cmd += L" --include-children";
+    }
+    if (req.include_props()) {
+        cmd += L" --include-props";
+    }
+    if (req.max_depth() != 0) {
+        cmd += L" --max-depth " + std::to_wstring(req.max_depth());
+    }
+    // include_values defaults to false on the wire, so only the two modes
+    // that consume it read it; every other mode keeps its old command line.
+    if ((req.mode() == "props" || req.mode() == "tree") && !req.include_values()) {
+        cmd += L" --no-values";
+    }
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
