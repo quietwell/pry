@@ -287,12 +287,13 @@ lightweight assemble → verify → emulate loop your analysis needs.
 
 - **One Speakeasy version.** The engine reaches into Speakeasy's internals,
   so `pyproject.toml` pins 2.2.0 and `create` refuses any other version.
-- **An emulated Windows is not Windows.** In a sample of Windows'
-  own files (24H2), 39 of 60 64-bit programs, 41 of 50 32-bit ones and the
-  DriverEntry of 92 of 110 drivers ran to their end. The rest mostly fail on
-  COM and C++ objects of a library Speakeasy only knows by name; `faked_apis`
-  and `errors` show it. Framework drivers (KMDF) register their handlers
-  where the emulator does not call them.
+- **An emulated Windows is not Windows.** Of a sample of Windows' own files
+  (24H2), started without arguments, 37 of 60 64-bit and 41 of 50 32-bit
+  programs ran until they ended themselves, 17 and 16 of them with exit code
+  0; DriverEntry of 92 of 110 drivers returned, 67 times with success. The
+  rest mostly fail on COM, RPC, MFC and C++ runtime functions Speakeasy only
+  knows by name; `faked_apis` and `errors` show it. Framework drivers (KMDF)
+  register their handlers where the emulator does not call them.
 - **.NET assemblies** do not load.
 - **Snapshots and `seed_from_target`** need `engine="unicorn"`, `load_pe` and
   API hooks need `engine="speakeasy"`.

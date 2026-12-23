@@ -244,6 +244,14 @@ def test_a_program_reports_its_calls_and_exit_code(engine, tmp_path, arch):
     assert guest.api_log == out["api_calls"]
 
 
+@BOTH
+@pytest.mark.parametrize("name", ["exit", "_exit", "_o_exit", "_o__exit"])
+def test_the_exit_code_of_the_c_runtime(engine, tmp_path, name, arch):
+    out = load(engine, tmp_path, image(
+        calls(name, (3,), arch), {"msvcrt.dll": [name]}, arch)).run()
+    assert (out["halt_reason"], out["exit_code"]) == ("ok", 3), out
+
+
 def test_the_command_line_reaches_the_program(engine, tmp_path):
     guest = load(engine, tmp_path, image(
         calls("GetCommandLineA", (), "x64"),

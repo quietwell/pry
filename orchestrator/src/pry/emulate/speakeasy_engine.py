@@ -290,7 +290,8 @@ class _SpeakeasyEngine(_Engine):
                 conv, known = se_arch.CALL_CONV_CDECL, True
 
         api = f"{dll}.{name}"
-        code_at = _EXITS.get(name.lower())
+        # Windows' own programs import the CRT's as _o_exit
+        code_at = _EXITS.get(name.lower().removeprefix("_o_"))
         if code_at is not None:
             # Speakeasy ends the run and forgets the code.
             args = emu.get_func_argv(conv, code_at + 1)
