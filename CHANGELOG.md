@@ -2,7 +2,9 @@
 
 All notable changes to pry are documented in this file.
 
-## Unreleased
+## Released
+
+### 0.0.4 - 2026-12-23
 
 - Windows: top-level windows are the union of `EnumWindows` and a `FindWindowExW` walk (`window_walk_version` 2), so immersive (UWP) apps' CoreWindows (GameBar.exe, Start, Search) appear in `desktop_manage windows`, a desktop-rooted `window_tree`, and `capture` by `pid=` / title / process. Each top-level window carries `found_by` (in the lean set); `windows` reports `top_level_walk` counts. `windows` and `window_tree` carry a `window-walk` coverage block: `partial` with `immersive_windows_unlisted` on an older agent, `find_window_ex_incomplete` when the walk stopped early, `truncated` when the tree skipped nodes (the agent's flag was dropped before).
 - Windows: a window's children are the union of the `GetWindow` chain, a `FindWindowExW(parent, …)` walk and `EnumChildWindows` (direct children only) (`window_walk_version` 3), so a child owned by another process (GameBar.exe's full-screen CoreWindow under explorer's `ApplicationFrameWindow`) appears in `window_tree` and `windows include_children`. A child `GetWindow` missed carries `found_by`; on an older agent both are `partial` with `cross_process_children_unlisted`.
@@ -80,8 +82,6 @@ All notable changes to pry are documented in this file.
 - PowerShell that starts with `param(...)`, `using` or `[CmdletBinding()]` works in `run_script` and `run_powershell`: pry put its own setup line before it.
 - `object_manage enum` reads the whole directory and then filters. It read the first 64 entries only, so `filter=` missed most drivers.
 - Plugin `irp_hook_check`: slots a driver never set, which hold the kernel's own "invalid request" routine, and slots set by the framework a driver is built on are no findings. Every untouched Windows driver was reported as hooked. Other pointers out of the driver name the module they lead to (`live_module`).
-
-## Released
 
 ### 0.0.3 - 2026-12-20
 
