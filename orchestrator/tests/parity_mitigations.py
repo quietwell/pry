@@ -21,7 +21,6 @@ from __future__ import annotations
 
 from typing import Any
 
-
 # Fields the parity harness compares byte-for-byte between the two
 # views. Each entry is a dotted path into the mitigations row.
 _PARITY_FIELDS: tuple[str, ...] = (

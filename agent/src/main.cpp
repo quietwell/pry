@@ -1,5 +1,6 @@
 #include "src/breadcrumb.hpp"
 #include "src/config.hpp"
+#include "src/dbg/debug_lease.hpp"
 #include "src/driver_mgr.hpp"
 #include "src/exec.hpp"
 #include "src/grpc/services.hpp"
@@ -9,6 +10,7 @@
 #include "src/log_ring.hpp"
 #include "src/phone_home.hpp"
 #include "src/service/service_main.hpp"
+#include "src/service/stop_sequence.hpp"
 #include "src/srv_log.hpp"
 #include "src/common.h"
 
@@ -292,10 +294,12 @@ static int AgentMain(int argc, char** argv)
             wedged.store(true);
             srv->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(5));
         });
-        // SCM STOP (service mode): unwind Wait() and exit the loop cleanly.
-        SetServiceStopHook([srv, &stop_requested] {
+        // SCM STOP / SHUTDOWN (service mode): unwind Wait() and exit the loop cleanly.
+        SetServiceStopHook([srv, &drvMgr, &stop_requested](bool system_shutdown) {
             stop_requested.store(true);
-            srv->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(3));
+            srvlog::Logf("%s requested — shutting down",
+                         system_shutdown ? "system shutdown" : "stop");
+            StopServer(drvMgr, *srv, system_shutdown);
         });
 
         server->Wait();
@@ -303,10 +307,8 @@ static int AgentMain(int argc, char** argv)
         SetServiceStopHook(nullptr);
         watch.Stop();
         if (stop_requested.load()) {
-            srvlog::Logf("stop requested — shutting down");
-            // Clean stop: the --load-driver-on-start crash-loop marker
-            // only has to outlive an unclean end of this boot (kept when
-            // this boot's auto-load was skipped because of it).
+            // Again after StopServer: a driver load still open at the stop
+            // may have written the marker once more.
             drvMgr.ClearAutoLoadMarkerOnCleanStop();
             break;
         }
@@ -352,6 +354,8 @@ static int AgentMain(int argc, char** argv)
     }
 
     netPin.Stop();
+    // Before the debug session and drvMgr go: its clean-up uses both.
+    AgentDebugLease().Shutdown();
     DbgSession::Instance().Shutdown();
     // Force one final flush so an SCM-clean stop preserves the last
     // ops for the next Init() to inspect.

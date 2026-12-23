@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Any
 
@@ -11,26 +12,20 @@ from .base import EMU_SESSIONS, SESSION_TTL_S, _Engine, _next_id
 from .speakeasy_engine import _SpeakeasyEngine
 from .unicorn_engine import _UnicornEngine
 
-
 # ---------------------------------------------------------------------------
 # Public session type
 # ---------------------------------------------------------------------------
 
 
 class EmuSession:
-    """One live emulator instance + its bookkeeping (event ring, hook
-    registry, snapshot store). Callers should not construct these
-    directly — use :func:`create_session`.
+    """One live emulator instance + its bookkeeping (cursor, snapshot
+    store). Callers should not construct these directly — use
+    :func:`create_session`.
     """
 
-    def __init__(self, session_id: str, *,
-                 arch: str, mode: str, engine: _Engine,
-                 flavor: str = "latest") -> None:
+    def __init__(self, session_id: str, *, engine: _Engine) -> None:
         self.id = session_id
-        self.arch = arch
-        self.mode = mode
         self.engine = engine
-        self.flavor = flavor
         self.cursor: int = 0
         self.created_ts = time.time()
         self.last_ts = self.created_ts
@@ -42,6 +37,11 @@ class EmuSession:
         self.lock = asyncio.Lock()
         self.closed = False
 
+    @property
+    def arch(self) -> str:
+        # the engine's: a loaded image decides it, not what create was told
+        return self.engine.arch
+
     def busy(self) -> bool:
         return self.lock.locked()
 
@@ -52,8 +52,8 @@ class EmuSession:
         return time.time() - self.last_ts
 
     def summary(self) -> dict[str, Any]:
-        return {"session_id": self.id, "arch": self.arch, "mode": self.mode,
-                "engine": self.engine.kind,
+        return {"session_id": self.id, "arch": self.arch,
+                "engine": self.engine.kind, "loaded": self.engine.loaded,
                 "entry": hex(self.engine.entry) if self.engine.entry else "0x0",
                 "cursor": hex(self.cursor),
                 "created_ts": self.created_ts,
@@ -70,9 +70,8 @@ class EmuSession:
         return sid
 
 
-def create_session(*, arch: str = "x64", mode: str = "shellcode",
-                   engine: str = "speakeasy",
-                   flavor: str = "latest") -> EmuSession:
+def create_session(*, arch: str = "x64",
+                   engine: str = "speakeasy") -> EmuSession:
     """Build a new :class:`EmuSession` and register it.
 
     ``engine`` picks the backend: ``speakeasy`` (default, full Windows
@@ -84,7 +83,7 @@ def create_session(*, arch: str = "x64", mode: str = "shellcode",
     eng_name = engine.lower()
     if eng_name in ("speakeasy", "se"):
         try:
-            eng: _Engine = _SpeakeasyEngine(arch, mode=mode, flavor=flavor)
+            eng: _Engine = _SpeakeasyEngine(arch)
         except CodegenUnavailable:
             raise
         except Exception as exc:
@@ -97,7 +96,7 @@ def create_session(*, arch: str = "x64", mode: str = "shellcode",
         raise ValueError(f"unknown engine {engine!r} (speakeasy|unicorn)")
 
     sid = _next_id()
-    session = EmuSession(sid, arch=arch, mode=mode, engine=eng, flavor=flavor)
+    session = EmuSession(sid, engine=eng)
     EMU_SESSIONS[sid] = session
     return session
 
@@ -161,19 +160,39 @@ def reap_idle(ttl_s: float = SESSION_TTL_S) -> int:
 # ---------------------------------------------------------------------------
 
 
+#: TEB and the page after it (it is 0x1878 bytes on x64).
+_TEB_SIZE = 0x2000
+
+
+async def _stopped_thread(client: Any) -> tuple[int, int]:
+    """(pid, TEB) of the thread the debugger stands in, 0 for unknown."""
+    try:
+        answer = await client.debug_cmd("r @$teb")
+        found = re.search(r"\$teb=([0-9a-f`]+)", answer.get("output", ""))
+        return (int((answer.get("state") or {}).get("pid") or 0),
+                int(found[1].replace("`", ""), 16) if found else 0)
+    except Exception:
+        return 0, 0
+
+
 async def seed_from_target(session: EmuSession, *, client: Any,
-                            view: str, pid: int, tid: int,
+                            view: str, pid: int,
                             regions: list[dict[str, Any]],
                             debug_client: Any | None = None) -> dict[str, Any]:
     """Snapshot the live target's regs + selected memory regions and
     load them into the emulator so the caller can single-step from the
-    same CPU state the real thread sees.
+    same CPU state the real thread sees. Unicorn sessions only.
 
     ``regions`` is a list of ``{address, size, label}`` dicts (label is
     cosmetic). ``client`` is the connected agent client that services
     ``mem_read``; ``debug_client`` is the client that services ``regs``
     (usually the same object; if ``None``, ``client`` is used for both).
     """
+    engine = session.engine
+    if not isinstance(engine, _UnicornEngine):
+        raise ValueError(
+            "seed_from_target needs a unicorn session: create one with "
+            "emulate_manage(action='create', engine='unicorn')")
     debug_client = debug_client or client
     holes: list[dict[str, Any]] = []
     bytes_seeded = 0
@@ -181,7 +200,6 @@ async def seed_from_target(session: EmuSession, *, client: Any,
     for region in regions:
         addr = region["address"]
         size = int(region["size"])
-        label = region.get("label", "")
         try:
             addr_i = int(addr, 0) if isinstance(addr, str) else int(addr)
         except Exception as exc:
@@ -214,19 +232,22 @@ async def seed_from_target(session: EmuSession, *, client: Any,
             # Empty read counted as a hole above; nothing to hydrate.
             continue
         try:
-            session.engine.mem_map(addr_i, len(blob), "rwx", label)
-        except Exception:
-            # Region may already be mapped by a prior seed; still write.
-            pass
-        session.engine.mem_write(addr_i, blob)
+            # pages a prior seed mapped are written over as they are
+            engine.map_missing(addr_i, len(blob))
+            engine.mem_write(addr_i, blob)
+        except Exception as exc:
+            holes.append({"address": hex(addr_i),
+                           "requested": size,
+                           "got": 0,
+                           "error": f"not mapped in the emulator: {exc}"})
+            continue
         bytes_seeded += len(blob)
         regions_loaded += 1
 
     # Regs pull — do this last so a partial mem hydration still updates
-    # the cursor. Best-effort: any missing register is skipped. The
-    # agent's GetRegs RPC has no thread selector — it reports the
-    # debugged process's context, so this only hydrates regs when a
-    # debug_manage session is attached on the target.
+    # the cursor. The agent's GetRegs RPC has no thread selector — it
+    # reports the debugged process's context, so this only hydrates regs
+    # when a debug_manage session is attached on the target.
     try:
         if hasattr(debug_client, "debug_regs"):
             raw_regs = await debug_client.debug_regs()
@@ -235,26 +256,61 @@ async def seed_from_target(session: EmuSession, *, client: Any,
     except Exception as exc:
         raw_regs = {}
         holes.append({"regs_error": str(exc)})
+    raw_regs = dict(raw_regs or {})
+    # A segment base the agent could not read is 0 in its answer.
+    raw_regs.pop("gs_base_low", None)
+    for name in ("gs_base", "fs_base"):
+        if raw_regs.get(name) in (0, "0x0"):
+            del raw_regs[name]
+    stopped_pid, teb = (await _stopped_thread(debug_client) if raw_regs
+                        else (0, 0))
+    if stopped_pid and pid and stopped_pid != pid:
+        raw_regs = {}
+        holes.append({"regs_error": "the debugger is attached to pid "
+                                    f"{stopped_pid}, not {pid}"})
+    elif teb and engine.arch == "x64" and "gs_base" not in raw_regs:
+        # Nearly all Windows code reads the thread's own block through gs.
+        raw_regs["gs_base"] = teb
+        try:
+            block = await client.mem_read(pid, teb, _TEB_SIZE, view,
+                                          allow_fault=False)
+            engine.map_missing(teb, len(block))
+            engine.mem_write(teb, block)
+            bytes_seeded += len(block)
+        except Exception as exc:
+            holes.append({"address": hex(teb), "requested": _TEB_SIZE,
+                           "got": 0, "error": f"thread block: {exc}"})
+    agent_warnings = raw_regs.pop("warnings", None)
     regs_written: dict[str, int] = {}
-    for name, val in (raw_regs or {}).items():
+    regs_skipped: list[str] = []
+    for name, val in raw_regs.items():
+        name = str(name).lower()
         try:
             iv = int(val, 0) if isinstance(val, str) else int(val)
-            regs_written[str(name).lower()] = iv
+            as_name = name
+            # the agent says rax, rip, ...: a 32-bit session takes a value
+            # that fits under the 32-bit name
+            if engine.arch == "x86" and name.startswith("r") and iv < 1 << 32:
+                as_name = "e" + name[1:]
+            engine.write_regs({as_name: iv})
         except Exception:
-            continue
-    if regs_written:
-        try:
-            session.engine.write_regs(regs_written)
-            ip_name = "rip" if session.arch == "x64" else "eip"
-            if ip_name in regs_written:
-                session.cursor = regs_written[ip_name]
-        except Exception as exc:
-            holes.append({"regs_write_error": str(exc)})
+            regs_skipped.append(name)
+        else:
+            regs_written[as_name] = iv
+    ip_name = "rip" if engine.arch == "x64" else "eip"
+    if ip_name in regs_written:
+        session.cursor = regs_written[ip_name]
 
-    return {"ok": True,
-            "session_id": session.id,
-            "regions_loaded": regions_loaded,
-            "bytes_seeded": bytes_seeded,
-            "holes": holes,
-            "regs_written": regs_written,
-            "cursor": hex(session.cursor) if session.cursor else "0x0"}
+    out: dict[str, Any] = {
+        "ok": True,
+        "session_id": session.id,
+        "regions_loaded": regions_loaded,
+        "bytes_seeded": bytes_seeded,
+        "holes": holes,
+        "regs_written": regs_written,
+        "cursor": hex(session.cursor) if session.cursor else "0x0"}
+    if regs_skipped:
+        out["regs_skipped"] = regs_skipped
+    if agent_warnings:
+        out["warnings"] = agent_warnings
+    return out

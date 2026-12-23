@@ -48,7 +48,6 @@ from ..._coverage import coverage as _coverage
 from .._runtime.envelope import _list_envelope
 from .._runtime.response import _hexify_dict, _j
 
-
 # Modes we actively run in Wave 1. "csrss" is accepted (silently
 # dropped) so a Wave-2-ready caller doesn't error on us.
 _WAVE1_MODES = ("brute", "registry", "etw")

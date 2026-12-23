@@ -5,9 +5,9 @@ Scanner tests skip when capstone is absent (codegen extra).
 """
 from __future__ import annotations
 
+import _pefixture as fx
 import pytest
 
-import _pefixture as fx
 from pry.analysis import pe
 
 pytest.importorskip("capstone")

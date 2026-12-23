@@ -32,7 +32,6 @@ from pry.ida_bridge import (  # noqa: E402
     _safe_int,
 )
 
-
 # ---- Pure classifier ------------------------------------------------------
 
 def test_c1_2_classify_symbols_loaded():

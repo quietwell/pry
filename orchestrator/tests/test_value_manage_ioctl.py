@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import pytest
 
-from pry.mcp.conversions import ConversionError
 from pry.mcp import value_ops
+from pry.mcp.conversions import ConversionError
 
 
 class TestIoctlDecode:

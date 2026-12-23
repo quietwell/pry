@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable
 
 from ._x64_memop import decode_memop, effective_address
+from .keepalive import sessions_of
 
 # Driver service name on the agent-side events bus — mirrors
 # ``event_manage``'s ``_CLASS_BP = 1 << 6`` (see tools/events.py). This
@@ -332,6 +333,11 @@ async def _consume_events(
                             decoded = (memop, start, ea, n, "trap_backscan")
                     if decoded is not None:
                         memop, insn_va, ea, n_cands, basis = decoded
+                        # effective_address() reads a missing register as
+                        # 0: without the registers there is no address.
+                        if any(r not in ("none", "rip") and r not in iregs
+                               for r in (memop.base_reg, memop.index_reg)):
+                            ea = None
                         hit["memop"] = {
                             "mnemonic": memop.mnemonic,
                             "base_reg": memop.base_reg,
@@ -410,19 +416,35 @@ async def run_watchhw_driver(
     """
     from ....agent_client.watchhw import WatchHwWrapper
     wh = WatchHwWrapper(client)
-    armed = await wh.add(
-        pid=job_ctx.pid, tid=job_ctx.tid, address=job_ctx.address,
-        size=job_ctx.size, access=job_ctx.access,
-        preempt_ok=False, tag=f"at:{job['job_id']}",
-    )
+    try:
+        armed = await wh.add(
+            pid=job_ctx.pid, tid=job_ctx.tid, address=job_ctx.address,
+            size=job_ctx.size, access=job_ctx.access,
+            preempt_ok=False, tag=f"at:{job['job_id']}",
+        )
+    except Exception as exc:  # noqa: BLE001
+        # No cookie to remove it by: the request may have armed anyway.
+        armed = {"ok": False,
+                 "error": f"WatchHw.Add failed: {type(exc).__name__}: {exc}",
+                 "hint": ("the slot may still have been armed: check "
+                          "bp_manage(action='list') and remove it with "
+                          "bp_manage(action='remove', bp_id=...)")}
+        # a current agent removes it itself when this lease runs out
+        sessions_of(ctx).ensure(job["view"])
+        sessions_of(ctx).let_lapse(job["view"])
     if not armed.get("ok"):
         return {"ok": False, "driver": "watchhw",
+                **({"hint": armed["hint"]} if armed.get("hint") else {}),
                 "error": armed.get("error") or "WatchHw.Add failed",
                 "kind": armed.get("kind") or "watchhw_arm_failed",
                 "watch_cookie": 0}
     cookie = int(armed.get("watch_cookie") or 0)
     slot = int(armed.get("slot") or 0xFF)
     hvci_fallback = bool(armed.get("hvci_fallback"))
+    job["arm"] = {"watch_cookie": cookie, "slot": slot,
+                  "hvci_fallback": hvci_fallback,
+                  "threads_patched": int(armed.get("threads_patched") or 0)}
+    sessions_of(ctx).ensure(job["view"])
 
     deadline_ts = time.monotonic() + max(1, int(job_ctx.timeout_s or 300))
     try:
@@ -434,6 +456,7 @@ async def run_watchhw_driver(
     except Exception as exc:  # noqa: BLE001
         # Arm succeeded but stream open failed — tear down the DR slot
         # so we don't leak it.
+        job["stopping"] = True      # a stop now must not cancel the disarm
         try:
             await wh.remove(cookie)
         except Exception:
@@ -468,10 +491,19 @@ async def run_watchhw_driver(
         )
     finally:
         # Disarm no matter why we exited (deadline, cancel, max_hits).
+        job["stopping"] = True      # a stop now must not cancel the disarm
         try:
-            await wh.remove(cookie)
+            # no_rpc: the view rebooted or restarted, nobody to ask
+            removed = ({} if job.get("no_rpc") else await wh.remove(cookie))
+            if not removed.get("ok", True):
+                job["disarm_error"] = str(removed.get("error") or "refused")
         except Exception as exc:  # noqa: BLE001 — surface on job row
             job["disarm_error"] = f"{type(exc).__name__}: {exc}"
+        # The gRPC call does not stop just because we stopped reading it,
+        # and an open one keeps draining the driver's notify ring.
+        cancel = getattr(stream, "cancel", None)
+        if callable(cancel):
+            cancel()
     # Patch symbols into the hits now that the batcher is drained.
     syms = summary.get("symbols") or {}
     if syms:
@@ -492,5 +524,6 @@ async def run_watchhw_driver(
     return {"ok": True, "driver": "watchhw",
             "watch_cookie": cookie, "slot": slot,
             "hvci_fallback": hvci_fallback,
+            "threads_patched": job["arm"]["threads_patched"],
             "total": summary.get("total", 0),
             "last_seq": summary.get("last_seq", 0)}

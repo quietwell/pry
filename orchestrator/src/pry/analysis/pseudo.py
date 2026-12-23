@@ -3,9 +3,10 @@
 Deliberately NOT a Hex-Rays replacement: this pass renders each basic
 block as C-ish statements with per-block constant propagation (lea/mov),
 call-argument resolution from the Win64 arg registers, string-literal
-labels for rip-relative loads into mapped data, and loc_ labels for
-intra-function edges. Structured control-flow reconstruction (if/while/
-switch trees) is the deferred v2 — the output stays honest about it.
+labels for rip-relative loads into mapped data, loc_ labels for
+intra-function edges and the case list of each proven switch. Structured
+control-flow reconstruction (if/while trees) is the deferred v2 — the output
+stays honest about it.
 """
 
 from __future__ import annotations
@@ -63,7 +64,8 @@ def _fmt_operand(view: ImageView, ins, op: dict, consts: dict) -> str:
     if op.get("index"):
         parts.append(f"{_canon(op['index'])}*{op['scale']}")
     if op.get("disp"):
-        parts.append(f"0x{op['disp'] & 0xFFFFFFFFFFFFFFFF:X}")
+        mask = 0xFFFFFFFF if view.bits == 32 else 0xFFFFFFFFFFFFFFFF
+        parts.append(f"0x{op['disp'] & mask:X}")
     return "*(" + " + ".join(p for p in parts if p) + ")"
 
 
@@ -75,6 +77,8 @@ def pseudo(view: ImageView, analysis: Analysis, fn: Function) -> dict:
             if isinstance(dst, int) and dst in fn.blocks \
                     and kind in ("jump", "fallthrough"):
                 labels.setdefault(dst, f"loc_{dst:X}")
+    switches = {s.jump: s for s in fn.switches}
+    unresolved = analysis.unresolved.get(fn.start, {})
     lines: list[str] = []
     for bstart in sorted(fn.blocks):
         b = fn.blocks[bstart]
@@ -83,6 +87,8 @@ def pseudo(view: ImageView, analysis: Analysis, fn: Function) -> dict:
         consts: dict[str, int] = {}
         for ins in b.insns:
             m = ins.mnemonic
+            if m.startswith(("bnd ", "notrack ")):
+                m = m.split()[1]
             ops = ins.ops
             rendered = None
             if m == "mov" and len(ops) >= 2:
@@ -158,8 +164,29 @@ def pseudo(view: ImageView, analysis: Analysis, fn: Function) -> dict:
                     if lbl:
                         rendered = f"goto {lbl};"
                     else:
-                        nm = view.name_for(iv)
-                        rendered = f"return {nm or f'sub_{iv:X}'}();  /* tail */"
+                        nm = view.name_for(iv) or f"sub_{iv:X}"
+                        own = view.family_of(ins.addr)
+                        if own is not None and view.family_of(iv) == own:
+                            rendered = f"goto {nm};  /* same function */"
+                        else:
+                            rendered = f"return {nm}();  /* tail */"
+                elif ins.addr in switches:
+                    switch = switches[ins.addr]
+                    lines.append(f"  switch {{   /* {ins.addr:X}, table at "
+                                 f"0x{switch.table:X} */")
+                    word = "slot" if switch.first is None else "case"
+                    for values, target in switch.cases():
+                        lines.append(f"    {word} {values}: goto "
+                                     f"{labels.get(target, f'0x{target:X}')};")
+                    if switch.default is not None:
+                        lines.append(
+                            f"    default: goto "
+                            f"{labels.get(switch.default, f'0x{switch.default:X}')};")
+                    lines.append("  }")
+                    continue
+                elif any(kind == "jump_indirect" for _dst, kind in b.edges):
+                    why = unresolved.get(ins.addr, "not_a_table")
+                    rendered = f"/* indirect jump, not followed: {why} */"
                 else:
                     rendered = "/* indirect jump */"
             elif m.startswith("ret"):

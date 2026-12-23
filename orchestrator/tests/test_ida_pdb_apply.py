@@ -1,8 +1,8 @@
 """IDA ready-path PDB apply, verification and name-fallback regression tests."""
 from __future__ import annotations
 
-import asyncio
 import ast
+import asyncio
 import json
 from pathlib import Path
 

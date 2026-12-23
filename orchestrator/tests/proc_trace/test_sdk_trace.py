@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from pry.config import TraceConfig
-from pry.sdk import PrySDK, PryError
+from pry.sdk import PryError, PrySDK
 from pry.sdk.reader import PRIMARY_VIEW
 from pry.trace.session import TraceSessionManager
 

@@ -17,14 +17,18 @@ _ORCH_DIR = Path(__file__).resolve().parents[2]
 if str(_ORCH_DIR) not in sys.path:
     sys.path.insert(0, str(_ORCH_DIR))
 
-from src.pry.mcp.tools.mem.value_scan import (  # noqa: E402
-    pack_probe, _validate_create_args, _width_of,
-    _is_string_type, _decode_from_raw,
-    handle_value_scan, handle_next_scan, handle_scan_undo,
-    handle_scan_destroy,
-)
 from src.pry.mcp.tools.mem import scan as _mem_scan  # noqa: E402
-
+from src.pry.mcp.tools.mem.value_scan import (  # noqa: E402
+    _decode_from_raw,
+    _is_string_type,
+    _validate_create_args,
+    _width_of,
+    handle_next_scan,
+    handle_scan_destroy,
+    handle_scan_undo,
+    handle_value_scan,
+    pack_probe,
+)
 
 # ---------------------------------------------------------------- probes --
 
@@ -150,7 +154,7 @@ class _MockClient:
     async def vad_list(self, pid, *, limit=0, offset=0):
         return list(self._vads)
 
-    async def mem_heaps(self, pid, want_blocks=False, max_blocks=0):
+    async def mem_heaps(self, pid):
         return list(self._heaps)
 
     async def mem_modules(self, pid, kernel=False, *, limit=0, offset=0):
@@ -408,3 +412,38 @@ def test_decode_from_raw_roundtrip():
     assert _decode_from_raw(raw, 0, 4, "uint32", "le", "") == 0xDEADBEEF
     raw = "hello".encode("utf-8")
     assert _decode_from_raw(raw, 0, 5, "string", "le", "utf8") == "hello"
+
+
+def _scan(c, **over):
+    import json
+    kw = dict(pid=7, address=0, size=0, space="user", kernel_lookup=False,
+              value_type="int32", op="eq", value=42, value_hi="",
+              tolerance=0, endian="le", encoding="", align="auto",
+              sections="", module="", writable=False, executable=False,
+              cow=False, include_guarded=False, mem_types=None, scope="",
+              max_results=16, confirm_full_space=False, name="",
+              limit=0, offset=0)
+    kw.update(over)
+    _mem_scan._SCANS.clear()
+    return json.loads(_run(handle_value_scan(_MockCtx(), c, **kw)))
+
+
+def test_value_scan_reports_what_the_region_filter_could_not_do():
+    """scope='heap' with unreadable stacks still scans, and says so."""
+    class _NoThreads(_MockClient):
+        async def thread_list(self, pid=0, kernel=False, with_context=False):
+            raise RuntimeError("denied")
+
+    out = _scan(_NoThreads(0x100_000, struct.pack("<II", 0, 42)), scope="heap")
+    assert out["ok"] is True, out
+    assert out["data"]["hit_count"] == 1
+    assert "stacks_not_all_excluded" in out["data"]["region_notes"]
+
+
+def test_value_scan_too_wide_points_at_a_call_that_exists():
+    """scan_start takes bytes, not value_type=."""
+    out = _scan(_MockClient(0x100_000, b""), address=0x100_000,
+                size=128 * 1024 * 1024)
+    assert out["kind"] == "too_wide"
+    assert "pattern_hex" in out["hint"]
+    assert "value_type" not in out["hint"]

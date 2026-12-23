@@ -15,14 +15,12 @@ and now answer with a ``moved`` pointer to ``memory_manage``.
 
 from __future__ import annotations
 
+from .._runtime.driver_gate import needs_driver as _needs_driver
 from ..common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from ..context import Context
 from ..mem import forensics as _mem_forensics
 from ..mem import pool as _mem_pool
-
-from .._runtime.driver_gate import needs_driver as _needs_driver
 from . import _struct_read
-
 
 KERNEL_ACTIONS = [
     "pool_scan",

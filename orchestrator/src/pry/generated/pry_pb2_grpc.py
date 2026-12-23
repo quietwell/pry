@@ -712,6 +712,11 @@ class InputStub:
                 request_serializer=pry__pb2.InputKeyRequest.SerializeToString,
                 response_deserializer=pry__pb2.InputResponse.FromString,
                 _registered_method=True)
+        self.Scroll = channel.unary_unary(
+                '/pry.Input/Scroll',
+                request_serializer=pry__pb2.InputScrollRequest.SerializeToString,
+                response_deserializer=pry__pb2.InputResponse.FromString,
+                _registered_method=True)
 
 
 class InputServicer:
@@ -735,6 +740,12 @@ class InputServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Scroll(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_InputServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -751,6 +762,11 @@ def add_InputServicer_to_server(servicer, server):
             'Key': grpc.unary_unary_rpc_method_handler(
                     servicer.Key,
                     request_deserializer=pry__pb2.InputKeyRequest.FromString,
+                    response_serializer=pry__pb2.InputResponse.SerializeToString,
+            ),
+            'Scroll': grpc.unary_unary_rpc_method_handler(
+                    servicer.Scroll,
+                    request_deserializer=pry__pb2.InputScrollRequest.FromString,
                     response_serializer=pry__pb2.InputResponse.SerializeToString,
             ),
     }
@@ -834,6 +850,33 @@ class Input:
             target,
             '/pry.Input/Key',
             pry__pb2.InputKeyRequest.SerializeToString,
+            pry__pb2.InputResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Scroll(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pry.Input/Scroll',
+            pry__pb2.InputScrollRequest.SerializeToString,
             pry__pb2.InputResponse.FromString,
             options,
             channel_credentials,
@@ -969,16 +1012,6 @@ class MemoryStub:
                 '/pry.Memory/ScanStream',
                 request_serializer=pry__pb2.PatternScanRequest.SerializeToString,
                 response_deserializer=pry__pb2.PatternScanChunk.FromString,
-                _registered_method=True)
-        self.HeapInfo = channel.unary_unary(
-                '/pry.Memory/HeapInfo',
-                request_serializer=pry__pb2.HeapInfoRequest.SerializeToString,
-                response_deserializer=pry__pb2.HeapInfoResponse.FromString,
-                _registered_method=True)
-        self.HeapAttribLookup = channel.unary_unary(
-                '/pry.Memory/HeapAttribLookup',
-                request_serializer=pry__pb2.HeapAttribRequest.SerializeToString,
-                response_deserializer=pry__pb2.HeapAttribResponse.FromString,
                 _registered_method=True)
 
 
@@ -1136,26 +1169,6 @@ class MemoryServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
-    def HeapInfo(self, request, context):
-        """segment-heap decode. Separate from the
-        existing HeapList (which is a per-heap summary) — HeapInfo decodes
-        _SEGMENT_HEAP contents (SegContexts, page descriptors, LFH buckets).
-        """
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def HeapAttribLookup(self, request, context):
-        """batched VA -> heap allocation
-        attribution. See HeapAttribRequest / HeapAttribResponse for the
-        cache/invalidation contract; gated on
-        StatusResponse.memory_heap_attrib_version >= 1 by the
-        orchestrator.
-        """
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
 
 def add_MemoryServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -1273,16 +1286,6 @@ def add_MemoryServicer_to_server(servicer, server):
                     servicer.ScanStream,
                     request_deserializer=pry__pb2.PatternScanRequest.FromString,
                     response_serializer=pry__pb2.PatternScanChunk.SerializeToString,
-            ),
-            'HeapInfo': grpc.unary_unary_rpc_method_handler(
-                    servicer.HeapInfo,
-                    request_deserializer=pry__pb2.HeapInfoRequest.FromString,
-                    response_serializer=pry__pb2.HeapInfoResponse.SerializeToString,
-            ),
-            'HeapAttribLookup': grpc.unary_unary_rpc_method_handler(
-                    servicer.HeapAttribLookup,
-                    request_deserializer=pry__pb2.HeapAttribRequest.FromString,
-                    response_serializer=pry__pb2.HeapAttribResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -1916,60 +1919,6 @@ class Memory:
             metadata,
             _registered_method=True)
 
-    @staticmethod
-    def HeapInfo(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/pry.Memory/HeapInfo',
-            pry__pb2.HeapInfoRequest.SerializeToString,
-            pry__pb2.HeapInfoResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def HeapAttribLookup(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/pry.Memory/HeapAttribLookup',
-            pry__pb2.HeapAttribRequest.SerializeToString,
-            pry__pb2.HeapAttribResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
 
 class DebugStub:
     """Missing associated documentation comment in .proto file."""
@@ -2109,6 +2058,11 @@ class DebugStub:
                 '/pry.Debug/Cancel',
                 request_serializer=pry__pb2.CancelRequest.SerializeToString,
                 response_deserializer=pry__pb2.CancelResponse.FromString,
+                _registered_method=True)
+        self.KeepAlive = channel.unary_unary(
+                '/pry.Debug/KeepAlive',
+                request_serializer=pry__pb2.DebugKeepAliveRequest.SerializeToString,
+                response_deserializer=pry__pb2.DebugKeepAliveResponse.FromString,
                 _registered_method=True)
 
 
@@ -2274,6 +2228,13 @@ class DebugServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def KeepAlive(self, request, context):
+        """debug_lease_version >= 1.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_DebugServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -2406,6 +2367,11 @@ def add_DebugServicer_to_server(servicer, server):
                     servicer.Cancel,
                     request_deserializer=pry__pb2.CancelRequest.FromString,
                     response_serializer=pry__pb2.CancelResponse.SerializeToString,
+            ),
+            'KeepAlive': grpc.unary_unary_rpc_method_handler(
+                    servicer.KeepAlive,
+                    request_deserializer=pry__pb2.DebugKeepAliveRequest.FromString,
+                    response_serializer=pry__pb2.DebugKeepAliveResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -3110,6 +3076,33 @@ class Debug:
             '/pry.Debug/Cancel',
             pry__pb2.CancelRequest.SerializeToString,
             pry__pb2.CancelResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def KeepAlive(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pry.Debug/KeepAlive',
+            pry__pb2.DebugKeepAliveRequest.SerializeToString,
+            pry__pb2.DebugKeepAliveResponse.FromString,
             options,
             channel_credentials,
             insecure,

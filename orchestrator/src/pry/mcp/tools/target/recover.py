@@ -15,7 +15,6 @@ from __future__ import annotations
 from typing import Any
 
 from ..common import *  # noqa: F401,F403 — closure helpers (_j, _guard, ...)
-
 from ._plumbing import _expand_cidr, _filter_allowed, _resolve_port
 from ._runtime import (
     _auto_arm_after_load,
@@ -35,6 +34,7 @@ async def do_rediscover(ctx, *, machine: str, name: str, port: int,
     # real observed port of a registry-only machine (plan
     # §T1.1a).
     import socket as _socket
+
     from ....session import probe_hosts_concurrent as _probe_many
     mlabel_in = (machine or name or "").strip()
     if not mlabel_in:
@@ -149,8 +149,7 @@ async def do_boot_recover(ctx, *, name: str, host: str, port: int,
     # Every step degrades honestly; the report shows which
     # steps ran and which failed.
     cid = current_client_id()
-    view = ctx.session.resolve_view_name(name) if name \
-        else ctx.session.primary
+    view = ctx.session.resolve_view_name(name)
     out: dict[str, Any] = {"ok": True, "action": "boot_recover",
                            "view": view}
     client = ctx.session.clients.get(view)

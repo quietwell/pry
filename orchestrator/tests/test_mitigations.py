@@ -20,7 +20,6 @@ import pytest
 
 from pry.mcp.tools import process as _process_tool
 
-
 _SEED_PIDS = [1000, 1001, 1002]
 
 

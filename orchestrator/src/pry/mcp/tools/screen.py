@@ -19,8 +19,14 @@ service cannot see the user desktop), so they require a connected target view.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import difflib
+import re
+import time
 
+from ...agent_client.client import ROUTED_VIA
+from .._coverage import coverage as _coverage_block
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 
@@ -28,10 +34,20 @@ _DESKTOP_ACTIONS_MASTER = ["capture", "windows", "displays",
                   # EnumPropsExW + tree +
                   # per-thread grouping. Read-only; session-1-only.
                   "window_props", "window_tree", "window_by_thread",
+                  # polls the window list in the orchestrator
+                  "wait_window",
                   # SendInput injection (umagent Input
                   # service). Actuator-trust gated; session-1-only.
-                  "click", "type", "key",
+                  "click", "type", "key", "scroll",
                   "actions"]
+
+# wait_window: below the MCP deadline. Every poll starts a helper process on
+# the target, so polls run one after the other with a pause between.
+_WAIT_MAX_S = 50.0
+_WAIT_POLL_S = 0.5
+_WAIT_ROWS = 25            # matching windows returned unless limit= says
+_SUGGESTED = 15            # visible windows offered when one is not found
+_MAX_NOTCHES = 100         # the umagent stops there without saying so
 
 # shared closure reference so ``desktop_manage`` (new canonical
 # tool in ``tools/desktop.py``) can forward through desktop_manage's
@@ -44,7 +60,9 @@ _DESKTOP_ACTION_HELP_INTERNAL = {
     "actions": {"one_liner": "this list — per-verb help",
                 "key_args": "none",
                 "example": "desktop_manage(action='actions')"},
-    "capture": {"one_liner": "screenshot the desktop or one window (PNG)",
+    "capture": {"one_liner": "screenshot the desktop or one window (PNG); "
+                             "target_name says which window, a miss lists "
+                             "the visible ones",
                 "key_args": "mode, display_id, hwnd, pid, window_title, "
                             "process_name, max_dimension, embed, "
                             "include_hidden, include_details",
@@ -92,12 +110,29 @@ _DESKTOP_ACTION_HELP_INTERNAL = {
                                       "include_hidden",
                           "example": "desktop_manage(action="
                                      "'window_by_thread', pid=1234)"},
+    "wait_window": {"one_liner": "block until a window appears (gone=true: "
+                                 "until none is left); criteria combine, "
+                                 "case-insensitive substrings; timeout_s "
+                                 "default 30, cap 50",
+                    "key_args": "process_name | pid | window_title | query, "
+                                "gone, include_hidden, timeout_s, limit",
+                    "example": "desktop_manage(action='wait_window', "
+                               "process_name='notepad', timeout_s=40)"},
     "click": {"one_liner": "SendInput mouse click at (x,y) in screen "
                             "space; x=-1,y=-1 uses the current cursor "
-                            "position (session-1, actuator-trust gated)",
-               "key_args": "x, y, button, mode ('click'|'down'|'up'), "
+                            "position; with hwnd=, x,y are inside that "
+                            "window's client area (session-1, "
+                            "actuator-trust gated)",
+               "key_args": "x, y, hwnd, button, mode ('click'|'down'|'up'), "
                             "modifiers, click_count, force",
                "example": "desktop_manage(action='click', x=100, y=200)"},
+    "scroll": {"one_liner": "mouse wheel, in notches, at (x,y), at the "
+                            "current cursor (no x,y) or at the centre of "
+                            "hwnd= (session-1, actuator-trust gated)",
+               "key_args": "dy (>0 down), dx (>0 right), x, y | hwnd, "
+                           "modifiers, force",
+               "example": "desktop_manage(action='scroll', dy=3, x=800, "
+                          "y=400)"},
     "type": {"one_liner": "SendInput text entry via VkKeyScanW "
                            "(session-1, actuator-trust gated)",
               "key_args": "text, delay_ms, force",
@@ -163,6 +198,9 @@ _LEAN_WINDOW_FIELDS: tuple[str, ...] = (
     "rect", "client_rect",
     "z_order",
     "visible", "is_foreground", "minimized", "maximized", "dpi",
+    # which top-level walk saw the window (window_walk_version >= 2):
+    # "find_window_ex" marks one EnumWindows skips (an immersive app's).
+    "found_by",
     # ``process_path`` is intentionally absent: the WindowsApps Appx
     # path is 100+ chars and ``process_name`` + ``pid`` already name
     # the process for the LLM. Opt back in via ``include_details=true``.
@@ -179,7 +217,9 @@ def _lean_window(w: dict) -> dict:
     # ``children`` / ``props`` only exist when include_children /
     # include_props asked for them (agent window_walk_version >= 1) — keep
     # them on the lean path too; children are projected recursively.
-    for k in ("children", "props"):
+    # ``children_truncated`` marks a cut-off child walk: dropping it would
+    # make a partial tree look whole.
+    for k in ("children", "props", "children_truncated"):
         if k in w:
             out[k] = w[k]
     if isinstance(out.get("children"), list):
@@ -222,18 +262,66 @@ def _flat_window_rows(procs: list) -> list[dict]:
     return rows
 
 
-async def _window_walk_version(c) -> int:
-    """``StatusResponse.window_walk_version`` (0 when absent/unknown)."""
-    try:
-        st = await c.status()
-        return int(st.get("window_walk_version") or 0)
-    except Exception:  # noqa: BLE001 - unknown == not implemented
-        return 0
-
-
 _WALK_MISSING = ("this agent predates window_walk_version (top-level "
                  "windows only): {flags} {verb} not implemented and "
                  "returned nothing for {it} — redeploy the agent")
+
+_IMMERSIVE_MISSING = ("this agent predates window_walk_version 2: its "
+                      "top-level walk is EnumWindows only, which skips "
+                      "immersive (UWP) apps' windows (GameBar.exe, "
+                      "StartMenuExperienceHost.exe, ...) — a missing "
+                      "window is not proof of absence; redeploy the agent")
+
+
+_CHILDREN_MISSING = ("this agent predates window_walk_version 3: it walks "
+                     "a window's children with GetWindow only, which can "
+                     "skip a child owned by another process (GameBar.exe's "
+                     "CoreWindow under explorer's ApplicationFrameWindow) "
+                     "— a missing child is not proof of absence; redeploy "
+                     "the agent")
+
+
+def _child_walk_coverage(walk_version: int) -> tuple[list[str], list[str]]:
+    """``(warnings, coverage limits)`` for a walk below the top level."""
+    if walk_version < 3:
+        return [_CHILDREN_MISSING], ["cross_process_children_unlisted"]
+    return [], []
+
+
+_CHILDREN_TRUNCATED = ("the child-window walk was cut off (children_truncated):"
+                       " some child windows are not listed, so a missing "
+                       "child is not proof of absence")
+
+
+def _any_children_truncated(data: dict) -> bool:
+    """``children_truncated`` anywhere: on the payload itself, or on a
+    window node at any depth."""
+    if data.get("children_truncated"):
+        return True
+    stack = [w for g in data.get("processes") or ()
+             for w in g.get("windows") or ()]
+    while stack:
+        w = stack.pop()
+        if isinstance(w, dict):
+            if w.get("children_truncated"):
+                return True
+            stack.extend(w.get("children") or ())
+    return False
+
+
+def _top_level_coverage(walk_version: int, top: dict | None
+                        ) -> tuple[list[str], list[str]]:
+    """``(warnings, coverage limits)`` for a top-level window walk.
+
+    Older agents list EnumWindows only; a v2 agent whose FindWindowExW
+    walk stopped early may still miss immersive windows."""
+    if walk_version < 2:
+        return [_IMMERSIVE_MISSING], ["immersive_windows_unlisted"]
+    if isinstance(top, dict) and top.get("find_window_ex_incomplete"):
+        return (["the FindWindowExW top-level walk stopped early (the "
+                 "Z order changed under it); immersive windows may be "
+                 "missing — retry"], ["find_window_ex_incomplete"])
+    return [], []
 
 
 def _project_windows_procs(procs: list, include_details: bool) -> list:
@@ -265,6 +353,309 @@ def _project_threads(threads: list, include_details: bool) -> list:
                         for w in (group.get("windows") or ())]
         out.append(g)
     return out
+
+
+# ---- finding one window -----------------------------------------------------
+
+def _rows_in_z_order(data: dict) -> list[dict]:
+    """A listing as flat window rows, top-most first (the agent's walk order)."""
+    return sorted(_flat_window_rows(data.get("processes") or []),
+                  key=lambda w: w.get("z_order") or 0)
+
+
+async def _list_rows(c, include_hidden: bool = True
+                     ) -> tuple[list[dict] | None, dict, str]:
+    """``(rows, top_level_walk, "")``, or ``(None, {}, why)``: a listing that
+    could not be read is not an empty desktop."""
+    res = await c.list_windows(include_hidden=include_hidden,
+                               include_details=True)
+    if not res.get("ok"):
+        return None, {}, res.get("error") or "list_windows_failed"
+    data = _parse_windows_json(res)
+    if "processes" not in data:
+        return None, {}, "the window listing came back unreadable"
+    return _rows_in_z_order(data), data.get("top_level_walk") or {}, ""
+
+
+def _list_failed(why: str) -> dict:
+    return {"ok": False, "error": f"the window list failed: {why}",
+            "hint": "somebody must be logged on at the target with the "
+                    "desktop unlocked; desktop_manage(action='windows') "
+                    "shows the same failure"}
+
+
+def _hwnd_of(w: dict) -> int:
+    return int(str(w.get("hwnd") or 0), 0)
+
+
+def _is_minimized(w: dict) -> bool:
+    return bool(w.get("minimized") or w.get("is_minimized"))
+
+
+def _on_screen(w: dict) -> bool:
+    """What a window capture can pick: the agent's visible-only filter
+    without its need for a title."""
+    r = w.get("rect") or {}
+    return (bool(w.get("visible", True)) and not w.get("cloaked")
+            and r.get("width", 1) > 0 and r.get("height", 1) > 0)
+
+
+def _is_listed(w: dict) -> bool:
+    """In the default (visible-only) window list."""
+    return _on_screen(w) and bool(w.get("title"))
+
+
+def _window_matches(w: dict, pid: int = 0, process_name: str = "",
+                    window_title: str = "", query: str = "") -> bool:
+    """Every criterion given; names compare as case-insensitive substrings."""
+    def has(needle: str, *fields: str) -> bool:
+        return any(needle.casefold() in str(w.get(f) or "").casefold()
+                   for f in fields)
+
+    # a path is matched against the image path, as the agent does
+    image = "process_path" if "\\" in process_name else "process_name"
+    return ((not pid or int(w.get("pid") or 0) == pid)
+            and (not process_name or has(process_name, image))
+            and (not window_title or has(window_title, "title"))
+            and (not query or has(query, "title", "class_name")))
+
+
+def _capture_criteria(hwnd: int = 0, pid: int = 0, window_title: str = "",
+                      process_name: str = "") -> dict:
+    """What picks a capture target, with the agent's precedence."""
+    if hwnd:
+        return {"hwnd": hex(hwnd)}
+    if pid:
+        return {"pid": pid}
+    return {k: v for k, v in (("window_title", window_title),
+                              ("process_name", process_name)) if v}
+
+
+def _matching(rows: list[dict], criteria: dict) -> list[dict]:
+    if "hwnd" in criteria:
+        hwnd = int(criteria["hwnd"], 16)
+        return [w for w in rows if _hwnd_of(w) == hwnd]
+    return [w for w in rows if _window_matches(w, **criteria)]
+
+
+def _brief_window(w: dict) -> dict:
+    return {k: w.get(k) for k in ("hwnd", "pid", "process_name", "title")}
+
+
+def _similarity(w: dict, needles: list[str]) -> float:
+    hay = [str(w.get("process_name") or "").casefold().removesuffix(".exe"),
+           str(w.get("title") or "").casefold()]
+    score = 0.0
+    for needle in needles:
+        n = needle.casefold().removesuffix(".exe")
+        score += max((n in h) + difflib.SequenceMatcher(None, n, h).ratio()
+                     for h in hay)
+    return score
+
+
+def _pick(matches: list[dict]) -> dict | None:
+    """The one a capture takes of ``matches`` (top-most first): on screen,
+    and minimized only when no other is."""
+    on = [w for w in matches if _on_screen(w)]
+    return next((w for w in on if not _is_minimized(w)),
+                on[0] if on else None)
+
+
+def _visible_windows(rows: list[dict], criteria: dict) -> dict:
+    """The windows that are there, those most like what was asked first, so
+    the next call can name one."""
+    needles = [v for k, v in criteria.items() if k not in ("pid", "hwnd")]
+    shown = sorted((w for w in rows if _is_listed(w)),
+                   key=lambda w: -_similarity(w, needles))  # stable: Z order
+    out: dict = {"visible_windows": [_brief_window(w)
+                                     for w in shown[:_SUGGESTED]]}
+    if len(shown) > _SUGGESTED:
+        out["visible_windows_total"] = len(shown)
+    return out
+
+
+def _minimized_error(w: dict) -> dict:
+    return {"ok": False, "kind": "window_minimized",
+            "error": f"window {w.get('hwnd')} ({w.get('process_name')}) is "
+                     "minimized: it has nothing on screen",
+            "hint": "restore it first (click its taskbar button, found with "
+                    "a desktop capture), then retry",
+            "window": _brief_window(w)}
+
+
+def _window_on_screen(rows: list[dict], criteria: dict
+                      ) -> tuple[dict | None, dict | None]:
+    """``(window, None)`` for the window ``criteria`` names, else
+    ``(None, error)`` saying why there is none to use."""
+    matches = _matching(rows, criteria)
+    window = _pick(matches)
+    if window is None:
+        asked = ", ".join(f"{k}={v!r}" for k, v in criteria.items())
+        return None, {
+            "ok": False, "kind": "window_not_found",
+            "error": (f"only hidden or cloaked windows match {asked}"
+                      if matches else f"no window matches {asked}"),
+            "criteria": criteria,
+            "hint": "pass the hwnd= of one of visible_windows, or wait for "
+                    "it with action='wait_window'",
+            **_visible_windows(rows, criteria)}
+    if _is_minimized(window):
+        return None, _minimized_error(window)
+    return window, None
+
+
+async def _hwnd_window(c, hwnd: int
+                       ) -> tuple[list[dict], dict | None, dict | None]:
+    """``(rows, window, None)`` for a window on screen, else
+    ``(rows, None, error)``."""
+    rows, _top, why = await _list_rows(c)
+    if rows is None:
+        return [], None, _list_failed(why)
+    window, failure = _window_on_screen(rows, {"hwnd": hex(hwnd)})
+    return rows, window, failure
+
+
+def _covering(rows: list[dict], window: dict, x: int, y: int) -> list[str]:
+    """A warning when another window lies over ``(x, y)``: the mouse reaches
+    that one."""
+    for w in rows:                                  # top-most first
+        if w is window:
+            break
+        r = w.get("rect") or {}
+        if (_on_screen(w) and not _is_minimized(w)
+                # WS_EX_TRANSPARENT: an overlay that input passes through
+                and not int(str(w.get("exstyle") or 0), 0) & 0x20
+                and 0 <= x - r.get("x", 0) < r.get("width", 0)
+                and 0 <= y - r.get("y", 0) < r.get("height", 0)):
+            return [f"window {w.get('hwnd')} ({w.get('process_name')}) lies "
+                    f"over ({x}, {y}), so the input most likely goes to it, "
+                    f"not to {window.get('hwnd')}"]
+    return []
+
+
+# ---- capture -----------------------------------------------------------------
+
+async def _capture_failure(c, res: dict, criteria: dict) -> dict:
+    """A window capture failed: say whether there was a window to capture.
+    Older agents answer one generic line for every reason."""
+    error = res.get("error") or "capture_failed"
+    rows, top, why = await _list_rows(c)
+    if rows is None:
+        return {"ok": False, "kind": "error", "error": error,
+                "hint": _list_failed(why)["hint"]}
+    window, failure = _window_on_screen(rows, criteria)
+    if window is None:
+        if failure["kind"] == "window_not_found":
+            warnings, limits = _top_level_coverage(
+                await c.feature_version("window_walk_version"), top)
+            if limits:
+                failure["warnings"] = warnings
+        return failure
+    hwnd = window.get("hwnd")
+    return {"ok": False, "kind": "capture_failed",
+            "error": f"window {hwnd} exists but was not captured: {error}",
+            "hint": f"retry with hwnd='{hwnd}', or capture the desktop and "
+                    "look there",
+            "window": _brief_window(window)}
+
+
+def _captured_window(rows: list[dict], hwnd: int, pid: int,
+                     window_title: str, process_name: str) -> dict | None:
+    """The window the agent captured: the exact hwnd, else the one it picks
+    among the matches. ``None`` when that cannot be told."""
+    if hwnd:
+        return next((w for w in rows if _hwnd_of(w) == hwnd), None)
+    criteria = _capture_criteria(0, pid, window_title, process_name)
+    found = _matching(rows, criteria)
+    window = _pick(found)
+    # Older agents match case-sensitively and would have passed over a window
+    # that only matches otherwise.
+    title, name = (criteria.get("window_title", ""),
+                   criteria.get("process_name", ""))
+    exact = _pick([w for w in found
+                   if title in str(w.get("title") or "")
+                   and name in f"{w.get('process_name')}|"
+                               f"{w.get('process_path')}"])
+    return window if exact is None or exact is window else None
+
+
+# ---- wait_window ---------------------------------------------------------------
+
+async def _wait_window(c, criteria: dict, *, gone: bool, include_hidden: bool,
+                       timeout_s: float, limit: int) -> dict:
+    """Poll until a window meets ``criteria`` (``gone``: until none does)."""
+    budget = min(float(timeout_s or 30.0), _WAIT_MAX_S)
+    t0 = time.monotonic()
+    polls = 0
+    already = False
+    while True:
+        rows, top, why = await _list_rows(c, include_hidden)
+        polls += 1
+        waited = round(time.monotonic() - t0, 2)
+        if rows is None:
+            return {**_list_failed(why), "polls": polls, "waited_s": waited}
+        found = [w for w in rows if _window_matches(w, **criteria)]
+        if polls == 1:
+            already = bool(found)
+        met = not found if gone else bool(found)
+        if met or time.monotonic() - t0 + _WAIT_POLL_S > budget:
+            break
+        await asyncio.sleep(_WAIT_POLL_S)
+    cap = limit if limit > 0 else _WAIT_ROWS
+    out: dict = {"ok": True, "condition": "gone" if gone else "appear",
+                 "met": met, "timed_out": not met, "waited_s": waited,
+                 "polls": polls, "already_there": already,
+                 "matched": len(found),
+                 "items": [_lean_window(w) for w in found[:cap]]}
+    if not met:
+        out.update(_visible_windows(rows, criteria))
+    warnings, limits = _top_level_coverage(
+        await c.feature_version("window_walk_version"), top)
+    if len(found) > cap:
+        warnings = [*warnings, f"{len(found)} windows match and items holds "
+                               f"the first {cap}; pass limit= for more"]
+        limits = [*limits, "truncated"]
+    if warnings:
+        out["warnings"] = warnings
+    out["coverage"] = _coverage_block(
+        "window-walk", "partial" if limits else "complete", *limits)
+    return out
+
+
+# ---- input ---------------------------------------------------------------------
+
+_REDEPLOY_UMAGENT = ("redeploy the umagent: scripts/update_target.py "
+                     "--component umagent")
+
+
+async def _input_ack(c, res, env: dict, warnings: list[str] | None = None
+                     ) -> dict:
+    """Complete the ``input_ack`` answer from the umagent's reply."""
+    if not isinstance(res, dict):
+        res = {"ok": False, "error": f"input_{env['action']}: no response"}
+    env["ok"] = bool(res.get("ok", False))
+    if warnings:
+        env["warnings"] = warnings
+    if env["ok"]:
+        return env
+    env["error"] = res.get("error") or f"input_{env['action']} failed"
+    # the helper's lock-screen line comes without a kind
+    env["kind"] = res.get("agent_kind") or (
+        "desktop_locked" if "desktop is locked" in env["error"]
+        else "input_failed")
+    hint = res.get("hint")
+    if not hint and re.search("locked|logged on|session", env["error"]):
+        hint = ("input needs somebody logged on with the desktop unlocked; "
+                "look with desktop_manage(action='capture')")
+    if hint:
+        env["hint"] = hint
+    # A umagent that cannot reach the desktop session from its own says so;
+    # a newer one can.
+    if "session" in env["error"] \
+            and not await c.feature_version("input_version"):
+        env["kind"] = "agent_version"
+        env["hint"] = _REDEPLOY_UMAGENT
+    return env
 
 
 def register(mcp, ctx: Context) -> None:
@@ -314,7 +705,11 @@ def register(mcp, ctx: Context) -> None:
                             name: str = "",
                             limit: int = 0,
                             offset: int = 0,
-                            fields: list[str] | None = None) -> str:
+                            fields: list[str] | None = None,
+                            gone: bool = False,
+                            timeout_s: float = 30.0,
+                            dy: int = 0,
+                            dx: int = 0) -> str:
         """Visual screen inspection of the target: capture screenshots
         (desktop via DXGI, window via WGC) for multimodal analysis, enumerate
         windows grouped by process with full metadata (class, style/exstyle,
@@ -359,14 +754,35 @@ def register(mcp, ctx: Context) -> None:
                     include_details)
                 total = sum(len(g.get("windows") or []) for g in procs)
                 warnings: list[str] = []
+                limits: list[str] = []
+                walk_version = await c.feature_version("window_walk_version")
                 if include_children or include_props:
-                    if await _window_walk_version(c) < 1:
+                    if walk_version < 1:
                         flags = [f for f, on in (
                             ("include_children", include_children),
                             ("include_props", include_props)) if on]
                         warnings.append(_WALK_MISSING.format(
                             flags="/".join(flags), verb="is",
                             it="any window"))
+                        limits.append("not_implemented")
+                    else:
+                        w3, l3 = _child_walk_coverage(walk_version)
+                        warnings += w3
+                        limits += l3
+                if include_children and _any_children_truncated(data):
+                    warnings.append(_CHILDREN_TRUNCATED)
+                    limits.append("truncated")
+                top = data.get("top_level_walk")
+                w2, l2 = _top_level_coverage(walk_version, top)
+                warnings += w2
+                limits += l2
+                coverage = _coverage_block(
+                    "window-walk", "partial" if limits else "complete",
+                    *limits)
+                extras = {"include_hidden": include_hidden,
+                          "include_details": include_details}
+                if isinstance(top, dict):
+                    extras["top_level_walk"] = top
                 if limit or offset or fields:
                     # Pageable flat rows: one per window, no spill of a
                     # nested process-group payload with 8 preview rows.
@@ -375,12 +791,9 @@ def register(mcp, ctx: Context) -> None:
                         tool="desktop_manage", action="windows",
                         limit=limit, offset=offset, fields=fields or (),
                         global_cap=ctx.cfg.mcp_max_items(),
-                        extras={"include_hidden": include_hidden,
-                                "include_details": include_details},
+                        extras=extras,
                         warnings=warnings)
-                    if warnings:
-                        env["coverage"] = {"status": "partial",
-                                           "limits": ["not_implemented"]}
+                    env["coverage"] = coverage
                     return _j(env)
                 out = {"ok": True, "kind": "windows",
                        "total_windows": total,
@@ -389,10 +802,11 @@ def register(mcp, ctx: Context) -> None:
                        "include_children": bool(include_children),
                        "include_props": bool(include_props),
                        "processes": procs}
+                if isinstance(top, dict):
+                    out["top_level_walk"] = top
                 if warnings:
                     out["warnings"] = warnings
-                    out["coverage"] = {"status": "partial",
-                                       "limits": ["not_implemented"]}
+                out["coverage"] = coverage
                 return _j(out)
             if action == "window_props":
                 # EnumPropsExW walk on one
@@ -408,7 +822,8 @@ def register(mcp, ctx: Context) -> None:
                 # empty list for EVERY window — that reads as "no props".
                 # Refuse the empty answer from such an agent instead.
                 if res.get("ok") and not (res.get("props") or []) \
-                        and await _window_walk_version(c) < 1:
+                        and await c.feature_version(
+                            "window_walk_version") < 1:
                     return _j({"ok": False, "kind": "not_implemented",
                                "error": ("window_props: this agent answers "
                                          "an empty prop list for every "
@@ -455,12 +870,33 @@ def register(mcp, ctx: Context) -> None:
                                         "(Agent.GetWindowTree is a "
                                         "newer RPC)")
                     return _j(env)
-                return _j({"ok": True, "kind": "window_tree",
-                           "root_hwnd": hwnd_val,
-                           "pid": pid,
-                           "max_depth": int(max_depth or 12),
-                           "include_props": bool(include_props),
-                           "root": res.get("root")})
+                tree_out = {"ok": True, "kind": "window_tree",
+                            "root_hwnd": hwnd_val,
+                            "pid": pid,
+                            "max_depth": int(max_depth or 12),
+                            "include_props": bool(include_props),
+                            "root": res.get("root")}
+                limits = ["truncated"] if res.get("truncated") else []
+                tree_warnings: list[str] = []
+                walk_version = await c.feature_version("window_walk_version")
+                if not hwnd_val:
+                    # Rooted at the desktop: the first level is the
+                    # top-level walk, which a pre-v2 agent runs with
+                    # GetWindow only (immersive windows missing).
+                    w2, l2 = _top_level_coverage(walk_version, None)
+                    limits += l2
+                    tree_warnings += w2
+                # Below the top level a pre-v3 agent walks children with
+                # GetWindow only (a cross-process child can be missing).
+                w3, l3 = _child_walk_coverage(walk_version)
+                limits += l3
+                tree_warnings += w3
+                if tree_warnings:
+                    tree_out["warnings"] = tree_warnings
+                tree_out["coverage"] = _coverage_block(
+                    "window-walk", "partial" if limits else "complete",
+                    *limits)
+                return _j(tree_out)
             if action == "window_by_thread":
                 # orchestrator-side regrouping
                 # of ListWindows by tid. Pure Python — no new RPC.
@@ -492,12 +928,35 @@ def register(mcp, ctx: Context) -> None:
                                  key=lambda s: (s["pid"], s["tid"]))
                 total = sum(len(t["windows"]) for t in threads)
                 threads = _project_threads(threads, include_details)
-                return _j({"ok": True, "kind": "window_by_thread",
-                           "total_windows": total,
-                           "threads": threads,
-                           "include_hidden": include_hidden,
-                           "include_details": include_details,
-                           "include_children": bool(include_children)})
+                out = {"ok": True, "kind": "window_by_thread",
+                       "total_windows": total,
+                       "threads": threads,
+                       "include_hidden": include_hidden,
+                       "include_details": include_details,
+                       "include_children": bool(include_children)}
+                if include_children and _any_children_truncated(data):
+                    out["warnings"] = [_CHILDREN_TRUNCATED]
+                    out["coverage"] = _coverage_block(
+                        "window-walk", "partial", "truncated")
+                return _j(out)
+
+            if action == "wait_window":
+                criteria = {k: v for k, v in (
+                    ("pid", pid), ("process_name", process_name),
+                    ("window_title", window_title), ("query", query)) if v}
+                if not criteria:
+                    return _j({"ok": False, "kind": "bad_arg",
+                               "error": "wait_window: give process_name=, "
+                                        "pid=, window_title= or query="})
+                out = await _wait_window(
+                    c, criteria, gone=bool(gone),
+                    include_hidden=include_hidden, timeout_s=timeout_s,
+                    limit=limit)
+                routed = ROUTED_VIA.get()
+                if routed:   # one detour per poll would drown the answer
+                    routed[:] = [r for i, r in enumerate(routed)
+                                 if r not in routed[:i]]
+                return _j(out)
 
             if action == "displays":
                 res = await c.capture_screen(mode="displays")
@@ -514,6 +973,13 @@ def register(mcp, ctx: Context) -> None:
                 # topmost visible window of that exe).
                 capture_mode = ("window" if (hwnd_val or pid or window_title
                                              or process_name) else "desktop")
+                if mode == "window" and capture_mode != "window":
+                    # used to return the whole desktop as if it were the
+                    # window asked for
+                    return _j({"ok": False, "kind": "bad_arg",
+                               "error": "capture: mode='window' needs hwnd=, "
+                                        "pid=, window_title= or "
+                                        "process_name="})
                 # always ask the agent for full window telemetry;
                 # the orchestrator's `_project_windows_procs` trims below.
                 # See the matching comment on the `windows` branch.
@@ -521,9 +987,15 @@ def register(mcp, ctx: Context) -> None:
                     mode=capture_mode, display_id=display_id, hwnd=hwnd_val,
                     pid=pid, window_title=window_title,
                     process_name=process_name, query=query,
-                    include_hidden=include_hidden,
+                    # a window capture lists hidden ones too: the window
+                    # taken can be untitled, which the default list omits
+                    include_hidden=include_hidden or capture_mode == "window",
                     include_details=True)
                 if not res.get("ok"):
+                    if capture_mode == "window":
+                        return _j(await _capture_failure(
+                            c, res, _capture_criteria(
+                                hwnd_val, pid, window_title, process_name)))
                     return _j({"ok": False, "kind": "error",
                                "error": res.get("error") or "capture_failed"})
 
@@ -531,6 +1003,22 @@ def register(mcp, ctx: Context) -> None:
                 if not raw:
                     return _j({"ok": False, "kind": "error",
                                "error": "capture: empty image payload"})
+                data = _parse_windows_json(res)
+                window = None
+                # query= also filters the listing, which may then lack the
+                # window taken
+                if capture_mode == "window" and (hwnd_val or not query):
+                    window = _captured_window(
+                        _rows_in_z_order(data), hwnd_val, pid, window_title,
+                        process_name)
+                if window is not None and _is_minimized(window):
+                    # the pixels are a stale or black frame
+                    return _j(_minimized_error(window))
+                target_name = res.get("target_name") or ""
+                if not target_name and window is not None:
+                    target_name = (
+                        f"{window.get('title') or window.get('process_name')} "
+                        f"(hwnd={window.get('hwnd')})")
                 scaled, w, h = _scale_and_compress(raw, max(1, int(max_dimension)))
                 if not w:   # Pillow unavailable: keep native agent dims
                     w, h = int(res.get("width") or 0), int(res.get("height") or 0)
@@ -557,7 +1045,7 @@ def register(mcp, ctx: Context) -> None:
                     "kind": "screenshot",
                     "capture_mode": capture_mode,
                     "target_type": res.get("target_type") or capture_mode,
-                    "target_name": res.get("target_name") or "",
+                    "target_name": target_name,
                     "width": w,
                     "height": h,
                     "artifact_path": str(art_path),
@@ -581,9 +1069,13 @@ def register(mcp, ctx: Context) -> None:
                 if embed:
                     env["image_base64"] = base64.b64encode(scaled).decode("ascii")
                 # Window telemetry always rides along when the worker sent it.
-                data = _parse_windows_json(res)
-                procs = _project_windows_procs(
-                    data.get("processes") or [], include_details)
+                procs = data.get("processes") or []
+                if capture_mode == "window" and not include_hidden:
+                    procs = [dict(g, windows=[w for w in g.get("windows") or ()
+                                              if _is_listed(w)])
+                             for g in procs]
+                    procs = [g for g in procs if g["windows"]]
+                procs = _project_windows_procs(procs, include_details)
                 if procs:
                     env["total_windows"] = sum(len(g.get("windows") or [])
                                                for g in procs)
@@ -595,8 +1087,36 @@ def register(mcp, ctx: Context) -> None:
             # registry), so the branches below trust that a request
             # that reached them is already approved.
             if action == "click":
+                px, py = int(x), int(y)
+                over: list[str] = []
+                if hwnd:
+                    if px < 0 or py < 0:
+                        return _j({"ok": False, "kind": "bad_arg",
+                                   "error": "click: with hwnd=, pass x= and y= "
+                                            "inside that window's client area"})
+                    rows, window, failure = await _hwnd_window(c, int(hwnd, 0))
+                    if window is None:
+                        return _j(failure)
+                    area = window.get("client_rect") or {}
+                    wide, high = area.get("width", 0), area.get("height", 0)
+                    if px >= wide or py >= high:
+                        return _j({"ok": False, "kind": "bad_arg",
+                                   "error": f"click: ({px}, {py}) is outside "
+                                            f"the {wide}x{high} client area of "
+                                            f"window {window.get('hwnd')}"})
+                    px, py = area["x"] + px, area["y"] + py
+                    over = _covering(rows, window, px, py)
+                # older umagents drop the move for a negative coordinate and
+                # click wherever the cursor is
+                if (px, py) != (-1, -1) and min(px, py) < 0 \
+                        and not await c.feature_version("input_version"):
+                    return _j({"ok": False, "kind": "agent_version",
+                               "error": f"click: this umagent cannot reach "
+                                        f"({px}, {py}), left of or above the "
+                                        f"primary monitor",
+                               "hint": _REDEPLOY_UMAGENT})
                 res = await c.input_click(
-                    x=int(x), y=int(y),
+                    x=px, y=py,
                     button=str(button or "left"),
                     action=str(mode) if mode in (
                         "down", "up", "click") else "click",
@@ -604,19 +1124,13 @@ def register(mcp, ctx: Context) -> None:
                     click_count=int(click_count or 1),
                     force=bool(force),
                 )
-                if not isinstance(res, dict):
-                    res = {"ok": False, "error": "input_click: no response"}
-                env = {"ok": bool(res.get("ok", False)),
+                env = {"ok": True,
                        "kind": "input_ack",
                        "action": "click",
-                       "x": int(x), "y": int(y),
+                       "x": px, "y": py,
                        "button": str(button or "left"),
                        "click_count": int(click_count or 1)}
-                if not env["ok"]:
-                    env["error"] = res.get("error") or "input_click failed"
-                    if res.get("hint"):
-                        env["hint"] = res["hint"]
-                return _j(env)
+                return _j(await _input_ack(c, res, env, over))
             if action == "type":
                 if not text:
                     return _j({"ok": False, "kind": "bad_arg",
@@ -626,18 +1140,13 @@ def register(mcp, ctx: Context) -> None:
                     delay_ms=int(delay_ms or 0),
                     force=bool(force),
                 )
-                if not isinstance(res, dict):
-                    res = {"ok": False, "error": "input_type: no response"}
-                env = {"ok": bool(res.get("ok", False)),
+                # the text can be a secret: only its length is echoed
+                env = {"ok": True,
                        "kind": "input_ack",
                        "action": "type",
                        "chars": len(str(text)),
                        "delay_ms": int(delay_ms or 0)}
-                if not env["ok"]:
-                    env["error"] = res.get("error") or "input_type failed"
-                    if res.get("hint"):
-                        env["hint"] = res["hint"]
-                return _j(env)
+                return _j(await _input_ack(c, res, env))
             if action == "key":
                 if not key:
                     return _j({"ok": False, "kind": "bad_arg",
@@ -648,18 +1157,53 @@ def register(mcp, ctx: Context) -> None:
                     repeat=int(repeat or 1),
                     force=bool(force),
                 )
-                if not isinstance(res, dict):
-                    res = {"ok": False, "error": "input_key: no response"}
-                env = {"ok": bool(res.get("ok", False)),
+                env = {"ok": True,
                        "kind": "input_ack",
                        "action": "key",
                        "key": str(key),
                        "repeat": int(repeat or 1)}
-                if not env["ok"]:
-                    env["error"] = res.get("error") or "input_key failed"
-                    if res.get("hint"):
-                        env["hint"] = res["hint"]
-                return _j(env)
+                return _j(await _input_ack(c, res, env))
+            if action == "scroll":
+                hwnd_val = int(hwnd, 0) if hwnd else 0
+                px, py = int(x), int(y)
+                problem = ""
+                if not (dx or dy):
+                    problem = ("give dy= (wheel notches, >0 down) and/or dx= "
+                               "(>0 right)")
+                elif max(abs(int(dy)), abs(int(dx))) > _MAX_NOTCHES:
+                    problem = (f"at most {_MAX_NOTCHES} notches per call; "
+                               "for the end of a page send key='Ctrl+End'")
+                elif hwnd_val and (px, py) != (-1, -1):
+                    problem = "pass x,y or hwnd=, not both"
+                elif (px == -1) != (py == -1):
+                    problem = ("pass both x= and y=, or neither for the "
+                               "current cursor position")
+                if problem:
+                    return _j({"ok": False, "kind": "bad_arg",
+                               "error": f"scroll: {problem}"})
+                # a new RPC: no older umagent has it, interactive or not
+                if not await c.feature_version("input_version"):
+                    return _j({"ok": False, "kind": "agent_version",
+                               "error": "scroll: no umagent of this machine "
+                                        "serves Input.Scroll (input_version 0)",
+                               "hint": _REDEPLOY_UMAGENT})
+                over = []
+                if hwnd_val:
+                    rows, window, failure = await _hwnd_window(c, hwnd_val)
+                    if window is None:
+                        return _j(failure)
+                    r = window.get("rect") or {}
+                    px = r.get("x", 0) + r.get("width", 0) // 2
+                    py = r.get("y", 0) + r.get("height", 0) // 2
+                    over = _covering(rows, window, px, py)
+                res = await c.input_scroll(
+                    x=px, y=py, dy=int(dy), dx=int(dx),
+                    modifiers=int(modifiers or 0), force=bool(force))
+                env = {"ok": True,
+                       "kind": "input_ack",
+                       "action": "scroll",
+                       "x": px, "y": py, "dy": int(dy), "dx": int(dx)}
+                return _j(await _input_ack(c, res, env, over))
 
             return _unknown_action("desktop_manage", action, _DESKTOP_ACTIONS_MASTER,
                                    _DESKTOP_ACTION_HELP_INTERNAL)

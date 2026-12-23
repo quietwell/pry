@@ -30,7 +30,6 @@ if str(_ORCH_DIR) not in sys.path:
 
 from src.pry.mcp.tools.mem import dissect as ds  # noqa: E402
 
-
 # ----------------------------------------------- shared fixtures -------------
 
 _ALIGN = 8

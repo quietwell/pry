@@ -31,7 +31,6 @@ from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 _NT_BASE = 0xFFFFF80000000000
 _EVIL_BASE = 0xFFFFF90000000000
 _USER_DLL_BASE = 0x00007FF600000000
@@ -209,8 +208,8 @@ async def test_dps_include_zeros(tmp_path, monkeypatch) -> None:
     buf = _q(_NT_BASE + 0x10, 0x0, 0x5)
     await _connect_and_seed(ctx, server, va, buf)
     body = await _call(server, "memory_manage", {
-        "action": "resolve_range", "space": "kernel",
-        "address": hex(va), "size": len(buf), "include_ascii": True,
+        "action": "resolve_range", "space": "kernel", "address": hex(va),
+        "size": len(buf), "options": {"include_ascii": True},
     })
     assert body["ok"] is True
     assert [r["class"] for r in body["items"]] == ["kernel", "zero"]

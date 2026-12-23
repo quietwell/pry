@@ -12,9 +12,9 @@ import hashlib
 import os
 import struct
 
+import _pefixture as fx
 import pytest
 
-import _pefixture as fx
 from pry.caller import CLIENT_ID
 from pry.clients import ClientRegistry
 from pry.config import PryConfig, TargetConfig

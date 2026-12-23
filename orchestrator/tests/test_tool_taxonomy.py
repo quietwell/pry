@@ -15,6 +15,7 @@ import pytest
 from pry.mcp.tools._runtime.capabilities import (
     ALIASES,
     Capability,
+    _actuator_pairs_from_registry,
     alias_entry,
     all_aliases,
     all_capabilities,
@@ -24,9 +25,7 @@ from pry.mcp.tools._runtime.capabilities import (
     resolve_alias,
     validate_required,
     validate_space,
-    _actuator_pairs_from_registry,
 )
-
 
 # ---------------------------------------------------------------------------
 # Registry internal consistency
@@ -279,8 +278,8 @@ async def test_memory_manage_moved_verbs_hard_cut(tmp_path) -> None:
     pin the hard-cut: every entry in ``_MOVED_VERBS`` must be
     intercepted, and the response must name the right replacement."""
     import asyncio
-    import json as _json
     import importlib
+    import json as _json
 
     from pry.caller import CLIENT_ID
     from pry.clients import ClientRegistry
@@ -289,9 +288,9 @@ async def test_memory_manage_moved_verbs_hard_cut(tmp_path) -> None:
     from pry.ida_bridge import IdaBridge, IdaConfigLite
     from pry.leases import LeaseManager
     from pry.mcp.tools import Context, build_server
+    from pry.mcp.tools.memory import _MOVED_VERBS
     from pry.ownership import OwnershipRegistry
     from pry.session import Session
-    from pry.mcp.tools.memory import _MOVED_VERBS
 
     cfg = PryConfig()
     cfg.target = TargetConfig(host="127.0.0.1", port=1)
@@ -349,12 +348,12 @@ _PARAM_RATCHET: dict[str, int] = {
     # memory/debug/object were over their rows while this lint read the
     # non-existent ``inputSchema`` attribute and so checked nothing;
     # pinned at their real counts so they can only shrink from here.
-    "memory_manage": 127,    # TODO: break up (scan / pointer-map / dissect); 116 -> 118 for read's hash/compare_hash; 118 -> 127 for action='inject' (sha256, entry_offset, arg, timeout_ms, kill_on_timeout, free_on_exit, keep_on_failure, direct_entry, force) — strongest argument yet for splitting this tool
+    "memory_manage": 112,    # signature count; agents see 53, per-verb settings go in options= (tests/test_memory_surface.py)
     "debug_manage": 42,      # TODO: access_trace_* could move out
     "object_manage": 31,     # TODO: one over the new-tool budget
     "target_manage": 46,     # session + machine registry + driver verbs; 40 -> 43 for the fix-13 health-watch params (watch_id, since_seq, check_event_log, check_dumps); 43 -> 46 for action='capabilities' (tool, available_only, verbosity). TODO: the capability matrix is self-contained and could be its own tool
-    "file_manage": 48,       # file + artifact ops; 45 -> 46 for upload's create_parents; 46 -> 48 for action='write' (content, content_encoding)
-    "desktop_manage": 31,    # 28 -> 31 for windows paging (limit, offset, fields) — the 133-window desktop spilled with no way to page it
+    "file_manage": 50,       # file + artifact ops; 45 -> 46 for upload's create_parents; 46 -> 48 for action='write' (content, content_encoding); 48 -> 50 for action='wait' (timeout_s, gone)
+    "desktop_manage": 35,    # 28 -> 31 for windows paging (limit, offset, fields) — the 133-window desktop spilled with no way to page it; 31 -> 35 for wait_window (gone, timeout_s) and scroll (dy, dx)
     "bin_manage": 47,        # static analysis surface; 45 -> 46 for the functions/caves knobs (gaps, min_size, fill_bytes, min_purity, align, include_section_slack — `sections` was already there); 46 -> 47 for action='pattern_scan' (pattern). TODO: the cave scanner's knobs could collapse into one spec string
     "knowledge_manage": 40,
     "exec_manage": 50,       # process + shell + remote-call verbs

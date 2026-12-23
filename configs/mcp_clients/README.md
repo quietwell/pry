@@ -77,6 +77,11 @@ Troubleshooting:
   `pry.mcpb`, restart Desktop, and check the version shown in Settings.
 - Log: `%APPDATA%\Claude\logs\mcp-server-Pry.log`, or the MSIX-virtualized
   equivalent of that path.
+- Two sets of tools, `mcp__pry__*` and `mcp__Pry__*`, in a Code-tab chat: the
+  second one is this extension. The two are different peers to the
+  orchestrator, so locks taken through one are foreign to the other. Turn the
+  extension off for Code chats, or in Settings → Extensions if pry is only used
+  there.
 - "Server disconnected", "Version negotiation failed: the connection closed
   during the server/discover probe" and a console window on chat switch are
   symptoms of the old `npx mcp-remote` setup. The bridge fixes all three. If

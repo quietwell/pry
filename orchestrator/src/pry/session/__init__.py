@@ -32,8 +32,7 @@ from __future__ import annotations
 # influence the connect path — :mod:`.connect` resolves it through this
 # package at call time. See the banners there and in :mod:`._probe`.
 from ..agent_client import AgentClient
-from ._errors import (AmbiguousTargetError, UnverifiedMachineError,
-                      WrongMachineError)
+from ._errors import AmbiguousTargetError, UnverifiedMachineError, WrongMachineError
 from ._models import DESTRUCTIVE_ACTIONS, VIEW_KINDS, ToolCall
 from ._probe import _probe_tcp, probe_hosts_concurrent
 from .boot_monitor import SessionBootMonitorMixin

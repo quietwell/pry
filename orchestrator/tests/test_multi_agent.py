@@ -21,13 +21,13 @@ imports names from ``tests.test_multi_agent`` still finds them.
 from __future__ import annotations
 
 from _multi_fakes import (
+    _build_ctx_and_server,
+    _call_as,
     _FakeAgentClient,
     _FakeClient,
     _FakeHeaders,
     _FakeRequest,
     _RichFakeAgentClient,
-    _build_ctx_and_server,
-    _call_as,
     fake_agent_class,
 )
 

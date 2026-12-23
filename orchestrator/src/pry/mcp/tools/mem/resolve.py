@@ -41,7 +41,7 @@ async def _resolve_live_export(c, *, pid: int, kernel: bool, module: dict,
                    "error": (f"resolve: no local image for {mod_name!r} "
                              f"({image_error}), and the live export walk "
                              f"failed: {type(exc).__name__}: {exc}"),
-                   "hint": "memory_manage(action='exports', "
+                   "hint": "module_manage(action='exports', "
                            f"pid={pid}, module={want!r}) for the raw "
                            "failure"})
     low = sym_name.lower()
@@ -99,8 +99,8 @@ async def handle_resolve(ctx, c, *, pid: int, value: str, address: Any,
     # image), then adds the live module base. Needs a local
     # image: file_manage(action='dump_module') or path=.
     if "!" in v and not v.lower().startswith("0x"):
-        from ..symbols import _resolve_image
         from .... import symbols as _sym
+        from ..symbols import _resolve_image
         mod_name, _, sym_expr = v.partition("!")
         sym_name, _, add_s = sym_expr.partition("+")
         mod_name = mod_name.strip()
@@ -131,7 +131,7 @@ async def handle_resolve(ctx, c, *, pid: int, value: str, address: Any,
                                 "not in the "
                                 f"{'kernel' if use_kernel else 'user'} "
                                 "module list",
-                       "hint": "memory_manage(action='modules', "
+                       "hint": "module_manage(action='list', "
                                "filter=…) to browse loaded "
                                "names"})
         b = hit_mod.get("base", 0)
@@ -209,8 +209,8 @@ async def handle_resolve(ctx, c, *, pid: int, value: str, address: Any,
             # the nearest symbol + displacement. Failures are
             # silent: symbol lookup is gravy, not the payload.
             try:
-                from ..symbols import _resolve_image
                 from .... import symbols as _sym
+                from ..symbols import _resolve_image
                 img, _ = _resolve_image(
                     ctx, str(m.get("name") or ""), path)
                 if img:

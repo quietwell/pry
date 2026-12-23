@@ -67,10 +67,11 @@ set(PRY_UMAGENT_SOURCES
     src/services_network.cpp
     src/services_services.cpp
     src/services_thread_inspect.cpp
-    # desktop input injection (SendInput-backed Click / Type /
-    # Key). umagent-only; see services_input.cpp for the session-guard +
-    # trust rationale.
+    # desktop input injection (SendInput-backed Click / Type / Key /
+    # Scroll). umagent-only; see services_input.cpp for the session-0 helper
+    # and the trust rationale.
     src/services_input.cpp
+    src/input_inject.cpp
     # TLS plaintext capture (observe-only). tls_inject.cpp drives
     # pry_tlscap.dll (target 'pry_tlscap' below); services_tls.cpp is the
     # TlsInspect gRPC surface.
@@ -128,10 +129,12 @@ target_link_libraries(pry_umagent PRIVATE
     gRPC::grpc++
     protobuf::libprotobuf
     advapi32
-    # SendInput + MapVirtualKeyW + VkKeyScanW live in user32,
-    # WTSGetActiveConsoleSessionId in wtsapi32.
+    # SendInput + MapVirtualKeyExW + VkKeyScanExW live in user32, the
+    # session queries in wtsapi32; userenv builds the input helper's
+    # environment (comm/session_launch.hpp).
     user32
     wtsapi32
+    userenv
     # listener self-test loopback probes
     ws2_32
     # SI Wave 1 feature #8: signer / Authenticode column —

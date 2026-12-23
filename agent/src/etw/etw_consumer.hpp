@@ -54,9 +54,9 @@ public:
     void Push(EtwEvent evt);
 
     // Consumer side (gRPC thread).
-    // Drains at most `limit` events (0 => up to capacity), skipping any
-    // whose seq <= since_seq. Returns the drained vector plus the
-    // highest seq observed (0 if the ring was empty).
+    // Drains at most `limit` events (0 => up to capacity), skipping (and
+    // consuming) any whose seq <= since_seq; later events stay buffered.
+    // Returns the drained vector plus the highest seq returned (0 if none).
     std::vector<EtwEvent> Drain(uint32_t limit, uint64_t since_seq,
                                  uint64_t* out_last_seq);
 

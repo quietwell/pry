@@ -18,7 +18,6 @@ import re
 
 from .error_maps import WIN32_ERRORS
 
-
 # ---------------------------------------------------------------------------
 # Message decoration — extend the existing "gle=N" / "status=0xN" enrichment
 # with a small NTSTATUS/HRESULT explainer for the common codes.
@@ -61,6 +60,10 @@ def enrich_win32(msg: str) -> str:
 # `hint` is a one-line actionable next step in English.
 # ---------------------------------------------------------------------------
 
+# A file operation of the agent, which reports "<operation> (<Win32 code>) <text>".
+_FILE_OP = (r"\b(?:open for \w+|cannot stat file|list dir|CreateFile|CreateDirectory|DeleteFile|"
+            r"RemoveDirectory|MoveFile\w*(?:\(trash\))?)")
+
 HINT_RULES: list[tuple[re.Pattern[str], str, str]] = [
     # --- Memory read edge cases ---
     # These come BEFORE the driver-status catch-all: the agent prefixes every
@@ -71,8 +74,8 @@ HINT_RULES: list[tuple[re.Pattern[str], str, str]] = [
     (re.compile(r"gle=299|ERROR_PARTIAL_COPY|STATUS_PARTIAL_COPY|0x8000000D"),
      "partial_read",
      "page(s) refused the copy. KERNEL space: not fully resident — retry with "
-     "partial=true for a walk-past-holes read that returns the valid prefix "
-     "(allow_fault=true is refused unless security.allow_kernel_softfault is "
+     "options={'partial': true} for the readable part before the first hole "
+     "(the allow_fault option is refused unless security.allow_kernel_softfault is "
      "enabled — soft-faulting pages has wedged the VM). USER space: the page is "
      "not readable right now (guard/noaccess protection, decommit, page in "
      "transition) — retry once, check memory_manage(action='vad', pid=…), or "
@@ -81,7 +84,7 @@ HINT_RULES: list[tuple[re.Pattern[str], str, str]] = [
     (re.compile(r"gle=1450|ERROR_NO_SYSTEM_RESOURCES|MmMapIoSpace failed"),
      "phys_map_denied",
      "physical write path is opt-in; memory_manage(action='write', space='physical') requires "
-     "allow_map_write=true (v5+); some ranges are still unmappable (HVCI, MMIO holes)"),
+     "options={'allow_map_write': true} (v5+); some ranges are still unmappable (HVCI, MMIO holes)"),
 
     (re.compile(r"STATUS_INVALID_ADDRESS|C0000141"),
      "invalid_address",
@@ -112,7 +115,8 @@ HINT_RULES: list[tuple[re.Pattern[str], str, str]] = [
     # catch-all below or a gone process reads as "run driver_load". The
     # driver-free user view reports the same fact as OpenProcess ... gle 87.
     (re.compile(r"nt=0x[cC]000000[bB]\b|STATUS_INVALID_CID|"
-                r"OpenProcess\b[^\n]*\bgle[ =]87\b"),
+                r"OpenProcess\b[^\n]*\bgle[ =]87\b|"
+                r"CreateToolhelp32Snapshot \(87\)"),
      "process_gone",
      "the pid/tid no longer exists (the process exited, or the id was never "
      "valid) — this is NOT a driver problem. Re-resolve it with "
@@ -190,7 +194,8 @@ HINT_RULES: list[tuple[re.Pattern[str], str, str]] = [
      "module=...) or set PRY_SYMBOL_STORE"),
 
     # --- Access / permission ---
-    (re.compile(r"gle=5\b|ERROR_ACCESS_DENIED|E_ACCESSDENIED|0x80070005"),
+    (re.compile(r"gle=5\b|ERROR_ACCESS_DENIED|E_ACCESSDENIED|0x80070005|"
+                + _FILE_OP + r" \(5\)"),
      "access_denied",
      "insufficient privilege; verify the agent is running as SYSTEM (or holds SeDebugPrivilege), "
      "and that the driver device SDDL allows this session"),
@@ -289,28 +294,35 @@ HINT_RULES: list[tuple[re.Pattern[str], str, str]] = [
      "call took longer than the client deadline; raise memory_manage(timeout_s=N) for slow reads, or "
      "switch to exec_manage(action='run_detached') for anything that can hang"),
 
-    (re.compile(r"UNAVAILABLE|channel.*(?:closed|shutdown|dead)"),
-     "channel_unavailable",
-     "gRPC channel to the agent is down; run target_manage(action='status') to re-probe, or "
-     "target_manage(action='connect') if the agent restarted"),
-
-    # --- Files / paths ---
+    # Before the channel rules: the agent answers UNAVAILABLE for it, and the
+    # connection is fine.
     # v14: share-mode-0 lock. gle=32 used to classify as "unknown"; now it's
     # its own kind. Reaching the caller at all means the agent's VSS
     # snapshot fallback already failed (or predates v14).
     (re.compile(r"sharing_locked|gle=32\b|gle=33\b|STATUS_SHARING_VIOLATION|"
-                r"0xC0000043|ERROR_LOCK_VIOLATION"),
+                r"0xC0000043|ERROR_LOCK_VIOLATION|" + _FILE_OP + r" \(3[23]\)"),
      "sharing_locked",
      "file is exclusively locked (share-mode 0) — metadata still works; "
      "the agent's VSS snapshot fallback failed too (pre-v14 agent or no "
      "VSS privilege). file_manage(action='follow_start') reports growth "
      "via stat events until the writer releases the lock"),
 
-    (re.compile(r"gle=2\b|ERROR_FILE_NOT_FOUND|0x80070002"),
+    (re.compile(r"UNAVAILABLE|channel.*(?:closed|shutdown|dead)"),
+     "channel_unavailable",
+     "gRPC channel to the agent is down; run target_manage(action='status') to re-probe, or "
+     "target_manage(action='connect') if the agent restarted"),
+
+    # --- Files / paths ---
+    (re.compile(r"FileNotFoundError: \[(?:Errno|WinError) [23]\]"),
+     "file_not_found",
+     "no such file on the orchestrator's side; a relative local_path is taken from artifacts/ "
+     "(file_manage(action='list_artifacts') lists it)"),
+
+    (re.compile(r"gle=2\b|ERROR_FILE_NOT_FOUND|0x80070002|" + _FILE_OP + r" \(2\)"),
      "file_not_found",
      "target-side path doesn't exist; run file_manage(action='list_dir', path=...) to verify"),
 
-    (re.compile(r"gle=3\b|ERROR_PATH_NOT_FOUND|0x80070003"),
+    (re.compile(r"gle=3\b|ERROR_PATH_NOT_FOUND|0x80070003|" + _FILE_OP + r" \(3\)"),
      "path_not_found",
      "target-side directory doesn't exist along the path; walk with file_manage(action='list_dir')"),
 

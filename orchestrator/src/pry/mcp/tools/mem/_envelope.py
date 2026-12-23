@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from ..._coverage import coverage as _coverage
 
-
 __all__ = ["_scan_window_cov"]
 
 

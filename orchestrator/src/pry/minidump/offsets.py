@@ -88,13 +88,14 @@ _KD_DEBUGGER_KERNBASE = 0x18
 
 # TRIAGE_DUMP64 embedded driver list: fixed 0x90-byte DUMP_DRIVER_ENTRY
 # records (verified against real minidumps; name/base/size stable across
-# the lab's builds — timestamp/checksum slots best-effort).
+# the lab's builds). timestamp/checksum were matched against the PE
+# headers of the same images: 0x88 is TimeDateStamp, 0x80 is CheckSum.
 _TRI_DRIVER_ENTRY_SIZE = 0x90
 _TRI_DRV_NAME_OFFSET = 0x00   # u64: absolute file offset of the name
 _TRI_DRV_BASE = 0x38          # u64: DllBase
 _TRI_DRV_SIZE = 0x48          # u64: SizeOfImage
-_TRI_DRV_TIMESTAMP = 0x80     # u32: TimeDateStamp
-_TRI_DRV_CHECKSUM = 0x88      # u32: CheckSum
+_TRI_DRV_CHECKSUM = 0x80      # u32: CheckSum
+_TRI_DRV_TIMESTAMP = 0x88     # u32: TimeDateStamp
 
 # String pool: u32 char_count + UTF-16-LE chars + UTF-16 NUL, packed
 # back-to-back (4-byte alignment between entries). Entry name offsets

@@ -3,8 +3,12 @@
 
 #include <dbgeng.h>
 #include <objbase.h>
+#include <tlhelp32.h>
 
 #include <chrono>
+#include <future>
+#include <optional>
+#include <vector>
 
 namespace pry {
 
@@ -13,6 +17,94 @@ static T* As(void** pp)
 {
     return reinterpret_cast<T*>(*pp);
 }
+
+// A step that never completed (a blocking call, an interrupt) leaves the trap
+// flag set on its thread, which then dies of STATUS_SINGLE_STEP with no
+// debugger to take it.
+static void ClearTrapFlags(DWORD pid)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    BOOL wow64 = FALSE;
+    if (HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        IsWow64Process(proc, &wow64);
+        CloseHandle(proc);
+    }
+    constexpr DWORD kTrapFlag = 0x100;
+    THREADENTRY32 te{sizeof(te)};
+    for (BOOL more = Thread32First(snap, &te); more; more = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid) {
+            continue;
+        }
+        HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME,
+                              FALSE, te.th32ThreadID);
+        if (!t) {
+            continue;
+        }
+        if (SuspendThread(t) != (DWORD)-1) {
+            CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_CONTROL;
+            if (GetThreadContext(t, &ctx) && (ctx.EFlags & kTrapFlag)) {
+                ctx.EFlags &= ~kTrapFlag;
+                SetThreadContext(t, &ctx);
+            }
+            if (wow64) {
+                WOW64_CONTEXT ctx32{};
+                ctx32.ContextFlags = WOW64_CONTEXT_CONTROL;
+                if (Wow64GetThreadContext(t, &ctx32) && (ctx32.EFlags & kTrapFlag)) {
+                    ctx32.EFlags &= ~kTrapFlag;
+                    Wow64SetThreadContext(t, &ctx32);
+                }
+            }
+            ResumeThread(t);
+        }
+        CloseHandle(t);
+    }
+    CloseHandle(snap);
+}
+
+// Keeps the threads of a stopped target still while dbgeng lets go of it.
+// dbgeng sets the target running and then takes the hardware breakpoints out
+// of its threads. A thread that has run on by then can lose rcx and rax in the
+// middle of a function: about 1 detach in 20 from a software breakpoint, with
+// a hardware one armed, crashed the target or left it in an endless Sleep.
+class HeldThreads {
+public:
+    explicit HeldThreads(DWORD pid)
+    {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        THREADENTRY32 te{sizeof(te)};
+        for (BOOL more = Thread32First(snap, &te); more; more = Thread32Next(snap, &te)) {
+            if (te.th32OwnerProcessID != pid) {
+                continue;
+            }
+            HANDLE t = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+            if (t && SuspendThread(t) != (DWORD)-1) {
+                threads_.push_back(t);
+            } else if (t) {
+                CloseHandle(t);
+            }
+        }
+        CloseHandle(snap);
+    }
+    ~HeldThreads()
+    {
+        for (HANDLE t : threads_) {
+            ResumeThread(t);
+            CloseHandle(t);
+        }
+    }
+    HeldThreads(const HeldThreads&) = delete;
+    HeldThreads& operator=(const HeldThreads&) = delete;
+
+private:
+    std::vector<HANDLE> threads_;
+};
 
 // 5-arg forwarder for source compat (existing services_debug.cpp
 // still calls this shape). monitor=false mirrors the earlier default.
@@ -63,6 +155,8 @@ std::string DbgSession::Launch(const std::string& cmdline, const std::string& wo
         ULONG sysPid = 0, sysTid = 0;
         sys->GetCurrentProcessSystemId(&sysPid);
         sys->GetCurrentThreadSystemId(&sysTid);
+        // and when this process dies without a Detach, the target lives on
+        client->SetProcessOptions(DEBUG_PROCESS_DETACH_ON_EXIT);
         pid_ = sysPid;
         active_ = true;
         stopped_ = true;
@@ -191,6 +285,8 @@ std::string DbgSession::Attach(UINT32 pid, bool monitor)
         ULONG sysPid = 0, sysTid = 0;
         sys->GetCurrentProcessSystemId(&sysPid);
         sys->GetCurrentThreadSystemId(&sysTid);
+        // and when this process dies without a Detach, the target lives on
+        client->SetProcessOptions(DEBUG_PROCESS_DETACH_ON_EXIT);
         pid_ = sysPid;
         active_ = true;
         stopped_ = true;
@@ -236,11 +332,15 @@ std::string DbgSession::Detach(bool kill)
         // agent deaths seen here were the FillStatus reflection bug, not
         // dbgeng. No EndSession afterwards: on 24H2+ builds it can abort the
         // process, and a session with an exited process accepts CreateProcess2.
-        if (kill) {
-            client->TerminateProcesses();
-        } else {
-            client->DetachProcesses();
+        if (!kill) {
+            ClearTrapFlags(pid_);
         }
+        std::optional<HeldThreads> held;
+        if (!kill && stopped_) {  // a running one could hold a lock dbgeng's break-in needs
+            held.emplace(pid_);
+        }
+        const HRESULT hr = kill ? client->TerminateProcesses() : client->DetachProcesses();
+        held.reset();
         active_ = false;
         stopped_ = false;
         monitor_ = false;
@@ -260,8 +360,25 @@ std::string DbgSession::Detach(bool kill)
         ResetStop();
         arch_ = TargetArch::Unknown;
         nextReasonHint_.clear();
+        if (FAILED(hr)) {
+            return std::string(kill ? "TerminateProcesses" : "DetachProcesses") +
+                   " failed hr=" + std::to_string(hr) + "; check the target process";
+        }
         return "";
     });
+}
+
+std::string DbgSession::Release()
+{
+    releaseWaits_ = true; // Run / Wait return at their next slice
+    auto detach = std::async(std::launch::async, [this] { return Detach(false); });
+    // a single step or a long engine command does not look at the flag
+    if (detach.wait_for(std::chrono::seconds(2)) == std::future_status::timeout && engineReady_) {
+        As<IDebugControl3>(&control3_)->SetInterrupt(DEBUG_INTERRUPT_ACTIVE);
+    }
+    const std::string err = detach.get();
+    releaseWaits_ = false;
+    return err;
 }
 
 std::string DbgSession::Continue(StopInfoRec* out, bool includeContext)
@@ -335,7 +452,7 @@ std::string DbgSession::Step(bool over, UINT64 count, StopInfoRec* out, bool inc
         // step completes when WaitForEvent observes the step event.
         // Step_over/Step_into implicitly handle any pending exception (they
         // never re-dispatch the initial break to SEH), so no _HANDLED variant.
-        for (UINT64 i = 0; i < count; i++) {
+        for (UINT64 i = 0; i < count && !releaseWaits_; i++) {
             // tell HandleEventLocked that the next event resolves a
             // user-initiated step, so the single-step #DB (0x80000004) that
             // normally maps to reason="exception" surfaces as reason="step".

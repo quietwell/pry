@@ -29,16 +29,14 @@ from typing import Any
 
 import pytest
 
-
 _ORCH_DIR = Path(__file__).resolve().parents[2]
 if str(_ORCH_DIR) not in sys.path:
     sys.path.insert(0, str(_ORCH_DIR))
 
 from src.pry.mcp.tools.mem._decorate import (  # noqa: E402
-    SymbolDecorator,
     _LRU,
+    SymbolDecorator,
 )
-
 
 # --------------------------------------------------------- test helpers -----
 

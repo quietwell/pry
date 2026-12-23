@@ -111,7 +111,7 @@ class StatusRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class StatusResponse(_message.Message):
-    __slots__ = ("status", "agent_version", "os_version", "os_build", "testsigning", "hvci", "secureboot", "driver_state", "driver_version", "patchguard_expected", "agent_uptime_ms", "boot_epoch_ms", "agent_instance_id", "ipv4", "scan_service_version", "pointer_map_version", "dissect_version", "memory_heap_attrib_version", "driver_abi_version", "agent_abi_version", "driver_abi_ok", "patchguard_state", "inject_version", "crash_capture_version", "etw_pid_filter_version", "user_read_fallback_version", "iat_hook_check_version", "window_walk_version", "thread_columns_version", "driver_load_on_start")
+    __slots__ = ("status", "agent_version", "os_version", "os_build", "testsigning", "hvci", "secureboot", "driver_state", "driver_version", "patchguard_expected", "agent_uptime_ms", "boot_epoch_ms", "agent_instance_id", "ipv4", "scan_service_version", "pointer_map_version", "dissect_version", "driver_abi_version", "agent_abi_version", "driver_abi_ok", "patchguard_state", "inject_version", "crash_capture_version", "etw_pid_filter_version", "user_read_fallback_version", "iat_hook_check_version", "window_walk_version", "thread_columns_version", "driver_load_on_start", "run_as_version", "input_version", "debug_lease_version")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     AGENT_VERSION_FIELD_NUMBER: _ClassVar[int]
     OS_VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -129,7 +129,6 @@ class StatusResponse(_message.Message):
     SCAN_SERVICE_VERSION_FIELD_NUMBER: _ClassVar[int]
     POINTER_MAP_VERSION_FIELD_NUMBER: _ClassVar[int]
     DISSECT_VERSION_FIELD_NUMBER: _ClassVar[int]
-    MEMORY_HEAP_ATTRIB_VERSION_FIELD_NUMBER: _ClassVar[int]
     DRIVER_ABI_VERSION_FIELD_NUMBER: _ClassVar[int]
     AGENT_ABI_VERSION_FIELD_NUMBER: _ClassVar[int]
     DRIVER_ABI_OK_FIELD_NUMBER: _ClassVar[int]
@@ -142,6 +141,9 @@ class StatusResponse(_message.Message):
     WINDOW_WALK_VERSION_FIELD_NUMBER: _ClassVar[int]
     THREAD_COLUMNS_VERSION_FIELD_NUMBER: _ClassVar[int]
     DRIVER_LOAD_ON_START_FIELD_NUMBER: _ClassVar[int]
+    RUN_AS_VERSION_FIELD_NUMBER: _ClassVar[int]
+    INPUT_VERSION_FIELD_NUMBER: _ClassVar[int]
+    DEBUG_LEASE_VERSION_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     agent_version: str
     os_version: str
@@ -159,7 +161,6 @@ class StatusResponse(_message.Message):
     scan_service_version: int
     pointer_map_version: int
     dissect_version: int
-    memory_heap_attrib_version: int
     driver_abi_version: int
     agent_abi_version: int
     driver_abi_ok: bool
@@ -172,7 +173,10 @@ class StatusResponse(_message.Message):
     window_walk_version: int
     thread_columns_version: int
     driver_load_on_start: bool
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., agent_version: _Optional[str] = ..., os_version: _Optional[str] = ..., os_build: _Optional[int] = ..., testsigning: _Optional[bool] = ..., hvci: _Optional[bool] = ..., secureboot: _Optional[bool] = ..., driver_state: _Optional[_Union[DriverState, str]] = ..., driver_version: _Optional[str] = ..., patchguard_expected: _Optional[bool] = ..., agent_uptime_ms: _Optional[int] = ..., boot_epoch_ms: _Optional[int] = ..., agent_instance_id: _Optional[str] = ..., ipv4: _Optional[_Iterable[_Union[AdapterInfo, _Mapping]]] = ..., scan_service_version: _Optional[int] = ..., pointer_map_version: _Optional[int] = ..., dissect_version: _Optional[int] = ..., memory_heap_attrib_version: _Optional[int] = ..., driver_abi_version: _Optional[int] = ..., agent_abi_version: _Optional[int] = ..., driver_abi_ok: _Optional[bool] = ..., patchguard_state: _Optional[str] = ..., inject_version: _Optional[int] = ..., crash_capture_version: _Optional[int] = ..., etw_pid_filter_version: _Optional[int] = ..., user_read_fallback_version: _Optional[int] = ..., iat_hook_check_version: _Optional[int] = ..., window_walk_version: _Optional[int] = ..., thread_columns_version: _Optional[int] = ..., driver_load_on_start: _Optional[bool] = ...) -> None: ...
+    run_as_version: int
+    input_version: int
+    debug_lease_version: int
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., agent_version: _Optional[str] = ..., os_version: _Optional[str] = ..., os_build: _Optional[int] = ..., testsigning: _Optional[bool] = ..., hvci: _Optional[bool] = ..., secureboot: _Optional[bool] = ..., driver_state: _Optional[_Union[DriverState, str]] = ..., driver_version: _Optional[str] = ..., patchguard_expected: _Optional[bool] = ..., agent_uptime_ms: _Optional[int] = ..., boot_epoch_ms: _Optional[int] = ..., agent_instance_id: _Optional[str] = ..., ipv4: _Optional[_Iterable[_Union[AdapterInfo, _Mapping]]] = ..., scan_service_version: _Optional[int] = ..., pointer_map_version: _Optional[int] = ..., dissect_version: _Optional[int] = ..., driver_abi_version: _Optional[int] = ..., agent_abi_version: _Optional[int] = ..., driver_abi_ok: _Optional[bool] = ..., patchguard_state: _Optional[str] = ..., inject_version: _Optional[int] = ..., crash_capture_version: _Optional[int] = ..., etw_pid_filter_version: _Optional[int] = ..., user_read_fallback_version: _Optional[int] = ..., iat_hook_check_version: _Optional[int] = ..., window_walk_version: _Optional[int] = ..., thread_columns_version: _Optional[int] = ..., driver_load_on_start: _Optional[bool] = ..., run_as_version: _Optional[int] = ..., input_version: _Optional[int] = ..., debug_lease_version: _Optional[int] = ...) -> None: ...
 
 class IdentifyRequest(_message.Message):
     __slots__ = ()
@@ -489,7 +493,7 @@ class WindowRect(_message.Message):
     def __init__(self, x: _Optional[int] = ..., y: _Optional[int] = ..., width: _Optional[int] = ..., height: _Optional[int] = ...) -> None: ...
 
 class WindowDetail(_message.Message):
-    __slots__ = ("hwnd", "title", "rect", "is_foreground", "is_minimized", "z_order", "class_name", "client_rect", "style", "exstyle", "window_status", "border_cx", "border_cy", "show_cmd", "normal_pos", "parent", "owner", "pid", "tid", "process_path", "hinstance", "visible", "enabled", "maximized", "topmost", "layered", "tool_window", "cloaked", "dpi", "window_type_atom", "props", "children")
+    __slots__ = ("hwnd", "title", "rect", "is_foreground", "is_minimized", "z_order", "class_name", "client_rect", "style", "exstyle", "window_status", "border_cx", "border_cy", "show_cmd", "normal_pos", "parent", "owner", "pid", "tid", "process_path", "hinstance", "visible", "enabled", "maximized", "topmost", "layered", "tool_window", "cloaked", "dpi", "window_type_atom", "props", "children", "found_by")
     HWND_FIELD_NUMBER: _ClassVar[int]
     TITLE_FIELD_NUMBER: _ClassVar[int]
     RECT_FIELD_NUMBER: _ClassVar[int]
@@ -522,6 +526,7 @@ class WindowDetail(_message.Message):
     WINDOW_TYPE_ATOM_FIELD_NUMBER: _ClassVar[int]
     PROPS_FIELD_NUMBER: _ClassVar[int]
     CHILDREN_FIELD_NUMBER: _ClassVar[int]
+    FOUND_BY_FIELD_NUMBER: _ClassVar[int]
     hwnd: int
     title: str
     rect: WindowRect
@@ -554,7 +559,8 @@ class WindowDetail(_message.Message):
     window_type_atom: int
     props: _containers.RepeatedCompositeFieldContainer[WindowProp]
     children: _containers.RepeatedCompositeFieldContainer[WindowDetail]
-    def __init__(self, hwnd: _Optional[int] = ..., title: _Optional[str] = ..., rect: _Optional[_Union[WindowRect, _Mapping]] = ..., is_foreground: _Optional[bool] = ..., is_minimized: _Optional[bool] = ..., z_order: _Optional[int] = ..., class_name: _Optional[str] = ..., client_rect: _Optional[_Union[WindowRect, _Mapping]] = ..., style: _Optional[int] = ..., exstyle: _Optional[int] = ..., window_status: _Optional[int] = ..., border_cx: _Optional[int] = ..., border_cy: _Optional[int] = ..., show_cmd: _Optional[int] = ..., normal_pos: _Optional[_Union[WindowRect, _Mapping]] = ..., parent: _Optional[int] = ..., owner: _Optional[int] = ..., pid: _Optional[int] = ..., tid: _Optional[int] = ..., process_path: _Optional[str] = ..., hinstance: _Optional[int] = ..., visible: _Optional[bool] = ..., enabled: _Optional[bool] = ..., maximized: _Optional[bool] = ..., topmost: _Optional[bool] = ..., layered: _Optional[bool] = ..., tool_window: _Optional[bool] = ..., cloaked: _Optional[bool] = ..., dpi: _Optional[int] = ..., window_type_atom: _Optional[int] = ..., props: _Optional[_Iterable[_Union[WindowProp, _Mapping]]] = ..., children: _Optional[_Iterable[_Union[WindowDetail, _Mapping]]] = ...) -> None: ...
+    found_by: str
+    def __init__(self, hwnd: _Optional[int] = ..., title: _Optional[str] = ..., rect: _Optional[_Union[WindowRect, _Mapping]] = ..., is_foreground: _Optional[bool] = ..., is_minimized: _Optional[bool] = ..., z_order: _Optional[int] = ..., class_name: _Optional[str] = ..., client_rect: _Optional[_Union[WindowRect, _Mapping]] = ..., style: _Optional[int] = ..., exstyle: _Optional[int] = ..., window_status: _Optional[int] = ..., border_cx: _Optional[int] = ..., border_cy: _Optional[int] = ..., show_cmd: _Optional[int] = ..., normal_pos: _Optional[_Union[WindowRect, _Mapping]] = ..., parent: _Optional[int] = ..., owner: _Optional[int] = ..., pid: _Optional[int] = ..., tid: _Optional[int] = ..., process_path: _Optional[str] = ..., hinstance: _Optional[int] = ..., visible: _Optional[bool] = ..., enabled: _Optional[bool] = ..., maximized: _Optional[bool] = ..., topmost: _Optional[bool] = ..., layered: _Optional[bool] = ..., tool_window: _Optional[bool] = ..., cloaked: _Optional[bool] = ..., dpi: _Optional[int] = ..., window_type_atom: _Optional[int] = ..., props: _Optional[_Iterable[_Union[WindowProp, _Mapping]]] = ..., children: _Optional[_Iterable[_Union[WindowDetail, _Mapping]]] = ..., found_by: _Optional[str] = ...) -> None: ...
 
 class WindowProp(_message.Message):
     __slots__ = ("name", "atom", "data")
@@ -793,6 +799,22 @@ class InputResponse(_message.Message):
     STATUS_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ...) -> None: ...
+
+class InputScrollRequest(_message.Message):
+    __slots__ = ("x", "y", "dy", "dx", "modifiers", "force")
+    X_FIELD_NUMBER: _ClassVar[int]
+    Y_FIELD_NUMBER: _ClassVar[int]
+    DY_FIELD_NUMBER: _ClassVar[int]
+    DX_FIELD_NUMBER: _ClassVar[int]
+    MODIFIERS_FIELD_NUMBER: _ClassVar[int]
+    FORCE_FIELD_NUMBER: _ClassVar[int]
+    x: int
+    y: int
+    dy: int
+    dx: int
+    modifiers: int
+    force: bool
+    def __init__(self, x: _Optional[int] = ..., y: _Optional[int] = ..., dy: _Optional[int] = ..., dx: _Optional[int] = ..., modifiers: _Optional[int] = ..., force: _Optional[bool] = ...) -> None: ...
 
 class MemoryReadRequest(_message.Message):
     __slots__ = ("pid", "address", "size", "space", "addr_width", "allow_fault", "partial", "allow_mmio", "max_bytes")
@@ -1250,41 +1272,25 @@ class ModuleExportsResponse(_message.Message):
     entries: _containers.RepeatedCompositeFieldContainer[ExportEntry]
     def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., entries: _Optional[_Iterable[_Union[ExportEntry, _Mapping]]] = ...) -> None: ...
 
-class HeapBlock(_message.Message):
-    __slots__ = ("address", "size", "flags")
-    ADDRESS_FIELD_NUMBER: _ClassVar[int]
-    SIZE_FIELD_NUMBER: _ClassVar[int]
-    FLAGS_FIELD_NUMBER: _ClassVar[int]
-    address: int
-    size: int
-    flags: int
-    def __init__(self, address: _Optional[int] = ..., size: _Optional[int] = ..., flags: _Optional[int] = ...) -> None: ...
-
 class HeapEntry(_message.Message):
-    __slots__ = ("handle", "flags", "base", "committed", "reserved", "blocks")
+    __slots__ = ("handle", "flags", "base", "committed", "allocated")
     HANDLE_FIELD_NUMBER: _ClassVar[int]
     FLAGS_FIELD_NUMBER: _ClassVar[int]
     BASE_FIELD_NUMBER: _ClassVar[int]
     COMMITTED_FIELD_NUMBER: _ClassVar[int]
-    RESERVED_FIELD_NUMBER: _ClassVar[int]
-    BLOCKS_FIELD_NUMBER: _ClassVar[int]
+    ALLOCATED_FIELD_NUMBER: _ClassVar[int]
     handle: int
     flags: int
     base: int
     committed: int
-    reserved: int
-    blocks: _containers.RepeatedCompositeFieldContainer[HeapBlock]
-    def __init__(self, handle: _Optional[int] = ..., flags: _Optional[int] = ..., base: _Optional[int] = ..., committed: _Optional[int] = ..., reserved: _Optional[int] = ..., blocks: _Optional[_Iterable[_Union[HeapBlock, _Mapping]]] = ...) -> None: ...
+    allocated: int
+    def __init__(self, handle: _Optional[int] = ..., flags: _Optional[int] = ..., base: _Optional[int] = ..., committed: _Optional[int] = ..., allocated: _Optional[int] = ...) -> None: ...
 
 class HeapListRequest(_message.Message):
-    __slots__ = ("pid", "want_blocks", "max_blocks")
+    __slots__ = ("pid",)
     PID_FIELD_NUMBER: _ClassVar[int]
-    WANT_BLOCKS_FIELD_NUMBER: _ClassVar[int]
-    MAX_BLOCKS_FIELD_NUMBER: _ClassVar[int]
     pid: int
-    want_blocks: bool
-    max_blocks: int
-    def __init__(self, pid: _Optional[int] = ..., want_blocks: _Optional[bool] = ..., max_blocks: _Optional[int] = ...) -> None: ...
+    def __init__(self, pid: _Optional[int] = ...) -> None: ...
 
 class HeapListResponse(_message.Message):
     __slots__ = ("status", "heaps")
@@ -1508,116 +1514,6 @@ class WatchEvent(_message.Message):
     reason: str
     read_failed: bool
     def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., seq: _Optional[int] = ..., ts_ms: _Optional[int] = ..., prev: _Optional[bytes] = ..., now: _Optional[bytes] = ..., eof: _Optional[bool] = ..., reason: _Optional[str] = ..., read_failed: _Optional[bool] = ...) -> None: ...
-
-class HeapAttribRequest(_message.Message):
-    __slots__ = ("pid", "vas", "refresh")
-    PID_FIELD_NUMBER: _ClassVar[int]
-    VAS_FIELD_NUMBER: _ClassVar[int]
-    REFRESH_FIELD_NUMBER: _ClassVar[int]
-    pid: int
-    vas: _containers.RepeatedScalarFieldContainer[int]
-    refresh: bool
-    def __init__(self, pid: _Optional[int] = ..., vas: _Optional[_Iterable[int]] = ..., refresh: _Optional[bool] = ...) -> None: ...
-
-class HeapAttribRecord(_message.Message):
-    __slots__ = ("va", "found", "heap_handle", "segment_base", "chunk_base", "chunk_size", "flags", "size_class")
-    VA_FIELD_NUMBER: _ClassVar[int]
-    FOUND_FIELD_NUMBER: _ClassVar[int]
-    HEAP_HANDLE_FIELD_NUMBER: _ClassVar[int]
-    SEGMENT_BASE_FIELD_NUMBER: _ClassVar[int]
-    CHUNK_BASE_FIELD_NUMBER: _ClassVar[int]
-    CHUNK_SIZE_FIELD_NUMBER: _ClassVar[int]
-    FLAGS_FIELD_NUMBER: _ClassVar[int]
-    SIZE_CLASS_FIELD_NUMBER: _ClassVar[int]
-    va: int
-    found: bool
-    heap_handle: int
-    segment_base: int
-    chunk_base: int
-    chunk_size: int
-    flags: int
-    size_class: int
-    def __init__(self, va: _Optional[int] = ..., found: _Optional[bool] = ..., heap_handle: _Optional[int] = ..., segment_base: _Optional[int] = ..., chunk_base: _Optional[int] = ..., chunk_size: _Optional[int] = ..., flags: _Optional[int] = ..., size_class: _Optional[int] = ...) -> None: ...
-
-class HeapAttribResponse(_message.Message):
-    __slots__ = ("status", "records", "index_from_cache", "cache_epoch", "cache_age_ms", "cache_committed_sum")
-    STATUS_FIELD_NUMBER: _ClassVar[int]
-    RECORDS_FIELD_NUMBER: _ClassVar[int]
-    INDEX_FROM_CACHE_FIELD_NUMBER: _ClassVar[int]
-    CACHE_EPOCH_FIELD_NUMBER: _ClassVar[int]
-    CACHE_AGE_MS_FIELD_NUMBER: _ClassVar[int]
-    CACHE_COMMITTED_SUM_FIELD_NUMBER: _ClassVar[int]
-    status: OpStatus
-    records: _containers.RepeatedCompositeFieldContainer[HeapAttribRecord]
-    index_from_cache: bool
-    cache_epoch: int
-    cache_age_ms: int
-    cache_committed_sum: int
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., records: _Optional[_Iterable[_Union[HeapAttribRecord, _Mapping]]] = ..., index_from_cache: _Optional[bool] = ..., cache_epoch: _Optional[int] = ..., cache_age_ms: _Optional[int] = ..., cache_committed_sum: _Optional[int] = ...) -> None: ...
-
-class HeapInfoRequest(_message.Message):
-    __slots__ = ("pid", "heap_filter", "include_segments", "include_lfh_buckets")
-    PID_FIELD_NUMBER: _ClassVar[int]
-    HEAP_FILTER_FIELD_NUMBER: _ClassVar[int]
-    INCLUDE_SEGMENTS_FIELD_NUMBER: _ClassVar[int]
-    INCLUDE_LFH_BUCKETS_FIELD_NUMBER: _ClassVar[int]
-    pid: int
-    heap_filter: int
-    include_segments: bool
-    include_lfh_buckets: bool
-    def __init__(self, pid: _Optional[int] = ..., heap_filter: _Optional[int] = ..., include_segments: _Optional[bool] = ..., include_lfh_buckets: _Optional[bool] = ...) -> None: ...
-
-class HeapInfoSegment(_message.Message):
-    __slots__ = ("va", "kind", "committed", "reserved", "descriptors_count")
-    VA_FIELD_NUMBER: _ClassVar[int]
-    KIND_FIELD_NUMBER: _ClassVar[int]
-    COMMITTED_FIELD_NUMBER: _ClassVar[int]
-    RESERVED_FIELD_NUMBER: _ClassVar[int]
-    DESCRIPTORS_COUNT_FIELD_NUMBER: _ClassVar[int]
-    va: int
-    kind: str
-    committed: int
-    reserved: int
-    descriptors_count: int
-    def __init__(self, va: _Optional[int] = ..., kind: _Optional[str] = ..., committed: _Optional[int] = ..., reserved: _Optional[int] = ..., descriptors_count: _Optional[int] = ...) -> None: ...
-
-class HeapInfoEntry(_message.Message):
-    __slots__ = ("handle", "heap_class", "size_type", "front_end_type", "lock_status", "class_name", "global_flags", "total_reserved_pages", "total_committed_pages", "segments", "warnings")
-    HANDLE_FIELD_NUMBER: _ClassVar[int]
-    HEAP_CLASS_FIELD_NUMBER: _ClassVar[int]
-    SIZE_TYPE_FIELD_NUMBER: _ClassVar[int]
-    FRONT_END_TYPE_FIELD_NUMBER: _ClassVar[int]
-    LOCK_STATUS_FIELD_NUMBER: _ClassVar[int]
-    CLASS_NAME_FIELD_NUMBER: _ClassVar[int]
-    GLOBAL_FLAGS_FIELD_NUMBER: _ClassVar[int]
-    TOTAL_RESERVED_PAGES_FIELD_NUMBER: _ClassVar[int]
-    TOTAL_COMMITTED_PAGES_FIELD_NUMBER: _ClassVar[int]
-    SEGMENTS_FIELD_NUMBER: _ClassVar[int]
-    WARNINGS_FIELD_NUMBER: _ClassVar[int]
-    handle: int
-    heap_class: str
-    size_type: str
-    front_end_type: str
-    lock_status: str
-    class_name: str
-    global_flags: int
-    total_reserved_pages: int
-    total_committed_pages: int
-    segments: _containers.RepeatedCompositeFieldContainer[HeapInfoSegment]
-    warnings: str
-    def __init__(self, handle: _Optional[int] = ..., heap_class: _Optional[str] = ..., size_type: _Optional[str] = ..., front_end_type: _Optional[str] = ..., lock_status: _Optional[str] = ..., class_name: _Optional[str] = ..., global_flags: _Optional[int] = ..., total_reserved_pages: _Optional[int] = ..., total_committed_pages: _Optional[int] = ..., segments: _Optional[_Iterable[_Union[HeapInfoSegment, _Mapping]]] = ..., warnings: _Optional[str] = ...) -> None: ...
-
-class HeapInfoResponse(_message.Message):
-    __slots__ = ("status", "heaps", "coverage", "hint")
-    STATUS_FIELD_NUMBER: _ClassVar[int]
-    HEAPS_FIELD_NUMBER: _ClassVar[int]
-    COVERAGE_FIELD_NUMBER: _ClassVar[int]
-    HINT_FIELD_NUMBER: _ClassVar[int]
-    status: OpStatus
-    heaps: _containers.RepeatedCompositeFieldContainer[HeapInfoEntry]
-    coverage: str
-    hint: str
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., heaps: _Optional[_Iterable[_Union[HeapInfoEntry, _Mapping]]] = ..., coverage: _Optional[str] = ..., hint: _Optional[str] = ...) -> None: ...
 
 class Registers(_message.Message):
     __slots__ = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip", "rflags", "dr0", "dr1", "dr2", "dr3", "dr6", "dr7", "gs_base_low", "fs_base", "gs_base")
@@ -2229,6 +2125,24 @@ class ExceptionFilterResponse(_message.Message):
     status: OpStatus
     def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ...) -> None: ...
 
+class DebugKeepAliveRequest(_message.Message):
+    __slots__ = ("lease_ms",)
+    LEASE_MS_FIELD_NUMBER: _ClassVar[int]
+    lease_ms: int
+    def __init__(self, lease_ms: _Optional[int] = ...) -> None: ...
+
+class DebugKeepAliveResponse(_message.Message):
+    __slots__ = ("status", "attached", "pid", "watchpoints")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    ATTACHED_FIELD_NUMBER: _ClassVar[int]
+    PID_FIELD_NUMBER: _ClassVar[int]
+    WATCHPOINTS_FIELD_NUMBER: _ClassVar[int]
+    status: OpStatus
+    attached: bool
+    pid: int
+    watchpoints: int
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., attached: _Optional[bool] = ..., pid: _Optional[int] = ..., watchpoints: _Optional[int] = ...) -> None: ...
+
 class BpAddRequest(_message.Message):
     __slots__ = ("kind", "address", "slot", "size", "access", "kernel_target", "tid", "pid", "dangerous_ok", "via_debugger", "condition", "commands", "pass_count", "one_shot", "match_tid")
     class Kind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
@@ -2549,21 +2463,23 @@ class LogFollowChunk(_message.Message):
     def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., offset: _Optional[int] = ..., data: _Optional[bytes] = ..., rotated: _Optional[bool] = ..., new_total_size: _Optional[int] = ..., eof: _Optional[bool] = ..., reason: _Optional[str] = ..., stat_only: _Optional[bool] = ...) -> None: ...
 
 class RunExeRequest(_message.Message):
-    __slots__ = ("exe", "args", "working_dir", "timeout_ms", "hidden_window")
+    __slots__ = ("exe", "args", "working_dir", "timeout_ms", "hidden_window", "run_as")
     EXE_FIELD_NUMBER: _ClassVar[int]
     ARGS_FIELD_NUMBER: _ClassVar[int]
     WORKING_DIR_FIELD_NUMBER: _ClassVar[int]
     TIMEOUT_MS_FIELD_NUMBER: _ClassVar[int]
     HIDDEN_WINDOW_FIELD_NUMBER: _ClassVar[int]
+    RUN_AS_FIELD_NUMBER: _ClassVar[int]
     exe: str
     args: _containers.RepeatedScalarFieldContainer[str]
     working_dir: str
     timeout_ms: int
     hidden_window: bool
-    def __init__(self, exe: _Optional[str] = ..., args: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., timeout_ms: _Optional[int] = ..., hidden_window: _Optional[bool] = ...) -> None: ...
+    run_as: str
+    def __init__(self, exe: _Optional[str] = ..., args: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., timeout_ms: _Optional[int] = ..., hidden_window: _Optional[bool] = ..., run_as: _Optional[str] = ...) -> None: ...
 
 class RunExeResponse(_message.Message):
-    __slots__ = ("status", "exit_code", "stdout_data", "stderr_data", "timed_out", "killed", "survivor_pids", "survivors_known")
+    __slots__ = ("status", "exit_code", "stdout_data", "stderr_data", "timed_out", "killed", "survivor_pids", "survivors_known", "ran_as")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     EXIT_CODE_FIELD_NUMBER: _ClassVar[int]
     STDOUT_DATA_FIELD_NUMBER: _ClassVar[int]
@@ -2572,6 +2488,7 @@ class RunExeResponse(_message.Message):
     KILLED_FIELD_NUMBER: _ClassVar[int]
     SURVIVOR_PIDS_FIELD_NUMBER: _ClassVar[int]
     SURVIVORS_KNOWN_FIELD_NUMBER: _ClassVar[int]
+    RAN_AS_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     exit_code: int
     stdout_data: bytes
@@ -2580,24 +2497,27 @@ class RunExeResponse(_message.Message):
     killed: bool
     survivor_pids: _containers.RepeatedScalarFieldContainer[int]
     survivors_known: bool
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., exit_code: _Optional[int] = ..., stdout_data: _Optional[bytes] = ..., stderr_data: _Optional[bytes] = ..., timed_out: _Optional[int] = ..., killed: _Optional[bool] = ..., survivor_pids: _Optional[_Iterable[int]] = ..., survivors_known: _Optional[bool] = ...) -> None: ...
+    ran_as: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., exit_code: _Optional[int] = ..., stdout_data: _Optional[bytes] = ..., stderr_data: _Optional[bytes] = ..., timed_out: _Optional[int] = ..., killed: _Optional[bool] = ..., survivor_pids: _Optional[_Iterable[int]] = ..., survivors_known: _Optional[bool] = ..., ran_as: _Optional[str] = ...) -> None: ...
 
 class RunShellRequest(_message.Message):
-    __slots__ = ("shell", "command", "working_dir", "timeout_ms", "encoded_command")
+    __slots__ = ("shell", "command", "working_dir", "timeout_ms", "encoded_command", "run_as")
     SHELL_FIELD_NUMBER: _ClassVar[int]
     COMMAND_FIELD_NUMBER: _ClassVar[int]
     WORKING_DIR_FIELD_NUMBER: _ClassVar[int]
     TIMEOUT_MS_FIELD_NUMBER: _ClassVar[int]
     ENCODED_COMMAND_FIELD_NUMBER: _ClassVar[int]
+    RUN_AS_FIELD_NUMBER: _ClassVar[int]
     shell: ShellKind
     command: str
     working_dir: str
     timeout_ms: int
     encoded_command: str
-    def __init__(self, shell: _Optional[_Union[ShellKind, str]] = ..., command: _Optional[str] = ..., working_dir: _Optional[str] = ..., timeout_ms: _Optional[int] = ..., encoded_command: _Optional[str] = ...) -> None: ...
+    run_as: str
+    def __init__(self, shell: _Optional[_Union[ShellKind, str]] = ..., command: _Optional[str] = ..., working_dir: _Optional[str] = ..., timeout_ms: _Optional[int] = ..., encoded_command: _Optional[str] = ..., run_as: _Optional[str] = ...) -> None: ...
 
 class RunShellResponse(_message.Message):
-    __slots__ = ("status", "exit_code", "output", "timed_out", "killed", "survivor_pids", "survivors_known")
+    __slots__ = ("status", "exit_code", "output", "timed_out", "killed", "survivor_pids", "survivors_known", "ran_as")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     EXIT_CODE_FIELD_NUMBER: _ClassVar[int]
     OUTPUT_FIELD_NUMBER: _ClassVar[int]
@@ -2605,6 +2525,7 @@ class RunShellResponse(_message.Message):
     KILLED_FIELD_NUMBER: _ClassVar[int]
     SURVIVOR_PIDS_FIELD_NUMBER: _ClassVar[int]
     SURVIVORS_KNOWN_FIELD_NUMBER: _ClassVar[int]
+    RAN_AS_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     exit_code: int
     output: bytes
@@ -2612,23 +2533,28 @@ class RunShellResponse(_message.Message):
     killed: bool
     survivor_pids: _containers.RepeatedScalarFieldContainer[int]
     survivors_known: bool
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., exit_code: _Optional[int] = ..., output: _Optional[bytes] = ..., timed_out: _Optional[bool] = ..., killed: _Optional[bool] = ..., survivor_pids: _Optional[_Iterable[int]] = ..., survivors_known: _Optional[bool] = ...) -> None: ...
+    ran_as: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., exit_code: _Optional[int] = ..., output: _Optional[bytes] = ..., timed_out: _Optional[bool] = ..., killed: _Optional[bool] = ..., survivor_pids: _Optional[_Iterable[int]] = ..., survivors_known: _Optional[bool] = ..., ran_as: _Optional[str] = ...) -> None: ...
 
 class StartShellRequest(_message.Message):
-    __slots__ = ("shell", "working_dir")
+    __slots__ = ("shell", "working_dir", "run_as")
     SHELL_FIELD_NUMBER: _ClassVar[int]
     WORKING_DIR_FIELD_NUMBER: _ClassVar[int]
+    RUN_AS_FIELD_NUMBER: _ClassVar[int]
     shell: ShellKind
     working_dir: str
-    def __init__(self, shell: _Optional[_Union[ShellKind, str]] = ..., working_dir: _Optional[str] = ...) -> None: ...
+    run_as: str
+    def __init__(self, shell: _Optional[_Union[ShellKind, str]] = ..., working_dir: _Optional[str] = ..., run_as: _Optional[str] = ...) -> None: ...
 
 class StartShellResponse(_message.Message):
-    __slots__ = ("status", "session_id")
+    __slots__ = ("status", "session_id", "ran_as")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    RAN_AS_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     session_id: int
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., session_id: _Optional[int] = ...) -> None: ...
+    ran_as: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., session_id: _Optional[int] = ..., ran_as: _Optional[str] = ...) -> None: ...
 
 class WriteConsoleRequest(_message.Message):
     __slots__ = ("session_id", "input")
@@ -2685,7 +2611,7 @@ class PidRequest(_message.Message):
     def __init__(self, pid: _Optional[int] = ...) -> None: ...
 
 class RunDetachedRequest(_message.Message):
-    __slots__ = ("cmdline", "working_dir", "stdout_path", "stderr_path", "hidden_window", "env")
+    __slots__ = ("cmdline", "working_dir", "stdout_path", "stderr_path", "hidden_window", "env", "run_as")
     class EnvEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -2699,29 +2625,33 @@ class RunDetachedRequest(_message.Message):
     STDERR_PATH_FIELD_NUMBER: _ClassVar[int]
     HIDDEN_WINDOW_FIELD_NUMBER: _ClassVar[int]
     ENV_FIELD_NUMBER: _ClassVar[int]
+    RUN_AS_FIELD_NUMBER: _ClassVar[int]
     cmdline: str
     working_dir: str
     stdout_path: str
     stderr_path: str
     hidden_window: bool
     env: _containers.ScalarMap[str, str]
-    def __init__(self, cmdline: _Optional[str] = ..., working_dir: _Optional[str] = ..., stdout_path: _Optional[str] = ..., stderr_path: _Optional[str] = ..., hidden_window: _Optional[bool] = ..., env: _Optional[_Mapping[str, str]] = ...) -> None: ...
+    run_as: str
+    def __init__(self, cmdline: _Optional[str] = ..., working_dir: _Optional[str] = ..., stdout_path: _Optional[str] = ..., stderr_path: _Optional[str] = ..., hidden_window: _Optional[bool] = ..., env: _Optional[_Mapping[str, str]] = ..., run_as: _Optional[str] = ...) -> None: ...
 
 class RunDetachedResponse(_message.Message):
-    __slots__ = ("status", "handle_id", "pid", "stdout_path", "stderr_path", "started_ts")
+    __slots__ = ("status", "handle_id", "pid", "stdout_path", "stderr_path", "started_ts", "ran_as")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     HANDLE_ID_FIELD_NUMBER: _ClassVar[int]
     PID_FIELD_NUMBER: _ClassVar[int]
     STDOUT_PATH_FIELD_NUMBER: _ClassVar[int]
     STDERR_PATH_FIELD_NUMBER: _ClassVar[int]
     STARTED_TS_FIELD_NUMBER: _ClassVar[int]
+    RAN_AS_FIELD_NUMBER: _ClassVar[int]
     status: OpStatus
     handle_id: str
     pid: int
     stdout_path: str
     stderr_path: str
     started_ts: int
-    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., handle_id: _Optional[str] = ..., pid: _Optional[int] = ..., stdout_path: _Optional[str] = ..., stderr_path: _Optional[str] = ..., started_ts: _Optional[int] = ...) -> None: ...
+    ran_as: str
+    def __init__(self, status: _Optional[_Union[OpStatus, _Mapping]] = ..., handle_id: _Optional[str] = ..., pid: _Optional[int] = ..., stdout_path: _Optional[str] = ..., stderr_path: _Optional[str] = ..., started_ts: _Optional[int] = ..., ran_as: _Optional[str] = ...) -> None: ...
 
 class DetachedHandleRequest(_message.Message):
     __slots__ = ("handle_id",)

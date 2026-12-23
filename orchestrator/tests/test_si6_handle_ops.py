@@ -19,8 +19,8 @@ import re
 import pytest
 
 from pry.mcp.tools.mem import _MEMORY_ACTIONS_MASTER
-from pry.mcp.tools.mem._action_help import _MEMORY_ACTION_HELP
 from pry.mcp.tools.mem import handle_ops as _handle_ops
+from pry.mcp.tools.object import _OBJECT_ACTION_HELP
 
 
 def test_handle_actions_registered() -> None:
@@ -30,7 +30,7 @@ def test_handle_actions_registered() -> None:
 
 def test_handle_actions_have_help() -> None:
     for a in ("handle_dup", "handle_close", "handle_compare"):
-        row = _MEMORY_ACTION_HELP[a]
+        row = _OBJECT_ACTION_HELP[a]
         assert "SI #6" in row["one_liner"], row
         assert a in row["example"]
 

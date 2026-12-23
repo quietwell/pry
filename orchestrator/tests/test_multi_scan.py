@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from _multi_fakes import _RichFakeAgentClient, _build_ctx_and_server, _call_as
+from _multi_fakes import _build_ctx_and_server, _call_as, _RichFakeAgentClient
 
 
 async def test_scan_start_lifecycle(tmp_path, monkeypatch) -> None:

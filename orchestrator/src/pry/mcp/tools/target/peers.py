@@ -55,6 +55,10 @@ async def do_release_peer(ctx, *, peer_id: str, force: bool) -> str:
                    "error": "release_peer: pass force=true to release "
                             "another peer's leases and view refs",
                    "peer_id": peer_id})
+    # First, while its leases still exist: running access traces are
+    # disarmed and debug attach bookkeeping is dropped with them.
+    debug_state = await ctx.drop_debug_state(owner=peer_id,
+                                             reason="peer released")
     released_leases: list[str] = []
     if ctx.leases is not None:
         released_leases = await ctx.leases.release_by_owner(peer_id)
@@ -62,6 +66,7 @@ async def do_release_peer(ctx, *, peer_id: str, force: bool) -> str:
     return _j({"ok": True, "peer_id": peer_id,
                "released_leases": released_leases,
                "released_views": released_views,
+               **{k: v for k, v in debug_state.items() if v},
                "hint": "the ClientRegistry entry is left in place; "
                         "the idle reaper will drop it once its "
                         "last_op ages out"})

@@ -52,6 +52,33 @@ static void Fail(ScreenCaptureResponse* resp, const char* err)
     resp->mutable_status()->set_error(err);
 }
 
+// The worker's verdict as an error the caller can act on.
+static void FailCapture(ScreenCaptureResponse* resp, uint32_t status)
+{
+    const char* kind = "";
+    const char* error = "screen: capture failed; the desktop may be locked, or the display id "
+                        "wrong (mode 'displays' lists them)";
+    switch (status) {
+    case SCREEN_NO_MATCH:
+        kind = "no_match";
+        error = "screen: no matching visible window; list the windows and pick a pid, "
+                "process_name, window_title or hwnd from them";
+        break;
+    case SCREEN_MINIMIZED:
+        kind = "window_minimized";
+        error = "screen: the target window is minimized, so there is nothing to capture; "
+                "restore it, then capture again";
+        break;
+    case SCREEN_CAPTURE_FAILED:
+        kind = "capture_failed";
+        error = "screen: the window is there but could not be captured (protected content, or "
+                "it closed meanwhile); retry, or capture the desktop";
+        break;
+    }
+    Fail(resp, error);
+    resp->mutable_status()->set_kind(kind);
+}
+
 bool DispatchScreenCapture(const ScreenCaptureRequest& req, ScreenCaptureResponse* resp)
 {
     const DWORD sessionId = WTSGetActiveConsoleSessionId();
@@ -75,18 +102,27 @@ bool DispatchScreenCapture(const ScreenCaptureRequest& req, ScreenCaptureRespons
     }
     CloseHandle(hUserToken);
 
+    wchar_t selfPath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+    const bool ok = RunScreenWorker(hPrimaryToken, selfPath, req, resp);
+    CloseHandle(hPrimaryToken);
+    return ok;
+}
+
+bool RunScreenWorker(HANDLE token, const std::wstring& exe, const ScreenCaptureRequest& req,
+                     ScreenCaptureResponse* resp)
+{
     HANDLE hRead = nullptr, hWrite = nullptr;
     SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
     if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
-        CloseHandle(hPrimaryToken);
         Fail(resp, "CreatePipe failed");
         return false;
     }
+    // A worker holding the read end too could block on a full pipe after we
+    // gave up, and never exit.
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
 
-    wchar_t selfPath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
-
-    std::wstring cmd = L"\"" + std::wstring(selfPath) + L"\" --screenshot --pipe "
+    std::wstring cmd = L"\"" + exe + L"\" --screenshot --pipe "
                      + std::to_wstring((uintptr_t)hWrite)
                      + L" --mode " + std::wstring(req.mode().begin(), req.mode().end());
 
@@ -102,18 +138,15 @@ bool DispatchScreenCapture(const ScreenCaptureRequest& req, ScreenCaptureRespons
     }
     // Filters travel hex-encoded so arbitrary text survives the command line.
     if (!req.window_title().empty()) {
-        const std::string hx = WsToHexArg(std::wstring(req.window_title().begin(),
-                                                       req.window_title().end()));
+        const std::string hx = HexArg(req.window_title());
         cmd += L" --title-hex " + std::wstring(hx.begin(), hx.end());
     }
     if (!req.process_name().empty()) {
-        const std::string hx = WsToHexArg(std::wstring(req.process_name().begin(),
-                                                       req.process_name().end()));
+        const std::string hx = HexArg(req.process_name());
         cmd += L" --proc-hex " + std::wstring(hx.begin(), hx.end());
     }
     if (!req.query().empty()) {
-        const std::string hx = WsToHexArg(std::wstring(req.query().begin(),
-                                                       req.query().end()));
+        const std::string hx = HexArg(req.query());
         cmd += L" --query-hex " + std::wstring(hx.begin(), hx.end());
     }
     if (req.include_hidden()) {
@@ -147,16 +180,17 @@ bool DispatchScreenCapture(const ScreenCaptureRequest& req, ScreenCaptureRespons
 
     PROCESS_INFORMATION pi{};
     const BOOL spawned = CreateProcessAsUserW(
-        hPrimaryToken, nullptr, cmd.data(), nullptr, nullptr,
+        token, nullptr, cmd.data(), nullptr, nullptr,
         TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
 
     // Critical: the parent must close its write end so the pipe signals EOF.
     CloseHandle(hWrite);
-    CloseHandle(hPrimaryToken);
 
     auto reap = [&pi]() {
         if (pi.hProcess) {
-            WaitForSingleObject(pi.hProcess, 3000);
+            if (WaitForSingleObject(pi.hProcess, 3000) != WAIT_OBJECT_0) {
+                TerminateProcess(pi.hProcess, 1);
+            }
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
         }
@@ -168,9 +202,10 @@ bool DispatchScreenCapture(const ScreenCaptureRequest& req, ScreenCaptureRespons
         return false;
     }
 
+    // The whole reply is read even for a failed capture: the worker cannot
+    // exit before that, and its window list says what there was to pick from.
     ScreenIpcHeader hdr{};
-    if (!ReadExact(hRead, &hdr, sizeof(hdr), 5000) ||
-        hdr.magic != SCREEN_IPC_MAGIC || hdr.status != 0) {
+    if (!ReadExact(hRead, &hdr, sizeof(hdr), 5000) || hdr.magic != SCREEN_IPC_MAGIC) {
         CloseHandle(hRead);
         reap();
         Fail(resp, "screen_worker failed or timed out");
@@ -195,6 +230,11 @@ bool DispatchScreenCapture(const ScreenCaptureRequest& req, ScreenCaptureRespons
     CloseHandle(hRead);
     reap();
 
+    resp->set_windows_json(jsonMeta);   // delivered even for plain captures
+    if (hdr.status != SCREEN_OK) {
+        FailCapture(resp, hdr.status);
+        return false;
+    }
     resp->mutable_status()->set_ok(true);
     resp->set_image_data(pngBytes.data(), pngBytes.size());
     resp->set_width(hdr.width);
@@ -202,7 +242,6 @@ bool DispatchScreenCapture(const ScreenCaptureRequest& req, ScreenCaptureRespons
     const auto now_ms = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     resp->set_timestamp_unix_ms(now_ms);
-    resp->set_windows_json(jsonMeta);   // delivered even for plain captures
     return true;
 }
 

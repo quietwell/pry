@@ -31,8 +31,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..common import *  # noqa: F401,F403 — closure helpers (_j, ...)
 from .._runtime import capabilities as _caps
+from ..common import *  # noqa: F401,F403 — closure helpers (_j, ...)
 
 #: ``reason`` vocabulary. Closed, so a caller can branch on it.
 REASONS = (
@@ -50,7 +50,6 @@ REASONS = (
 #: Which ``StatusResponse`` feature-version field gates which capability.
 #: Each entry is ``(tool, action) -> (status_field, minimum)``.
 _FEATURE_GATES: dict[tuple[str, str], tuple[str, int]] = {
-    ("memory_manage", "heap_attrib"): ("memory_heap_attrib_version", 1),
     ("memory_manage", "value_scan"): ("scan_service_version", 1),
     ("memory_manage", "scan_start"): ("scan_service_version", 1),
     ("memory_manage", "pointer_map"): ("pointer_map_version", 1),
@@ -67,7 +66,6 @@ _FEATURE_FIELDS = (
     ("scan_service_version", "scan_service"),
     ("pointer_map_version", "pointer_map"),
     ("dissect_version", "dissect"),
-    ("memory_heap_attrib_version", "memory_heap_attrib"),
     ("inject_version", "inject"),
     ("crash_capture_version", "crash_capture"),
 )

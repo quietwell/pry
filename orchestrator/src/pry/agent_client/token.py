@@ -16,7 +16,6 @@ from typing import Any
 
 from ..generated import pry_pb2 as pb
 
-
 _INTEGRITY_NAME_BY_RID = {
     0x0000: "untrusted",
     0x1000: "low",

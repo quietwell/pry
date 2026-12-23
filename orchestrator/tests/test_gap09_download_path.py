@@ -15,7 +15,8 @@ Covered here:
   overwriting — the first file still has its own bytes afterwards;
 * a same-name/same-content repeat is idempotent, not a second copy;
 * a target-supplied name cannot escape the artifacts dir;
-* ``local_path=`` is untouched, overwrite semantics included.
+* an absolute ``local_path=`` is taken as it is, overwrite included, and a
+  relative one means ``artifacts/`` — where every other verb looks.
 """
 from __future__ import annotations
 
@@ -212,3 +213,38 @@ async def test_local_path_is_unchanged(tmp_path, monkeypatch):
     assert Path(b["path"]) == dest
     assert dest.read_bytes() == b"two"
     assert "name_collision" not in b
+
+
+@pytest.mark.parametrize("local,lands_on", [
+    ("mine.bin", "mine.bin"),
+    ("sub/mine.bin", "sub/mine.bin"),
+    (r"artifacts\sub\mine.bin", "sub/mine.bin"),
+    ("artifacts", "one.bin"),           # a folder: the file keeps its name
+    ("new/", "new/one.bin"),
+])
+async def test_a_relative_local_path_lands_in_artifacts(
+        tmp_path, monkeypatch, local, lands_on):
+    """It landed in the orchestrator's working directory, and the ``path`` it
+    answered with was one that bin_manage looked for in artifacts/."""
+    monkeypatch.chdir(tmp_path)
+    _DlFake.files = {r"C:\a\one.bin": b"MZ one"}
+    _ctx, server, art = await _server(tmp_path, monkeypatch)
+    body = await _download(server, r"C:\a\one.bin", local_path=local)
+    assert body["ok"] is True, body
+    assert Path(body["path"]) == art / lands_on
+    assert (art / lands_on).read_bytes() == b"MZ one"
+    assert {p.name for p in tmp_path.iterdir()} == {"artifacts"}
+    seen = await _call(server, "bin_manage",
+                       {"action": "hashes", "path": body["path"]})
+    assert seen["sha256"] == body["sha256"], seen
+
+
+@pytest.mark.parametrize("local", ["../x.bin", r"..\..\x.bin", "/d/x.bin"])
+async def test_a_relative_local_path_cannot_leave_artifacts(
+        tmp_path, monkeypatch, local):
+    _DlFake.files = {r"C:\a\one.bin": b"one"}
+    _ctx, server, art = await _server(tmp_path, monkeypatch)
+    body = await _download(server, r"C:\a\one.bin", local_path=local)
+    assert body["ok"] is False and body["kind"] == "bad_arg", body
+    assert "absolute" in body["hint"]
+    assert not (tmp_path / "x.bin").exists()

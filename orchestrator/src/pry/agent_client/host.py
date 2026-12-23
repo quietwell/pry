@@ -625,4 +625,7 @@ class HostMixin:
             "ok": bool(msg.status.ok),
             "error": msg.status.error if not msg.status.ok else "",
             "root": proto_to_dict(msg.root) if msg.HasField("root") else None,
+            # The worker marks a skipped node (node budget, sibling cap, or
+            # an incomplete top-level walk) through OpStatus.kind.
+            "truncated": getattr(msg.status, "kind", "") == "truncated",
         }

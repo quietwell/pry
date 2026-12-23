@@ -12,16 +12,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
-from .context import Context
-
 from ...cpu_consts import (
     KNOWN_MSRS,
     decode_cpuid,
     msr_name,
     msr_resolve,
 )
-
+from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
+from .context import Context
 
 CPU_ACTIONS = ["msr_read", "cpuid", "list_known_msrs", "actions"]
 

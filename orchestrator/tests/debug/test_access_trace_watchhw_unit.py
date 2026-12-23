@@ -22,7 +22,6 @@ pytest.importorskip(
 
 from pry.mcp.tools.debug import access_trace as at  # noqa: E402
 
-
 # ----------------------------------------------------------------- fakes --
 
 

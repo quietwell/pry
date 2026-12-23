@@ -45,19 +45,34 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .common import *  # noqa: F401,F403 - closures rely on module-scope helpers
-from .context import Context
-from .._coverage import coverage as _coverage
 from ...trace import models as _m
 from ...trace.export import ExportError, StreamSink, confine, safe_name, validate_sha256
 from ...trace.profiles import diff_counts, validate_profile
-from ...trace.redact import (normalize_reveal, redact_cmdline, redact_detail,
-                             redact_path, redact_preview, value_name_is_secret)
-from ...trace.session import (CLASS_MODE_ALL, CLASS_MODE_DEFAULT, TraceSessionManager,
-                              driver_stats_refusal, json_text, payload_ceiling, refusal,
-                              resolve_classes, transport_failure, valid_session_id)
+from ...trace.redact import (
+    normalize_reveal,
+    redact_cmdline,
+    redact_detail,
+    redact_path,
+    redact_preview,
+    value_name_is_secret,
+)
+from ...trace.session import (
+    CLASS_MODE_ALL,
+    CLASS_MODE_DEFAULT,
+    TraceSessionManager,
+    driver_stats_refusal,
+    json_text,
+    payload_ceiling,
+    refusal,
+    resolve_classes,
+    transport_failure,
+    valid_session_id,
+)
 from ...trace.view import describe_row
+from .._coverage import coverage as _coverage
 from ._runtime.surface import CALL_INFO
+from .common import *  # noqa: F401,F403 - closures rely on module-scope helpers
+from .context import Context
 
 _log = logging.getLogger("pry.mcp.tools.trace")
 

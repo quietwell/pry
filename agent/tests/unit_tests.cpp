@@ -21,14 +21,20 @@
 #include "region_query.hpp"
 #include "pry_comm.h"
 #include "pry_comm_idle.h"
+#include "session_launch.hpp"
 #include "src/driver_svc.hpp"
 #include "src/driver_mgr.hpp"
 #include "src/exec.hpp"
 #include "src/exec/cmdline_quote.hpp"
+#include "src/exec/detached.hpp"
+#include "src/files.hpp"
+#include "src/pe/heap_walker.hpp"
 #include "src/grpc/abi_gate.hpp"
 #include "src/grpc/upload_temp.hpp"
 #include "src/host/host_info.hpp"
+#include "src/host/screen_common.hpp"
 #include "src/host/wide_len.hpp"
+#include "src/service/stop_sequence.hpp"
 #include "src/scan/scan_ids.hpp"
 // TLS capture ring decode, shared with the umagent (header-only).
 #include "../../umagent/src/tls_ring_decode.hpp"
@@ -40,6 +46,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <thread>
 #include <memory>
@@ -48,6 +55,28 @@
 
 #include <windows.h>
 #include <shellapi.h>
+
+// The Exec service is served in-process by TestExecServiceRunAs. These two are
+// its helpers from services_common.cpp, which would drag in every other service.
+namespace pry {
+void RegisterExecSvcInto(grpc::ServerBuilder& builder, const AgentConfig& cfg, DriverMgr& drv,
+                         ExecMgr& exec);
+
+grpc::Status CheckAuth(grpc::ServerContext* ctx, const std::string& token)
+{
+    return auth::CheckAuth(ctx, token);
+}
+
+void FillStatus(google::protobuf::Message* msg, const std::string& err)
+{
+    auto* st = static_cast<OpStatus*>(
+        msg->GetDescriptor()->name() == "OpStatus"
+            ? msg
+            : msg->GetReflection()->MutableMessage(msg, msg->GetDescriptor()->field(0)));
+    st->set_ok(err.empty());
+    st->set_error(err);
+}
+} // namespace pry
 
 // comm ABI layout pins, re-asserted from the test side so a header drift
 // fails this target too (comm/pry_comm.cpp holds the full list).
@@ -462,6 +491,65 @@ void TestQuoteArgRoundTrip()
     LocalFree(argv);
 }
 
+// cmd.exe /c re-parses the raw line: run a real batch file and compare what
+// it received with what the caller passed.
+void TestCmdLineReachesBatchFile()
+{
+    using pry::BuildExeCommandLine;
+    // Everything that is not cmd.exe /c keeps the argv form.
+    CHECK(BuildExeCommandLine(L"x.exe", {L"/c", L"a b"}) == L"\"x.exe\" \"/c\" \"a b\"");
+    CHECK(BuildExeCommandLine(L"cmd.exe", {}) == L"\"cmd.exe\"");
+    // A single argument after /c is a whole command line, in the pair that /s
+    // strips; switches the caller passed are not repeated.
+    CHECK(BuildExeCommandLine(L"C:\\Windows\\System32\\CMD.EXE", {L"/d", L"/C", L"echo \"a b\" & ver"})
+          == L"\"C:\\Windows\\System32\\CMD.EXE\" /d /s /C \"echo \"a b\" & ver\"");
+    CHECK(BuildExeCommandLine(L"cmd", {L"/S", L"/c", L"ver"}) == L"\"cmd\" /S /d /c \"ver\"");
+    CHECK(BuildExeCommandLine(L"cmd.exe", {L"/c"}) == L"\"cmd.exe\" /c");
+
+    wchar_t tmpDir[MAX_PATH];
+    const DWORD n = GetTempPathW(MAX_PATH, tmpDir);
+    CHECK(n > 0 && n < MAX_PATH);
+    const std::filesystem::path root = std::filesystem::path(tmpDir) /
+        (L"pry cmd " + std::to_wstring((GetTickCount64() << 8) ^ GetCurrentProcessId()));
+    std::error_code ec;
+    CHECK(std::filesystem::create_directories(root, ec));
+    const std::filesystem::path plain = std::filesystem::path(tmpDir) /
+        (L"pry_cmd_" + std::to_wstring(GetCurrentProcessId()) + L".cmd");
+    const std::filesystem::path spaced = root / L"my script.cmd";
+    const char body[] = "@echo off\r\necho [%~1][%~2][%~3]\r\nexit /b 7\r\n";
+    for (const auto& script : {plain, spaced}) {
+        FILE* f = nullptr;
+        CHECK(_wfopen_s(&f, script.c_str(), L"wb") == 0 && f != nullptr);
+        if (!f) continue;
+        std::fwrite(body, 1, sizeof(body) - 1, f);
+        std::fclose(f);
+        const struct { std::vector<std::wstring> args; const char* want; } cases[] = {
+            {{}, "[][][]\r\n"},
+            {{L"one"}, "[one][][]\r\n"},
+            {{L"a b", L"c"}, "[a b][c][]\r\n"},
+            {{L"a b", L"c d", L"e"}, "[a b][c d][e]\r\n"},
+            {{L"x&y", L"", L"C:\\dir name\\"}, "[x&y][][C:\\dir name\\]\r\n"},
+            {{L"k=v", L"p,q"}, "[k=v][p,q][]\r\n"},
+        };
+        for (const auto& c : cases) {
+            std::vector<std::wstring> args = {L"/c", script.wstring()};
+            args.insert(args.end(), c.args.begin(), c.args.end());
+            const pry::RunResult r = pry::RunCommandLine(
+                BuildExeCommandLine(L"cmd.exe", args), L"", 15000);
+            const std::string got(r.out.begin(), r.out.end());
+            // An argument holding & is only safe to echo when quoted, so the
+            // batch file itself splits it: check that it arrived in one piece.
+            const bool ampersand = std::string(c.want).find('&') != std::string::npos;
+            const bool ok = ampersand ? got.rfind("[x", 0) == 0 : got == c.want;
+            if (!ok) std::fprintf(stderr, "  want %s  got  %s\n", c.want, got.c_str());
+            CHECK(ok);
+            if (!ampersand) CHECK(r.exitCode == 7);
+        }
+        std::filesystem::remove(script, ec);
+    }
+    std::filesystem::remove(root, ec);
+}
+
 // ------------------------------------- VAD MI protection -> Win32 table ----
 
 void TestVadProtectTable()
@@ -782,6 +870,46 @@ void TestExecTimeoutKill()
 // non-existent nested dir under %TEMP%; with create_parents=false the temp
 // open fails with a real Win32 error instead of an opaque string. Exercises
 // the same OpenUploadTemp + MoveFileExW commit the Upload handler uses.
+// Every heap of the process, not only the first row of the table.
+void TestWalkHeapsListsEveryHeap()
+{
+    HANDLE made[3];
+    for (HANDLE& h : made) h = HeapCreate(0, 0, 0);
+    std::vector<pry::pe::HeapRow> rows;
+    std::string err;
+    CHECK(pry::pe::WalkHeaps(GetCurrentProcessId(), {}, rows, err));
+    HANDLE all[64];
+    const DWORD n = GetProcessHeaps(64, all);
+    CHECK(rows.size() == n);
+    for (DWORD i = 0; i < n && i < 64; ++i) {
+        const auto row = std::find_if(rows.begin(), rows.end(), [&](const pry::pe::HeapRow& r) {
+            return r.handle == reinterpret_cast<UINT64>(all[i]);
+        });
+        CHECK(row != rows.end() && row->committed > 0 && row->committed < (1ull << 40));
+        CHECK(row->allocated <= row->committed);
+    }
+    for (HANDLE h : made) HeapDestroy(h);
+}
+
+// A download announces the hash of the bytes it is about to send, while a log
+// may be growing behind them.
+void TestHashUpToASize()
+{
+    wchar_t tmp[MAX_PATH], path[MAX_PATH];
+    CHECK(GetTempPathW(MAX_PATH, tmp) && GetTempFileNameW(tmp, L"pry", 0, path));
+    const auto append = [&](const std::string& s) {
+        std::ofstream(path, std::ios::binary | std::ios::app) << s;
+    };
+    append(std::string(100000, 'a'));  // more than one read buffer
+    const std::string before = pry::Sha256HexFile(path);
+    append("one more line\n");
+    CHECK(before.size() == 64);
+    CHECK(pry::Sha256HexFile(path) != before);
+    CHECK(pry::Sha256HexFile(path, nullptr, nullptr, 100000) == before);
+    CHECK(pry::Sha256HexFile(path, nullptr, nullptr, 0).substr(0, 8) == "e3b0c442");
+    DeleteFileW(path);
+}
+
 void TestUploadTempOpensUnderMissingParents()
 {
     wchar_t tmpDir[MAX_PATH];
@@ -1147,10 +1275,645 @@ void TestMapperSymbolPathArgs()
     RemoveDirectoryW(base.c_str());
 }
 
+// The --load-driver-on-start marker means "the last boot ended with the
+// driver loaded and no clean stop". Windows kills a service about 2 s after
+// the shutdown signal, so the marker has to go before the wait for open calls.
+void TestStopDropsAutoLoadMarkerFirst()
+{
+    namespace fs = std::filesystem;
+    const fs::path marker = fs::temp_directory_path() /
+        ("pry_marker_" + std::to_string(GetCurrentProcessId()));
+    const auto put = [&marker] {
+        HANDLE h = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        return fs::exists(marker);
+    };
+    struct FakeServer {
+        fs::path marker;
+        bool marker_seen = false;
+        std::chrono::milliseconds grace{};
+        void Shutdown(std::chrono::system_clock::time_point deadline)
+        {
+            marker_seen = fs::exists(marker);
+            grace = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::system_clock::now());
+        }
+    };
+    pry::AgentConfig cfg;
+    cfg.loadDriverOnStart = true;
+    cfg.driverLoadMarker = marker.wstring();
+
+    for (const bool system_shutdown : {true, false}) {
+        pry::DriverMgr mgr(cfg);
+        FakeServer srv{marker};
+        CHECK(put());
+        pry::StopServer(mgr, srv, system_shutdown);
+        CHECK(!srv.marker_seen);
+        CHECK(!fs::exists(marker));
+        // the rest of the unwind has to fit into the 2 s as well
+        if (system_shutdown) CHECK(srv.grace <= std::chrono::milliseconds(1000));
+        else CHECK(srv.grace > std::chrono::milliseconds(2000));
+    }
+
+    // A boot whose auto-load was skipped keeps the marker through a clean
+    // stop. With the marker present AutoLoadOnStart never starts a driver.
+    pry::DriverMgr skipped(cfg);
+    const bool present = put();
+    CHECK(present);
+    if (present) {
+        CHECK(skipped.AutoLoadOnStart().rfind("skipped:", 0) == 0);
+        FakeServer srv{marker};
+        pry::StopServer(skipped, srv, true);
+        CHECK(fs::exists(marker));
+    }
+    std::error_code ec;
+    fs::remove(marker, ec);
+}
+
+// --------------------------------------------------------- cmd quoting ----
+
+std::string Text(const std::vector<BYTE>& b)
+{
+    return std::string(b.begin(), b.end());
+}
+
+// A scratch directory whose name needs quoting.
+struct ScratchDir {
+    std::filesystem::path path;
+    explicit ScratchDir(const wchar_t* name)
+        : path(std::filesystem::temp_directory_path() /
+               (std::wstring(name) + L" " +
+                std::to_wstring((GetTickCount64() << 8) ^ GetCurrentProcessId())))
+    {
+        std::filesystem::create_directories(path);
+    }
+    ~ScratchDir()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+void WriteText(const std::filesystem::path& file, const std::string& text)
+{
+    FILE* f = nullptr;
+    CHECK(_wfopen_s(&f, file.c_str(), L"wb") == 0 && f != nullptr);
+    if (!f) return;
+    std::fwrite(text.data(), 1, text.size(), f);
+    std::fclose(f);
+}
+
+std::string ReadText(const std::filesystem::path& file)
+{
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, file.c_str(), L"rb") != 0 || !f) return {};
+    std::string out;
+    char buf[4096];
+    for (size_t n; (n = std::fread(buf, 1, sizeof(buf), f)) > 0;) out.append(buf, n);
+    std::fclose(f);
+    return out;
+}
+
+// What a caller types must be what cmd.exe runs. `want` is the whole output
+// when `exact`, else a part of it.
+void CheckRun(const char* what, const pry::RunResult& r, const std::string& want, bool exact)
+{
+    const std::string got = Text(r.out);
+    const bool ok = r.error.empty() && r.exitCode == 0 &&
+                    (exact ? got == want : got.find(want) != std::string::npos);
+    if (!ok) {
+        std::fprintf(stderr, "  [%s] exit=%lu err=%s%s\n  out=%.300s\n", what,
+                     (unsigned long)r.exitCode, r.error.c_str(), Text(r.err).c_str(), got.c_str());
+    }
+    CHECK(ok);
+}
+
+void TestCmdShellQuoting()
+{
+    // A service has no NoDefaultCurrentDirectoryInExePath: cmd then finds a
+    // script in its working directory. `find` must be Windows' one, whatever
+    // PATH the tests were started with.
+    SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", nullptr);
+    wchar_t sys[MAX_PATH]{};
+    GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring path(32768, L'\0');
+    path.resize(GetEnvironmentVariableW(L"PATH", path.data(), (DWORD)path.size()));
+    SetEnvironmentVariableW(L"PATH", (std::wstring(sys) + L";" + path).c_str());
+
+    const ScratchDir dir(L"pry quoting");
+    const std::filesystem::path odd = dir.path / L"a&b^c";
+    std::filesystem::create_directories(odd);
+    WriteText(odd / L"x & y^z.txt", "amp-content\r\n");
+    WriteText(dir.path / L"my tool.cmd", "@echo ran [%~1]\r\n");
+    const std::string d = dir.path.string();
+
+    pry::ExecMgr exec;
+    const struct {
+        std::string command;
+        std::string want;
+        bool exact;
+    } shell[] = {
+        {"echo hi", "hi\r\n", true},
+        {"cmd /c echo hi", "hi\r\n", true},
+        {"dir \"C:\\Program Files\" /b", "Common Files", false},
+        {"cmd /c dir \"C:\\Program Files\" /b", "Common Files", false},
+        {"cmd /c \"dir \"C:\\Program Files\" /b\"", "Common Files", false},
+        {"cmd.exe /c \"echo a & echo b\"", "a \r\nb\r\n", true},
+        {"\"C:\\Windows\\System32\\where.exe\" \"notepad.exe\"", "notepad.exe", false},
+        {"type \"C:\\Windows\\win.ini\" | find \"fonts\"", "[fonts]", false},
+        {"powershell -NoProfile -Command \"Write-Output one; Write-Output two\"", "one\r\ntwo\r\n", true},
+        {"if exist C:\\Windows\\win.ini echo yes", "yes\r\n", true},
+        {"for %i in (a b) do @echo %i", "a\r\nb\r\n", true},
+        {"type \"" + d + "\\a&b^c\\x & y^z.txt\"", "amp-content", false},
+        // a path with spaces as the whole command, quoted or not
+        {d + "\\my tool.cmd", "ran []\r\n", true},
+        {d + "\\my tool", "ran []\r\n", true},
+        {"\"" + d + "\\my tool.cmd\" \"a b\"", "ran [a b]\r\n", true},
+    };
+    for (const auto& c : shell) {
+        CheckRun(c.command.c_str(), exec.RunShell(false, c.command, L"", 30000), c.want, c.exact);
+    }
+    CheckRun("relative script", exec.RunShell(false, "my tool.cmd", dir.path.wstring(), 30000),
+             "ran []\r\n", true);
+
+    const struct {
+        std::vector<std::wstring> args;
+        std::string want;
+        bool exact;
+    } exe[] = {
+        {{L"/c", L"echo hi"}, "hi\r\n", true},
+        {{L"/c", L"echo", L"hi"}, "hi\r\n", true},
+        {{L"/c", L"cmd /c echo hi"}, "hi\r\n", true},
+        {{L"/c", L"dir", L"C:\\Program Files", L"/b"}, "Common Files", false},
+        {{L"/c", L"dir \"C:\\Program Files\" /b"}, "Common Files", false},
+        {{L"/c", L"dir", L"\"C:\\Program Files\"", L"/b"}, "Common Files", false},
+        {{L"/c", (dir.path / L"my tool.cmd").wstring()}, "ran []\r\n", true},
+        {{L"/c", (dir.path / L"my tool.cmd").wstring(), L"a b"}, "ran [a b]\r\n", true},
+        {{L"/d", L"/s", L"/c", L"echo \"q\""}, "\"q\"\r\n", true},
+    };
+    int n = 0;
+    for (const auto& c : exe) {
+        const std::string what = "run_exe case " + std::to_string(n++);
+        CheckRun(what.c_str(), exec.RunExe(L"cmd.exe", c.args, L"", 30000), c.want, c.exact);
+    }
+    CheckRun("run_exe relative script",
+             exec.RunExe(L"cmd.exe", {L"/c", L"my tool.cmd"}, dir.path.wstring(), 30000),
+             "ran []\r\n", true);
+
+    SetEnvironmentVariableW(L"PATH", path.c_str());
+}
+
+// A child that reads stdin sees end of file instead of waiting for the timeout.
+void TestChildStdinIsEmpty()
+{
+    pry::ExecMgr exec;
+    for (const char* command : {"pause", "sort", "set /p x=prompt:", "more"}) {
+        const ULONGLONG t0 = GetTickCount64();
+        const pry::RunResult r = exec.RunShell(false, command, L"", 8000);
+        const bool ok = r.error.empty() && !r.timedOut && GetTickCount64() - t0 < 6000;
+        if (!ok) std::fprintf(stderr, "  [%s] timedOut=%d\n", command, r.timedOut ? 1 : 0);
+        CHECK(ok);
+    }
+}
+
+// ------------------------------------------------------------ detached ----
+
+void RemoveDetachedDir(const std::string& id)
+{
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(L"C:\\ProgramData\\pry\\detached") /
+                                    std::wstring(id.begin(), id.end()),
+                                ec);
+}
+
+// log_path= sends both streams to one file: neither may overwrite the other.
+void TestDetachedOneLogForBothStreams()
+{
+    const ScratchDir dir(L"pry detached");
+    const std::wstring log = (dir.path / L"run.log").wstring();
+    pry::DetachedRegistry registry;
+    std::string err;
+    auto h = registry.Spawn(L"cmd.exe /d /s /c \"echo out-line&echo err-line 1>&2\"", L"", log, log,
+                            true, &err);
+    CHECK(h != nullptr);
+    if (!h) {
+        std::fprintf(stderr, "  %s\n", err.c_str());
+        return;
+    }
+    CHECK(WaitForSingleObject(h->process, 15000) == WAIT_OBJECT_0);
+    const std::string text = ReadText(log);
+    CHECK(text.find("out-line") != std::string::npos);
+    CHECK(text.find("err-line") != std::string::npos);
+    RemoveDetachedDir(h->id);
+}
+
+// -------------------------------------------------------------- run_as ----
+
+// Our own token stands in for the logged-in user's: the run_as launch path is
+// the same from the token on (only WTSQueryUserToken needs SYSTEM).
+pry::session::Token OwnToken()
+{
+    pry::session::Token t;
+    HANDLE src = nullptr;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &src));
+    CHECK(DuplicateTokenEx(src, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary,
+                           &t.handle));
+    CloseHandle(src);
+    t.account = pry::session::AccountOf(t.handle);
+    return t;
+}
+
+// Child mode of this binary: says how it was asked to show itself.
+int ReportStartup()
+{
+    STARTUPINFOW si{};
+    GetStartupInfoW(&si);
+    const HWND console = GetConsoleWindow();
+    std::printf("show=%d console_visible=%d\n",
+                (si.dwFlags & STARTF_USESHOWWINDOW) ? (int)si.wShowWindow : -1,
+                console && IsWindowVisible(console) ? 1 : 0);
+    return 0;
+}
+
+std::wstring SelfPath()
+{
+    wchar_t self[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    return self;
+}
+
+void TestRunAsRefusals()
+{
+    for (const char* bad : {"bogus", "User", "system", " user"}) {
+        pry::session::Token t;
+        const std::string why = pry::ResolveRunAs(bad, &t);
+        CHECK(why.find("\"user_elevated\"") != std::string::npos);
+        CHECK(t.handle == nullptr);
+    }
+    pry::session::Token own;
+    CHECK(pry::ResolveRunAs("", &own).empty());
+    CHECK(own.handle == nullptr && own.account.empty());
+    // The tests do not run as SYSTEM: no user token, and the helper says why.
+    for (const char* who : {"user", "user_elevated"}) {
+        pry::session::Token t;
+        const std::string why = pry::ResolveRunAs(who, &t);
+        CHECK(why.find("SYSTEM") != std::string::npos);
+        CHECK(t.handle == nullptr);
+    }
+}
+
+void TestUserEnvironmentMerge()
+{
+    const pry::session::Token own = OwnToken();
+    const std::vector<wchar_t> block =
+        pry::session::EnvironmentFor(own.handle, {{L"pAtH", L"X:\\only"}, {L"PRY_NEW", L"1"}});
+    CHECK(block.size() >= 2 && block[block.size() - 1] == L'\0' && block[block.size() - 2] == L'\0');
+    int paths = 0;
+    bool fresh = false, profile = false;
+    for (const wchar_t* p = block.data(); *p; p += wcslen(p) + 1) {
+        const std::wstring kv = p;
+        if (_wcsnicmp(kv.c_str(), L"PATH=", 5) == 0) {
+            ++paths;
+            CHECK(kv.substr(5) == L"X:\\only");
+        }
+        fresh = fresh || kv == L"PRY_NEW=1";
+        profile = profile || _wcsnicmp(kv.c_str(), L"USERPROFILE=", 12) == 0;
+    }
+    CHECK(paths == 1);
+    CHECK(fresh);
+    CHECK(profile);
+}
+
+// The pipe's write end is inheritable, as a concurrent run's pipes are: a
+// child running as the user must not receive it.
+void CheckOnlyStdHandlesCross(const pry::session::Token& user)
+{
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE r = nullptr, w = nullptr;
+    CHECK(CreatePipe(&r, &w, &sa, 0));
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    PROCESS_INFORMATION pi{};
+    const std::string err = pry::LaunchChild(&user, L"cmd.exe /d /c ping -n 5 127.0.0.1", L"", {},
+                                             CREATE_NO_WINDOW, si, &pi);
+    CHECK(err.empty());
+    CloseHandle(w);
+    if (err.empty()) {
+        CHECK(!PeekNamedPipe(r, nullptr, 0, nullptr, nullptr, nullptr) &&
+              GetLastError() == ERROR_BROKEN_PIPE);
+        TerminateProcess(pi.hProcess, 0);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(r);
+}
+
+void TestRunAsUserToken()
+{
+    const pry::session::Token user = OwnToken();
+    CHECK(user.account.find('\\') != std::string::npos);
+    const std::string profile =
+        std::filesystem::path(pry::session::ProfileDirOf(user.handle)).string();
+    pry::ExecMgr exec;
+    const pry::ExecMgr::CancelledFn never;
+
+    CheckRun("as user: cwd", exec.RunShell(false, "echo %CD%", L"", 15000, never, &user),
+             profile + "\r\n", true);
+    const pry::RunResult both = exec.RunExe(
+        L"cmd.exe", {L"/c", L"echo out&echo err 1>&2&exit 3"}, L"", 15000, never, &user);
+    CHECK(both.error.empty());
+    CHECK(both.exitCode == 3);
+    CHECK(Text(both.out) == "out\r\n");
+    CHECK(Text(both.err) == "err \r\n");
+    CheckRun("as user: powershell", exec.RunShell(true, "Write-Output ps", L"", 30000, never, &user),
+             "ps\r\n", true);
+    const pry::RunResult enc = exec.RunShellEncoded("ZQB4AGkAdAAgADUA", L"", 30000, never, &user);
+    CHECK(enc.error.empty() && enc.exitCode == 5);  // "exit 5"
+    const pry::RunResult stdinRead =
+        exec.RunShell(false, "set /p x=prompt:", L"", 8000, never, &user);
+    CHECK(stdinRead.error.empty() && !stdinRead.timedOut);
+
+    ULONGLONG t0 = GetTickCount64();
+    const pry::RunResult slow =
+        pry::RunCommandLine(L"cmd.exe /c ping -n 30 127.0.0.1", L"", 1000, never, &user);
+    CHECK(slow.timedOut && slow.survivorsKnown && slow.survivors.empty());
+    CHECK(GetTickCount64() - t0 < 15000);
+    t0 = GetTickCount64();
+    const pry::RunResult dropped = pry::RunCommandLine(
+        L"cmd.exe /c ping -n 30 127.0.0.1", L"", 30000,
+        [t0] { return GetTickCount64() - t0 > 500; }, &user);
+    CHECK(dropped.timedOut && GetTickCount64() - t0 < 15000);
+
+    // persistent shell
+    std::string err;
+    const uint32_t id = exec.StartShell(false, L"", &err, &user);
+    CHECK(id != 0 && err.empty());
+    if (auto shell = exec.GetShell(id)) {
+        CHECK(exec.WriteShell(id, "echo here=%CD%\r\n", &err));
+        std::string seen;
+        std::vector<BYTE> chunk;
+        t0 = GetTickCount64();
+        while (seen.find("here=" + profile + "\r\n") == std::string::npos &&
+               GetTickCount64() - t0 < 10000) {
+            if (shell->queue->Pop(&chunk, std::chrono::milliseconds(250))) seen += Text(chunk);
+        }
+        CHECK(seen.find("here=" + profile + "\r\n") != std::string::npos);
+        CHECK(exec.StopShell(id, &err));
+    }
+
+    CheckOnlyStdHandlesCross(user);
+
+    // what went wrong, and what to do about it
+    const pry::RunResult missing =
+        pry::RunCommandLine(L"pry_no_such_program.exe", L"", 5000, never, &user);
+    CHECK(missing.error.find("CreateProcessAsUser failed (2)") != std::string::npos);
+    CHECK(missing.error.find("full path") != std::string::npos);
+    const pry::RunResult nodir =
+        pry::RunCommandLine(L"cmd.exe /c ver", L"X:\\pry\\no\\such\\dir", 5000, never, &user);
+    CHECK(nodir.error.find("working_dir") != std::string::npos);
+
+    // A program run for the user shows its window; one run for us stays hidden.
+    const std::wstring report = L"\"" + SelfPath() + L"\" --report-startup";
+    CheckRun("startup as agent", pry::RunCommandLine(report, L"", 15000),
+             "show=0 console_visible=0\r\n", true);
+    CheckRun("startup as user", pry::RunCommandLine(report, L"", 15000, never, &user),
+             "show=-1 console_visible=0\r\n", true);
+}
+
+void TestDetachedAsUser()
+{
+    const pry::session::Token user = OwnToken();
+    const ScratchDir dir(L"pry detached user");
+    pry::DetachedRegistry registry;
+    const std::wstring report = L"\"" + SelfPath() + L"\" --report-startup";
+    const std::string profile =
+        std::filesystem::path(pry::session::ProfileDirOf(user.handle)).string();
+    const struct {
+        std::wstring cmdline;
+        bool hidden;
+        std::string want;
+    } cases[] = {
+        {L"cmd.exe /d /s /c \"echo %PRY_EXTRA%&echo %CD%&echo e 1>&2\"", false,
+         "from-caller\r\n" + profile + "\r\ne \r\n"},
+        {report, false, "show=-1 console_visible=0\r\n"},
+        {report, true, "show=0 console_visible=0\r\n"},
+    };
+    int n = 0;
+    for (const auto& c : cases) {
+        const std::wstring log = (dir.path / (std::to_wstring(n++) + L".log")).wstring();
+        std::string err;
+        auto h = registry.Spawn(c.cmdline, L"", log, log, c.hidden,
+                                {{L"PRY_EXTRA", L"from-caller"}}, &err, &user);
+        CHECK(h != nullptr);
+        if (!h) {
+            std::fprintf(stderr, "  %s\n", err.c_str());
+            continue;
+        }
+        CHECK(WaitForSingleObject(h->process, 15000) == WAIT_OBJECT_0);
+        const std::string got = ReadText(log);
+        if (got != c.want) std::fprintf(stderr, "  want %s got %s\n", c.want.c_str(), got.c_str());
+        CHECK(got == c.want);
+        RemoveDetachedDir(h->id);
+    }
+}
+
+// The RPC layer: a run_as that cannot be served starts and opens nothing.
+void TestExecServiceRunAs()
+{
+    static pry::AgentConfig cfg;
+    static pry::DriverMgr drv(cfg);
+    static pry::ExecMgr exec;
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    pry::RegisterExecSvcInto(builder, cfg, drv, exec);
+    auto server = builder.BuildAndStart();
+    CHECK(server != nullptr && port != 0);
+    if (!server) return;
+    auto stub = pry::Exec::NewStub(grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                                       grpc::InsecureChannelCredentials()));
+
+    const ScratchDir dir(L"pry rpc");
+    const std::filesystem::path marker = dir.path / L"ran.txt";
+    const std::filesystem::path log = dir.path / L"keep.log";
+    WriteText(log, "keep");
+    const std::string touch = "echo x > \"" + marker.string() + "\"";
+    const std::string detached = "cmd.exe /d /s /c \"" + touch + "\"";
+
+    for (const char* who : {"bogus", "user", "user_elevated"}) {
+        const auto refused = [&](const grpc::Status& rpc, const pry::OpStatus& st,
+                                 const std::string& ranAs) {
+            CHECK(rpc.ok());
+            CHECK(!st.ok() && !st.error().empty());
+            CHECK(ranAs.empty());
+        };
+        {
+            grpc::ClientContext ctx;
+            pry::RunExeRequest req;
+            req.set_exe("cmd.exe");
+            req.add_args("/c");
+            req.add_args(touch);
+            req.set_run_as(who);
+            pry::RunExeResponse resp;
+            const auto rpc = stub->RunExe(&ctx, req, &resp);
+            refused(rpc, resp.status(), resp.ran_as());
+        }
+        for (const bool encoded : {false, true}) {
+            grpc::ClientContext ctx;
+            pry::RunShellRequest req;
+            req.set_shell(encoded ? pry::POWERSHELL : pry::CMD);
+            req.set_command(touch);
+            // "exit 0"
+            if (encoded) req.set_encoded_command("ZQB4AGkAdAAgADAA");
+            req.set_run_as(who);
+            pry::RunShellResponse resp;
+            const auto rpc = stub->RunShell(&ctx, req, &resp);
+            refused(rpc, resp.status(), resp.ran_as());
+        }
+        {
+            grpc::ClientContext ctx;
+            pry::StartShellRequest req;
+            req.set_run_as(who);
+            pry::StartShellResponse resp;
+            const auto rpc = stub->StartShell(&ctx, req, &resp);
+            refused(rpc, resp.status(), resp.ran_as());
+            CHECK(resp.session_id() == 0);
+        }
+        {
+            grpc::ClientContext ctx;
+            pry::RunDetachedRequest req;
+            req.set_cmdline(detached);
+            req.set_stdout_path(log.string());
+            req.set_stderr_path(log.string());
+            req.set_run_as(who);
+            pry::RunDetachedResponse resp;
+            const auto rpc = stub->RunDetached(&ctx, req, &resp);
+            refused(rpc, resp.status(), resp.ran_as());
+            CHECK(resp.handle_id().empty());
+        }
+    }
+    CHECK(exec.ShellIds().empty());
+    CHECK(!std::filesystem::exists(marker));
+    CHECK(ReadText(log) == "keep");
+
+    // without run_as the same calls run, and report no ran_as
+    grpc::ClientContext ctx;
+    pry::RunShellRequest req;
+    req.set_command(touch);
+    pry::RunShellResponse resp;
+    CHECK(stub->RunShell(&ctx, req, &resp).ok());
+    CHECK(resp.status().ok() && resp.ran_as().empty());
+    CHECK(std::filesystem::exists(marker));
+    server->Shutdown();
+}
+
+// ------------------------------------------------------- screen worker ----
+
+// A real window on its own thread, so the worker (a child of this binary) has
+// something to find.
+struct TestWindow {
+    std::wstring title;
+    HWND hwnd = nullptr;
+    std::thread thread;
+    explicit TestWindow(std::wstring t) : title(std::move(t))
+    {
+        std::atomic<bool> ready{false};
+        thread = std::thread([this, &ready] {
+            hwnd = CreateWindowExW(0, L"STATIC", title.c_str(), WS_OVERLAPPEDWINDOW, 40, 40, 320,
+                                   160, nullptr, nullptr, nullptr, nullptr);
+            if (hwnd) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            ready = true;
+            MSG msg;
+            while (hwnd && GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+        });
+        while (!ready) Sleep(5);
+    }
+    ~TestWindow()
+    {
+        PostThreadMessageW(GetThreadId(thread.native_handle()), WM_QUIT, 0, 0);
+        thread.join();
+    }
+};
+
+void TestScreenTargets()
+{
+    const pry::session::Token own = OwnToken();
+    const std::string pid = std::to_string(GetCurrentProcessId());
+    TestWindow window(L"Pry Test \u00DCber Window " + std::to_wstring(GetCurrentProcessId()));
+    CHECK(window.hwnd != nullptr);
+    if (!window.hwnd) return;
+
+    const auto capture = [&own](const pry::ScreenCaptureRequest& req, ULONGLONG* ms) {
+        pry::ScreenCaptureResponse resp;
+        const ULONGLONG t0 = GetTickCount64();
+        pry::screen::RunScreenWorker(own.handle, SelfPath(), req, &resp);
+        if (ms) *ms = GetTickCount64() - t0;
+        return resp;
+    };
+    const auto found = [](const pry::ScreenCaptureResponse& r) {
+        const bool ok = r.status().ok() ? !r.image_data().empty()
+                                        : r.status().kind() == "capture_failed";
+        if (!ok) {
+            std::fprintf(stderr, "  status %s / %s\n", r.status().kind().c_str(),
+                         r.status().error().c_str());
+        }
+        return ok;
+    };
+
+    pry::ScreenCaptureRequest req;
+    req.set_mode("window");
+    ULONGLONG ms = 0;
+
+    // nothing matches: said at once, with what there is to choose from
+    req.set_window_title("no such window " + pid);
+    pry::ScreenCaptureResponse resp = capture(req, &ms);
+    CHECK(!resp.status().ok());
+    CHECK(resp.status().kind() == "no_match");
+    CHECK(resp.status().error().find("no matching visible window") != std::string::npos);
+    CHECK(ms < 2500);
+    CHECK(resp.windows_json().find("\"processes\":[{") != std::string::npos);
+    CHECK(resp.windows_json().find("Pry Test") != std::string::npos);
+
+    req.Clear();
+    req.set_mode("window");
+    req.set_hwnd(1);
+    CHECK(capture(req, nullptr).status().kind() == "no_match");
+
+    // title and process name in any case, non-ASCII included
+    req.Clear();
+    req.set_mode("window");
+    req.set_window_title("PRY TEST \xC3\xBC" "BER WINDOW " + pid);  // "uber" with umlaut
+    CHECK(found(capture(req, nullptr)));
+
+    req.Clear();
+    req.set_mode("window");
+    req.set_process_name("PRY_UNIT_TESTS.EXE");
+    resp = capture(req, nullptr);
+    CHECK(found(resp));
+    CHECK(resp.windows_json().find("pry_unit_tests.exe") != std::string::npos);
+
+    ShowWindow(window.hwnd, SW_SHOWMINNOACTIVE);
+    req.Clear();
+    req.set_mode("window");
+    req.set_window_title("Pry Test \xC3\x9C" "ber Window " + pid);
+    resp = capture(req, &ms);
+    CHECK(resp.status().kind() == "window_minimized");
+    CHECK(resp.status().error().find("minimized") != std::string::npos);
+    CHECK(ms < 2500);
+    CHECK(!resp.windows_json().empty());
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    // child modes: the tests start this binary to look from the inside
+    if (argc > 1 && !std::strcmp(argv[1], "--report-startup")) return ReportStartup();
+    if (argc > 1 && !std::strcmp(argv[1], "--screenshot")) {
+        return pry::screen::RunScreenWorkerCli(argc, argv);
+    }
     TestConstantTimeEquals();
     TestAuthProcessorServer();
     TestAuthDisabledWithEmptyToken();
@@ -1159,6 +1922,7 @@ int main()
     TestReplyRowsFit();
     TestScanIds();
     TestQuoteArgRoundTrip();
+    TestCmdLineReachesBatchFile();
     TestAbiGateList();
     TestVadProtectTable();
     TestRegionWalker();
@@ -1166,11 +1930,23 @@ int main()
     TestVirtualizationClassification();
     TestTlsRingDecode();
     TestExecTimeoutKill();
+    TestWalkHeapsListsEveryHeap();
+    TestHashUpToASize();
     TestUploadTempOpensUnderMissingParents();
     TestUnloadPryService();
     TestIdlePolicy();
     TestUnloadGuardAndBudget();
     TestMapperSymbolPathArgs();
+    TestStopDropsAutoLoadMarkerFirst();
+    TestCmdShellQuoting();
+    TestChildStdinIsEmpty();
+    TestDetachedOneLogForBothStreams();
+    TestRunAsRefusals();
+    TestUserEnvironmentMerge();
+    TestRunAsUserToken();
+    TestDetachedAsUser();
+    TestExecServiceRunAs();
+    TestScreenTargets();
     std::printf("pry_unit_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

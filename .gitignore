@@ -12,6 +12,8 @@ artifacts/*
 artifacts/invariants/*.discovered.json
 artifacts/invariants/*/*.discovered.json
 reports/
+# pry's own temporary files; it cleans them up itself.
+scratchpad/
 *.log
 build/
 out/

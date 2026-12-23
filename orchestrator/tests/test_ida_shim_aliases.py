@@ -8,7 +8,6 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-
 # The helper module lives at orchestrator/ida_shim_ergo.py, next to the
 # shim itself, not under `src/`. Add the orchestrator/ dir to the path
 # once for the module import below.

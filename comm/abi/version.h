@@ -164,8 +164,9 @@ extern "C" {
 //     predating this leave both 0, so the agent/orchestrator gate on
 //     PRY_VAD_F_EXT_VALID (set only by new drivers) before trusting Protect
 //     (fixed MI->Win32 table, comm/abi/vad_prot.h) or the PRIVATE/MEM_COMMIT
-//     bits. CommitCharge is now masked to 31 bits (MemCommit no longer leaks
-//     in). The PRY_VAD_TYPE_* names were corrected to nt!_MI_VAD_TYPE.
+//     bits. MEM_COMMIT is only set for private VADs; its position and the
+//     CommitCharge width are build-keyed (driver/src/Vad.c). The
+//     PRY_VAD_TYPE_* names were corrected to nt!_MI_VAD_TYPE.
 #define PRY_ABI_VERSION 19
 
 #define PRY_DEVICE_TYPE 0x00008325

@@ -10,14 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tempfile
-from pathlib import Path
 
 import mcp.types as types
 from mcp import ClientSession
 from mcp.server.lowlevel import Server
 
-from .logging import _log, _tail_log
+from .logging import _log, _tail_log, scratch_dir
 
 
 PREVIEW_BYTES = 2048
@@ -120,7 +118,7 @@ async def _log_tail(database: str = "", name: str = "", lines: int = 40,
         if sid not in SESSIONS and len(SESSIONS) == 1:
             sid = next(iter(SESSIONS))
         st = SESSIONS.get(sid)
-    log_path = Path(tempfile.gettempdir()) / "pry_pyghidra_backend.log"
+    log_path = scratch_dir() / "pry_pyghidra_backend.log"
     proc = BACKEND.get("proc")
     return json.dumps({
         "session_id": sid if st is not None else (key or None),

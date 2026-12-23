@@ -12,14 +12,14 @@ from array import array
 
 from .header import _u32, _u64
 from .offsets import (
-    HEADER_SIZE_64,
-    PAGE_SIZE,
     _BITMAP_DUMP_TYPES,
     _OFF_PHYS_MEM,
     _SUM_BITMAP,
     _SUM_BITMAP_SIZE,
     _SUM_HEADER_SIZE,
     _SUM_SIGNATURE,
+    HEADER_SIZE_64,
+    PAGE_SIZE,
 )
 
 

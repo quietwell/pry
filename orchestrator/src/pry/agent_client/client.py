@@ -15,10 +15,16 @@ from ..allowlist import format_hostport
 from ..caller import current_client_id
 from ..generated import pry_pb2 as pb
 from ..generated import pry_pb2_grpc as pbg
-from ._errors import (AgentRpcError, is_unimplemented, normalize_aio_errors,
-                      to_agent_error, unimplemented_hint)
+from ._errors import (
+    AgentRpcError,
+    is_unimplemented,
+    normalize_aio_errors,
+    to_agent_error,
+    unimplemented_hint,
+)
 from .cpu import CpuMixin
 from .debug import DebugMixin
+from .device import DeviceMixin
 from .etw import EtwMixin
 from .events import EventBus
 from .exec import ExecMixin
@@ -27,18 +33,18 @@ from .handle_ops import HandleOpsMixin
 from .host import HostMixin
 from .kernel import KernelMixin
 from .mem import MemMixin
-from .device import DeviceMixin
-from .scan import ScanMixin  # v16: Memory scanner wave 1 — ScanService wrappers
-from .pointer_map import PointerMapMixin  # v17: Wave 2 — PointerMap + Dissect
+
 # Token + Mitigations mixins.
 # Network + Services mixins (umagent-only).
 # ThreadInspect mixin (opt-in columns).
 # Appended at the end of the import block so parallel slices land cleanly.
 from .mitigations import MitigationsMixin
 from .net import NetMixin
-from .tls import TlsMixin
+from .pointer_map import PointerMapMixin  # v17: Wave 2 — PointerMap + Dissect
+from .scan import ScanMixin  # v16: Memory scanner wave 1 — ScanService wrappers
 from .svc import SvcMixin
 from .thread_inspect import ThreadInspectMixin
+from .tls import TlsMixin
 from .token import TokenMixin
 from .trace import TraceMixin  # proc_trace: Trace service wrappers
 from .umagent import InputMixin
@@ -77,6 +83,11 @@ def coerce_int64_fields(msg: Any, d: dict[str, Any]) -> dict[str, Any]:
 #: ``env["routed_via"]`` on the response envelope.
 ROUTED_VIA: contextvars.ContextVar[list | None] = contextvars.ContextVar(
     "pry_routed", default=None)
+
+
+def _service_of(method: str) -> str:
+    """``'/pry.Debug/Attach'`` -> ``'Debug'``."""
+    return method.strip("/").split("/")[0].rsplit(".", 1)[-1]
 
 
 def _record_routed(method: str, from_view: str, to_view: str) -> None:
@@ -195,6 +206,9 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
         self.fallback: AgentClient | None = None
         self.view_name: str = ""
         self.auto_fallback: bool = True
+        # Services this agent turned out not to implement and the fallback
+        # view answered for it ("Debug", ...).
+        self.routed_services: set[str] = set()
         # service name -> stub, built per channel in _open_channel; the
         # fallback retry resolves '<service>/<rpc>' method strings against
         # the sibling's map. Empty until connect().
@@ -565,6 +579,24 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
             parts[1].split(".")[-1])
         return getattr(stub, parts[2], None) if stub is not None else None
 
+    async def feature_version(self, field: str) -> int:
+        """``StatusResponse.<field>`` of whichever view of this machine
+        serves the feature, 0 when none does.
+
+        Only the process that implements a feature advertises it, and a
+        call made on the other view is rerouted there, so asking this
+        view alone reports a current agent as outdated."""
+        for c in (self, self.fallback):
+            if c is None:
+                continue
+            try:
+                v = int((await c.status()).get(field) or 0)
+            except Exception:  # noqa: BLE001 — unknown == not served
+                v = 0
+            if v:
+                return v
+        return 0
+
     def _unimplemented_error(self, method: str, exc: BaseException, *,
                              fallback_tried: bool) -> AgentRpcError:
         """UNIMPLEMENTED for *method* as a clean :class:`AgentRpcError`
@@ -642,6 +674,7 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
                             routed = True
                             _record_routed(method, self.view_name,
                                            self.fallback.view_name)
+                            self.routed_services.add(_service_of(method))
                             try:
                                 call.cancel()
                             except Exception:  # noqa: BLE001
@@ -768,6 +801,7 @@ class AgentClient(MemMixin, DebugMixin, FilesMixin, ExecMixin, KernelMixin, Host
                     if fn2 is not None:
                         _record_routed(method, self.view_name,
                                        self.fallback.view_name)
+                        self.routed_services.add(_service_of(method))
                         try:
                             result = await self.fallback._call(
                                 fn2, request, timeout, auth=auth,

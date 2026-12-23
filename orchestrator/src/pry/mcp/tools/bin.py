@@ -19,9 +19,9 @@ from __future__ import annotations
 
 import asyncio
 
+from .. import _coverage
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
-from .. import _coverage
 
 _BIN_ACTIONS = [
     "info", "sections", "imports", "exports", "hashes", "imphash",
@@ -135,8 +135,15 @@ _BIN_ACTION_HELP = {
                           "do (heuristic)",
              "key_args": "path | sha256 | module+pid",
              "example": "bin_manage(action='caps', sha256='...')"},
-    "funcs": {"one_liner": "function inventory (paged)",
-              "key_args": "path | sha256 | module+pid, limit, offset",
+    "funcs": {"one_liner": "function inventory (paged); xrefs_in = code "
+                           "sites that call or tail-jump to the function; "
+                           "found_by = how a function was found that neither "
+                           ".pdata nor the exports list (call, tail, guard, "
+                           "seh, tls, unwind, catch; pointer = inferred from "
+                           "its address being stored)",
+              "key_args": "path | sha256 | module+pid, limit, offset, "
+                          "max_instructions (decode budget, default "
+                          "6000000)",
               "example": "bin_manage(action='funcs', sha256='...')"},
     "disasm_func": {"one_liner": "disassemble one function (a big "
                                  "image with a cold cache recovers just "
@@ -147,7 +154,9 @@ _BIN_ACTION_HELP = {
                     "key_args": "path | sha256 | module+pid, func",
                     "example": "bin_manage(action='disasm_func', "
                                "sha256='...', func='0x1000')"},
-    "xrefs": {"one_liner": "xrefs to an address/string",
+    "xrefs": {"one_liner": "xrefs to an address/string: kind=call (what "
+                           "funcs counts as xrefs_in), jump (between the "
+                           "ranges of one function) or data",
               "key_args": "path | sha256 | module+pid, target",
               "example": "bin_manage(action='xrefs', sha256='...', "
                          "target='0x1000')"},
@@ -158,28 +167,36 @@ _BIN_ACTION_HELP = {
     "callgraph": {"one_liner": "function call graph",
                   "key_args": "path | sha256 | module+pid, func",
                   "example": "bin_manage(action='callgraph', sha256='...')"},
-    "cfg": {"one_liner": "control-flow graph for a function",
+    "cfg": {"one_liner": "control-flow graph for a function, with its "
+                         "switches (case values) and the indirect jumps not "
+                         "followed",
             "key_args": "path | sha256 | module+pid, func",
             "example": "bin_manage(action='cfg', sha256='...', "
                        "func='0x1000')"},
-    "irp_surface": {"one_liner": "driver IRP dispatch surface",
+    "irp_surface": {"one_liner": "driver IRP dispatch handlers (confidence "
+                                 "proven|heuristic), device names, kernel "
+                                 "primitives",
                     "key_args": "path | sha256 | module+pid",
                     "example": "bin_manage(action='irp_surface', "
                                "sha256='...')"},
-    "ioctl_surface": {"one_liner": "driver IOCTL surface — CTL codes + "
-                                   "dispatch paths",
+    "ioctl_surface": {"one_liner": "driver IOCTL codes per device-control "
+                                   "handler; coverage 'partial' says what "
+                                   "was not read",
                       "key_args": "path | sha256 | module+pid",
                       "example": "bin_manage(action='ioctl_surface', "
                                  "sha256='...')"},
     "audit": {"one_liner": "bundled security audit — surfaces + "
-                           "dangerous-API hits",
-              "key_args": "path | sha256 | module+pid",
+                           "dangerous-API hits; confirmed_direct = direct "
+                           "calls from entry/exports reach the site",
+              "key_args": "path | sha256 | module+pid, reachability="
+                          "'confirmed' (only those sites)",
               "example": "bin_manage(action='audit', sha256='...')"},
     "diff": {"one_liner": "diff two binaries (bindiff-lite)",
              "key_args": "path | sha256 | module+pid, compare_path",
              "example": "bin_manage(action='diff', sha256='...', "
                         "compare_path='old.sys')"},
-    "pseudo": {"one_liner": "pseudo-C rendering of a function (no IDA)",
+    "pseudo": {"one_liner": "pseudo-C rendering of a function (no IDA), "
+                            "switch cases included",
                "key_args": "path | sha256 | module+pid, func",
                "example": "bin_manage(action='pseudo', sha256='...', "
                           "func='0x1000')"},
@@ -188,16 +205,21 @@ _BIN_ACTION_HELP = {
                 "example": "bin_manage(action='gadgets', sha256='...')"},
     "gadget_check": {"one_liner": "verify specific gadget bytes at an "
                                   "address",
-                     "key_args": "path | sha256 | module+pid, address",
+                     "key_args": "path | sha256 | module+pid, address "
+                                 "(or target) = the gadget VA",
                      "example": "bin_manage(action='gadget_check', "
-                                "sha256='...', address='0x1234')"},
+                                "sha256='...', address='0x140001000')"},
     "chain_check": {"one_liner": "emulate-validate a ROP chain buffer",
-                    "key_args": "path | sha256 | module+pid, address, size",
+                    "key_args": "path | sha256 | module+pid, chain, "
+                                "expected_json",
                     "example": "bin_manage(action='chain_check', "
-                               "sha256='...', address='0x...')"},
+                               "sha256='...', "
+                               "chain='[\"0x140001000\", \"0x4141\"]')"},
     "analyze": {"one_liner": "warm the function-inventory cache in the "
                              "background (multi-MB images)",
-                "key_args": "path | sha256 | module+pid",
+                "key_args": "path | sha256 | module+pid, "
+                            "max_instructions (default 6000000), "
+                            "refresh=true (read a big live module again)",
                 "example": "bin_manage(action='analyze', "
                            "path='dumps/big.sys')"},
     "analyze_status": {"one_liner": "poll a background analysis job",
@@ -278,7 +300,7 @@ def register(mcp, ctx: Context) -> None:
                          func: Any = "",
                          compare_path: str = "",
                          reachability: str = "",
-                         max_functions: int = 20000,
+                         max_functions: int = 0,
                          max_instructions: int = 0,
                          limit: int = 0,
                          offset: int = 0,
@@ -363,10 +385,15 @@ def register(mcp, ctx: Context) -> None:
             _bin_breadcrumb(ctx, action, data, origin, sha=data_sha)
 
             # Big-image engine work goes through the job surface: a cold
-            # inventory over ~1 MiB+ of exec bytes outlives client-side
-            # MCP timeouts even off the loop. Small images and warm
+            # inventory over _ENGINE_SYNC_MAX of exec bytes can outlive
+            # client-side MCP timeouts even off the loop. Small images and warm
             # caches still run inline. `analyze` is the explicit verb.
             from . import bin_engine as _be
+            engine_sha = data_sha
+            if origin.startswith("memory:"):
+                engine_sha = await asyncio.to_thread(
+                    _be.live_id, data, _be._engine_view(_an, data, img, img_base),
+                    f"{ctx.session.resolve_view_name(name)}|{pid}|{origin}")
             if action == "analyze" or action in _be.ENGINE_ACTIONS:
                 from ...analysis import engine as _eng
                 budget = max_instructions or _eng.ANALYSIS_BUDGET
@@ -374,7 +401,7 @@ def register(mcp, ctx: Context) -> None:
                     job = _be.start_or_join_analysis(
                         data, _be._engine_view(_an, data, img, img_base),
                         budget, origin, current_client_id(),
-                        refresh=refresh, sha=data_sha)
+                        refresh=refresh, sha=engine_sha)
                     if job.get("status") == "ready":
                         out = {"ok": True, "kind": "analysis_ready",
                                "cached": True, "origin": origin,
@@ -389,22 +416,25 @@ def register(mcp, ctx: Context) -> None:
                     return _jh(_be.ajob_status(job["analyze_id"],
                                                current_client_id()))
                 # disasm_func / cfg on one function: recover just that
-                # function inline instead of queueing a whole-image job.
+                # function inline instead of queueing a whole-image job. By
+                # data_sha, so that a big live module is read as it is now.
                 fast = await asyncio.to_thread(
                     _be.single_function_fast_path, action, data, img,
-                    img_base, func, budget, refresh=refresh, sha=data_sha)
+                    img_base, func, budget, refresh=refresh, sha=data_sha,
+                    live=origin.startswith("memory:"),
+                    salvage=salvage)
                 if fast is not None:
                     fast["origin"] = origin
                     return _jh(fast)
                 gated = _be.maybe_start_job(
                     action, data, img, img_base, budget, origin,
-                    current_client_id(), refresh=refresh, sha=data_sha)
+                    current_client_id(), refresh=refresh, sha=engine_sha)
                 if gated is not None:
                     return _jh(gated)
 
             # Off the event loop: the engine actions (funcs/xrefs/cfg/
             # audit/gadgets/…) run a synchronous recursive-descent decode
-            # that takes tens of seconds on a multi-MB image — inline that
+            # that takes seconds on a multi-MB image — inline that
             # stalls every other MCP request and reads as a dead server.
             # Everything under _dispatch_bin is sync + touches only
             # ctx.cfg, so to_thread is safe.
@@ -412,7 +442,10 @@ def register(mcp, ctx: Context) -> None:
                 _dispatch_bin, ctx, _an, action, data, img, img_base,
                                  min_len=min_len, buckets=buckets,
                                  pattern=pattern,
-                                 target=target, func=func,
+                                 target=((target or address or "")
+                                         if action == "gadget_check"
+                                         else target),
+                                 func=func,
                                  compare_path=compare_path,
                                  reachability=reachability,
                                  max_functions=max_functions,
@@ -439,7 +472,8 @@ def register(mcp, ctx: Context) -> None:
                                  origin=origin,
                                  live_pid=int(pid or 0),
                                  live_module=str(module or ""),
-                                 data_sha=data_sha)
+                                 data_sha=data_sha,
+                                 engine_sha=engine_sha)
 
         return await _guard(ctx, "bin_manage", action, args, run)
 
@@ -466,6 +500,7 @@ async def _load_source(ctx: Context, *, source: str, path: str,
     source (or a crafted import table) must not stall the event loop.
     """
     import re as _re
+
     from ...analysis import pe as _pe
 
     # Auto-infer the live-memory source: a caller who passes a module (or
@@ -756,19 +791,28 @@ async def _load_memory(ctx: Context, *, module: str, pid: int,
         except Exception as exc:
             return _j({"ok": False, "kind": "enum_failed",
                        "error": f"module list failed: {exc}"}), "", 0, 0, None
-        mlow = module.lower()
-        hit = None
-        for m in mods:
-            mname = str(m.get("name") or "").split("\\")[-1].split("/")[-1]
-            if mname.lower() == mlow or \
-                    str(m.get("path") or "").lower().endswith(mlow):
-                hit = m
-                break
+        # a file name, or the end of a path
+        want = "\\" + module.lower().replace("/", "\\").lstrip("\\")
+        hits = {int(m.get("base", 0)): m for m in mods
+                if any(("\\" + str(m.get(k) or "").lower()
+                        .replace("/", "\\")).endswith(want)
+                       for k in ("name", "path"))}
+        if len(hits) > 1:
+            paths = [str(m.get("path") or "") for m in hits.values()]
+            return _j({"ok": False, "kind": "ambiguous_module",
+                       "error": f"{len(hits)} modules are called {module!r} "
+                                "(a 32-bit process has the 64-bit ntdll too)",
+                       "candidates": [f"{base:#x} {path}" for base, path
+                                      in zip(hits, paths)],
+                       "hint": "pass the end of the path, e.g. module="
+                               + repr("\\".join(paths[-1].split("\\")[-2:]))
+                       }), "", 0, 0, None
+        hit = next(iter(hits.values()), None)
         if hit is None:
             return _j({"ok": False, "kind": "module_not_found",
                        "error": f"module {module!r} not in the "
                                 f"{'kernel' if use_kernel else 'user'} list",
-                       "hint": "memory_manage(action='modules') to browse"}), "", 0, 0, None
+                       "hint": "module_manage(action='list') to browse"}), "", 0, 0, None
         base = int(hit.get("base", 0))
         mod_size = int(hit.get("size", 0))
     else:
@@ -956,6 +1000,7 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
                   include_section_slack: bool = False,
                   origin: str = "",
                   salvage: dict | None = None, data_sha: str = "",
+                  engine_sha: str = "",
                   live_pid: int = 0, live_module: str = "") -> str:
     """Route one bin_manage action to its analysis pass."""
     from ...analysis import caps as _caps
@@ -1163,13 +1208,34 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
         out["module_hint"] = _module_hint(img)
         return _jh(out)
     if action == "strings":
-        rows = _extract.find_strings(data, min_len=min_len)
-        for r in rows:
-            va = img.off_to_va(r["offset"]) if img else -1
+        from .._envelope.paging import _filter_rows
+        from . import bin_engine
+
+        def _keep(row: dict) -> bool:
+            va = img.off_to_va(row["offset"]) if img else -1
             if va >= 0:
-                r["va"] = va
-        return _jh(_list_envelope(rows, kind="strings",
-                                 default_limit=500, **list_kw))
+                row["va"] = va
+            # filter= has to run here: applied only to the returned page
+            # set it could never find a string past the cap.
+            return not filter or bool(_filter_rows([row], filter))
+
+        stats: dict = {}
+        rows = _extract.find_strings(data, min_len=min_len, keep=_keep,
+                                     stats=stats)
+        extras: dict = {"truncated": stats["capped"]}
+        if salvage:
+            extras["salvage"] = salvage
+        cut = []
+        if stats["capped"]:
+            cut.append(("string_cap",
+                        f"strings stopped at {_extract.MAX_STRINGS} results "
+                        "and more exist — "
+                        + ("narrow filter=" if filter else
+                           "filter= searches the whole image")))
+        return _jh(bin_engine.label_partial(
+            _list_envelope(rows, kind="strings", extras=extras,
+                           default_limit=500, **list_kw),
+            salvage=salvage, also=cut))
     if action == "iocs":
         rows = _extract.find_iocs(data)
         for r in rows:
@@ -1212,6 +1278,8 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
                        "hint": exc.hint})
         rows = res.pop("hits")
         extras = dict(res)
+        if salvage:
+            extras["salvage"] = salvage
         if extras.get("capped"):
             extras["hint"] = (
                 f"{extras['hits_total']} hits, capped at {_pat.MAX_HITS} "
@@ -1221,8 +1289,11 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
         elif not extras["hits_total"]:
             extras["hint"] = ("no hit; prefix_probe says how far the "
                               "pattern got before it diverged")
-        return _jh(_list_envelope(rows, kind="pattern_scan",
-                                  extras=extras, **list_kw))
+        from . import bin_engine
+        return _jh(bin_engine.label_partial(
+            _list_envelope(rows, kind="pattern_scan", extras=extras,
+                           **list_kw),
+            salvage=salvage))
     if action == "caps":
         imp = {e["name"] for d in img.imports for e in d["entries"]
                if e["name"]}
@@ -1248,7 +1319,9 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
                               scan_budget=scan_budget, unique=unique,
                               refresh=refresh, chain=chain,
                               expected_json=expected_json,
-                              salvage=salvage, sha=data_sha)
+                              salvage=salvage,
+                              sha=engine_sha if action in bin_engine.ENGINE_ACTIONS
+                              else data_sha)
     if action in _ANALYSIS_COVERAGE_ACTIONS:
         # static-analysis coverage: the decoder ran over the buffer we
         # handed it — complete unless the memory-source read had holes

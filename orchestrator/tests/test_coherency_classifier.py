@@ -17,7 +17,6 @@ import pytest
 
 from pry.analysis.coherency import classify
 
-
 _SECTIONS_X64 = [
     {"name": ".text", "va": 0x1000, "size": 0x2000, "characteristics": 0x60000020},
     {"name": ".rdata", "va": 0x3000, "size": 0x1000, "characteristics": 0x40000040},

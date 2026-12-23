@@ -185,7 +185,9 @@ async def _mem_assemble(ctx, *, name: str, pid: int, space: str,
                          write_to: int | str, dry_run: bool,
                          allow_map_write: bool) -> str:
     """Dispatch handler for ``memory_manage(action='assemble')``."""
-    from ....codegen import assemble as _assemble, disasm as _disasm, AssembleError
+    from ....codegen import AssembleError
+    from ....codegen import assemble as _assemble
+    from ....codegen import disasm as _disasm
 
     if not code or not str(code).strip():
         return _j({"ok": False, "kind": "bad_arg",
@@ -205,7 +207,8 @@ async def _mem_assemble(ctx, *, name: str, pid: int, space: str,
     if write_addr and dry_run:
         return _j({"ok": False, "kind": "unsafe_default",
                    "error": "assemble: write_to set but dry_run=true; "
-                            "set dry_run=false to authorize the write",
+                            "pass options={'dry_run': false} to authorize "
+                            "the write",
                    "hint": "dry_run=true assembles + returns bytes without "
                            "touching the target"})
 

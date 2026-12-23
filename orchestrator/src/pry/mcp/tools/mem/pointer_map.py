@@ -18,7 +18,6 @@ from typing import Any
 
 from .._runtime.response import _hexify_dict, _j
 
-
 log = logging.getLogger("pry.mcp.tools.mem")
 
 # once-per-session WARN gate for
@@ -63,8 +62,8 @@ def _would_exceed_envelope(action: str, span_total: int,
                   f"exceed the predicted candidate budget "
                   f"({cap} bytes). Narrow the scope / sections, or "
                   "raise the cap."),
-        "hint": ("tighten scope= / sections= / module= / writable= / "
-                 "executable= / mem_types=, or set "
+        "hint": ("tighten scope= / sections= / module= / writable= or "
+                 "options={'executable': true, 'mem_types': [...]}, or set "
                  "machines.<name>.pointer_map.max_candidates "
                  "(plan §2.7, §2.11)."),
     }
@@ -120,7 +119,10 @@ def _pointer_map_version(ctx, name: str) -> int:
         sess = ctx.session
         info_map = sess._machine_info or {}
         view = name or ""
-        if not view and hasattr(sess, "focus_view"):
+        if (view not in info_map and hasattr(sess, "resolve_view_name")
+                and (view in ("", "kernel", "user") or "." in view)):
+            view = sess.resolve_view_name(view)     # -> the view key
+        elif not view and hasattr(sess, "focus_view"):
             view = sess.focus_view()
         info = info_map.get(view)
         if info:
@@ -182,8 +184,11 @@ def _wrap(action: str, data: dict[str, Any], *, view: str = "") -> str:
         "kind": kind,
         "tool": "memory_manage",
         "action": action,
-        "data": {k: v for k, v in data.items() if k not in ("ok",)},
+        "data": {k: v for k, v in data.items()
+                 if k not in ("ok", "warnings")},
     }
+    if data.get("warnings"):
+        env["warnings"] = list(data["warnings"])
     if view:
         env["target"] = view
     return _j(_hexify_dict(env, add_int_mirror=True))
@@ -196,7 +201,9 @@ async def handle_pointer_map_create(ctx, c, *, pid: int,
                                     space: str, name: str,
                                     max_candidates: int = 0,
                                     disk_spill_mode: str = "auto",
-                                    map_id: str = "") -> str:
+                                    map_id: str = "",
+                                    region_notes: list[str] | None = None,
+                                    ) -> str:
     if _pointer_map_version(ctx, name) < 1:
         return _needs_v17_envelope("pointer_map_create")
     # Orchestrator-side preflight: refuse early with kind='would_exceed'
@@ -213,6 +220,8 @@ async def handle_pointer_map_create(ctx, c, *, pid: int,
         map_id=map_id, pid=pid, space=space, spans=spans,
         max_candidates=max_candidates,
         disk_spill_mode=disk_spill_mode)
+    if region_notes:
+        result = {**result, "region_notes": region_notes}
     return _wrap("pointer_map_create", result, view=name)
 
 
@@ -352,6 +361,19 @@ async def handle_pointer_scan(ctx, c, *, name: str,
     if decorate and bool(result.get("ok", True)):
         await _decorate_pointer_scan_chains(ctx, view=name, pid=pid,
                                              result=result)
+    if result.get("ok", True) and not result.get("chains"):
+        wider: dict[str, Any] = {"static_only": False} if static_only else {}
+        # only a limit the caller lowered: unset already means the cap
+        for key, value, cap in (("max_depth", max_depth, 7),
+                                ("max_offset", max_offset, 0x1000),
+                                ("fanout_per_level", fanout_per_level, 2048),
+                                ("wall_ms", wall_ms, 15000)):
+            if 0 < value < cap:
+                wider[key] = cap
+        if wider:
+            shown = repr(wider).replace("False", "false")
+            result["warnings"] = [*(result.get("warnings") or []),
+                                  f"0 chains. Wider search: options={shown}"]
     return _wrap("pointer_scan", result, view=name)
 
 

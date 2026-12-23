@@ -7,15 +7,14 @@ the shared behavior is unchanged.
 
 from __future__ import annotations
 
-from .common import _emit, _j, log
-from .context import Context
-
 import asyncio
+import re
 import time as _time
 from collections import deque
 from typing import Any
 
-
+from .common import _emit, _j, log
+from .context import Context
 
 # ------------------------------------------------------------------- follow --
 # log follow helpers used by file_manage(follow_*). The orchestrator
@@ -50,8 +49,8 @@ async def _follow_start(ctx: Context, c, remote_path: str, *,
                 "error": "file_manage follow_start: agent < v8 (LogFollow RPC missing)",
                 "hint": ("fall back to file_manage(action='tail') for point-in-time "
                          "reads until the target's agent is rebuilt")}
-    from collections import deque
     import time as _time
+    from collections import deque
 
     # -1 → start at EOF (UINT64_MAX in the proto)
     fo = (1 << 64) - 1 if int(from_offset) < 0 else int(from_offset)
@@ -206,6 +205,33 @@ def _auto_key(view_name: str, wid: int) -> str:
     return f"{view_name}:{wid}"
 
 
+#: What the agent answers for a watchdog id the driver does not hold:
+#: "WATCHDOG_KICK nt=0xc0000225" (STATUS_NOT_FOUND).
+_WDG_GONE = re.compile(r"NOT_FOUND|0xC0000225", re.IGNORECASE)
+
+
+def _noted_boot(ctx: Context, view_name: str) -> dict[str, Any]:
+    """Boot identity last seen on the view, {} when unknown."""
+    get = getattr(getattr(ctx, "session", None), "boot_identity", None)
+    return get(view_name) if get else {}
+
+
+def _rebooted_since(ctx: Context, state: dict, view_name: str) -> bool:
+    """True when *view_name* has since been seen in a later boot than the one
+    the kicker's watchdog was armed in: a newer boot time AND a new agent (a
+    clock step moves the boot time too, and a kicker dropped by mistake means
+    a bugcheck). False when the boot time is unknown (pre-v14 agent)."""
+    noted = _noted_boot(ctx, view_name)
+    armed_ms = int(state.get("boot_epoch_ms") or 0)
+    noted_ms = int(noted.get("boot_epoch_ms") or 0)
+    jitter = getattr(getattr(ctx, "session", None),
+                     "_BOOT_EPOCH_JITTER_MS", 2000)
+    if not (armed_ms and noted_ms and noted_ms - armed_ms > jitter):
+        return False
+    agent = (state.get("agents") or {}).get(view_name)
+    return not agent or noted.get("agent_instance_id") != agent
+
+
 async def _auto_kick_start(ctx: Context, c, view_name: str, wid: int,
                             deadline_ms: int, interval_ms: int,
                             bugcheck_code: int, cookie: int, label: str,
@@ -229,6 +255,18 @@ async def _auto_kick_start(ctx: Context, c, view_name: str, wid: int,
         return {"ok": False, "error": f"watchdog auto_kick: {key} already running",
                 "hint": "stop the existing kicker first with auto_stop"}
 
+    # The watchdog lives as long as this boot does. Read before arming: the
+    # first kick must not wait on it.
+    try:
+        status = await c.status()
+    except Exception:  # noqa: BLE001 — unknown: the driver's answers decide
+        status = {}
+    # the agent on every view of the machine, to tell a later reboot by
+    session = getattr(ctx, "session", None)
+    agents = {v: _noted_boot(ctx, v).get("agent_instance_id")
+              for v in getattr(session, "clients", {})}
+    agents[view_name] = status.get("agent_instance_id")
+
     # Arm first (may fail if driver absent / agent < v8). If Arm fails don't
     # bother spawning the kicker.
     flags = 1 if (replace or existing is not None) else 0
@@ -242,16 +280,30 @@ async def _auto_kick_start(ctx: Context, c, view_name: str, wid: int,
         "id": wid, "deadline_ms": deadline_ms, "interval_ms": interval_ms,
         "started_ts": _time.time(), "kicks": 0, "last_kick_ts": 0.0,
         "last_result": arm, "last_error": "",
-        "task": None,
+        "task": None, "agents": agents,
+        "boot_epoch_ms": int(status.get("boot_epoch_ms") or 0),
     }
+
+    def stop(reason: str) -> None:
+        state["stopped"] = True
+        state["stopped_reason"] = reason
+        state["stopped_ts"] = _time.time()
+        log.warning("watchdog auto-kick %s stopped: %s", key, reason)
 
     async def pump():
         try:
             while True:
                 await asyncio.sleep(interval_ms / 1000.0)
+                if _rebooted_since(ctx, state, view_name):
+                    stop("target_rebooted")
+                    break
+                # a reconnect replaces the view's client: kick through the
+                # one the view has now.
+                views = getattr(getattr(ctx, "session", None), "clients", {})
                 try:
-                    r = await c.watchdog_kick(wid, deadline_ms=deadline_ms,
-                                              cookie=cookie or 0)
+                    client = views.get(view_name) or c
+                    r = await client.watchdog_kick(
+                        wid, deadline_ms=deadline_ms, cookie=cookie or 0)
                 except Exception as exc:  # noqa: BLE001 - transient RPC surface
                     state["last_error"] = f"{type(exc).__name__}: {exc}"
                     # keep looping — a transient RPC error shouldn't stop us
@@ -273,10 +325,8 @@ async def _auto_kick_start(ctx: Context, c, view_name: str, wid: int,
                     # race. The reaper in _auto_kick_status removes
                     # stopped entries older than 60 s, and both
                     # auto_stop and disarm still explicitly pop.
-                    if "NOT_FOUND" in str(r.get("error", "")).upper():
-                        state["stopped"] = True
-                        state["stopped_reason"] = "watchdog_not_found"
-                        state["stopped_ts"] = _time.time()
+                    if _WDG_GONE.search(str(r.get("error", ""))):
+                        stop("watchdog_not_found")
                         break
         except asyncio.CancelledError:
             raise
@@ -311,7 +361,8 @@ async def _auto_kick_stop(ctx: Context, c, view_name: str, wid: int) -> dict[str
             "disarm": disarm}
 
 
-def _auto_kick_status(ctx: Context) -> dict[str, Any]:
+def _auto_kick_status(ctx: Context, *, wid: int = 0) -> dict[str, Any]:
+    """Every kicker, or with ``wid`` only the ones of that watchdog id."""
     import time as _time
     now = _time.time()
     # reap stopped kickers older than 60 s so `auto_status`
@@ -324,6 +375,8 @@ def _auto_kick_status(ctx: Context) -> dict[str, Any]:
         ctx._auto_kicks.pop(k, None)
     rows = []
     for key, s in ctx._auto_kicks.items():
+        if wid and s["id"] != wid:
+            continue
         task = s.get("task")
         rows.append({
             "key": key,

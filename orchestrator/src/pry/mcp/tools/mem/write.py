@@ -28,11 +28,16 @@ async def handle_write(ctx, c, *, pid: int, addr: int, size: int,
         # Fail fast with a named reason instead of a bare
         # gle=5 from the v5 driver's opt-in gate.
         return _j({"ok": False,
-                   "error": "physical write requires allow_map_write=true "
+                   "error": "physical write requires "
+                            "options={'allow_map_write': true} "
                             "(ABI v5: opts into the MmMapIoSpaceEx write "
                             "path; skipped pages surface as written < "
                             "payload size)"})
     data = bytes.fromhex(data_hex)
+    if not data:
+        return _j({"ok": False, "kind": "bad_arg",
+                   "error": "write: data_hex= is required (the bytes to "
+                            "write, as hex); nothing was written"})
     n = await c.mem_write(pid, addr, data, space,
                           allow_map_write=allow_map_write)
     if not verify:
@@ -75,8 +80,8 @@ async def handle_write(ctx, c, *, pid: int, addr: int, size: int,
     warnings: list[str] = []
     if len(data) > 64 * 1024:
         warnings.append(
-            "verify=true doubles bandwidth; disable for large "
-            "writes (payload > 64 KiB)")
+            "options={'verify': true} doubles bandwidth; disable for "
+            "large writes (payload > 64 KiB)")
     env = _envelope_ok(
         payload, kind="write", tool="memory_manage", action="write",
         warnings=warnings,

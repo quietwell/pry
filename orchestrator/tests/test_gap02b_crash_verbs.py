@@ -16,6 +16,10 @@ trustworthy rather than a one-way machine-wide change:
   worth an hour in the reported session;
 * a "no dump found" answer explains the restart caveat instead of
   looking like "it did not crash".
+
+The registry fake runs the REAL ``reg_get`` / ``reg_set`` / ``reg_enum`` /
+``reg_delete`` client code over an in-memory hive that answers as the agent
+does, so a result shape the client never produces cannot be faked.
 """
 from __future__ import annotations
 
@@ -23,36 +27,123 @@ import json
 
 import pytest
 
+from pry.agent_client.kernel import KernelMixin
+from pry.generated import pry_pb2 as pb
 from pry.mcp.tools import dump_crash as DC
 
+_WER = r"SOFTWARE\Microsoft\Windows\Windows Error Reporting"
+_ABSENT = "gle=2 The system cannot find the file specified."
+_DENIED = "gle=5 Access is denied."
 
-class _Client:
+
+class _Registry(KernelMixin):
+    """One hive: ``{key.lower(): {value.lower(): (name, type, bytes)}}``."""
+
+    def __init__(self):
+        self.keys: dict[str, dict] = {}
+        self.create(_WER)
+        self.calls: list[tuple] = []
+        self.denied: set[str] = set()      # "Get" | "Set" | "Enum" | "Delete"
+        self.registry = type("_Stub", (), {m: m for m in (
+            "Get", "Set", "Enum", "Delete")})()
+
+    def create(self, key):
+        parts = key.lower().split("\\")
+        for i in range(len(parts)):
+            self.keys.setdefault("\\".join(parts[:i + 1]), {})
+
+    def put(self, key, name, rtype, data):
+        self.create(key)
+        self.keys[key.lower()][name.lower()] = (name, rtype, bytes(data))
+
+    def values(self, key):
+        """``{name: (type, bytes)}``, or ``None`` for an absent key."""
+        got = self.keys.get(key.lower())
+        if got is None:
+            return None
+        return {name: (t, d) for name, t, d in got.values()}
+
+    def _subkeys(self, key):
+        head = key.lower() + "\\"
+        return [k[len(head):] for k in self.keys
+                if k.startswith(head) and "\\" not in k[len(head):]]
+
+    async def _call(self, rpc, q):
+        def fail(cls, error):
+            return cls(status=pb.OpStatus(ok=False, error=error))
+
+        ok = pb.OpStatus(ok=True)
+        key = q.subkey.lower()
+        have = self.keys.get(key)
+        if rpc == "Get":
+            self.calls.append(("reg_get", q.hive, q.subkey, q.value))
+            if rpc in self.denied:
+                return fail(pb.RegGetResponse, "RegOpenKeyExW " + _DENIED)
+            if have is None:
+                return fail(pb.RegGetResponse, "RegOpenKeyExW " + _ABSENT)
+            if q.value.lower() not in have:
+                return fail(pb.RegGetResponse,
+                            "RegQueryValueExW(size) " + _ABSENT)
+            _, rtype, data = have[q.value.lower()]
+            return pb.RegGetResponse(
+                status=ok, type=rtype, data=data,
+                data_str=(data.decode("utf-16-le").rstrip("\0")
+                          if rtype in (1, 2) else ""),
+                data_qword=(int.from_bytes(data, "little")
+                            if rtype in (4, 11) else 0))
+        if rpc == "Set":
+            self.calls.append(("reg_set", q.hive, q.subkey, q.value, q.type,
+                               q.data, q.create_subkey))
+            if rpc in self.denied:
+                return fail(pb.RegSetResponse, "open/create " + _DENIED)
+            if have is None and not q.create_subkey:
+                return fail(pb.RegSetResponse, "open/create " + _ABSENT)
+            self.put(q.subkey, q.value, q.type, q.data)
+            return pb.RegSetResponse(status=ok)
+        if rpc == "Enum":
+            if rpc in self.denied:
+                return fail(pb.RegEnumResponse, "RegOpenKeyExW " + _DENIED)
+            if have is None:
+                return fail(pb.RegEnumResponse, "RegOpenKeyExW " + _ABSENT)
+            return pb.RegEnumResponse(
+                status=ok, subkeys=self._subkeys(q.subkey),
+                values=[pb.RegValueMeta(name=n, type=t, size=len(d))
+                        for n, t, d in have.values()])
+        self.calls.append(("reg_delete", q.hive, q.subkey, q.value,
+                           q.recursive))
+        if rpc in self.denied:
+            return fail(pb.RegDeleteResponse, "RegDeleteKeyExW " + _DENIED)
+        if have is None:
+            return fail(pb.RegDeleteResponse, "open " + _ABSENT)
+        if q.value:
+            if have.pop(q.value.lower(), None) is None:
+                return fail(pb.RegDeleteResponse,
+                            "RegDeleteValueW " + _ABSENT)
+        elif self._subkeys(q.subkey) and not q.recursive:
+            return fail(pb.RegDeleteResponse, "RegDeleteKeyExW " + _DENIED)
+        else:
+            for k in [k for k in self.keys
+                      if k == key or k.startswith(key + "\\")]:
+                del self.keys[k]
+        return pb.RegDeleteResponse(status=ok)
+
+
+class _Client(_Registry):
     def __init__(self, *, prior=None, set_fails=False,
                  listing=None, list_raises=False, procs=None):
-        self.calls: list[tuple] = []
-        self._prior = prior or {}
-        self._set_fails = set_fails
+        super().__init__()
+        for name, value in (prior or {}).items():
+            if isinstance(value, str):
+                self.put(DC._key_for("target.exe"), name, DC._REG_EXPAND_SZ,
+                         DC._sz(value))
+            else:
+                self.put(DC._key_for("target.exe"), name, DC._REG_DWORD,
+                         DC._u32(value))
+        if set_fails:
+            self.denied.add("Set")
         self._listing = listing if listing is not None else []
         self._list_raises = list_raises
-        self._procs = procs or [{"pid": 7312, "image": r"C:\x\target.exe"}]
-
-    async def reg_get(self, hive, subkey, value, **_kw):
-        self.calls.append(("reg_get", hive, subkey, value))
-        if value in self._prior:
-            return {"ok": True, "value": self._prior[value]}
-        return {"ok": False, "error": "value not found"}
-
-    async def reg_set(self, hive, subkey, value, reg_type, data, **kw):
-        self.calls.append(("reg_set", hive, subkey, value, reg_type,
-                           bytes(data), kw.get("create_subkey")))
-        if self._set_fails:
-            return {"ok": False, "error": "access denied"}
-        return {"ok": True}
-
-    async def reg_delete(self, hive, subkey, value="", **kw):
-        self.calls.append(("reg_delete", hive, subkey, value,
-                           kw.get("recursive")))
-        return {"ok": True}
+        self._procs = procs or [{"pid": 7312, "image_name": "target.exe"}]
 
     async def file_list_dir(self, path, recursive=False, max_entries=2000):
         self.calls.append(("list_dir", path))
@@ -60,7 +151,7 @@ class _Client:
             raise RuntimeError("path not found")
         return list(self._listing)
 
-    async def process_list(self):
+    async def mem_processes(self):
         return list(self._procs)
 
     def names(self):

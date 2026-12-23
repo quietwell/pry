@@ -1,4 +1,6 @@
 #include "detached.hpp"
+#include "../exec.hpp"
+#include "session_launch.hpp"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -8,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cwctype>
 #include <map>
 #include <string>
 #include <vector>
@@ -66,60 +67,6 @@ static bool EnsureDirRecursive(const std::wstring& p)
     return EnsureDir(p);
 }
 
-// build a double-null-terminated wide env block from the agent's
-// own environment merged with `extras`. Returns an empty vector when
-// `extras` is empty (caller then passes nullptr, which inherits unchanged).
-// Case-insensitive on the variable name per Win32 convention, so a caller
-// setting PYTHONUNBUFFERED replaces the inherited value rather than
-// producing two entries.
-static std::vector<wchar_t> BuildEnvBlock(
-    const std::map<std::wstring, std::wstring>& extras)
-{
-    std::vector<wchar_t> out;
-    if (extras.empty()) return out;
-
-    auto ieq = [](wchar_t a, wchar_t b) {
-        return std::towupper(a) == std::towupper(b);
-    };
-    std::map<std::wstring, std::wstring> extras_u;
-    for (auto& kv : extras) {
-        std::wstring up;
-        up.reserve(kv.first.size());
-        for (wchar_t c : kv.first) up.push_back(std::towupper(c));
-        extras_u[up] = kv.second;
-    }
-
-    LPWCH envs = GetEnvironmentStringsW();
-    if (envs) {
-        for (LPWCH p = envs; *p; p += wcslen(p) + 1) {
-            std::wstring entry = p;
-            auto eq = entry.find(L'=');
-            if (eq == std::wstring::npos) {
-                for (wchar_t c : entry) out.push_back(c);
-                out.push_back(L'\0');
-                continue;
-            }
-            std::wstring name = entry.substr(0, eq);
-            std::wstring up;
-            up.reserve(name.size());
-            for (wchar_t c : name) up.push_back(std::towupper(c));
-            if (extras_u.count(up)) continue; // caller overrides
-            for (wchar_t c : entry) out.push_back(c);
-            out.push_back(L'\0');
-        }
-        FreeEnvironmentStringsW(envs);
-    }
-    for (auto& kv : extras) {
-        for (wchar_t c : kv.first) out.push_back(c);
-        out.push_back(L'=');
-        for (wchar_t c : kv.second) out.push_back(c);
-        out.push_back(L'\0');
-    }
-    out.push_back(L'\0');
-    (void)ieq; // reserved for a stricter dedup if we ever drop the uppercase map
-    return out;
-}
-
 std::shared_ptr<DetachedHandle> DetachedRegistry::Spawn(
     const std::wstring& cmdline, const std::wstring& workdir,
     const std::wstring& stdout_path, const std::wstring& stderr_path,
@@ -134,7 +81,8 @@ std::shared_ptr<DetachedHandle> DetachedRegistry::Spawn(
     const std::wstring& stdout_path, const std::wstring& stderr_path,
     bool hidden_window,
     const std::map<std::wstring, std::wstring>& extra_env,
-    std::string* err)
+    std::string* err,
+    const session::Token* as)
 {
     auto h = std::make_shared<DetachedHandle>();
     std::wstring wid = MakeHexId();
@@ -163,9 +111,13 @@ std::shared_ptr<DetachedHandle> DetachedRegistry::Spawn(
     HANDLE hout = CreateFileW(h->stdout_path.c_str(), GENERIC_WRITE,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    HANDLE herr = CreateFileW(h->stderr_path.c_str(), GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // One file for both streams (log_path=) means one handle: two would each
+    // write from offset 0 and overwrite one another.
+    HANDLE herr = _wcsicmp(h->stdout_path.c_str(), h->stderr_path.c_str()) == 0
+                      ? hout
+                      : CreateFileW(h->stderr_path.c_str(), GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hout == INVALID_HANDLE_VALUE || herr == INVALID_HANDLE_VALUE) {
         if (err) {
             char msg[128];
@@ -174,42 +126,32 @@ std::shared_ptr<DetachedHandle> DetachedRegistry::Spawn(
             *err = msg;
         }
         if (hout != INVALID_HANDLE_VALUE) CloseHandle(hout);
-        if (herr != INVALID_HANDLE_VALUE) CloseHandle(herr);
+        if (herr != INVALID_HANDLE_VALUE && herr != hout) CloseHandle(herr);
         return nullptr;
     }
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = hout;
     si.hStdError = herr;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.wShowWindow = hidden_window ? SW_HIDE : SW_SHOWDEFAULT;
+    // Run for the user, a child never gets a console window (its output is in
+    // the logs) and hidden_window only hides the first window it opens.
+    const bool asUser = as && as->handle;
+    if (!asUser || hidden_window) {
+        si.dwFlags |= STARTF_USESHOWWINDOW;
+        si.wShowWindow = hidden_window ? SW_HIDE : SW_SHOWDEFAULT;
+    }
 
     PROCESS_INFORMATION pi{};
-    // Mutable command line buffer for CreateProcessW.
-    std::wstring cmd_mut = cmdline;
-    DWORD flags = CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT;
-    if (hidden_window) flags |= CREATE_NO_WINDOW;
+    DWORD flags = CREATE_NEW_PROCESS_GROUP;
+    if (hidden_window || asUser) flags |= CREATE_NO_WINDOW;
 
-    // merge agent env with caller extras when provided; nullptr
-    // inherits the agent's own environment as before.
-    std::vector<wchar_t> env_block = BuildEnvBlock(extra_env);
-    LPVOID env_ptr = env_block.empty() ? nullptr : env_block.data();
-
-    BOOL ok = CreateProcessW(nullptr, cmd_mut.data(), nullptr, nullptr,
-                              TRUE, flags, env_ptr,
-                              workdir.empty() ? nullptr : workdir.c_str(),
-                              &si, &pi);
+    const std::string why = LaunchChild(as, cmdline, workdir, extra_env, flags, si, &pi);
     CloseHandle(hout);
-    CloseHandle(herr);
-    if (!ok) {
-        if (err) {
-            char msg[128];
-            _snprintf_s(msg, _TRUNCATE,
-                        "CreateProcessW failed gle=%lu", GetLastError());
-            *err = msg;
-        }
+    if (herr != hout) CloseHandle(herr);
+    if (!why.empty()) {
+        if (err) *err = why;
         return nullptr;
     }
     h->pid = pi.dwProcessId;

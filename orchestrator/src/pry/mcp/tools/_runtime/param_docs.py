@@ -102,30 +102,31 @@ HARVESTED: dict[str, dict[str, str]] = {'bp_manage': {'address': "int, hex strin
                                  'PssCaptureSnapshot first (consistent '
                                  'cross-thread view); false invokes '
                                  'MiniDumpWriteDump directly'},
- 'emulate_manage': {'address': 'mem_read/mem_write/map: VA',
-                    'api': "hook_add(api): 'kernel32!VirtualAlloc'",
-                    'arch': 'x64|x86',
+ 'emulate_manage': {'address': 'VA for mem_*, map, unmap, hook_add(addr), '
+                               'seed_from_target',
+                    'all_entries': "run: also call a DLL's exports / a "
+                                   "driver's IRP handlers and unload routine",
+                    'api': "hook_add(api): 'kernel32!VirtualAlloc'; * matches "
+                           "any part",
+                    'arch': 'create: x64|x86 for shellcode (load_pe takes '
+                            "the file's own)",
                     'bytes_hex': 'load_shellcode: raw hex buffer',
                     'cmdline': 'load_pe: command line',
                     'code': 'load_shellcode: assembly source (auto-assembled '
                             'via keystone)',
-                    'engine': 'speakeasy|unicorn',
+                    'engine': 'create: speakeasy (emulated Windows) | unicorn '
+                              '(bare CPU; for seed_from_target, snapshot)',
                     'entry': 'load_shellcode: base VA (default '
                              'engine-picked)',
-                    'flavor': 'speakeasy OS build flavor (default|latest)',
+                    'filter': 'api_calls: part of a line',
                     'hook_action': 'hook_add: log|skip|return',
                     'hook_id': 'hook_remove',
-                    'image_base': 'load_pe: preferred image base',
-                    'include_ext': 'regs: include xmm/ymm (currently '
-                                   'ignored)',
                     'kind': 'hook_add: api|addr',
                     'label': 'map/snapshot: cosmetic tag',
-                    'max_ins': 'run: instruction cap',
-                    'mode': 'shellcode|pe|module',
+                    'max_ins': 'run: instruction cap (0 = none)',
                     'n': 'step: number of instructions',
-                    'on': 'hook_add: pre|post',
-                    'path': 'load_pe or load_shellcode: local file path '
-                            '(orchestrator side)',
+                    'path': 'load_pe or load_shellcode: a name under '
+                            'artifacts/ or a full path on this side',
                     'pid': 'seed_from_target: target pid',
                     'prot': 'map: r/w/x combo (default rwx)',
                     'regions_json': 'seed_from_target: JSON list of '
@@ -139,8 +140,7 @@ HARVESTED: dict[str, dict[str, str]] = {'bp_manage': {'address': "int, hex strin
                     'snap_id': 'restore',
                     'target': 'seed_from_target: session view to read from '
                               '(defaults to `view`)',
-                    'tid': 'seed_from_target: target tid',
-                    'timeout_s': 'run: wall-clock cap',
+                    'timeout_s': 'run: seconds the whole run may take',
                     'until': 'run: halt at this VA',
                     'view': 'seed_from_target: user|kernel view'},
  'exec_manage': {'address': "call: function VA — int, '0x…', 'module+offset' "
@@ -164,9 +164,21 @@ HARVESTED: dict[str, dict[str, str]] = {'bp_manage': {'address': "int, hex strin
                  'stderr_path': 'run_detached: redirect stderr',
                  'stdout_path': 'run_detached: redirect stdout',
                  'tail_bytes': 'detached_tail: bytes of log end',
-                 'timeout_s': 'orchestrator-side call deadline (s)'},
+                 'run_as': "spawn verbs: '' = SYSTEM | 'user' = logged-in "
+                           "user's desktop | 'user_elevated' = as admin",
+                 'timeout_ms': 'run_*: agent-side kill timeout; sleep: how '
+                               'long (ms)',
+                 'timeout_s': 'orchestrator-side call deadline (s); sleep: '
+                              'how long (cap 50)'},
+ 'process_manage': {'all_matches': 'kill/suspend/resume by image=: act on '
+                                   'every match',
+                    'force': 'override the trust gate and the refusal for '
+                             "critical processes / pry's agents",
+                    'image': "exact image name, '.exe' optional "
+                             '(kill/suspend/resume/wait)'},
  'file_manage': {'bytes': 'tail: bytes from the file end',
-                 'context': 'grep_artifact: context lines per match',
+                 'context': 'search / grep_artifact: context lines per match '
+                            '(search: none unless passed)',
                  'decode': 'read: typed decode spec (same as memory_manage '
                            'read)',
                  'dump_type': 'dump_module: as_loaded | unrelocated',
@@ -174,22 +186,27 @@ HARVESTED: dict[str, dict[str, str]] = {'bp_manage': {'address': "int, hex strin
                  'follow_id': 'follow_poll/stop: the id from follow_start',
                  'follow_rotation': 'follow_start: reopen on size shrink',
                  'from_offset': 'follow_start: 0 = backfill tail, -1 = start '
-                                'at EOF',
+                                'at EOF. wait: 0 = existing content counts, '
+                                '-1 = only new, N = from byte N',
                  'from_seq': 'follow_poll: drain chunks since this seq',
                  'initial_tail_bytes': 'follow_start: EOF backfill bytes',
                  'kernel': 'dump_module: kernel module via '
                            'PsLoadedModuleList (driver required)',
-                 'length': 'read/read_artifact: bytes to read (0=to EOF, cap '
-                           '4 MiB)',
+                 'length': 'read: bytes (0=to EOF, cap 4 MiB); read_artifact: 0 = '
+                           'a ~16 KB page',
                  'line_align': 'tail/follow_*: skip partial first line',
-                 'max_bytes': 'follow_start: 0 = unlimited within duration_s',
+                 'local_path': 'orchestrator-side file; relative = under '
+                               'artifacts/',
+                 'max_bytes': 'follow_start: 0 = unlimited. read_artifact: '
+                              'answer byte budget, -1 = none',
                  'max_chunk_bytes': 'follow_start: max bytes per chunk',
-                 'max_matches': 'grep_artifact: match cap',
+                 'max_matches': 'grep_artifact: match cap; search: last N '
+                                'matches (50)',
                  'offset': 'read/read_artifact: byte offset',
                  'page': 'read_artifact: page index for .jsonl artifacts',
                  'page_size': 'read_artifact: rows per page for .jsonl (max '
                               '1000)',
-                 'pattern': 'grep_artifact: Python regex',
+                 'pattern': 'search / wait / grep_artifact: Python regex',
                  'poll_interval_ms': 'follow_start: agent poll interval '
                                      '(floor 10 ms)',
                  'quiesce': 'dump_module: suspend target for a consistent '
@@ -199,110 +216,16 @@ HARVESTED: dict[str, dict[str, str]] = {'bp_manage': {'address': "int, hex strin
                  'rule_path': 'yara: local rule file path',
                  'sha256': 'read_artifact: sha256 of the spilled artifact',
                  'side': "read: 'target'|'orchestrator'",
+                 'gone': 'wait: until the path no longer exists',
+                 'tail_bytes': 'read_artifact: last N bytes; search: how much '
+                               'of the file end to scan (64 MiB, max 1 GiB)',
+                 'tail_lines': 'read_artifact: last N lines / rows',
+                 'timeout_s': 'wait: seconds to block (default 30, cap 50)',
                  'view': "read: '' uses cfg.file_manage_default_view "
                          "(defaults to 'auto'). 'auto'=text when the data "
                          "sniffs as text, else hex; 'text'=force text "
                          "(not_text on binary); 'hex'=hex only; "
                          "'both'=hex+ascii+text (pre-PR#1 shape);..."},
- 'memory_manage': {'access': "watch(mode='hw'): DR access filter — 'write' | "
-                             "'rw' (reads alone aren't observable on x86)",
-                   'address': "int, '0x...' hex, or 'module+offset'",
-                   'allow_fault': 'kernel read: permit driver soft-fault of '
-                                  'non-resident pages — keep OFF for blind '
-                                  'probing',
-                   'allow_map_write': 'physical write: opt into the '
-                                      'MmMapIoSpaceEx path',
-                   'allow_mmio': 'physical read: opt into out-of-RAM reads '
-                                 '(MMIO / firmware ROM). Default-deny — the '
-                                 "driver refuses with kind='mmio_blocked'. "
-                                 'WARNING: PCI device MMIO can wedge the '
-                                 'box; prefer the hv UC-alias path for '
-                                 'device inspection.',
-                   'arch': 'disasm/assemble: x64|x86',
-                   'base': 'pattern_scan start (alias for address)',
-                   'bytes_hex': 'disasm: raw hex buffer (no target contact)',
-                   'code': 'assemble: source (labels allowed)',
-                   'compact': 'modules: name/base/size only',
-                   'count': 'disasm: max instructions',
-                   'data_hex': 'write payload as hex',
-                   'decode': "read: typed decode — 'u64[4]' shorthand or "
-                             "{'type','module'}",
-                   'detail': 'disasm: attach cs.detail (legacy bool); '
-                             "read/scan/inventory verbs: 'complete' "
-                             "(default) or 'summary' evidence detail",
-                   'dry_run': 'assemble: refuse write unless false',
-                   'expect_ascii': 'follow_chain: fail-fast if the terminal '
-                                   'read is not printable ASCII',
-                   'expect_module': 'follow_chain: fail-fast if the terminal '
-                                    "pointer falls outside this module's VA "
-                                    'range',
-                   'expect_nonzero': 'follow_chain: fail-fast if any hop '
-                                     'deref is 0',
-                   'fields': 'server-side row projection',
-                   'filter': 'row filter — name substring or {field: value} '
-                             'dict',
-                   'force_recheck': 'modules + verify_signatures: bypass the '
-                                    "agent's signer LRU cache and run a "
-                                    'fresh WinVerifyTrust probe on every '
-                                    'path.',
-                   'from_va': 'read+space=physical: VA to translate first',
-                   'include_ascii': 'read+decode: also emit the ASCII '
-                                    'preview',
-                   'max_blocks': 'heaps: per-heap block cap',
-                   'mode': "watch: 'poll' (orchestrator-side polling; "
-                           "default) or 'hw' (driver-managed DR0..DR3 slot, "
-                           'DRIVER ABI v14+)',
-                   'module': 'imports/exports: module basename or full path',
-                   'name_glob': 'modules: case-insensitive name glob',
-                   'name_regex': 'modules: case-insensitive name regex',
-                   'needles': 'leak_scan: byte needles — raw ASCII, or '
-                              "'hex:4D5A...' prefix for binary strings",
-                   'offsets': 'follow_chain: hop offsets added before each '
-                              'deref (last hop stops before the final deref '
-                              'and reads terminal_size bytes instead)',
-                   'partial': 'kernel read: per-4KB partial walk (stop at '
-                              'first hole)',
-                   'path_contains': 'modules: substring on the full path',
-                   'pattern': "IDA-style pattern '4D 5A ?? 90'",
-                   'preempt_ok': "watch(mode='hw'): when every DR slot is in "
-                                 'use, preempt the oldest existing watch '
-                                 '(never a plain bp_manage breakpoint). '
-                                 'Default = fail with device-busy instead',
-                   'reads': 'read: batch {va,size,decode?} list',
-                   'resolve_physical': 'read: VA->PA->physical shortcut',
-                   'resolve_symbols': 'disasm: annotate operands as '
-                                      'module+offset',
-                   'scan_id': 'scan job id from scan_start',
-                   'scopes': 'leak_scan: scopes to sweep. Any of '
-                             "'kernel_pool', 'module_data', 'per_process'; "
-                             "default = ['kernel_pool','module_data']",
-                   'sections': 'pattern_scan/scan_start: PE section names to '
-                               'scan',
-                   'slot': "watch(mode='hw'): DR slot 0..3; 0xFF (default) "
-                           'lets the driver pick a free slot per (pid, tid)',
-                   'space': 'user|kernel|physical; kernel=true is a legacy '
-                            'alias',
-                   'summary': 'list verbs: compact summary block',
-                   'syntax': 'disasm: intel|att',
-                   'terminal_size': 'follow_chain: bytes to read at the '
-                                    'chain tail (0 skips the terminal read)',
-                   'tid': "watch(mode='hw'): tid filter — 0 arms every "
-                          'thread of the pid (incl. threads created later)',
-                   'timeout_s': 'per-call gRPC timeout (s)',
-                   'value': 'resolve: module+offset or absolute VA; dt: type '
-                            'name',
-                   'verify': 'write: atomic write-then-readback',
-                   'verify_signatures': 'modules: attach signer / '
-                                        'signing_level / is_signed / catalog '
-                                        '/ signer_cache_hit columns via a '
-                                        'batched WinVerifyTrust probe. Off '
-                                        'by default — the default modules '
-                                        'response is bit-identical to '
-                                        'pre-shape (do-not-break...',
-                   'want_blocks': 'heaps: per-block detail',
-                   'want_names': 'handles: resolve object names (slow)',
-                   'write_to': 'assemble: write bytes at this VA (needs '
-                               'dry_run=false)'},
  'script_manage': {'params_json': 'params, validated against plugin.yaml'}}
 
 COMMON: dict[str, str] = {
@@ -329,32 +252,59 @@ OVERLOADED: dict[str, dict[str, str]] = {
         "sym_kind": "search: function, data, public (comma-separated)",
         "decorated": "search: return decorated names (for applying to IDA)",
     },
+    # every listed memory_manage param (its optional settings are explained by
+    # the verb help, mem/_action_help.py)
     "memory_manage": {
-        "value": ("write/value_scan: the value; resolve: module+offset or "
-                  "VA; dt: type name; walk_list: next-pointer offset "
-                  "(prefer next_offset=)"),
-        "count": ("disasm: max instructions; read_qwords: qword count; "
-                  "walk_list: max nodes (prefer max_hops=)"),
-        "module": ("module basename for module-relative verbs; watch_stop: "
-                   "watch id (prefer watch_id=)"),
-        "filter": ("row filter (substring or {field: substring}); watch: "
-                   "tag (prefer tag=); resolve_range/dps: also selects "
-                   "the row kind"),
-        "timeout_s": ("per-call agent timeout in seconds; watch: poll "
-                      "interval (prefer interval_s=)"),
-        "max_results": ("row cap for scans/lists; watch: event cap and "
-                        "duration (prefer max_events=)"),
-        "size": "bytes to read/scan; walk_list: bytes decoded per node",
-        "base": "scan start (alias for address); heap_info: heap base",
-        "include_ascii": ("read+decode: also emit the ASCII preview "
-                          "(also adds ASCII mirrors to the envelope)"),
-        "want_blocks": "heaps/heap_info: include per-block detail",
+        "pid": "target process id; needed when space='user'",
+        "address": "int, '0x..', 'module+0xN' or 'module!export'",
+        "base": "same forms as address= (range start); heap_info: only this heap",
+        "size": ("bytes; alloc/protect: 0 = 4096; scan_start needs it; "
+                 "dissect: max 65536; walk_list: per node"),
+        "space": "'user' (default) | 'kernel' | 'physical'",
+        "module": "module file name, e.g. 'ntoskrnl.exe'",
+        "path": "local image file for symbol/type lookup",
+        "data_hex": "write/inject: bytes as hex, e.g. '9090'",
+        "value": ("value_scan/next_scan: value to match; resolve: "
+                  "'module!symbol' or VA; dt: type name"),
+        "value_type": "int8..int64, uint8..uint64, float, double, string, utf16",
+        "op": ("eq,lt,gt,between,unknown; next_scan also (un)changed, "
+               "increased, decreased, increased_by, decreased_by"),
+        "pattern": "bytes to find, e.g. '4D 5A ?? 9?'",
+        "pattern_hex": "raw hex instead of pattern= (wildcards via mask=)",
+        "mask": "for pattern_hex, per byte: 'x' = match, '?' = any",
+        "sections": "PE sections of module=, e.g. '.data,.rdata' or '!exec'",
+        "scope": ("'heap' (private memory except stacks), 'stack', 'image' "
+                  "or 'all'"),
+        "writable": "scan only writable pages",
+        "scan_id": "from scan_start or value_scan",
+        "map_id": "from pointer_map_create or pointer_map_load",
+        "map_id_b": "pointer_map_diff: the second map",
+        "target_va": "pointer_scan: address the chains must reach",
+        "offsets": ("follow_chain: one per pointer read; with terminal_size "
+                    "the last is only added (0 = read there)"),
+        "base_vas": "dissect_compare: instance addresses, max 32",
+        "window_size": "dissect_compare: bytes per instance, max 65536",
+        "vas": "heap_attrib: addresses (int or '0x..') to attribute",
+        "needles": "leak_scan: text needles, or 'hex:4D5A..' for bytes",
+        "code": "assemble: source (labels allowed)",
+        "bytes_hex": "disasm: raw hex buffer (no target contact)",
+        "write_to": "assemble: write here (needs options dry_run=false)",
+        "reads": "read: batch [{va, size, decode?}]",
+        "count": "disasm: instructions; read_qwords: qwords",
+        "protect": "Win32 PAGE_*: 0x04 RW (alloc default), 0x20 RX (inject)",
+        "sha256": "inject: stored artifact instead of data_hex=",
+        "remote_path": "pointer_map_save/load: file path on the target",
+        "max_results": "row cap (default 64; value_scan 4096)",
+        "filter": ("row filter (substring or {field: substring}); "
+                   "resolve_range/dps: also the row kind"),
+        "detail": "'summary' or 'complete'; disasm: true adds operand detail",
+        "timeout_s": "agent call timeout in seconds",
+        "force": ("override the machine-trust gate; inject: also try when the "
+                  "target blocks dynamic code"),
     },
     "kernel_manage": {
-        "module": ("pool_scan: pool tag (prefer tag=); struct_read: "
-                   "module that owns type_name"),
-        "protect": ("pool_scan: content offset into each allocation "
-                    "(prefer content_offset=)"),
+        "module": "struct_read: module that owns type_name",
+        "protect": "not used; pool_scan takes content_offset=",
         "size": "pool_scan: content window bytes (required with pattern)",
         "pattern": "pool_scan: IDA-style hex pattern '48 8B ?? 05' (bytes, not text)",
         "name": COMMON["name"],
@@ -362,6 +312,15 @@ OVERLOADED: dict[str, dict[str, str]] = {
     "desktop_manage": {
         "mode": ("click: 'click' (default) | 'down' | 'up' - press or "
                  "release only; the mouse button is button="),
+        "hwnd": ("window handle '0x...'; click: x,y become coordinates in "
+                 "its client area; scroll: at its centre"),
+        "x": ("screen x; -1 with y=-1 = the current cursor (click with "
+              "hwnd=: client-area x)"),
+        "y": "screen y (click with hwnd=: client-area y)",
+        "dy": "scroll: wheel notches, >0 down",
+        "dx": "scroll: wheel notches, >0 right",
+        "gone": "wait_window: wait until no window matches",
+        "timeout_s": "wait_window: seconds to wait (default 30, cap 50)",
     },
     "target_manage": {
         "samples": ("recent_ops/timeline: row cap; parity: number of "
@@ -431,6 +390,11 @@ TYPED: dict[tuple[str, str], dict[str, Any]] = {
                                 {"type": "array"}],
                       "description": ("typed decode: 'u64[4]' shorthand, "
                                       "{type, module} or a field list")},
+    ("memory_manage", "decode"): {
+        "anyOf": [{"type": "string"}, {"type": "object"}, {"type": "array"}],
+        "description": ("'u64[4]' style (u8..u64, i8..i64, ptr, f32, f64, "
+                        "cstr, wstr, utf8, utf16le), {type, module} or a "
+                        "list")},
     ("*", "align"): {**_INT_OR_STR,
                      "description": "scan alignment in bytes, or 'auto'"},
     ("*", "value_hi"): {**_NUM_OR_STR,

@@ -25,140 +25,12 @@
 #include <fstream>
 #include <cctype>
 #include <chrono>
-#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 namespace pry {
-
-namespace {
-
-// per-pid LRU of HeapAttrib indices.
-// Shared across all MemorySvc calls on this process (there is one
-// MemorySvc singleton per agent). Guarded by a single mutex — the
-// index-build itself is CPU/IO heavy and release-reacquire inside
-// LookupByVA would just thrash. Callers hold the lock through the
-// batch lookup; batches are capped at HEAPATTRIB_MAX_VAS so the
-// critical section stays bounded.
-class HeapAttribCache {
-public:
-    static HeapAttribCache& Instance() {
-        static HeapAttribCache g;
-        return g;
-    }
-
-    // Returns a pointer to the (owning-list-stable) index for `pid`,
-    // rebuilding when TTL / committed-sum / refresh demands it.
-    // ``from_cache`` is set true only when no rebuild was performed.
-    // Returns nullptr and sets `err` on build failure; in that case
-    // the entry is evicted so the next call retries.
-    pry::pe::HeapIndex* GetOrBuild(uint32_t pid,
-                                      pry::pe::UserReadFn user_read,
-                                      bool refresh, bool& from_cache,
-                                      std::string& err)
-    {
-        from_cache = false;
-        err.clear();
-        auto now = Now();
-        // Lookup by pid.
-        // ``by_pid_`` maps pid -> list iterator; that list owns
-        // std::unique_ptr<HeapIndex>. So ``it->second`` is a list
-        // iterator, ``*it->second`` is ``unique_ptr<HeapIndex>&``, and
-        // we have to double-deref (or go through ``->``) to touch the
-        // actual HeapIndex fields.
-        auto it = by_pid_.find(pid);
-        if (it != by_pid_.end() && !refresh) {
-            pry::pe::HeapIndex& entry = **it->second;
-            const uint64_t age = now - entry.built_ms;
-            if (age <= pry::pe::HEAPATTRIB_TTL_MS) {
-                // Committed-sum delta probe. A lightweight
-                // want_blocks=false WalkHeaps summarises committed
-                // bytes without re-indexing; if the delta exceeds
-                // max(1 MiB, 1%) rebuild.
-                std::vector<pry::pe::HeapRow> probe;
-                std::string probe_err;
-                if (pry::pe::WalkHeaps(pid, /*want_blocks=*/false,
-                                          /*max_blocks=*/0,
-                                          user_read, probe, probe_err)) {
-                    uint64_t probe_sum = 0;
-                    for (const auto& r : probe) probe_sum += r.committed;
-                    const uint64_t delta =
-                        (probe_sum > entry.committed_sum)
-                            ? (probe_sum - entry.committed_sum)
-                            : (entry.committed_sum - probe_sum);
-                    const uint64_t one_pct = entry.committed_sum / 100;
-                    const uint64_t threshold =
-                        pry::pe::HEAPATTRIB_DELTA_BYTES > one_pct
-                            ? pry::pe::HEAPATTRIB_DELTA_BYTES
-                            : one_pct;
-                    if (delta <= threshold) {
-                        // Still fresh. Promote to MRU and return.
-                        Promote(it);
-                        from_cache = true;
-                        return (*it->second).get();
-                    }
-                }
-                // Probe failed or delta tripped: fall through to rebuild.
-            }
-        }
-        // Rebuild.
-        auto fresh = std::make_unique<pry::pe::HeapIndex>();
-        if (!pry::pe::BuildHeapIndex(pid, user_read, *fresh, err)) {
-            // Evict any stale entry so the next call retries.
-            if (it != by_pid_.end()) Evict(it);
-            return nullptr;
-        }
-        // Preserve a monotonic epoch across rebuilds for the same pid.
-        uint32_t next_epoch = 1;
-        if (it != by_pid_.end()) {
-            next_epoch = (*it->second)->epoch + 1;
-            Evict(it);
-        }
-        fresh->epoch = next_epoch;
-        // Install.
-        order_.push_front(std::move(fresh));
-        by_pid_[pid] = order_.begin();
-        // Cap.
-        while (order_.size() > pry::pe::HEAPATTRIB_LRU_CAP) {
-            auto& last = order_.back();
-            by_pid_.erase(last->pid);
-            order_.pop_back();
-        }
-        return order_.front().get();
-    }
-
-    std::mutex& Mutex() { return mu_; }
-
-private:
-    using ListT = std::list<std::unique_ptr<pry::pe::HeapIndex>>;
-    using IterT = ListT::iterator;
-
-    uint64_t Now() {
-        using namespace std::chrono;
-        return (uint64_t)duration_cast<milliseconds>(
-                   steady_clock::now().time_since_epoch()).count();
-    }
-
-    void Promote(std::unordered_map<uint32_t, IterT>::iterator it) {
-        // Splice the matching node to the front; iterator in by_pid_
-        // stays valid since std::list.splice preserves iterators.
-        order_.splice(order_.begin(), order_, it->second);
-    }
-
-    void Evict(std::unordered_map<uint32_t, IterT>::iterator it) {
-        order_.erase(it->second);
-        by_pid_.erase(it);
-    }
-
-    std::mutex mu_;
-    ListT order_;                        // front = MRU, back = LRU
-    std::unordered_map<uint32_t, IterT> by_pid_;
-};
-
-} // namespace
 
 // ---------------------------------------------------------------------------
 // v11 ThreadList — per-thread inventory via NtQuerySystemInformation(
@@ -1107,8 +979,7 @@ public:
             MemReaderCtx c{&drv_};
             return UserMemReadFn(&c, p, a, d, l);
         };
-        if (!pry::pe::WalkHeaps(req->pid(), req->want_blocks(), req->max_blocks(),
-                                    user_read, rows, err)) {
+        if (!pry::pe::WalkHeaps(req->pid(), user_read, rows, err)) {
             FillStatus(resp, err.empty() ? "heap walk failed" : err);
             return grpc::Status::OK;
         }
@@ -1118,13 +989,7 @@ public:
             he->set_flags(r.flags);
             he->set_base(r.base);
             he->set_committed(r.committed);
-            he->set_reserved(r.reserved);
-            for (const auto& b : r.blocks) {
-                auto* bp = he->add_blocks();
-                bp->set_address(b.address);
-                bp->set_size(b.size);
-                bp->set_flags(b.flags);
-            }
+            he->set_allocated(r.allocated);
         }
         FillStatus(resp, "");
         return grpc::Status::OK;
@@ -1829,150 +1694,6 @@ public:
         resp->set_count((UINT32)entries.size());
         resp->set_truncated(truncated != 0);
         FillStatus(resp, "");
-        return grpc::Status::OK;
-    }
-
-    // segment-heap decode via a hardcoded
-    // 26100/26200 offset table + pattern-scan fallback. The agent view
-    // uses the driver's PRY_IOCTL_USER_MEM_READ as the UserReadFn so
-    // PPL targets still see heap internals (the slice doc's PPL
-    // asymmetry: umagent fails ACCESS_DENIED, agent succeeds).
-    //
-    // The full decoder (SegContexts walk, _HEAP_PAGE_RANGE_DESCRIPTOR
-    // classification, LFH bucket enumeration) lands with dyn-data Wave
-    // 3; this build ships the honest scaffold so the capability shows up at
-    // the right verb with the right coverage shape — ``coverage='partial'``
-    // + ``warnings='dyn_data_wave_3_pending'`` on every row.
-    grpc::Status HeapInfo(::grpc::ServerContext* ctx,
-                           const HeapInfoRequest* req,
-                           HeapInfoResponse* resp) override
-    {
-        auto auth = CheckAuth(ctx, cfg_.token);
-        if (!auth.ok()) return auth;
-
-        if (req->pid() == 0) {
-            FillStatus(resp,
-                        "heap_info: pid > 0 required (segment-heap decode "
-                        "is per-process)");
-            resp->set_coverage("partial");
-            resp->set_hint("bad_arg");
-            return grpc::Status::OK;
-        }
-        // Wave 3 dyn-data (`comm/abi/dyn.h` empty) is the primary input
-        // for the signed segment-heap offset table. Until it lands the
-        // walker degrades to the pattern-scan fallback, which lives
-        // out-of-service in `agent/src/pe/heap_walker.cpp` (shared with
-        // the umagent view). The service entry stays live so callers
-        // can probe for the feature by observing the ``partial`` +
-        // ``warnings='dyn_data_wave_3_pending'`` envelope — same contract
-        // the SI #3 WaitInfo IOCTL uses while Wave 3 is in flight.
-        resp->set_coverage("partial");
-        resp->set_hint("dyn_data_wave_3_pending");
-        FillStatus(resp, "");
-        return grpc::Status::OK;
-    }
-
-    // VA -> heap allocation. See the
-    // HeapAttribCache above for the TTL/committed-sum/refresh contract.
-    grpc::Status HeapAttribLookup(::grpc::ServerContext* ctx,
-                                  const HeapAttribRequest* req,
-                                  HeapAttribResponse* resp) override
-    {
-        auto auth = CheckAuth(ctx, cfg_.token);
-        if (!auth.ok()) return auth;
-
-        if (req->pid() == 0) {
-            resp->mutable_status()->set_ok(false);
-            resp->mutable_status()->set_error(
-                "heap_attrib: pid > 0 required");
-            resp->mutable_status()->set_errno_code(1);
-            resp->mutable_status()->set_kind("bad_arg");
-            return grpc::Status::OK;
-        }
-        const int n = req->vas_size();
-        if (n == 0) {
-            resp->mutable_status()->set_ok(false);
-            resp->mutable_status()->set_error(
-                "heap_attrib: vas must contain at least one VA");
-            resp->mutable_status()->set_errno_code(1);
-            resp->mutable_status()->set_kind("bad_arg");
-            return grpc::Status::OK;
-        }
-        if ((uint32_t)n > pry::pe::HEAPATTRIB_MAX_VAS) {
-            resp->mutable_status()->set_ok(false);
-            resp->mutable_status()->set_error(
-                "heap_attrib: vas exceeds per-call cap (" +
-                std::to_string(pry::pe::HEAPATTRIB_MAX_VAS) + ")");
-            resp->mutable_status()->set_errno_code(1);
-            resp->mutable_status()->set_kind("too_many_vas");
-            return grpc::Status::OK;
-        }
-
-        pry::pe::UserReadFn user_read =
-            [this](uint32_t p, uint64_t a, void* d, size_t l) -> bool {
-                MemReaderCtx c{&drv_};
-                return UserMemReadFn(&c, p, a, d, l);
-            };
-
-        auto& cache = HeapAttribCache::Instance();
-        std::lock_guard<std::mutex> lk(cache.Mutex());
-        bool from_cache = false;
-        std::string err;
-        auto* idx = cache.GetOrBuild(req->pid(), user_read, req->refresh(),
-                                     from_cache, err);
-        if (!idx) {
-            resp->mutable_status()->set_ok(false);
-            resp->mutable_status()->set_error(
-                err.empty() ? "heap walk failed" : err);
-            resp->mutable_status()->set_errno_code(1);
-            // When the index build yields NO intervals (PEB fallback /
-            // debug-info API refused) we still report the rebuild
-            // outcome via a success path below. Build FAILURE is a
-            // distinct failure mode.
-            resp->mutable_status()->set_kind("heap_walk_failed");
-            return grpc::Status::OK;
-        }
-        // PEB-fallback path: idx->ivals is empty. Return per-VA
-        // records with found=false; callers map this to the
-        // ``heap_blocks_unavailable`` orchestrator slug when the whole
-        // batch misses (see plan §7.7). Keep index_from_cache honest.
-        for (int i = 0; i < n; ++i) {
-            uint64_t va = req->vas(i);
-            auto* rec = resp->add_records();
-            rec->set_va(va);
-            uint64_t seg = 0, heap = 0;
-            uint32_t flags = 0;
-            const auto* blk = pry::pe::LookupByVA(*idx, va, &seg,
-                                                      &heap, &flags);
-            if (blk) {
-                rec->set_found(true);
-                rec->set_heap_handle(heap);
-                rec->set_segment_base(seg);
-                rec->set_chunk_base(blk->address);
-                rec->set_chunk_size(blk->size);
-                rec->set_flags(flags);
-                // size_class: smallest power-of-2 >= chunk_size.
-                uint32_t cls = 0;
-                if (blk->size > 0) {
-                    cls = 1;
-                    while ((uint64_t)cls < blk->size) {
-                        if (cls & 0x80000000u) { cls = 0; break; }
-                        cls <<= 1;
-                    }
-                }
-                rec->set_size_class(cls);
-            }
-        }
-        resp->set_index_from_cache(from_cache);
-        resp->set_cache_epoch(idx->epoch);
-        // cache_age_ms = now - built_ms (monotonic).
-        using namespace std::chrono;
-        const uint64_t now = (uint64_t)duration_cast<milliseconds>(
-            steady_clock::now().time_since_epoch()).count();
-        resp->set_cache_age_ms(now >= idx->built_ms
-                                   ? now - idx->built_ms : 0);
-        resp->set_cache_committed_sum(idx->committed_sum);
-        resp->mutable_status()->set_ok(true);
         return grpc::Status::OK;
     }
 

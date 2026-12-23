@@ -32,14 +32,27 @@ std::string WindowTreeProto(HWND root, DWORD pidFilter, int maxDepth, bool inclu
 namespace {
 
 // Resolve a capture target when only a filter was given.
-// Precedence: exact pid > title substring > process image name; picks the
-// topmost visible, non-cloaked, non-zero-size match (EnumWindows order).
+// Precedence: exact pid > title substring > process image name, without case;
+// picks the topmost visible, non-cloaked, non-zero-size match (top-level walk
+// order), and a minimized one only when no other matches.
 struct ResolveCtx {
     const wchar_t* title = nullptr;   // substring or nullptr
     const wchar_t* proc = nullptr;    // substring or nullptr
     DWORD pid = 0;
     HWND found = nullptr;
+    HWND minimized = nullptr;
 };
+
+// A matching window: true to keep looking.
+BOOL Take(ResolveCtx* r, HWND hwnd)
+{
+    if (IsIconic(hwnd)) {
+        if (!r->minimized) r->minimized = hwnd;
+        return TRUE;
+    }
+    r->found = hwnd;
+    return FALSE;
+}
 
 BOOL CALLBACK ResolveWndProc(HWND hwnd, LPARAM lp)
 {
@@ -62,12 +75,11 @@ BOOL CALLBACK ResolveWndProc(HWND hwnd, LPARAM lp)
         if (pid != r->pid) {
             return TRUE;
         }
-        r->found = hwnd;
-        return FALSE;
+        return Take(r, hwnd);
     }
     wchar_t title[512]{};
     GetWindowTextW(hwnd, title, 512);
-    if (r->title && !wcsstr(title, r->title)) {
+    if (r->title && !ContainsNoCase(title, r->title)) {
         return TRUE;
     }
     if (r->proc) {
@@ -77,16 +89,14 @@ BOOL CALLBACK ResolveWndProc(HWND hwnd, LPARAM lp)
         if (!QueryProcessImage(pid, name, full)) {
             return TRUE;
         }
-        if (name.find(r->proc) == std::wstring::npos &&
-            full.find(r->proc) == std::wstring::npos) {
+        if (!ContainsNoCase(name, r->proc) && !ContainsNoCase(full, r->proc)) {
             return TRUE;
         }
     }
     if (!r->title && !r->proc) {
         return TRUE;
     }
-    r->found = hwnd;
-    return FALSE;
+    return Take(r, hwnd);
 }
 
 } // namespace
@@ -153,17 +163,29 @@ int RunScreenWorkerCli(int argc, char** argv)
         r.title = titleSubstr.empty() ? nullptr : titleSubstr.c_str();
         r.proc = procSubstr.empty() ? nullptr : procSubstr.c_str();
         r.pid = targetPid;
-        EnumWindows(ResolveWndProc, (LPARAM)&r);
-        targetHwnd = r.found;
+        // The two-walk union, so an immersive (UWP) app's window resolves
+        // too; EnumWindows alone never offers it.
+        for (const auto& t : CollectTopLevelWindows().windows) {
+            if (!ResolveWndProc(t.hwnd, (LPARAM)&r)) {
+                break;
+            }
+        }
+        targetHwnd = r.found ? r.found : r.minimized;
     }
 
     std::vector<uint8_t> pngBytes;
     std::string jsonMeta;
     uint32_t w = 0, h = 0;
     bool ok = false;
+    uint32_t failure = SCREEN_FAILED;   // what to report when !ok
 
     if (mode == "window") {
-        if (targetHwnd) {
+        if (!targetHwnd || !IsWindow(targetHwnd)) {
+            failure = SCREEN_NO_MATCH;
+        } else if (IsIconic(targetHwnd)) {
+            failure = SCREEN_MINIMIZED;   // it would give a stale or black frame
+        } else {
+            failure = SCREEN_CAPTURE_FAILED;
             ok = CaptureWindowWgc(targetHwnd, pngBytes, w, h);
         }
     } else if (mode == "list") {
@@ -188,9 +210,16 @@ int RunScreenWorkerCli(int argc, char** argv)
         // pid filters the listing in list mode too (it used to be forced
         // to 0 there, so desktop_manage(windows, pid=…) returned every
         // process's windows); a desktop capture still lists everything.
-        const DWORD listPid = (mode == "window" || mode == "list") ? targetPid : 0;
+        DWORD listPid = (mode == "window" || mode == "list") ? targetPid : 0;
+        std::wstring listProc = procSubstr, listQuery = query;
+        if (mode == "window" && !ok) {
+            // nothing captured: list everything there is to pick from
+            listPid = 0;
+            listProc.clear();
+            listQuery.clear();
+        }
         const bool walk = mode == "list";
-        jsonMeta = EnumerateWindowsJson(listPid, procSubstr, query,
+        jsonMeta = EnumerateWindowsJson(listPid, listProc, listQuery,
                                         includeHidden, includeDetails,
                                         walk && includeChildren, walk && includeProps,
                                         maxDepth);
@@ -198,7 +227,7 @@ int RunScreenWorkerCli(int argc, char** argv)
 
     ScreenIpcHeader hdr{};
     hdr.magic = SCREEN_IPC_MAGIC;
-    hdr.status = ok ? 0 : 1;
+    hdr.status = ok ? SCREEN_OK : failure;
     hdr.width = w;
     hdr.height = h;
     hdr.png_len = (uint32_t)pngBytes.size();

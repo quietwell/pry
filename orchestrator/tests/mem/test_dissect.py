@@ -23,19 +23,18 @@ if str(_ORCH_DIR) not in sys.path:
 from src.pry.mcp.tools.mem.dissect import (  # noqa: E402
     DISSECT_MAX_BYTES,
     DISSECT_MAX_ROWS,
-    SCORE_PTR_MOD_EXEC,
-    SCORE_PTR_MAPPED_ANY,
-    SCORE_UTF16_16W,
-    SCORE_UTF16_8W,
-    SCORE_ASCII_16B,
     SCORE_ASCII_8B,
-    SCORE_F64,
+    SCORE_ASCII_16B,
     SCORE_F32,
+    SCORE_F64,
+    SCORE_PTR_MAPPED_ANY,
+    SCORE_PTR_MOD_EXEC,
+    SCORE_UTF16_8W,
+    SCORE_UTF16_16W,
     _classify_pointer,
     _decode_slot,
     dissect_decode,
 )
-
 
 # ------------------------------------------------- pointer classification ---
 

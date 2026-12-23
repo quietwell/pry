@@ -17,10 +17,8 @@ zero-fills the refused pages, and reports them under ``salvage.holes``.
 from __future__ import annotations
 
 import pytest
-
-from _multi_fakes import (_RichFakeAgentClient, _build_ctx_and_server,
-                          _call_as)
-from _pefixture import build_pe, TEXT_RVA, SEC_RAW
+from _multi_fakes import _build_ctx_and_server, _call_as, _RichFakeAgentClient
+from _pefixture import SEC_RAW, TEXT_RVA, build_pe
 
 pytest.importorskip("capstone")
 

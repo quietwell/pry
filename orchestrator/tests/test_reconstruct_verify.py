@@ -22,8 +22,7 @@ from pry.analysis import pe  # noqa: E402
 from pry.analysis.engine import ImageView  # noqa: E402
 from pry.reconstruct.harness import Side  # noqa: E402
 from pry.reconstruct.signature import parse_signature  # noqa: E402
-from pry.reconstruct.verify import (VerifyOptions, run_call,  # noqa: E402
-                                       run_verify)
+from pry.reconstruct.verify import VerifyOptions, run_call, run_verify  # noqa: E402
 
 API = {"KERNEL32.dll": ["GetTickCount", "Sleep"]}
 

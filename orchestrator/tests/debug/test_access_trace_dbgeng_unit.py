@@ -6,14 +6,21 @@ surface, drive the driver end-to-end through the registry, assert:
   * No `allow_hw_bp_hook` requirement (dbgeng works regardless).
   * ``bp_manage.remove`` fires on stop.
   * DebugEvent filter rejects foreign ``bp_id`` events.
+
+The fake carries only methods ``AgentClient`` really has (checked below) and
+renders events as the client does: dicts, published on ``client.bus``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import types
 
 import pytest
+
+from pry.agent_client import AgentClient
+from pry.agent_client.events import Event, EventBus
 
 pytest.importorskip(
     "capstone",
@@ -23,27 +30,11 @@ pytest.importorskip(
 from pry.mcp.tools.debug import access_trace as at  # noqa: E402
 
 
-class _FakeDebugEventStream:
-    """Async iterator yielding ``DebugEvent`` namespaces."""
-
-    def __init__(self, events):
-        self._events = list(events)
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if not self._events:
-            raise StopAsyncIteration
-        return self._events.pop(0)
-
-
 def _debug_event(**over):
     base = dict(kind="BREAKPOINT_HW", bp_id=0, pid=100, tid=200,
-                address=0x7ffe_0000, dropped=False, seq=0,
-                dropped_count=0)
+                address=0x7ffe_0000, seq=0)
     base.update(over)
-    return types.SimpleNamespace(**base)
+    return base
 
 
 class _DbgFakeClient:
@@ -57,13 +48,27 @@ class _DbgFakeClient:
         self._bp_id = bp_id
         self._stack = stack or {"kernel_frames": [],
                                  "user_frames": [{"rip": 0x7ffe_0000}]}
+        self.bus = EventBus()
         self.attached = []
         self.bp_added = []
         self.bp_removed = []
+        self.detached = 0
+        self._active_pid = 0
 
-    async def debug_attach(self, pid, **kw):
-        self.attached.append({"pid": pid, **kw})
-        return {"ok": True, "pid": pid, "monitor": bool(kw.get("monitor"))}
+    async def debug_status(self, include_context=False):
+        return {"ok": True, "state": {"active": bool(self._active_pid),
+                                      "pid": self._active_pid, "seq": 0,
+                                      "rip": "0x0"}}
+
+    async def debug_attach(self, pid, monitor=False):
+        self.attached.append({"pid": pid, "monitor": monitor})
+        self._active_pid = pid
+        return {"ok": True, "pid": pid, "monitor": bool(monitor)}
+
+    async def debug_detach(self, kill=False):
+        self.detached += 1
+        self._active_pid = 0
+        return {"ok": True}
 
     async def bp_add(self, *, kind, address, size, access, pid, tid,
                       via_debugger=False):
@@ -76,8 +81,10 @@ class _DbgFakeClient:
         self.bp_removed.append(bp_id)
         return {"ok": True}
 
-    def debug_stream_events(self, duration_ms=0):
-        return _FakeDebugEventStream(self._events)
+    async def debug_events(self, from_seq=0):
+        for d in self._events:
+            self.bus.publish(Event(kind="debug", data=d))
+            yield d
 
     async def debug_regs(self, tid=0):
         return dict(self._regs)
@@ -130,6 +137,12 @@ def _reset_registry():
     at._reset_for_tests()
 
 
+def test_fake_has_only_real_client_methods():
+    names = [n for n, v in vars(_DbgFakeClient).items()
+             if not n.startswith("_") and inspect.isfunction(v)]
+    assert names and not [n for n in names if not hasattr(AgentClient, n)]
+
+
 async def test_dbgeng_hit_records_and_bp_remove():
     bp_id = 77
     events = [
@@ -152,6 +165,7 @@ async def test_dbgeng_hit_records_and_bp_remove():
     job = await _wait_for_state(r["job_id"], "ready")
     assert job["hits_so_far"] == 2
     assert c.bp_removed == [bp_id]
+    assert c.detached == 1
     assert c.attached and c.attached[0].get("monitor") is True
     assert c.bp_added and c.bp_added[0]["kind"] == "hw"
 
@@ -200,16 +214,12 @@ async def test_dbgeng_filters_non_hw_bp_kinds():
 
 
 async def test_dbgeng_stop_calls_bp_remove():
-    class _SlowStream:
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            await asyncio.sleep(1.0)
-            raise StopAsyncIteration
+    async def _silent(from_seq=0):
+        await asyncio.sleep(10.0)
+        yield {}
 
     c = _DbgFakeClient(events=[], bp_id=88)
-    c.debug_stream_events = lambda duration_ms=0: _SlowStream()
+    c.debug_events = _silent
     ctx = _DbgFakeCtx(c)
     r = await at.at_start(
         ctx, c=c, view="lab.user", owner="tests", name="lab.user",
@@ -222,6 +232,7 @@ async def test_dbgeng_stop_calls_bp_remove():
     stop = await at.at_cancel(ctx, c=c, job_id=r["job_id"])
     assert stop["state"] == "cancelled"
     assert c.bp_removed == [88]
+    assert c.detached == 1
 
 
 async def test_dbgeng_hit_carries_bp_id():

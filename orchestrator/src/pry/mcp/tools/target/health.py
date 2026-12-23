@@ -33,9 +33,8 @@ import re
 from collections import deque
 from typing import Any
 
-from ..common import *  # noqa: F401,F403 — closure helpers (_j, ...)
 from ..._artifacts import listing_leaf
-
+from ..common import *  # noqa: F401,F403 — closure helpers (_j, ...)
 
 # ---------------------------------------------------------------- clock seam --
 # Injectable time source: tests swap ``_now`` / ``_sleep`` for a fake
@@ -212,17 +211,13 @@ async def _check_boot(ctx, state: dict[str, Any], client) -> bool:
                                                      "agent_restart"):
         _append_event(state, dict(change))
         # The shared detector fired here, so do what the boot monitor
-        # would have done for the alert surface: sweep the orphaned
-        # per-view state and park the notice (status()/wait_boot_change
-        # still pop it; the guard's alerts deliver it meanwhile).
-        change.setdefault("source", "health_watch")
+        # would have done: sweep the orphaned per-view state.
+        notice = ctx.session.pending_boot_notices[view]
+        notice["source"] = "health_watch"
         try:
-            change["swept"] = await ctx.sweep_view_state(view)
+            notice["swept"] = await ctx.sweep_view_state(view)
         except Exception:  # noqa: BLE001 — sweep is best-effort
             pass
-        pending = ctx.session.pending_boot_notices
-        if view not in pending:
-            pending[view] = change
     return True
 
 

@@ -45,8 +45,14 @@ from ..analysis.image_map import image_regions
 from ..codegen import _load_unicorn
 from .errors import ReconError
 from .signature import FLOAT_TYPES, Param, Signature
-from .stubs import (KNOWN_X86_ARGC, MAX_STUB_BYTES, StubCpuException,
-                    StubFault, StubLimit, semantic_for)
+from .stubs import (
+    KNOWN_X86_ARGC,
+    MAX_STUB_BYTES,
+    StubCpuException,
+    StubFault,
+    StubLimit,
+    semantic_for,
+)
 
 PAGE = 0x1000
 MASK52 = (1 << 52) - 1

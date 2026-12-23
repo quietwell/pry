@@ -716,7 +716,7 @@ async def test_list_shows_sessions_this_orchestrator_knows(tmp_path) -> None:
         finally:
             await finish(ctx, client)
     assert empty["data"]["count"] == 0
-    row = listed["data"]["sessions"][0]
+    row = listed["data"]["items"][0]
     assert row["session"] == sid and row["state"] == "running" and row["machine"] == "lab"
 
 

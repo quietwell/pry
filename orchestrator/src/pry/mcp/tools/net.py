@@ -19,10 +19,9 @@ from __future__ import annotations
 
 import base64
 
+from .._coverage import coverage as _coverage
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
-from .._coverage import coverage as _coverage
-
 
 NET_ACTIONS = ["list", "interfaces", "stats", "trace", "kill", "actions"]
 
@@ -141,6 +140,25 @@ def _kernel_pin_can_route(ctx, name: str) -> bool:
     return can_route_to_sibling(ctx, name)
 
 
+def _user_view_name(ctx, name: str) -> str:
+    """The view an umagent-only surface means by *name*: omitted or a bare
+    machine selects that machine's .user view, as svc_manage does, rather
+    than its default (kernel) view. An explicit view is left alone.
+    Shared with ``tls``."""
+    n = (name or "").strip()
+    if not n:
+        return "user"
+    if "." in n or n.lower() in ("user", "kernel") or n in ctx.session.clients:
+        return name
+    try:
+        resolved = ctx.session.resolve_view_name(n)
+    except Exception:  # noqa: BLE001 — require_client reports it
+        return name
+    if resolved == n:              # not a machine
+        return name
+    return f"{ctx.session.machine_of(resolved)}.user"
+
+
 def _list_row(r: dict, *, verbosity: str) -> dict:
     """Project one gRPC row into the per-verbosity shape.
 
@@ -243,11 +261,14 @@ def register(mcp, ctx: Context) -> None:
             # want the same error rather than a surprise agent call.
             # fix-05: a routable explicit .kernel pin (route_pin) passes
             # through — bare / .user names keep this refusal.
+            view = _user_view_name(ctx, name)
             try:
-                resolved = ctx.session.resolve_view_name(name)
+                resolved = ctx.session.resolve_view_name(view)
             except Exception:
-                resolved = name
-            if _is_kernel_name(resolved) and not route_pin:
+                resolved = view
+            missing = (resolved.endswith(".user")
+                       and resolved not in ctx.session.clients)
+            if missing or (_is_kernel_name(resolved) and not route_pin):
                 return _j({
                     "ok": False, "kind": "no_target",
                     "error": ("net_manage: no .user view connected on "
@@ -257,7 +278,9 @@ def register(mcp, ctx: Context) -> None:
                              "target_manage(action='connect', "
                              f"name='{resolved.rsplit('.', 1)[0]}.user')"),
                 })
-            c = ctx.session.require_client(name)
+            c = ctx.session.require_client(view)
+            if resolved in getattr(ctx.session, "clients", {}):
+                args["name"] = resolved     # stamp the view that answered
 
             if action == "list":
                 if limit == 0:

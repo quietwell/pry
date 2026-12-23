@@ -239,3 +239,33 @@ def test_process_gone_kinds_registered_and_classed():
         assert classify_kind(k) == ("not_found", False)
     assert "dbg_extension_unavailable" in KNOWN_KINDS
     assert classify_kind("dbg_extension_unavailable") == ("unavailable", False)
+
+
+@pytest.mark.parametrize(("text", "kind"), [
+    ("NOT_FOUND: open for download (2) The system cannot find the file specified.",
+     "file_not_found"),
+    ("NOT_FOUND: open for download (3) The system cannot find the path specified.",
+     "path_not_found"),
+    ("open for hash (2) Das System kann die angegebene Datei nicht finden.",
+     "file_not_found"),
+    ("cannot stat file (2) The system cannot find the file specified.",
+     "file_not_found"),
+    ("list dir (3) The system cannot find the path specified.", "path_not_found"),
+    ("DeleteFile (2) The system cannot find the file specified.", "file_not_found"),
+    ("PERMISSION_DENIED: open for download (5) Access is denied.", "access_denied"),
+    ("UNAVAILABLE: open for download (32) The process cannot access the file",
+     "sharing_locked"),
+])
+def test_the_agents_file_errors_are_classified(text, kind):
+    out = enrich_error("file_manage", "download", "AgentRpcError: " + text)
+    assert out["kind"] == kind and out["hint"]
+
+
+def test_a_missing_local_file_is_not_an_internal_error():
+    out = enrich_error("file_manage", "upload", "FileNotFoundError: [Errno 2] "
+                       r"No such file or directory: 'D:\\pry\\artifacts\\x'")
+    assert out["kind"] == "file_not_found" and "artifacts/" in out["hint"]
+
+
+def test_other_numbers_in_brackets_are_no_file_errors():
+    assert classify("CreatePipe (2) something", tool="t", action="a")[0] == "unknown"

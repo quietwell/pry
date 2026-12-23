@@ -9,11 +9,10 @@ shapes into a concrete view key; stamping decides when an envelope has
 to carry the key explicitly.
 
 Focus entries expire. An entry unused for ``FOCUS_TTL_S`` (6 h)
-is dropped; one held by a connection-scoped anonymous id (a client that
-sends no ``Mcp-Session-Id`` — see :mod:`pry.caller`) after
-``ANON_FOCUS_TTL_S``. Expiry fails closed: with several machines connected
-the caller gets ``ambiguous_target`` and must ``use`` again, never another
-chat's machine.
+is dropped; one held by an anonymous id (which several chats may share, see
+:mod:`pry.caller`) after ``ANON_FOCUS_TTL_S``. Expiry fails closed: with
+several machines connected the caller gets ``ambiguous_target`` and must
+``use`` again, never another chat's machine.
 """
 
 from __future__ import annotations
@@ -38,8 +37,8 @@ class SessionFocusMixin:
     primary: str
     _focus: dict[str, dict[str, str]]
 
-    #: Idle lifetime of a focus entry (seconds) — session-id callers, and
-    #: connection-scoped anonymous ones.
+    #: Idle lifetime of a focus entry (seconds): callers known by session id
+    #: or process, and anonymous ones.
     FOCUS_TTL_S: float = 6 * 3600.0
     ANON_FOCUS_TTL_S: float = 15 * 60.0
     _FOCUS_PRUNE_EVERY_S: float = 60.0
@@ -293,7 +292,7 @@ class SessionFocusMixin:
 
     def target_stamp(self, name: str = "") -> dict[str, Any] | None:
         """Best-effort {view, machine, computer_name, endpoint} block for
-        envelope stamping â€” never raises; None when nothing resolves."""
+        envelope stamping — never raises; None when nothing resolves."""
         try:
             key = self.resolve_view_name(name)
         except Exception:
@@ -305,7 +304,7 @@ class SessionFocusMixin:
     def stamp_needed(self, view_key: str) -> bool:
         """Minimal-envelope stamp policy: responses carry a bare
         ``target: '<machine>.<kind>'`` view key only when the answer could
-        be attributed to the wrong box â€” more than one view is connected,
+        be attributed to the wrong box — more than one view is connected,
         or the view isn't the caller's focus machine. Single-view sessions
         cost zero stamp context. Full machine identity (trust/purpose/
         endpoints) is delivered once per machine on first connect

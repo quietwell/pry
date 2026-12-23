@@ -13,8 +13,8 @@ import pathlib
 import re
 
 from pry.mcp.tools.mem import _MEMORY_ACTIONS_MASTER
-from pry.mcp.tools.mem._action_help import _MEMORY_ACTION_HELP
 from pry.mcp.tools.mem import stack_walk as _stack_walk
+from pry.mcp.tools.thread import _THREAD_ACTION_HELP
 
 
 def _run(coro):
@@ -26,10 +26,9 @@ def test_stack_walk_action_registered() -> None:
 
 
 def test_stack_walk_action_has_help() -> None:
-    row = _MEMORY_ACTION_HELP["stack_walk"]
+    row = _THREAD_ACTION_HELP["stack"]
     assert "SI #9" in row["one_liner"]
-    assert "stack_walk" in row["example"]
-    assert "RtlWalkFrameChain" in row["one_liner"]
+    assert "action='stack'" in row["example"]
 
 
 def test_stack_walk_mode_flag_packing() -> None:

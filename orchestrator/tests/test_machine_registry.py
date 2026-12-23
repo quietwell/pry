@@ -236,6 +236,18 @@ class TestActuatorTrustGate:
         check, ctx = self._ctx(tmp_path, "untrusted", "lab")
         check(ctx, "memory_manage", "read", {"name": "lab3.kernel"})       # not an actuator
 
+    def test_inject_is_an_actuator(self, tmp_path):
+        """It runs code in the target, like exec_manage call and write."""
+        from pry.allowlist import TargetNotAllowed
+        check, ctx = self._ctx(tmp_path, "untrusted", "lab")
+        with pytest.raises(TargetNotAllowed):
+            check(ctx, "memory_manage", "inject",
+                  {"name": "lab3.kernel", "pid": 4})
+        check(ctx, "memory_manage", "inject",
+              {"name": "lab3.kernel", "pid": 4, "force": True})
+        check, ctx = self._ctx(tmp_path, "lab", "lab")
+        check(ctx, "memory_manage", "inject", {"name": "lab3.kernel"})
+
     def test_unresolvable_machine_fails_closed_via_default(self, tmp_path):
         from pry.allowlist import TargetNotAllowed
         check, ctx = self._ctx(tmp_path, "untrusted", "lab")

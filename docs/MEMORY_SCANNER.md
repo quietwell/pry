@@ -62,6 +62,13 @@ memory_manage(action='scan_destroy', scan_id='v0001')
 
 ### Key kwargs
 
+Per-verb settings go in `options={...}`:
+`memory_manage(action='value_scan', ..., options={'align': 1})`.
+`memory_manage(action='actions', verb='value_scan')` lists the settings a
+verb reads, with their defaults. Below, `endian`, `encoding`, `align`,
+`tolerance` and `confirm_full_space` are settings; `scope`, `writable` and
+`sections` are plain parameters.
+
 - `endian`: `le` (default) or `be`. Ignored for strings — use
   `encoding` instead.
 - `encoding` (strings only): `ascii`, `utf8`, `utf16le`, `utf16be`.
@@ -80,11 +87,11 @@ memory_manage(action='scan_destroy', scan_id='v0001')
 | flag | effect |
 |------|--------|
 | `writable=True`        | drop read-only pages |
-| `executable=True`      | keep only PAGE_EXECUTE* |
-| `cow=True`             | keep only `PAGE_WRITECOPY` / `PAGE_EXECUTE_WRITECOPY` |
-| `include_guarded=True` | include `PAGE_GUARD` pages (default: skip) |
-| `mem_types=['private','image']` | filter by VAD type (short labels; the Vad* names and raw ints also accepted; no `mapped` label this wave — see region_filter.py) |
-| `scope='heap'`         | union with `mem_heaps` ranges |
+| `options={'executable': True}`      | keep only PAGE_EXECUTE* |
+| `options={'cow': True}`             | keep only `PAGE_WRITECOPY` / `PAGE_EXECUTE_WRITECOPY` |
+| `options={'include_guarded': True}` | also try `PAGE_GUARD` pages. Windows refuses to read them, so they only show up as skipped in the coverage |
+| `options={'mem_types': ['private','image']}` | filter by memory type (short labels; the Vad* names and raw ints also accepted; no `mapped` label this wave — see region_filter.py) |
+| `scope='heap'`         | committed private memory except thread stacks (each whole reservation, guard page included): every heap, .NET and custom allocators, and any other private memory. Images and mapped files stay out. If the thread list or a TEB cannot be read, stacks stay in and a note says so |
 | `scope='image'`        | union with loaded-module ranges |
 | `scope='stack'`        | union with TEB stack ranges (x64) |
 
@@ -93,16 +100,30 @@ predicate implementation.
 
 ## Where the snapshot lives
 
-Today (`scan_service_version == 0` on every agent), the snapshot lives
-in **orchestrator RAM**. One scan is capped at 128 MiB (plan §2.7
-v15-fallback cap). Undo stack depth 4. The v15 path works against the
-current live agent — no rebuild required.
+On an agent with `scan_service_version >= 1` the scan runs and its
+snapshot stays on the **target**, under
+`<agent_dir>\scans\<view>\<scan_id>\` once it outgrows 256 MiB of RAM.
+The agent-side cap is 8 GiB per scan and 32 GiB per machine (overridable
+via `targets.json` — see §Per-machine policy below).
 
-When the agent rebuild lands with `scan_service_version` flipped to 1,
-the snapshot moves to the **target** under
-`<agent_dir>\scans\<view>\<scan_id>\`. Disk spill kicks in above
-256 MiB RAM; the agent-side cap is 8 GiB per scan and 32 GiB per
-machine (overridable via `targets.json` — see §Per-machine policy below).
+An older agent, and a scan the on-target scanner would answer
+differently (big-endian values, strings over 32 bytes, 8/16-bit
+`between`), uses **orchestrator RAM** instead: at most 128 MiB per scan,
+undo stack depth 4. `agent_abi` in the answer says which one ran
+(`v16` = on target, `v15` = orchestrator).
+
+`value_scan` and `next_scan` wait up to 20 s and return rows. A slower
+scan answers `status: "running"` with `next: {poll, result, cancel}`.
+A scan belongs to the view it was made on: follow-up verbs go there by
+themselves, and naming another view is `bad_arg`.
+
+## Limits and coverage
+
+- At most `max_results` hits are kept (default 4096). A scan that stopped
+  there has `status: "capped"` and `coverage.status: "partial"`.
+- Pages that cannot be read are skipped one by one, counted in
+  `unreadable_pages`, and also make coverage `partial`.
+- "No hits" means absent only when `coverage.status` is `complete`.
 
 ## Per-machine policy
 
@@ -135,6 +156,10 @@ snapshots that would spill return `kind='would_exceed'`.
 | `not_ready`         | underlying scan still running |
 | `no_undo`           | undo stack empty |
 | `busy`              | `scan_destroy` called on a running scan |
+| `run_failed`        | the scan itself failed; `error` says why |
+| `cancelled`         | the scan was cancelled; `scan_result` returns the partial hits |
+| `not_found`         | the agent no longer has the scan (restart) — run `value_scan` again |
+| `unavailable`       | the view the scan belongs to is not connected |
 | `needs_v16`         | orchestrator build predates v16 pb2_grpc |
 
 ## Gaps
@@ -176,7 +201,7 @@ memory_manage(action='pointer_map_status', map_id='pm_a1b2_0001')
 memory_manage(action='pointer_scan',
               map_id='pm_a1b2_0001',
               target_va=0x1a2b3c4d5000,
-              max_depth=4, static_only=True)
+              options={'max_depth': 4})
 → {ok: true, data: {chains: [...], truncated: false,
                     wall_ms: 412, candidates_examined: 1218}}
 
@@ -198,8 +223,7 @@ memory_manage(action='pointer_map_load',
 # 6) Diff — which chains still resolve?
 memory_manage(action='pointer_map_diff',
               map_id='pm_a1b2_0002',
-              map_id_b='pm_c3d4_0001',
-              static_only=True)
+              map_id_b='pm_c3d4_0001')
 → {ok: true, data: {rows: [...], compared_entries: 2814271}}
 ```
 
@@ -213,7 +237,7 @@ memory_manage(action='pointer_map_diff',
 | `pointer_map_cancel`  | abort an in-flight sweep. |
 | `pointer_map_save`    | copy the on-disk mirror to a named remote path. Keeps the live `map_id`. |
 | `pointer_map_load`    | mmap a previously saved map. Returns a fresh `map_id`. |
-| `pointer_map_destroy` | free registry entry + disk mirror (`keep_disk=True` keeps the mirror). |
+| `pointer_map_destroy` | free registry entry + disk mirror (`options={'keep_disk': True}` keeps the mirror). |
 | `pointer_scan`        | reverse-BFS from `target_va` → `base + offs[]` chains. |
 | `pointer_map_diff`    | diff two maps; emit which sources still resolve to the same `module!offset`. |
 | `dissect`             | one-shot per-slot typed decode of a memory window. |
@@ -223,13 +247,16 @@ memory_manage(action='pointer_map_diff',
 | caller intent | `memory_manage(action='pointer_map_create', ...)` args | notes |
 |---|---|---|
 | scan everything (CE default)   | `pid=1234, scope='all', writable=True`                    | every committed writable VAD plus image R-X pages — pointers live in `.data` / `.rdata` too. |
-| only heap + stack              | `pid=1234, scope=['heap','stack']`                        | typical game object graph; cheap. |
+| only private memory (heaps and stacks) | `pid=1234, writable=True, options={'mem_types': ['private']}` | typical game object graph; cheap. |
 | only image data                | `pid=1234, scope='image', sections='.data,.rdata'`        | finds global pointers. CE "static only" source set. |
 
 `sections=` and region flags (`writable`, `executable`, `include_guarded`,
 `mem_types=`) are honoured byte-for-byte; no silent widening.
 
 ## Pointer-scan tuning
+
+`max_depth`, `max_offset`, `fanout_per_level`, `wall_ms` and `static_only`
+go in `options={...}`. Left unset they are 7, 0x1000, 2048, 15 s and on.
 
 | preset | `max_depth` | `fanout_per_level` | `wall_ms` | expected chains | when to use |
 |---|---|---|---|---|---|
@@ -245,8 +272,8 @@ handful. Caps enforced agent-side: `POINTER_SCAN_MAX_DEPTH=7`,
 hop. Breaches return `kind='fanout_exceeded'` or `kind='wall_ms_exceeded'`
 with the knob named in the hint.
 
-`static_only=True` prunes chains that don't terminate in an image
-section — the chains worth keeping across reboots.
+`static_only` (on unless `options={'static_only': False}`) prunes chains
+that don't terminate in an image section — the chains worth keeping across reboots.
 
 ## Diff across reboots
 
@@ -277,8 +304,7 @@ memory_manage(action='pointer_map_load',
 
 memory_manage(action='pointer_map_diff',
               map_id='pm_pre_0002',
-              map_id_b='pm_post_0001',
-              static_only=True)
+              map_id_b='pm_post_0001')
 → {rows: [
      {source_va_a: 0x..., source_va_b: 0x..., target_va_a: 0x...,
       target_va_b: 0x..., canonical_target: 'kernel32.dll!0x2000',
@@ -295,7 +321,7 @@ target VA is no longer committed), `'module_unloaded'` (the anchor
 module is gone), `'value_changed'` (both sides resolve but to a
 different `module!offset`).
 
-Pass `chains=[...]` from an earlier `pointer_scan` to filter the diff
+Pass `options={'chains': [...]}` from an earlier `pointer_scan` to filter the diff
 to just those chains — the common "I saved a chain, does it still
 work?" workflow.
 
@@ -306,7 +332,7 @@ One-shot typed decode of a memory window. No state, no `scan_id`.
 ```
 memory_manage(action='dissect',
               pid=1234, address=0x7ff000000000, size=256,
-              with_modules=True)
+              options={'with_modules': True})
 → {ok: true, data: {slots: [
      {offset: 24, va: '0x7ff000000018',
       u64_hex: '0x00007ff8ab004c00',

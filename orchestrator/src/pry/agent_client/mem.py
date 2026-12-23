@@ -193,151 +193,15 @@ class MemMixin:
             raise RuntimeError(msg.status.error)
         return [proto_to_dict(e) for e in msg.entries]
 
-    async def mem_heaps(self, pid: int, want_blocks: bool = False,
-                        max_blocks: int = 0) -> list[dict[str, Any]]:
-        """Cross-process heap enumeration; want_blocks=True fetches per-block detail."""
+    async def mem_heaps(self, pid: int) -> list[dict[str, Any]]:
+        """The heaps Windows' debug API reports (pry.heap reads their blocks)."""
         msg = await self._call(
             self.memory.HeapList,
-            pb.HeapListRequest(pid=pid, want_blocks=want_blocks, max_blocks=max_blocks),
+            pb.HeapListRequest(pid=pid),
         )
         if not msg.status.ok:
             raise RuntimeError(msg.status.error)
         return [proto_to_dict(h) for h in msg.heaps]
-
-    async def heap_attrib(self, *, pid: int, vas: list[int],
-                          refresh: bool = False) -> dict[str, Any]:
-        """batched VA -> heap allocation
-        attribution.
-
-        Thin wrapper over ``Memory.HeapAttribLookup``. The agent builds
-        a per-pid interval-tree index on first call, rebuilds when
-        either the TTL (2 s default), the committed-sum delta probe
-        (> max(1 MiB, 1 %)), or ``refresh=True`` demands it. Returns::
-
-            {
-              "ok": True / False,
-              "error": str,                 # only on failure
-              "agent_kind": str,            # only when the agent set OpStatus.kind
-              "records": [{va, found, heap_handle, segment_base,
-                           chunk_base, chunk_size, flags, size_class},
-                          ...],
-              "index_from_cache": bool,
-              "cache_epoch": int,
-              "cache_age_ms": int,
-              "cache_committed_sum": int,
-            }
-
-        Records are returned in the same order as the input ``vas`` so
-        the caller can ``zip`` them.
-        """
-        if not hasattr(pb, "HeapAttribRequest") or \
-                not hasattr(self.memory, "HeapAttribLookup"):
-            return {
-                "ok": False,
-                "kind": "agent_version",
-                "error": ("heap_attrib: agent predates the HeapAttribLookup "
-                          "RPC"),
-                "records": [],
-                "index_from_cache": False,
-                "cache_epoch": 0,
-                "cache_age_ms": 0,
-                "cache_committed_sum": 0,
-            }
-        req = pb.HeapAttribRequest(
-            pid=int(pid or 0),
-            vas=[int(v) for v in (vas or [])],
-            refresh=bool(refresh),
-        )
-        try:
-            msg = await self._call(self.memory.HeapAttribLookup, req)
-        except Exception as exc:  # noqa: BLE001
-            text = str(exc)
-            if "UNIMPLEMENTED" in text:
-                return {
-                    "ok": False, "kind": "agent_version",
-                    "error": ("heap_attrib: agent predates the "
-                              "HeapAttribLookup RPC"),
-                    "records": [], "index_from_cache": False,
-                    "cache_epoch": 0, "cache_age_ms": 0,
-                    "cache_committed_sum": 0,
-                }
-            raise
-        out: dict[str, Any] = {
-            "ok": bool(msg.status.ok),
-            "records": [{
-                "va": int(r.va),
-                "found": bool(r.found),
-                "heap_handle": int(r.heap_handle),
-                "segment_base": int(r.segment_base),
-                "chunk_base": int(r.chunk_base),
-                "chunk_size": int(r.chunk_size),
-                "flags": int(r.flags),
-                "size_class": int(r.size_class),
-            } for r in msg.records],
-            "index_from_cache": bool(msg.index_from_cache),
-            "cache_epoch": int(msg.cache_epoch),
-            "cache_age_ms": int(msg.cache_age_ms),
-            "cache_committed_sum": int(msg.cache_committed_sum),
-        }
-        if not msg.status.ok:
-            out["error"] = msg.status.error
-            kind = getattr(msg.status, "kind", "") or ""
-            if kind:
-                out["agent_kind"] = kind
-        return out
-
-    async def mem_heap_info(self, pid: int, *, heap_filter: int = 0,
-                            include_segments: bool = False,
-                            include_lfh_buckets: bool = False,
-                            ) -> dict[str, Any]:
-        """segment-heap decode.
-
-        * ``heap_filter`` — non-zero HEAP* (handle) VA to decode a
-          single heap in the target; 0 decodes every heap in the pid.
-        * ``include_segments`` — populate the SegContext page-descriptor
-          walk under each heap row.
-        * ``include_lfh_buckets`` — fill LFH bucket + variable-size
-          state per heap (requires ``include_segments``).
-
-        PPL asymmetry: the umagent view opens the target with
-        ``PROCESS_VM_READ`` and fails ``access_denied`` on PP/PPL
-        processes. The agent view reads through the pry driver, so
-        PPL heaps still decode cleanly. The orchestrator tool handler
-        documents this in the help blurb.
-
-        Returns ``{ok, heaps[], coverage, hint}``. ``coverage='partial'``
-        + ``hint='dyn_data_wave_3_pending'`` while the segment-heap
-        offset table is still owned by Wave 3 dyn-data.
-        """
-        if getattr(self, "memory", None) is None or \
-                not hasattr(pb, "HeapInfoRequest"):
-            return {"ok": False, "kind": "agent_version",
-                    "error": ("heap_info: older agent/umagent "
-                              "(Memory.HeapInfo missing)"),
-                    "heaps": [], "coverage": "unknown"}
-        req = pb.HeapInfoRequest(
-            pid=int(pid or 0),
-            heap_filter=int(heap_filter or 0),
-            include_segments=bool(include_segments),
-            include_lfh_buckets=bool(include_lfh_buckets),
-        )
-        try:
-            msg = await self._call(self.memory.HeapInfo, req)
-        except Exception as exc:
-            text = str(exc)
-            if "UNIMPLEMENTED" in text:
-                return {"ok": False, "kind": "agent_version",
-                        "error": ("heap_info: agent/umagent predates the "
-                                  "HeapInfo RPC"),
-                        "heaps": [], "coverage": "unknown"}
-            raise
-        return {
-            "ok": bool(msg.status.ok),
-            "error": msg.status.error if not msg.status.ok else "",
-            "heaps": [proto_to_dict(h) for h in msg.heaps],
-            "coverage": str(msg.coverage or "complete"),
-            "hint": str(msg.hint or ""),
-        }
 
     async def mem_processes(self, *, limit: int = 0, offset: int = 0,
                             with_cmdline: bool = False,

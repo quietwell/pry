@@ -20,10 +20,10 @@ from __future__ import annotations
 
 from .artifacts import ArtifactsMixin
 from .ledger import (
+    _FINDINGS_V2_COLUMNS,
     SCHEMA,
     FindingsLedger,
     LedgerCore,
-    _FINDINGS_V2_COLUMNS,
 )
 from .models import (
     Artifact,

@@ -13,7 +13,6 @@ from pry.mcp.tools import (  # noqa: E402
     _parse_ida_schemas_filter,
 )
 
-
 # --- _one_line_desc -----------------------------------------------------
 
 def test_c2_1_one_line_returns_empty_on_empty_input():

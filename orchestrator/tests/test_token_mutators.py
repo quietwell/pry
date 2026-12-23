@@ -25,7 +25,6 @@ import pytest
 from pry.mcp.tools import token as _token_tool
 from pry.mcp.tools._runtime.capabilities import canonical
 
-
 # -----------------------------------------------------------------------
 # Capability registry gating (static assertion)
 # -----------------------------------------------------------------------

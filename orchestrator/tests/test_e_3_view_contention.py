@@ -27,7 +27,6 @@ from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 # --------------------------------------------------------------------------- #
 # Fake AgentClient stand-in — enough surface for status + close + connect.
 # --------------------------------------------------------------------------- #

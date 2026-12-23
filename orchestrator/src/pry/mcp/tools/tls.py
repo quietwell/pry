@@ -23,10 +23,10 @@ import binascii
 import bisect
 import re
 
+from .._coverage import coverage as _coverage
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
-from .._coverage import coverage as _coverage
-
+from .net import _user_view_name
 
 TLS_ACTIONS = ["install", "remove", "list", "stream", "http", "actions"]
 
@@ -466,13 +466,16 @@ def register(mcp, ctx: Context) -> None:
                              "name='<machine>.user') if the view is not "
                              "yet connected"),
                 })
+            view = _user_view_name(ctx, name)
             try:
-                resolved = ctx.session.resolve_view_name(name)
+                resolved = ctx.session.resolve_view_name(view)
             except Exception:
-                resolved = name
+                resolved = view
             # fix-05: a routable explicit .kernel pin (route_pin) passes
             # through — bare / .user names keep this refusal.
-            if _is_kernel_name(resolved) and not route_pin:
+            missing = (resolved.endswith(".user")
+                       and resolved not in ctx.session.clients)
+            if missing or (_is_kernel_name(resolved) and not route_pin):
                 return _j({
                     "ok": False, "kind": "no_target",
                     "error": ("tls_manage: no .user view connected on "
@@ -482,7 +485,9 @@ def register(mcp, ctx: Context) -> None:
                              "target_manage(action='connect', "
                              f"name='{resolved.rsplit('.', 1)[0]}.user')"),
                 })
-            c = ctx.session.require_client(name)
+            c = ctx.session.require_client(view)
+            if resolved in getattr(ctx.session, "clients", {}):
+                args["name"] = resolved     # stamp the view that answered
             verb = verbosity if verbosity in ("compact", "normal", "full") \
                    else "normal"
 

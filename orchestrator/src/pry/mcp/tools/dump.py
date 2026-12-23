@@ -16,23 +16,34 @@ map + ``Annotated[..., json_schema_extra={"enum": ...}]`` wire enum +
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
+from collections import Counter
 
-from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
-from .context import Context
+from ...minidump import (
+    dump_epoch_ms as _dump_epoch_ms,
+)
+from ...minidump import (
+    parse_dump as _parse_dump,
+)
+from ...minidump import (
+    read_triage_stack as _read_triage_stack,
+)
+from ...minidump import (
+    resolve_va as _resolve_va,
+)
+from ...minidump import (
+    sig_check as _sig_check,
+)
 from .._artifacts import listing_leaf, safe_basename
+from .._coverage import coverage as _coverage
+
 # Part 3 evidence envelope (detail=/retention); aliased to keep the
 # closure namespace untouched.
 from ..evidence.store import split_detail as _ev_split_detail
 from ..evidence.store import with_evidence as _ev_with
-from .._coverage import coverage as _coverage
-from ...minidump import (
-    dump_epoch_ms as _dump_epoch_ms,
-    parse_dump as _parse_dump,
-    read_triage_stack as _read_triage_stack,
-    resolve_va as _resolve_va,
-    sig_check as _sig_check,
-)
+from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
+from .context import Context
 
 DEFAULT_DUMP_DIR = r"C:\Windows\Minidump"
 _PROBE_BYTES = 4096
@@ -80,9 +91,10 @@ _DUMP_ACTION_HELP = {
     "stack": {"one_liner": "walk a dump's saved stack — triage dumps "
                            "resolve offline via the embedded driver "
                            "list + KernBase (works on stale-boot "
-                           "dumps); live map symbolizes when connected",
-              "key_args": "path | sha256 | remote_path, count, name, "
-                          "resolve, assume_fresh",
+                           "dumps); live map symbolizes when connected; "
+                           "drivers=true adds the dump's driver list",
+              "key_args": "path | sha256 | remote_path, count, drivers, "
+                          "name, resolve, assume_fresh",
               "example": "dump_manage(action='stack', "
                          "remote_path='C:\\\\Windows\\\\Minidump\\\\"
                          "Mini100526-01.dmp')"},
@@ -344,43 +356,65 @@ async def _parse_artifact(ctx, c, local_path: str, *, resolve: bool = True,
     return res
 
 
-def _hx(v) -> str:
-    try:
-        return f"0x{int(v):x}"
-    except (TypeError, ValueError):
-        return str(v)
+def _hx(v):
+    """An address or register as hex; anything else unchanged."""
+    return f"0x{v:x}" if isinstance(v, int) else v
 
 
-def _mirror_hex(res: dict) -> dict:
-    """Hex mirrors next to the decimal big integers (params, context
-    registers, faulting VA/PC, watchdog params, stack qwords). Decimal
-    keys stay untouched — callers compute from the ints, eyeball from
-    the `*_hex` siblings, and no value_manage round-trip is needed."""
-    out = dict(res)
-    if isinstance(out.get("params"), list):
-        out["params_hex"] = [_hx(p) for p in out["params"]]
-    for k in ("faulting_va", "faulting_pc", "dtb", "kd_data_block"):
-        if out.get(k):
-            out[f"{k}_hex"] = _hx(out[k])
-    if isinstance(out.get("context"), dict):
-        out["context_hex"] = {k: _hx(v)
-                              for k, v in out["context"].items()
-                              if isinstance(v, int)}
-    if isinstance(out.get("watchdog"), dict):
-        out["watchdog_hex"] = {k: _hx(v)
-                               for k, v in out["watchdog"].items()
-                               if isinstance(v, int)}
-    for q in out.get("stack_qwords") or []:
-        if isinstance(q, dict):
-            q["va_hex"] = _hx(q.get("va"))
-            q["value_hex"] = _hx(q.get("value"))
-    if out.get("kernbase"):
-        out["kernbase_hex"] = _hx(out["kernbase"])
-    for q in out.get("frames") or []:
-        if isinstance(q, dict):
-            q["va_hex"] = _hx(q.get("va"))
-            q["value_hex"] = _hx(q.get("value"))
-    return out
+def _hex_values(res: dict) -> dict:
+    """Puts addresses and registers in hex, under their own keys."""
+    if isinstance(res.get("params"), list):
+        res["params"] = [_hx(p) for p in res["params"]]
+    for k in ("faulting_va", "faulting_pc", "dtb", "kd_data_block",
+              "kernbase"):
+        if k in res:
+            res[k] = _hx(res[k])
+    if isinstance(res.get("context"), dict):
+        res["context"] = {k: _hx(v) for k, v in res["context"].items()}
+    for q in (res.get("stack_qwords") or []) + (res.get("frames") or []):
+        q["va"], q["value"] = _hx(q.get("va")), _hx(q.get("value"))
+    return res
+
+
+def _slim_row(q: dict) -> tuple[dict, str]:
+    """One stack row as answered, and what attributed it."""
+    row = {"va": q["va"], "value": q["value"]}
+    text = q.get("text")
+    source = str(q.get("attribution") or "")
+    live = q.get("live_module")
+    if live:
+        live_text = f"{live}+0x{q['live_offset']:x}"
+        module = str(q.get("module") or "")
+        if not module:
+            text, source = live_text, "live_map"
+        elif (q.get("offset") == q["live_offset"]
+              and module.lower() in ("nt", live.lower())):
+            text = live_text
+        else:
+            row["live"] = live_text
+    if text and text != f"0x{int(q['value'], 16):016x}":
+        row["text"] = text
+    if q.get("symbol"):
+        row["symbol"] = f"{q['symbol']}+0x{q.get('symbol_disp') or 0:x}"
+    return row, source
+
+
+def _slim_answer(out: str, drivers: bool) -> str:
+    """Drops what a parse / latest / stack answer says twice or was not
+    asked for. The evidence record is written before this, complete."""
+    res = json.loads(out)
+    for k in ("frames", "stack_qwords"):
+        if k not in res:
+            continue
+        rows = [_slim_row(q) for q in res[k]]
+        res[k] = [row for row, _source in rows]
+        sources = Counter(source for _row, source in rows if source)
+        if sources:
+            res["attribution"] = dict(sources)
+    res.pop("lines", None)    # text / symbol per row say the same
+    if not drivers and res.pop("drivers", None):
+        res["drivers_hint"] = "drivers=true lists them"
+    return _j(res)
 
 
 async def _symbolize_frames_live(ctx, c, res: dict, assume_fresh: bool
@@ -537,6 +571,8 @@ def register(mcp, ctx: Context) -> None:
                           resolve: bool = True,
                           assume_fresh: bool = False,
                           count: int = 256,
+                          drivers: Annotated[bool, Field(description=(
+                              "stack: include the dump's driver list"))] = False,
                           detail: str = "complete",
                           # SI #14 process_snapshot kwargs
                           pid: int = 0,
@@ -611,7 +647,7 @@ def register(mcp, ctx: Context) -> None:
                     # reasons (driver-list cutoff, missing callstack...).
                     notes = res.get("notes") or []
                     res["coverage"] = _dump_cov(bool(notes))
-                return _j(_mirror_hex(res))
+                return _j(_hex_values(res))
             if action == "latest":
                 c = ctx.session.require_client(name)
                 dump_dir = (dir or "").strip() or DEFAULT_DUMP_DIR
@@ -635,7 +671,7 @@ def register(mcp, ctx: Context) -> None:
                     ("remote_path", "local_path", "name",
                      "mtime_unix", "size", "dir")}
                 res["source"]["dumps_seen"] = len(entries or [])
-                return _j(_mirror_hex(res))
+                return _j(_hex_values(res))
             if action == "stack":
                 c = None
                 try:
@@ -662,7 +698,7 @@ def register(mcp, ctx: Context) -> None:
                                    or len(res.get("frames") or []))
                 capped = len(res.get("frames") or []) < frames_total
                 res["coverage"] = _dump_cov(capped, "frame_cap_reached")
-                return _j(_mirror_hex(res))
+                return _j(_hex_values(res))
             if action == "process_snapshot":
                 # SI #14 — PssCaptureSnapshot + MiniDumpWriteDump with
                 # the stepped access-mask ladder. Non-PP only — PP
@@ -708,6 +744,12 @@ def register(mcp, ctx: Context) -> None:
             return _unknown_action("dump_manage", action, DUMP_ACTIONS,
                                    _DUMP_ACTION_HELP)
 
-        return await _guard(ctx, "dump_manage", action, args,
-                            _ev_with(ctx, "dump_manage", action, args, run,
-                                     _ev_detail))
+        stamped = _ev_with(ctx, "dump_manage", action, args, run, _ev_detail)
+
+        async def answer() -> Any:
+            out = await stamped()
+            if action in ("parse", "latest", "stack"):
+                return _slim_answer(out, drivers)
+            return out
+
+        return await _guard(ctx, "dump_manage", action, args, answer)

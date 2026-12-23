@@ -22,8 +22,14 @@ import json
 from ..._envelope import envelope_err as _envelope_err
 from .capabilities import (
     all_capabilities as _all_capabilities,
+)
+from .capabilities import (
     canonical as _canonical,
+)
+from .capabilities import (
     render_help as _render_registry_help,
+)
+from .capabilities import (
     resolve_alias as _resolve_alias,
 )
 from .response import _j
@@ -190,6 +196,13 @@ def _unknown_action(tool: str, action: str, known: list[str],
     return _j(env)
 
 
+def _help_row(spec: dict, options) -> dict:
+    row = {k: spec.get(k, "") for k in ("one_liner", "key_args", "example")}
+    if options:
+        row["options"] = options
+    return row
+
+
 def _actions_help(tool: str, help_map: dict[str, dict[str, str]],
                   verb: str | None = None) -> str:
     """Payload for the per-tool ``action='actions'`` verb.
@@ -207,6 +220,9 @@ def _actions_help(tool: str, help_map: dict[str, dict[str, str]],
     tool accepts with ``action='actions'``; the call middleware passes
     it through :data:`ACTIONS_VERB`). An unknown verb returns the close
     matches instead of the full table.
+
+    A row's ``options`` (settings passed as ``options={...}``) come with
+    their texts for one verb, and as names only in the full table.
     """
     merged = _merged_help_map(tool, help_map)
     want = (verb if verb is not None else ACTIONS_VERB.get()) or ""
@@ -220,11 +236,7 @@ def _actions_help(tool: str, help_map: dict[str, dict[str, str]],
             return _j({
                 "ok": True,
                 "count": 1,
-                "actions": {want: {
-                    "one_liner": spec.get("one_liner", ""),
-                    "key_args": spec.get("key_args", ""),
-                    "example": spec.get("example", ""),
-                }},
+                "actions": {want: _help_row(spec, spec.get("options"))},
                 "hint": hint,
             })
         close = difflib.get_close_matches(want, list(merged), n=5, cutoff=0.5)
@@ -240,11 +252,7 @@ def _actions_help(tool: str, help_map: dict[str, dict[str, str]],
         "ok": True,
         "count": len(merged),
         "actions": {
-            v: {
-                "one_liner": spec.get("one_liner", ""),
-                "key_args": spec.get("key_args", ""),
-                "example": spec.get("example", ""),
-            }
+            v: _help_row(spec, ", ".join(spec.get("options") or ()))
             for v, spec in sorted(merged.items())
         },
         "hint": hint,

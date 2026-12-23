@@ -12,6 +12,8 @@
 #include "services_internal.hpp"
 #include "../breadcrumb.hpp"
 #include "../common.h"
+#include "../dbg/debug_lease.hpp"
+#include "../srv_log.hpp"
 #include "../dump/dumper.hpp"
 #include "../files.hpp"
 #include "../host/host_info.hpp"
@@ -58,6 +60,52 @@ static void FillPbStopInfo(const StopInfoRec& r, ::pry::StopInfo* pb)
         rg->set_value(kv.second);
     }
     pb->set_bytes_at_rip_hex(r.bytes_at_rip_hex);
+}
+
+// What a lapsed debug lease gives back: the debugger session (the target keeps
+// running) and the hardware watchpoints armed through WatchHw. Runs on the
+// lease's timer thread.
+static void ReleaseAfterLapse(DriverMgr& drv)
+{
+    std::string debugger = "no debugger session";
+    DbgSession& dbg = DbgSession::Instance();
+    if (dbg.IsActive()) {
+        const std::string pid = std::to_string(dbg.CurrentPid());
+        const std::string err = dbg.Release();
+        debugger = err.empty() ? "debugger detached from pid " + pid + " (left running)"
+                               : "detaching the debugger from pid " + pid + " failed: " + err;
+    }
+
+    const std::vector<HwWatch> watches = AgentHwWatches().Take();
+    size_t removed = 0;
+    std::string left;
+    if (!watches.empty()) {
+        std::vector<BpRecord> live;
+        if (!drv.Comm().BpList(live)) {
+            left = "; " + std::to_string(watches.size()) +
+                   " watchpoint(s) not checked, driver: " + drv.Comm().LastError();
+        }
+        for (const HwWatch& w : watches) {
+            for (const BpRecord& b : live) {
+                // ids restart with the driver, so the id alone is not enough
+                if (b.Id != w.cookie || b.Pid != w.pid || b.Address != w.address) {
+                    continue;
+                }
+                UINT32 patched = 0;
+                if (drv.Comm().BpHwClear(b.Pid, b.Tid, b.Slot, &patched)) {
+                    ++removed;
+                } else {
+                    left += "; watchpoint " + std::to_string(w.cookie) +
+                            " not removed, driver: " + drv.Comm().LastError();
+                    AgentHwWatches().Add(w);
+                }
+                break;
+            }
+        }
+    }
+    srvlog::Logf("debug lease lapsed (no KeepAlive from the orchestrator): %s; "
+                 "%zu hardware watchpoint(s) removed%s",
+                 debugger.c_str(), removed, left.c_str());
 }
 
 class DebugSvc final : public Debug::Service {
@@ -607,6 +655,28 @@ public:
         return grpc::Status::OK;
     }
 
+    // Only cheap state here: a renewal must not wait behind a wedged engine op.
+    grpc::Status KeepAlive(::grpc::ServerContext* ctx, const DebugKeepAliveRequest* req,
+                           DebugKeepAliveResponse* resp) override
+    {
+        auto auth = CheckAuth(ctx, cfg_.token);
+        if (!auth.ok()) {
+            return auth;
+        }
+        if (const UINT32 ms = ClampLeaseMs(req->lease_ms())) {
+            AgentDebugLease().Renew(std::chrono::milliseconds(ms));
+        } else {
+            AgentDebugLease().Drop();
+        }
+        DbgSession& dbg = DbgSession::Instance();
+        const bool attached = dbg.IsActive();
+        resp->set_attached(attached);
+        resp->set_pid(attached ? dbg.CurrentPid() : 0);
+        resp->set_watchpoints(static_cast<UINT32>(AgentHwWatches().Count()));
+        FillStatus(resp, "");
+        return grpc::Status::OK;
+    }
+
 private:
     static bool WriteDebugEvent(grpc::ServerWriter<DebugEvent>* writer, const DebugEventRec& rec)
     {
@@ -655,6 +725,7 @@ void RegisterDebugSvc(grpc::ServerBuilder& builder, const AgentConfig& cfg, Driv
 {
     static DebugSvc debugSvc(cfg, drv);
     builder.RegisterService(&debugSvc);
+    AgentDebugLease().OnLapse([&drv] { ReleaseAfterLapse(drv); });
 }
 
 } // namespace pry

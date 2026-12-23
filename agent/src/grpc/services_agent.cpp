@@ -183,10 +183,20 @@ public:
         resp->set_iat_hook_check_version(1);
         // ListWindows honours pid + include_children/include_props;
         // ListWindowProps / GetWindowTree are real (session-1 worker).
-        resp->set_window_walk_version(1);
+        // 2: top-level windows are the EnumWindows + FindWindowExW union,
+        // so immersive (UWP) apps' windows are listed (found_by).
+        // 3: a window's children are the GetWindow + FindWindowExW +
+        // EnumChildWindows union, so a child owned by another process
+        // (GameBar.exe's CoreWindow under explorer's frame) is listed.
+        resp->set_window_walk_version(3);
         // thread_columns_version stays 0 here: ThreadInspect.Columns is a
         // user-view RPC (umagent); this view answers UNIMPLEMENTED.
         resp->set_driver_load_on_start(cfg_.loadDriverOnStart);
+        // Exec.* honours run_as and reports ran_as.
+        resp->set_run_as_version(1);
+        // Debug.KeepAlive: a lapsed lease ends the debugger session and the
+        // traces' hardware watchpoints.
+        resp->set_debug_lease_version(1);
         if (info.loaded) {
             // PRY_FLAG_MANUAL_MAPPED is authoritative for the load route;
             // fall back to the old inference (loaded, no SCM service) for
@@ -246,11 +256,6 @@ public:
         // bumped to 2 — Dissect.Compare
         // handler is registered on this build.
         resp->set_dissect_version(2);
-        // Memory.HeapAttribLookup is
-        // wired on the kernel agent (shares WalkHeaps + the driver-
-        // backed UserMemReadFn fallback). Umagent leaves this at 0
-        // since it has no HeapList surface.
-        resp->set_memory_heap_attrib_version(1);
         // pack a lightweight adapter list onto every
         // Status call so the orchestrator can detect NIC flaps without
         // the full HostInfo roundtrip. Collecting adapters is cheap

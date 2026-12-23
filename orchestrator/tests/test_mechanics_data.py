@@ -210,6 +210,7 @@ def test_pe_import_amplification_is_capped():
 
 def test_pe_normal_imports_unchanged():
     import _pefixture as fx
+
     from pry.analysis import pe
     img = pe.parse(fx.build_pe(imports={"KERNEL32.dll": ["CreateFileW",
                                                          "ReadFile"],

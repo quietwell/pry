@@ -164,7 +164,7 @@ _TABLE: dict[str, dict[str, str]] = {
         "enable": _TARGET, "disable": _TARGET, "events": _TARGET,
     },
     "exec_manage": {
-        "actions": _TRUSTED,
+        "actions": _TRUSTED, "sleep": _TRUSTED,
         "run_exe": _TARGET, "run_powershell": _TARGET,
         "run_cmd": _TARGET, "start_shell": _TARGET,
         "write_console": _TARGET, "read_console": _TARGET,
@@ -181,6 +181,7 @@ _TABLE: dict[str, dict[str, str]] = {
         "read": _TARGET,
         "dump_module": _TARGET, "hash": _TARGET, "list_dir": _TARGET,
         "delete": _TARGET, "yara": _TARGET, "tail": _TARGET,
+        "search": _TARGET, "wait": _TARGET,
         "follow_start": _TARGET, "follow_poll": _TARGET,
         "follow_stop": _TARGET, "follow_list": _TARGET,
         "grep_artifact": _SESSION, "read_artifact": _SESSION,
@@ -248,6 +249,7 @@ _TABLE: dict[str, dict[str, str]] = {
         "actions": _TRUSTED,
         "create": _TARGET, "load_shellcode": _TARGET,
         "load_pe": _TARGET, "run": _TARGET, "step": _TARGET,
+        "api_calls": _TARGET,
         "regs": _TARGET, "set_regs": _TARGET, "mem_read": _TARGET,
         "mem_write": _TARGET, "map": _TARGET, "unmap": _TARGET,
         "hook_add": _TARGET, "hook_remove": _TARGET,
@@ -350,7 +352,9 @@ _TABLE: dict[str, dict[str, str]] = {
         # desktop input injection. Response is a pure ack
         # (ok / error / short diag string); no target-authored data
         # rides along so `_TRUSTED` is correct.
-        "click": _TRUSTED, "type": _TRUSTED, "key": _TRUSTED,
+        "type": _TRUSTED, "key": _TRUSTED,
+        # with hwnd= a miss names windows, whose titles are target-authored
+        "click": _TARGET, "scroll": _TARGET, "wait_window": _TARGET,
     },
     # ----------------------------------------------------------------- #
     # Ten canonical tools. Each one is

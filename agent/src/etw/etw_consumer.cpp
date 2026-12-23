@@ -296,14 +296,17 @@ std::vector<EtwEvent> SpscRing::Drain(uint32_t limit, uint64_t since_seq,
     }
     uint32_t take_cap = limit ? std::min<uint32_t>(limit, cap_) : cap_;
     uint64_t last = 0;
-    for (uint64_t i = 0; i < have && out.size() < take_cap; ++i) {
-        EtwEvent& slot = slots_[(size_t)((t + i) & mask_)];
+    uint64_t seen = 0;
+    for (; seen < have && out.size() < take_cap; ++seen) {
+        EtwEvent& slot = slots_[(size_t)((t + seen) & mask_)];
         if (slot.seq > since_seq) {
             out.push_back(slot);
             last = slot.seq;
         }
     }
-    tail_.store(t + have, std::memory_order_release);
+    // Release only the slots looked at: what lies beyond `limit` stays for
+    // the next drain (or is counted by Push if it gets overwritten).
+    tail_.store(t + seen, std::memory_order_release);
     if (out_last_seq) *out_last_seq = last;
     return out;
 }

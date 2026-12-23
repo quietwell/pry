@@ -10,7 +10,14 @@ then classified:
   patched_inside   — differs from static but still inside the module
                      image (runtime rebind or in-module trampoline)
   redirected_out   — points outside [DriverStart, DriverStart+DriverSize)
-                     entirely — the classic IRP hook
+                     entirely — the classic IRP hook. ``live_module`` names
+                     where it leads
+  framework        — points into a module the driver's file imports
+                     (Wdf01000.sys, storport.sys, CLASSPNP.SYS, …), which
+                     supplies the handlers of drivers built on it. Needs
+                     ``module_path``
+  kernel_default   — the driver never set the slot: it holds the kernel's own
+                     "invalid device request" routine
   unresolved_live  — live read failed / slot null where static expected
                      a handler
   unresolved_static— slot live but no static evidence; absence of static
@@ -35,6 +42,10 @@ _DO = {
 }
 _MAJOR_COUNT = 28
 _FASTIO_COUNT = 28  # slot 0 is SizeOfFastIoDispatch
+
+# nt!IopInvalidDeviceRequest: "mov dword [rdx+30h], STATUS_INVALID_DEVICE_REQUEST"
+# (Irp->IoStatus.Status) and "mov eax, STATUS_INVALID_DEVICE_REQUEST".
+_DEFAULT_CODE = (bytes.fromhex("c74230100000c0"), bytes.fromhex("b8100000c0"))
 
 IRP_NAMES = [
     "IRP_MJ_CREATE", "IRP_MJ_CREATE_NAMED_PIPE", "IRP_MJ_CLOSE",
@@ -123,31 +134,58 @@ def _static_surface(module_path: str) -> dict | None:
     except Exception:
         return None
     surf = _drv.driver_surface(_eng.ImageView(img), an)
-    expected: dict[int, int] = {}   # slot -> rva
+    # slot -> rvas: which handler DriverEntry stores can depend on its branches
+    expected: dict[int, list[int]] = {}
     for d in surf.get("irp_dispatch", []):
-        if d.get("handler_va"):
-            expected[d["slot"]] = d["handler_va"] - img.image_base
-    fastio: dict[int, int] = {}
+        if d["confidence"] == "proven":
+            expected.setdefault(d["slot"], []).append(
+                d["handler_va"] - img.image_base)
+    fastio: dict[int, list[int]] = {}
     for row in surf.get("fastio", []):
         if row.get("va"):
-            fastio[row["index"]] = row["va"] - img.image_base
+            fastio[row["index"]] = [row["va"] - img.image_base]
     return {"expected_major_rva": expected, "expected_fastio_rva": fastio,
-            "is_driver": surf.get("is_driver", False)}
+            "imports": {str(i["dll"]).lower() for i in img.imports}}
 
 
-def _classify(live: int, expected_rva: int | None, base: int,
+def _classify(live: int, expected_rva: list[int] | None, base: int,
               size: int) -> str:
     """One slot's verdict."""
     inside = base <= live < base + size if size else False
     if expected_rva is None:
         return ("redirected_out" if live and not inside
                 else "unresolved_static")
-    expected_live = base + expected_rva
-    if live == expected_live:
+    if live - base in expected_rva:
         return "matched"
     if not live:
         return "unresolved_live"
     return "patched_inside" if inside else "redirected_out"
+
+
+def _is_framework(module: str, static: dict | None) -> bool:
+    """Whether the driver is built on *module*: imports it, or for KMDF its
+    loader. Every driver imports the kernel, so that says nothing."""
+    imports = static["imports"] if static else ()
+    name = module.lower()
+    return name != "ntoskrnl.exe" and (
+        name in imports or (name == "wdf01000.sys" and "wdfldr.sys" in imports))
+
+
+async def _outside(sdk, r: Reader, view: str, pointers: set[int]
+                   ) -> dict[int, tuple[str, bool]]:
+    """For each pointer that leaves the driver: the module it leads to ("" for
+    none) and whether it is the kernel's default for a slot never set."""
+    mods = [(int(m["base"]), int(m["size"]), str(m["name"]))
+            for m in await sdk.mods.list(pid=0, kernel=True, view=view)]
+    out = {}
+    for va in pointers:
+        module = next((n for b, size, n in mods if b <= va < b + size), "")
+        default = False
+        if module.lower() == "ntoskrnl.exe":
+            code = (await r.read(va, 48)).split(b"\xCC\xCC")[0]
+            default = all(part in code for part in _DEFAULT_CODE)
+        out[va] = (module, default)
+    return out
 
 
 async def run(sdk, params: dict) -> dict:
@@ -171,16 +209,32 @@ async def run(sdk, params: dict) -> dict:
     base, size = live["driver_start"], live["driver_size"]
     static = _static_surface(module_path) if module_path else None
 
+    try:
+        outside = await _outside(sdk, r, view, {
+            va for va in live["major"] + live["fastio"]
+            if va and not base <= va < base + size})
+    except PryError as exc:
+        return {"ok": False, "kind": "read_failed",
+                "error": f"kernel module list or code read failed: {exc}"}
+
     slots = []
     findings = 0
     for i, va in enumerate(live["major"]):
         name = IRP_NAMES[i] if i < len(IRP_NAMES) else f"IRP_MJ_{i}"
         exp = static["expected_major_rva"].get(i) if static else None
         verdict = _classify(va, exp, base, size)
+        module, default = outside.get(va, ("", False))
+        if exp is None and default:
+            verdict = "kernel_default"
+        elif exp is None and _is_framework(module, static):
+            verdict = "framework"
         if verdict in ("redirected_out", "patched_inside"):
             findings += 1
         slots.append({"slot": i, "name": name, "live": va,
-                      "expected_rva": exp, "verdict": verdict})
+                      "expected_rva": exp, "verdict": verdict,
+                      **({"live_module": module}
+                         if verdict in ("redirected_out", "framework")
+                         else {})})
     fastio_rows = []
     if live["fastio_va"]:
         for i, va in enumerate(live["fastio"], start=1):
@@ -192,7 +246,9 @@ async def run(sdk, params: dict) -> dict:
             if verdict in ("redirected_out", "patched_inside"):
                 findings += 1
             fastio_rows.append({"slot": name, "index": i, "live": va,
-                                "expected_rva": exp, "verdict": verdict})
+                                "expected_rva": exp, "verdict": verdict,
+                                **({"live_module": outside[va][0]}
+                                   if verdict == "redirected_out" else {})})
 
     verdict_counts: dict[str, int] = {}
     for row in slots + fastio_rows:
@@ -216,5 +272,8 @@ async def run(sdk, params: dict) -> dict:
         "note": ("'unresolved_static' = live pointer present but no "
                  "static evidence — not proof of a hook. "
                  "'redirected_out' needs no baseline: the pointer left "
-                 "its own module."),
+                 "its own module for live_module ('' = no loaded module). "
+                 "Without module_path that includes drivers built on a "
+                 "framework (Wdf01000.sys, storport.sys, ...). "
+                 "'kernel_default' = the driver never set the slot."),
     }

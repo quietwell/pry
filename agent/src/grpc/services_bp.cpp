@@ -11,6 +11,7 @@
 #include "services_internal.hpp"
 #include "../breadcrumb.hpp"
 #include "../common.h"
+#include "../dbg/debug_lease.hpp"
 #include "../dump/dumper.hpp"
 #include "../files.hpp"
 #include "../host/host_info.hpp"
@@ -211,6 +212,9 @@ public:
                 if (!found) {
                     resp->set_errno_code(2);
                 }
+                if (err.empty()) {
+                    AgentHwWatches().Remove(req->bp_id() - 1000000);
+                }
             } else {
                 err = "driver: " + drv_.Comm().LastError();
             }
@@ -363,6 +367,7 @@ public:
                                ? 0xFF // orchestrator will read the real slot via BpList
                                : slot);
             resp->set_threads_patched(patched);
+            TrackWatch({bpId, req->pid(), req->address()});
             PingInfo p{};
             if (drv_.Comm().Ping(&p)) {
                 resp->set_hvci_fallback(
@@ -400,11 +405,28 @@ public:
         if (!found) {
             resp->set_errno_code(2); // already_removed — matches BpSvc idempotence
         }
+        if (err.empty()) {
+            AgentHwWatches().Remove(req->watch_cookie());
+        }
         FillStatus(resp, err);
         return grpc::Status::OK;
     }
 
 private:
+    // Remembered so a lapsed debug lease can remove it. Those the driver has
+    // dropped meanwhile (preempted, thread or process gone) are forgotten.
+    void TrackWatch(const HwWatch& w)
+    {
+        std::vector<BpRecord> bps;
+        if (drv_.Comm().BpList(bps)) {
+            AgentHwWatches().Retain([&](const HwWatch& old) {
+                return std::any_of(bps.begin(), bps.end(),
+                                   [&](const BpRecord& b) { return b.Id == old.cookie; });
+            });
+        }
+        AgentHwWatches().Add(w);
+    }
+
     const AgentConfig& cfg_;
     DriverMgr& drv_;
 };

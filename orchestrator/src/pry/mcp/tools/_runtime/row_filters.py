@@ -23,7 +23,8 @@ def _modules_summary(rows: list[dict]) -> dict:
 
 
 def _apply_modules_filter(rows: list[dict], f: dict) -> list[dict]:
-    import re, fnmatch
+    import fnmatch
+    import re
     out = rows
     if f.get("name_regex"):
         pat = re.compile(f["name_regex"], re.I)

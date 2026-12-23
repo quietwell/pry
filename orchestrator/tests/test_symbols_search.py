@@ -4,10 +4,10 @@ from __future__ import annotations
 import json
 
 import pytest
+from test_symbols_manage import _call, _server
 
 from pry import symbols as sym
 from pry.caller import CLIENT_ID
-from test_symbols_manage import _server, _call
 
 
 def _row(name, rva, tag="function", size=5):

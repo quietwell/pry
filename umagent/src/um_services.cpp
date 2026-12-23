@@ -257,6 +257,9 @@ public:
         // ThreadInspect.Columns (batched per-thread user columns).
         resp->set_thread_columns_version(1);
         // window_walk_version stays 0: ListWindows is an agent-view RPC.
+        // Input.* goes through a helper in the active session when this
+        // process is a session-0 service; Input.Scroll is served.
+        resp->set_input_version(1);
         resp->mutable_status()->set_ok(true);
         return grpc::Status::OK;
     }
@@ -783,37 +786,6 @@ public:
             ee->set_address(base + r.rva);
             ee->set_forwarder(r.forwarder);
         }
-        FillStatus(resp, "");
-        return grpc::Status::OK;
-    }
-
-    // segment-heap decode. Umagent view
-    // reads the heap internals via ReadProcessMemory under the usermode
-    // mem reader; PPL targets return access_denied (coverage flips to
-    // partial + ppl_fallback). The full decoder (SegContexts walk +
-    // _HEAP_PAGE_RANGE_DESCRIPTOR classification + LFH bucket
-    // enumeration) rides on Wave 3 dyn-data; this build ships the honest
-    // scaffold with ``coverage='partial'`` + ``warnings=
-    // 'dyn_data_wave_3_pending'`` so the capability surface lives at
-    // the right verb.
-    grpc::Status HeapInfo(grpc::ServerContext* ctx,
-                           const pry::HeapInfoRequest* req,
-                           pry::HeapInfoResponse* resp) override
-    {
-        auto auth = CheckAuth(ctx, cfg_.token);
-        if (!auth.ok()) {
-            return auth;
-        }
-        if (req->pid() == 0) {
-            FillStatus(resp,
-                        "heap_info: pid > 0 required (segment-heap "
-                        "decode is per-process)");
-            resp->set_coverage("partial");
-            resp->set_hint("bad_arg");
-            return grpc::Status::OK;
-        }
-        resp->set_coverage("partial");
-        resp->set_hint("dyn_data_wave_3_pending");
         FillStatus(resp, "");
         return grpc::Status::OK;
     }

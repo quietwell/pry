@@ -1,10 +1,13 @@
 #include "exec.hpp"
 #include "common.h"
 #include "exec/cmdline_quote.hpp"
+#include "session_launch.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <cwctype>
 #include <thread>
 
 namespace pry {
@@ -21,6 +24,101 @@ static bool Pipe(HANDLE* read, HANDLE* write)
 {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     return CreatePipe(read, write, &sa, 0) != 0;
+}
+
+// The agent's own environment with `extra` on top (names compare without
+// case). Empty when there is nothing to add: the child then just inherits.
+static std::vector<wchar_t> EnvironmentWith(const std::map<std::wstring, std::wstring>& extra)
+{
+    std::vector<wchar_t> out;
+    if (extra.empty()) return out;
+    const auto upper = [](std::wstring s) {
+        for (auto& c : s) c = (wchar_t)std::towupper(c);
+        return s;
+    };
+    std::map<std::wstring, std::wstring> overridden;
+    for (const auto& kv : extra) overridden[upper(kv.first)] = kv.second;
+    const auto add = [&out](const std::wstring& entry) {
+        out.insert(out.end(), entry.begin(), entry.end());
+        out.push_back(L'\0');
+    };
+    if (LPWCH envs = GetEnvironmentStringsW()) {
+        for (LPWCH p = envs; *p; p += wcslen(p) + 1) {
+            const std::wstring entry = p;
+            const auto eq = entry.find(L'=');
+            if (eq == std::wstring::npos || !overridden.count(upper(entry.substr(0, eq)))) {
+                add(entry);
+            }
+        }
+        FreeEnvironmentStringsW(envs);
+    }
+    for (const auto& kv : extra) add(kv.first + L"=" + kv.second);
+    out.push_back(L'\0');
+    return out;
+}
+
+std::string ResolveRunAs(const std::string& run_as, session::Token* token)
+{
+    if (run_as.empty()) return {};
+    if (run_as != "user" && run_as != "user_elevated") {
+        return "run_as \"" + run_as + "\" is not known: use \"\" (the agent's own account), "
+               "\"user\" or \"user_elevated\"";
+    }
+    return session::OpenToken(
+        run_as == "user" ? session::Who::User : session::Who::UserElevated, token);
+}
+
+static bool RunsAsUser(const session::Token* as)
+{
+    return as && as->handle;
+}
+
+// What to do about the usual ways CreateProcessAsUser refuses.
+static std::string WithRunAsHint(const std::string& err)
+{
+    static const std::pair<const char*, const char*> kHints[] = {
+        {"(2)", "the program was not found; give its full path (a bare name is not searched "
+                "in the user's PATH)"},
+        {"(5)", "the user may not run that program or open working_dir"},
+        {"(267)", "working_dir does not exist or the user cannot open it"},
+        {"(740)", "the program needs elevation; use run_as=\"user_elevated\""},
+    };
+    for (const auto& [code, hint] : kHints) {
+        if (err.ends_with(code)) return err + ": " + hint;
+    }
+    return err;
+}
+
+std::string LaunchChild(const session::Token* as, std::wstring cmdLine, const std::wstring& workDir,
+                        const std::map<std::wstring, std::wstring>& extraEnv, DWORD flags,
+                        STARTUPINFOW si, PROCESS_INFORMATION* pi)
+{
+    HANDLE nul = nullptr;
+    if (!si.hStdInput) {
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                          OPEN_EXISTING, 0, nullptr);
+        si.hStdInput = nul;
+    }
+    std::string err;
+    if (RunsAsUser(as)) {
+        std::vector<HANDLE> inherit;  // each once, or the handle list is refused
+        for (HANDLE h : {si.hStdInput, si.hStdOutput, si.hStdError}) {
+            if (std::find(inherit.begin(), inherit.end(), h) == inherit.end()) inherit.push_back(h);
+        }
+        err = WithRunAsHint(session::Launch(*as, std::move(cmdLine), workDir, extraEnv, flags, si,
+                                            std::move(inherit), pi));
+    } else {
+        std::vector<wchar_t> env = EnvironmentWith(extraEnv);
+        if (!CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, TRUE,
+                            flags | CREATE_UNICODE_ENVIRONMENT,
+                            env.empty() ? nullptr : env.data(),
+                            workDir.empty() ? nullptr : workDir.c_str(), &si, pi)) {
+            err = Win32ErrorString("CreateProcess", GetLastError());
+        }
+    }
+    if (nul) CloseHandle(nul);
+    return err;
 }
 
 // Per-stream capture cap. Beyond it the pipe keeps being drained (so the
@@ -137,7 +235,8 @@ static void StripTrailingClixml(std::vector<BYTE>& buf)
 }
 
 RunResult RunCommandLine(const std::wstring& cmdLine, const std::wstring& workDir,
-                         DWORD timeoutMs, const ExecMgr::CancelledFn& cancelled)
+                         DWORD timeoutMs, const ExecMgr::CancelledFn& cancelled,
+                         const session::Token* as)
 {
     RunResult res;
     HANDLE outR = nullptr, outW = nullptr, errR = nullptr, errW = nullptr;
@@ -152,22 +251,22 @@ RunResult RunCommandLine(const std::wstring& cmdLine, const std::wstring& workDi
     SetHandleInformation(errR, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    // A program run for the user shows its window on their desktop.
+    if (!RunsAsUser(as)) {
+        si.dwFlags |= STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+    }
     si.hStdOutput = outW;
     si.hStdError = errW;
     PROCESS_INFORMATION pi{};
-    std::vector<wchar_t> cmd(cmdLine.begin(), cmdLine.end());
-    cmd.push_back(L'\0');
     // Job object so a timeout/cancel kills the whole tree (a `cmd /c` or
     // installer child used to survive its parent's TerminateProcess and
     // keep the pipes open). No KILL_ON_JOB_CLOSE: descendants of a run
     // that completes normally keep running exactly as before.
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
-                        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
-                        workDir.empty() ? nullptr : workDir.c_str(), &si, &pi)) {
-        res.error = Win32ErrorString("CreateProcess", GetLastError());
+    res.error = LaunchChild(as, cmdLine, workDir, {}, CREATE_NO_WINDOW | CREATE_SUSPENDED, si, &pi);
+    if (!res.error.empty()) {
         CloseHandle(outR);
         CloseHandle(outW);
         CloseHandle(errR);
@@ -231,30 +330,21 @@ RunResult RunCommandLine(const std::wstring& cmdLine, const std::wstring& workDi
     return res;
 }
 
-static RunResult RunProcess(const std::wstring& cmdLine, const std::wstring& workDir,
-                            DWORD timeoutMs, const ExecMgr::CancelledFn& cancelled)
-{
-    return RunCommandLine(cmdLine, workDir, timeoutMs, cancelled);
-}
-
 RunResult ExecMgr::RunExe(const std::wstring& exe, const std::vector<std::wstring>& args,
                        const std::wstring& workDir, DWORD timeoutMs,
-                       const CancelledFn& cancelled)
+                       const CancelledFn& cancelled, const session::Token* as)
 {
     // argv[0] only wraps (no escape processing applies to it); every other
     // argument follows the CommandLineToArgvW rules so embedded quotes and
     // trailing backslashes survive (`"C:\dir\"` used to swallow the quote).
-    std::wstring cmd = QuoteExe(exe);
-    for (auto& a : args) {
-        cmd += L" ";
-        cmd += QuoteArg(a);
-    }
-    return RunProcess(cmd, workDir, timeoutMs, cancelled);
+    // cmd.exe /c re-parses the raw line and gets its own form.
+    return RunCommandLine(BuildExeCommandLine(exe, args, workDir), workDir, timeoutMs, cancelled,
+                          as);
 }
 
 RunResult ExecMgr::RunShell(bool powershell, const std::string& command,
                          const std::wstring& workDir, DWORD timeoutMs,
-                         const CancelledFn& cancelled)
+                         const CancelledFn& cancelled, const session::Token* as)
 {
     int n = MultiByteToWideChar(CP_UTF8, 0, command.c_str(), -1, nullptr, 0);
     std::wstring cmd(n ? n - 1 : 0, L'\0');
@@ -276,9 +366,9 @@ RunResult ExecMgr::RunShell(bool powershell, const std::string& command,
             L"[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmd;
         full = L"powershell.exe -NoProfile -NonInteractive -Command " + Quote(body);
     } else {
-        full = L"cmd.exe /c " + Quote(cmd);
+        full = L"cmd.exe /d /s /c " + CmdCommandTail(cmd, workDir);
     }
-    RunResult res = RunProcess(full, workDir, timeoutMs, cancelled);
+    RunResult res = RunCommandLine(full, workDir, timeoutMs, cancelled, as);
     if (powershell) {
         // T2.2: strip the trailing `#< CLIXML\n<Objs ...>...</Objs>` block
         // from stderr (and, with -OutputFormat Text, from stdout). Only
@@ -293,7 +383,8 @@ RunResult ExecMgr::RunShell(bool powershell, const std::string& command,
 RunResult ExecMgr::RunShellEncoded(const std::string& encoded_b64,
                                    const std::wstring& workDir,
                                    DWORD timeoutMs,
-                                   const CancelledFn& cancelled)
+                                   const CancelledFn& cancelled,
+                                   const session::Token* as)
 {
     // base64 is pure ASCII, so a plain narrow→wide copy is enough.
     std::wstring w;
@@ -303,7 +394,7 @@ RunResult ExecMgr::RunShellEncoded(const std::string& encoded_b64,
     }
     std::wstring full = L"powershell.exe -NoProfile -NonInteractive "
                         L"-OutputFormat Text -EncodedCommand " + w;
-    RunResult res = RunProcess(full, workDir, timeoutMs, cancelled);
+    RunResult res = RunCommandLine(full, workDir, timeoutMs, cancelled, as);
     // T2.2 (PR#1): the orchestrator-side agent_client/exec.py inlines a
     // SilentlyContinue preamble into the base64 payload itself; this
     // call still trims the CLIXML sentinel in case the body itself emits
@@ -314,7 +405,8 @@ RunResult ExecMgr::RunShellEncoded(const std::string& encoded_b64,
     return res;
 }
 
-uint32_t ExecMgr::StartShell(bool powershell, const std::wstring& workDir, std::string* err)
+uint32_t ExecMgr::StartShell(bool powershell, const std::wstring& workDir, std::string* err,
+                             const session::Token* as)
 {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE inR = nullptr, inW = nullptr, outR = nullptr, outW = nullptr;
@@ -322,18 +414,24 @@ uint32_t ExecMgr::StartShell(bool powershell, const std::wstring& workDir, std::
         *err = Win32ErrorString("CreatePipe", GetLastError());
         return 0;
     }
+    // Keep our ends out of the child: holding its own stdin open, it would
+    // never see end of file.
+    SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    if (!RunsAsUser(as)) {
+        si.dwFlags |= STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+    }
     si.hStdInput = inR;
     si.hStdOutput = outW;
     si.hStdError = outW;
     PROCESS_INFORMATION pi{};
     std::wstring cmd = powershell ? L"powershell.exe -NoProfile -NoLogo" : L"cmd.exe";
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                        workDir.empty() ? nullptr : workDir.c_str(), &si, &pi)) {
-        *err = Win32ErrorString("CreateProcess(shell)", GetLastError());
+    *err = LaunchChild(as, cmd, workDir, {}, CREATE_NO_WINDOW, si, &pi);
+    if (!err->empty()) {
         CloseHandle(inR);
         CloseHandle(inW);
         CloseHandle(outR);

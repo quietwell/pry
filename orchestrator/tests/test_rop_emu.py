@@ -5,9 +5,9 @@ Skips when capstone or unicorn is missing (codegen extra).
 """
 from __future__ import annotations
 
+import _pefixture as fx
 import pytest
 
-import _pefixture as fx
 from pry.analysis import pe
 
 pytest.importorskip("capstone")
@@ -198,6 +198,7 @@ class TestKernelRange:
 # --------------------------------------------------------- tool level ----
 
 import asyncio  # noqa: E402
+
 from pry.caller import CLIENT_ID  # noqa: E402
 from pry.clients import ClientRegistry  # noqa: E402
 from pry.config import PryConfig, TargetConfig  # noqa: E402

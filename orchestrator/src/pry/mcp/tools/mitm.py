@@ -21,9 +21,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from .._coverage import coverage as _coverage
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
-from .._coverage import coverage as _coverage
 
 if TYPE_CHECKING:  # pragma: no cover
     from ...mitm.session import MitmSessionManager

@@ -13,6 +13,7 @@
 #include "../log_ring.hpp"
 #include "../exec/detached.hpp"
 #include "../exec/call_user.hpp"
+#include "session_launch.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -41,9 +42,17 @@ public:
             }
             args.push_back(w);
         }
+        // A run_as that cannot be served starts nothing: never the agent's
+        // own account in its place.
+        session::Token as;
+        if (const std::string why = ResolveRunAs(req->run_as(), &as); !why.empty()) {
+            FillStatus(resp, why);
+            return grpc::Status::OK;
+        }
         auto res = exec_.RunExe(Utf8ToWide(req->exe()), args, Utf8ToWide(req->working_dir()),
                                 (DWORD)req->timeout_ms(),
-                                [ctx] { return ctx->IsCancelled(); });
+                                [ctx] { return ctx->IsCancelled(); }, &as);
+        if (res.error.empty()) resp->set_ran_as(as.account);
         resp->set_exit_code(res.exitCode);
         resp->set_stdout_data(res.out.data(), res.out.size());
         resp->set_stderr_data(res.err.data(), res.err.size());
@@ -73,6 +82,12 @@ public:
     {
         auto auth = CheckAuth(ctx, cfg_.token);
         if (!auth.ok()) return auth;
+        // before Spawn: it truncates the log files it is given
+        session::Token as;
+        if (const std::string why = ResolveRunAs(req->run_as(), &as); !why.empty()) {
+            FillStatus(resp, why);
+            return grpc::Status::OK;
+        }
         std::string err;
         std::map<std::wstring, std::wstring> extra_env;
         for (const auto& kv : req->env()) {
@@ -83,11 +98,12 @@ public:
                                   Utf8ToWide(req->stdout_path()),
                                   Utf8ToWide(req->stderr_path()),
                                   req->hidden_window(),
-                                  extra_env, &err);
+                                  extra_env, &err, &as);
         if (!h) {
             FillStatus(resp, err.empty() ? "run_detached: spawn failed" : err);
             return grpc::Status::OK;
         }
+        resp->set_ran_as(as.account);
         resp->set_handle_id(h->id);
         resp->set_pid(h->pid);
         resp->set_stdout_path(WideToUtf8(h->stdout_path));
@@ -171,6 +187,11 @@ public:
         if (!auth.ok()) {
             return auth;
         }
+        session::Token as;
+        if (const std::string why = ResolveRunAs(req->run_as(), &as); !why.empty()) {
+            FillStatus(resp, why);
+            return grpc::Status::OK;
+        }
         pry::RunResult res;
         // when the caller supplied encoded_command and
         // the shell is PowerShell, go through -EncodedCommand. Plain
@@ -179,12 +200,13 @@ public:
             res = exec_.RunShellEncoded(req->encoded_command(),
                                         Utf8ToWide(req->working_dir()),
                                         (DWORD)req->timeout_ms(),
-                                        [ctx] { return ctx->IsCancelled(); });
+                                        [ctx] { return ctx->IsCancelled(); }, &as);
         } else {
             res = exec_.RunShell(req->shell() == POWERSHELL, req->command(),
                                  Utf8ToWide(req->working_dir()), (DWORD)req->timeout_ms(),
-                                 [ctx] { return ctx->IsCancelled(); });
+                                 [ctx] { return ctx->IsCancelled(); }, &as);
         }
+        if (res.error.empty()) resp->set_ran_as(as.account);
         resp->set_exit_code(res.exitCode);
         resp->set_output(res.out.data(), res.out.size());
         if (res.err.size()) {
@@ -214,8 +236,15 @@ public:
         if (!auth.ok()) {
             return auth;
         }
+        session::Token as;
+        if (const std::string why = ResolveRunAs(req->run_as(), &as); !why.empty()) {
+            FillStatus(resp, why);
+            return grpc::Status::OK;
+        }
         std::string err;
-        UINT32 id = exec_.StartShell(req->shell() == POWERSHELL, Utf8ToWide(req->working_dir()), &err);
+        UINT32 id = exec_.StartShell(req->shell() == POWERSHELL, Utf8ToWide(req->working_dir()), &err,
+                                     &as);
+        if (err.empty()) resp->set_ran_as(as.account);
         resp->set_session_id(id);
         FillStatus(resp, err);
         return grpc::Status::OK;

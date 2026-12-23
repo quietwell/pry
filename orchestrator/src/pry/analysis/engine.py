@@ -2,24 +2,27 @@
 
 Given a byte image (a :class:`pe.PeImage` or a raw code blob wrapped by
 :func:`wrap_blob`) this recovers functions by flow analysis rather than
-linear sweeps: entry point + exports + .pdata starts seed a worklist;
-each function's basic blocks, call edges, jump-table targets, and
-typed xrefs are recovered by walking control flow.
+linear sweeps: what the file names (entry point, exports, .pdata, TLS
+callbacks, the CFG and SafeSEH tables) and the caller's seeds start a
+worklist, which the calls and the other evidence in :mod:`.starts` feed.
+Each function's basic blocks, call edges, jump-table targets, and typed
+xrefs are recovered by walking control flow, up to where the next known
+start is.
 
 Design contract (carried from knife):
 
-* Bounded work: ``budget`` instructions total, ``MAX_JT_ENTRIES`` per
-  switch, block walk dies at unmapped/non-exec bytes. ``truncated`` on
+* Bounded work: ``budget`` instructions total, :mod:`.jumptables` bounds
+  each switch, block walk dies at unmapped/non-exec bytes. ``truncated`` on
   the result distinguishes "no more code" from "ran out of budget".
 * Decoder width comes from the image (``ImageView.bits``) unless a
-  caller names one. Recovery is still SEED-driven, so an image with no
-  ``.pdata`` exception directory — every pe32/x86 binary — is covered
-  only as far as its exports and entry point call: a small
-  ``functions`` count there means "not reached", not "not present".
-* Never invent edges: constant tracking is limited to ``lea reg,[rip+x]``
-  and ``mov reg,imm``; anything else invalidates the slot. A jmp reg that
-  doesn't match a known table shape is an unresolved indirect, not a
-  guess.
+  caller names one.
+* Never invent functions: each says what evidence it rests on
+  (``Function.origin``). Nothing sweeps the gaps, so code that nothing
+  refers to is not found, in an image without ``.pdata`` above all:
+  absence from the functions means "not reached", not "not present".
+* Never invent edges: a switch is followed only when :mod:`.jumptables`
+  proves its whole table; any other indirect jump stays unresolved, with a
+  reason, not a guess.
 * IAT resolution: ``call/jmp [rip+x]`` and ``jmp [abs]`` whose slot is a
   known import thunk resolve to ``dll!name`` edges instead of anonymous
   addresses.
@@ -27,14 +30,23 @@ Design contract (carried from knife):
 
 from __future__ import annotations
 
+import struct
+from bisect import bisect_left, bisect_right
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
-ANALYSIS_BUDGET = 2_000_000
-MAX_JT_ENTRIES = 4096
+# ntoskrnl needs 4.3 million decoded instructions.
+ANALYSIS_BUDGET = 6_000_000
 MAX_BLOCKS_PER_FUNC = 8192
 MAX_CALLERS_PER_PATHS = 512
+
+# The engine reads a straight run through a window of this many bytes (see
+# Engine._insns_from) and decodes it in short batches: a batch usually reaches
+# the next branch and wastes little when the branch comes first.
+_WINDOW = 0x400
+_BATCH_BYTES = 0x100
+_BATCH_INSNS = 24
 
 # Normalized operand kinds the engine uses internally.
 REG, IMM, MEM = "reg", "imm", "mem"
@@ -75,9 +87,14 @@ class ImageView:
         else:
             self.base_va = base_va
             self._data = data or b""
+        # What the addresses stored in the image count from: the header's base
+        # in a file, the load address where the loader has patched them.
+        self.stored_base = img.image_base \
+            if img is not None and img.layout == "file" else self.base_va
         self.names: dict[int, str] = {}     # va -> human name
         self.iat_slots: dict[int, str] = {}  # thunk-slot VA -> dll!name
         self.pdata_starts: list[int] = []
+        self._families: tuple[list[int], list] | None = None  # see family_of
         if img is not None:
             # Parser-emitted VAs (exports, pdata) are preferred-base
             # relative; shift them onto this view's base.
@@ -88,7 +105,9 @@ class ImageView:
                     slot_va = self.base_va + e["thunk_rva"]
                     self.iat_slots[slot_va] = f"{d['dll']}!{nm}"
             for e in img.exports:
-                self.names[e["va"] + delta] = e["name"] or f"ord_{e['ordinal']}"
+                if not e.get("forwarder"):      # that one is a string
+                    self.names[e["va"] + delta] = \
+                        e["name"] or f"ord_{e['ordinal']}"
             for p in img.pdata:
                 self.pdata_starts.append(p["begin_va"] + delta)
             if img.entry_rva:
@@ -108,6 +127,10 @@ class ImageView:
             return b""
         return self._data[off:off + size]
 
+    def pointer(self, stored: int) -> int:
+        """The address in this view of a pointer as the image holds it."""
+        return stored - self.stored_base + self.base_va
+
     def mapped(self, va: int) -> bool:
         return self.off_of(va) is not None
 
@@ -126,6 +149,17 @@ class ImageView:
                 out.append((self.base_va + s.va,
                             self.base_va + s.va + max(s.vsize, s.raw_size)))
         return out
+
+    def family_of(self, va: int) -> int | None:
+        """Start of the first .pdata range of the function *va* lies in, None
+        outside every range. A function split into several ranges has each
+        later one chained to the first, so parts of one function agree."""
+        if self._families is None:
+            ranges = _pdata_families(self.img, self.base_va)
+            self._families = [r[0] for r in ranges], ranges
+        begins, ranges = self._families
+        i = bisect_right(begins, va) - 1
+        return ranges[i][2] if i >= 0 and va < ranges[i][1] else None
 
     def name_for(self, va: int) -> str:
         return self.names.get(va) or self.iat_slots.get(va) or ""
@@ -148,18 +182,49 @@ class ImageView:
         return 32 if img.machine in (0x014C, 0x01C0, 0x01C4) else 64
 
 
+def _pdata_families(img, base_va: int) -> list[tuple[int, int, int]]:
+    """(begin, end, begin of the first range) of every .pdata range, by
+    address."""
+    out = []
+    for p in img.pdata if img is not None else ():
+        begin, unwind = p["begin_rva"], p["unwind_rva"]
+        for _hop in range(32):
+            if unwind & 1:          # the entry names another entry
+                at = unwind - 1
+            else:
+                head = img.read_rva(unwind, 4)
+                if len(head) < 4 or not head[0] >> 3 & 4:  # UNW_FLAG_CHAININFO
+                    break
+                at = unwind + 4 + 2 * (head[2] + 1 & ~1)   # past the codes
+            parent = img.read_rva(at, 12)
+            if len(parent) < 12:
+                break
+            begin, _end, unwind = struct.unpack("<III", parent)
+        out.append((base_va + p["begin_rva"], base_va + p["end_rva"],
+                    base_va + begin))
+    return sorted(out)
+
+
 # ---------------------------------------------------------------------------
 # Instruction normalization.
 # ---------------------------------------------------------------------------
 
-@dataclass
+@dataclass(slots=True)
 class Insn:
+    """One decoded instruction. Read-only: an analysis hands the same object
+    to every block that runs through its address, and identical instruction
+    bytes share ``ops`` and ``groups`` (tuple and frozenset there, list and
+    set from :meth:`_Decoder.decode`). The operand dicts are shared too."""
+
     addr: int
     size: int
     mnemonic: str
     op_str: str
-    ops: list[dict] = field(default_factory=list)
-    groups: set = field(default_factory=set)
+    ops: list[dict] | tuple[dict, ...] = field(default_factory=list)
+    groups: set | frozenset = field(default_factory=set)
+    # names of the registers written, implicit ones included, and "mem" for
+    # a memory operand written
+    writes: tuple[str, ...] = ()
 
     @property
     def end(self) -> int:
@@ -187,6 +252,9 @@ class _Decoder:
         cs = _capstone()
         self._cs = cs
         self.bits = bits
+        # Capstone reports targets and displacements as signed numbers; this
+        # turns one back into an address.
+        self.addr_mask = 0xFFFFFFFF if bits == 32 else 0xFFFFFFFFFFFFFFFF
         self._eng = cs.Cs(cs.CS_ARCH_X86,
                           cs.CS_MODE_32 if bits == 32 else cs.CS_MODE_64)
         self._eng.detail = True
@@ -213,15 +281,26 @@ class _Decoder:
                         "scale": op.mem.scale,
                         "disp": op.mem.disp,
                     })
+            written = [ins.reg_name(n) for n in ins.regs_write]
+            for op in ins.operands:
+                if op.access & cs.CS_AC_WRITE:
+                    if op.type == cs.x86.X86_OP_REG:
+                        written.append(ins.reg_name(op.reg))
+                    elif op.type == cs.x86.X86_OP_MEM:
+                        written.append("mem")
             groups = set()
             for g in ins.groups:
                 try:
                     groups.add(ins.group_name(g))
                 except Exception:
                     pass
+            if "branch_relative" in groups:
+                for o in ops:
+                    if o["kind"] == IMM:
+                        o["imm"] &= self.addr_mask
             out.append(Insn(addr=ins.address, size=ins.size,
                             mnemonic=ins.mnemonic, op_str=ins.op_str,
-                            ops=ops, groups=groups))
+                            ops=ops, groups=groups, writes=tuple(written)))
         return out
 
 
@@ -238,6 +317,44 @@ class Block:
     edges: list[tuple[int, str]] = field(default_factory=list)
 
 
+@dataclass(slots=True)
+class Switch:
+    """A switch whose jump table was proven: every slot of it, in order."""
+
+    jump: int                       # VA of the indirect jump
+    targets: tuple[int | None, ...]  # per slot; None = marked impossible
+    default: int | None             # where values outside the table go
+    first: int | None               # case value of slot 0, None: unproven
+    step: int                       # case value of slot i = first + i*step
+    table: int                      # VA of the jump table
+    indexed: int | None             # VA of a two-level switch's byte table
+
+    def cases(self) -> list[tuple[str, int]]:
+        """(values, target) for each target other than the default, in slot
+        order. The values are slot numbers when ``first`` is None."""
+        first, step = (0, 1) if self.first is None else (self.first, self.step)
+        values: dict[int, list[int]] = {}
+        for n, target in enumerate(self.targets):
+            if target is not None and target != self.default:
+                values.setdefault(target, []).append(first + n * step)
+        return [(_ranges(found), target) for target, found in values.items()]
+
+
+def _ranges(values: list[int]) -> str:
+    """"1, 3..5" for [1, 3, 4, 5]."""
+    def num(v: int) -> str:
+        return str(v) if -4096 < v < 4096 else f"{v:#x}"
+
+    runs: list[list[int]] = []
+    for v in values:
+        if runs and v == runs[-1][1] + 1:
+            runs[-1][1] = v
+        else:
+            runs.append([v, v])
+    return ", ".join(num(a) if a == b else f"{num(a)}..{num(b)}"
+                     for a, b in runs)
+
+
 @dataclass
 class Function:
     start: int
@@ -245,6 +362,8 @@ class Function:
     blocks: dict[int, Block] = field(default_factory=dict)
     calls: set = field(default_factory=set)       # direct callee VAs/names
     xrefs_in: set = field(default_factory=set)    # caller site VAs
+    switches: list[Switch] = field(default_factory=list)  # in address order
+    origin: str = ""       # the evidence that makes it a function, see starts
 
     @property
     def end(self) -> int:
@@ -265,16 +384,29 @@ class Analysis:
         self.functions: dict[int, Function] = {}
         self.xrefs_to: dict[Any, list[dict]] = {}
         self.xrefs_from: dict[int, list[dict]] = {}
+        # function start -> the other ranges of its .pdata family it runs on
+        # into (a jump or a fall-through, not a call)
+        self.continues: dict[int, set[int]] = {}
+        # function start -> {indirect jump: why it was not followed}
+        self.unresolved: dict[int, dict[int, str]] = {}
         self.indirect_calls: list[int] = []
         self.data_refs: list[dict] = []
         self.truncated = False
         self.insns_decoded = 0
+        # size of the executable sections, and the bytes of them in blocks
+        self.code_bytes = 0
+        self.reached_bytes = 0
 
     # -- xref bookkeeping ----------------------------------------------------
     def add_xref(self, dst: Any, src: int, kind: str) -> None:
+        """One row per (site, target, kind): a site is decoded once for every
+        block that runs through it."""
+        made = self.xrefs_from.setdefault(src, [])
+        for row in made:
+            if row["to"] == dst and row["kind"] == kind:
+                return
+        made.append({"to": dst, "kind": kind})
         self.xrefs_to.setdefault(dst, []).append({"from": src, "kind": kind})
-        self.xrefs_from.setdefault(src, []).append(
-            {"to": dst, "kind": kind})
 
     # -- queries --------------------------------------------------------------
     def function_at(self, va: int) -> Function | None:
@@ -284,16 +416,20 @@ class Analysis:
                     return f
         return None
 
+    def successors(self, f: "Function") -> set[int]:
+        """Where control goes from *f* by direct edges: the functions it
+        calls, and the other parts of itself it runs on into."""
+        called = {c for c in f.calls if isinstance(c, int)}
+        return called | self.continues.get(f.start, set())
+
     def roots(self) -> set[int]:
         """Call-graph roots: the entry point, exported functions, and
         recovered functions nothing calls directly (dispatch tables,
         callbacks — reached only indirectly)."""
         called: set[int] = set()
         for f in self.functions.values():
-            for callee in f.calls:
-                # self-recursion doesn't make a function "called"
-                if isinstance(callee, int) and callee != f.start:
-                    called.add(callee)
+            # self-recursion doesn't make a function "called"
+            called.update(self.successors(f) - {f.start})
         out = {va for va in self.functions if va not in called}
         view = self.view
         img = getattr(view, "img", None)
@@ -320,9 +456,8 @@ class Analysis:
         # caller map: callee_va -> {caller function start}
         callers: dict[int, set[int]] = {}
         for f in self.functions.values():
-            for callee in f.calls:
-                if isinstance(callee, int):
-                    callers.setdefault(callee, set()).add(f.start)
+            for callee in self.successors(f):
+                callers.setdefault(callee, set()).add(f.start)
         if not callers.get(target) and target not in roots:
             return []
         paths: list[list[int]] = []
@@ -362,11 +497,15 @@ class Analysis:
 # The engine.
 # ---------------------------------------------------------------------------
 
-_TERMINATORS = {"ret", "retn", "retf", "iret", "iretq", "int3", "ud2",
-                "jmp", "ljmp"}
+# "bnd" and "notrack" prefixes show up in the mnemonic
+_CALLS = {"call", "bnd call", "notrack call"}
+_JMPS = {"jmp", "bnd jmp", "notrack jmp"}
+_TERMINATORS = {"ret", "retn", "retf", "bnd ret", "iret", "iretq", "int3",
+                "ud2", "ljmp"}
 _JCC = {"je", "jz", "jne", "jnz", "ja", "jae", "jb", "jbe", "jg", "jge",
         "jl", "jle", "jo", "jno", "js", "jns", "jp", "jpe", "jnp", "jpo",
         "jc", "jnc", "jcxz", "jecxz", "jrcxz", "loop", "loope", "loopne"}
+_JCC |= {"bnd " + m for m in _JCC}
 
 
 class Engine:
@@ -378,8 +517,19 @@ class Engine:
         # compiled for.
         self.bits = int(bits) or view.bits
         self.dec = _Decoder(self.bits)
+        self._mask = self.dec.addr_mask
         self.budget = budget
         self.result = Analysis(view)
+        # every start known, with its evidence: a walk ends before another one
+        self._starts: dict[int, str] = {}
+        self._queue: deque[int] | None = None   # to recover, while analyzing
+        self._recovered: list[Function] = []    # in the order it happened
+        self._cover: dict[int, bytearray] = {}  # page -> its bytes in blocks
+        self._absorbed: set[int] = set()        # starts that lay in a block
+        # Decode state of the recovery in progress, see _insns_from.
+        self._read: Callable[..., None] | None = None
+        self._tables: dict[int, dict[int, Insn]] = {}
+        self._switches: Any = None      # jumptables.Resolver, on first need
 
     def recover_function(self, start: int, *,
                          other_starts: Iterable[int] = ()) -> Function:
@@ -393,150 +543,375 @@ class Engine:
             if s != start:
                 r.functions.setdefault(s, Function(start=s, name=""))
         if start not in r.functions:
-            self._recover(start)
+            try:
+                self._recover(start)
+                self._drop_overlapping_tables()
+            finally:
+                self._drop_decodes()
+            self._record_refs(r.functions[start])
         return r.functions[start]
 
     # -- public driver ---------------------------------------------------------
     def analyze(self, seeds: Iterable[int] | None = None) -> Analysis:
+        """Recover what the file names and *seeds*, then everything they and
+        their code lead to."""
+        from . import starts
         r = self.result
-        seed_list = list(seeds or [])
-        seed_list += [v for v in self.view.pdata_starts]
-        entry = self._entry_va()
-        if entry:
-            seed_list.append(entry)
-        for va in self.view.names:
-            if self.view.is_exec(va):
-                seed_list.append(va)
-        # Dedup preserving order; only exec seeds.
-        seen: set[int] = set()
-        for s in seed_list:
-            if s in seen or not isinstance(s, int) or not self.view.is_exec(s):
-                continue
-            seen.add(s)
-            if s in r.functions:
-                continue
-            self._recover(s)
-            if r.insns_decoded >= self.budget:
-                r.truncated = True
-                break
+        self._queue = deque()
+        try:
+            for va, origin in starts.named(self.view, seeds or ()):
+                self._add_start(va, origin)
+            self._discover()
+            self._drop_overlapping_tables()
+        finally:
+            self._drop_decodes()
+            self._queue = None
+            self._recovered, self._cover = [], {}
+        for fn in r.functions.values():
+            self._record_refs(fn)
         self._reclassify_tail_jumps()
+        r.code_bytes = sum(e - s for s, e in self.view.exec_ranges())
+        r.reached_bytes = sum(e - s for s, e in starts.covered(r.functions))
         return r
 
-    def _entry_va(self) -> int:
-        img = self.view.img
-        if img is not None and img.entry_rva:
-            return img.image_base + img.entry_rva
-        return 0
+    def _add_start(self, va: int, origin: str) -> None:
+        old = self._starts.get(va)
+        if old is None and self.view.is_exec(va):
+            self._starts[va] = origin
+            self._queue.append(va)
+            if self._covered(va):
+                self._absorbed.add(va)
+        elif old == "pointer" != origin:    # anything says more than that
+            self._starts[va] = origin
+            fn = self.result.functions.get(va)
+            if fn is not None:
+                fn.origin = origin
+
+    def _discover(self) -> None:
+        """Recover the queued starts, and the ones that turn up, until there
+        are no more or the budget is spent."""
+        from . import starts
+        r = self.result
+        finder = starts.Finder(self)
+        while True:
+            self._drain()
+            self._recover_cut()
+            if r.insns_decoded >= self.budget:
+                r.truncated = True
+                return
+            known = len(self._starts)
+            for va, origin in finder.tails() + finder.tables():
+                self._add_start(va, origin)
+            if len(self._starts) > known:
+                continue
+            # the weakest evidence, one at a time: what one leads to rules out
+            # the next
+            for va in finder.pointers():
+                self._add_start(va, "pointer")
+                self._drain()
+                if r.insns_decoded >= self.budget:
+                    break
+            if len(self._starts) == known:
+                return
+
+    def _drain(self) -> None:
+        while self._queue and self.result.insns_decoded < self.budget:
+            va = self._queue.popleft()
+            if va not in self.result.functions:
+                self._recover(va)
+
+    def _mark(self, start: int, end: int) -> None:
+        while start < end:
+            at, stop = start & 0xFFF, min(end, (start | 0xFFF) + 1)
+            page = self._cover.get(start >> 12)
+            if page is None:
+                page = self._cover[start >> 12] = bytearray(0x1000)
+            page[at:at + stop - start] = b"\1" * (stop - start)
+            start = stop
+
+    def _covered(self, va: int) -> bool:
+        """*va* lies in a block decoded so far."""
+        page = self._cover.get(va >> 12)
+        return page is not None and page[va & 0xFFF] != 0
+
+    def _recover_cut(self) -> None:
+        """Recover again each function that ran on into a start that was found
+        after it."""
+        if not self._absorbed:
+            return
+        r = self.result
+        found, self._absorbed = sorted(self._absorbed), set()
+        for start, fn in list(r.functions.items()):
+            if any(va != start and self._other_start(va, fn)
+                   and any(i.addr == va for i in b.insns)
+                   for b in fn.blocks.values()
+                   for va in found[bisect_left(found, b.start):
+                                   bisect_left(found, b.end)]):
+                r.insns_decoded -= sum(len(b.insns)
+                                       for b in fn.blocks.values())
+                r.unresolved.pop(start, None)
+                self._recover(start)
+
+    def _other_start(self, va: int, fn: Function) -> bool:
+        """*va* is where another function starts, so *fn*'s walk ends before
+        it. A later .pdata range of its own family is walked into all the
+        same: the bounds of its switches need the blocks before."""
+        if va == fn.start:
+            return False
+        if va not in self._starts:
+            return va in self.result.functions  # told to recover_function
+        family = self.view.family_of
+        return self._starts[va] != "pdata" or va < fn.start \
+            or family(va) != family(fn.start)
 
     # -- per-function recovery ---------------------------------------------------
     def _recover(self, start: int) -> None:
         r = self.result
         fn = Function(start=start,
                       name=self.view.name_for(start)
-                      or f"sub_{start:X}")
+                      or f"sub_{start:X}",
+                      origin=self._starts.get(start, "seed"))
         r.functions[start] = fn
+        self._recovered.append(fn)
         worklist = [start]
         visited: set[int] = set()
+        found: dict[int, Switch] = {}       # proven, by jump address
+        tried: set[int] = set()
+        scanned: set[int] = set()           # blocks read for scope tables
+        complete = self._walk(fn, worklist, visited)
+        while complete and (
+                self._follow_switches(fn, found, tried, worklist)
+                or self._follow_scopes(fn, scanned, worklist)):
+            complete = self._walk(fn, worklist, visited)
+        if found:
+            self._check_switches(fn, found, complete)
+            fn.switches = [found[va] for va in sorted(found)]
+
+    def _walk(self, fn: Function, worklist: list[int],
+              visited: set[int]) -> bool:
+        """Decode the blocks *worklist* leads to; False when a limit stopped
+        it with some left."""
+        r = self.result
         while worklist:
             if r.insns_decoded >= self.budget:
                 r.truncated = True
-                return
+                return False
             if len(fn.blocks) >= MAX_BLOCKS_PER_FUNC:
                 r.truncated = True
-                return
+                return False
             bstart = worklist.pop()
             if bstart in visited or not self.view.is_exec(bstart):
                 continue
-            if bstart in r.functions and bstart != start:
-                # Reached another recovered function — it's a tail call,
-                # not a block of this one.
+            if self._other_start(bstart, fn):
+                # Reached another function — it's a tail call, not a block
+                # of this one.
                 continue
             visited.add(bstart)
             block = self._decode_block(bstart, fn, worklist, visited)
             if block is not None:
                 fn.blocks[bstart] = block
+        return True
+
+    def _follow_scopes(self, fn: Function, scanned: set[int],
+                       worklist: list[int]) -> bool:
+        """x86: queue the __except filters and handlers of the scope tables
+        *fn* names. They are its own code, and nothing jumps to them."""
+        if self.bits != 32:
+            return False
+        from . import starts
+        before = len(worklist)
+        for start, b in fn.blocks.items():
+            if start in scanned:
+                continue
+            scanned.add(start)
+            for ins in b.insns:
+                if ins.mnemonic in ("push", "mov") and ins.imm() is not None:
+                    table = self.view.pointer(ins.imm() & self._mask)
+                    worklist.extend(starts.scope_code(self.view, table))
+        return len(worklist) > before
+
+    # -- switches ------------------------------------------------------------------
+    def _follow_switches(self, fn: Function, found: dict[int, Switch],
+                         tried: set[int], worklist: list[int]) -> bool:
+        """Prove the table of every switch-shaped jump not tried yet and queue
+        its targets; True when that found a table."""
+        jumps: dict[int, list[Block]] = {}
+        for b in fn.blocks.values():
+            if b.edges and b.edges[-1][1] == "jump_indirect":
+                last = b.insns[-1]
+                op = last.ops[0]
+                if last.addr not in tried \
+                        and (op["kind"] == REG or op.get("index")):
+                    jumps.setdefault(last.addr, []).append(b)
+        if not jumps:
+            return False
+        from . import jumptables
+        if self._switches is None:
+            self._switches = jumptables.Resolver(self.view)
+        graph = jumptables.Graph(fn)
+        progress = False
+        for va in sorted(jumps):
+            tried.add(va)
+            try:
+                switch = self._switches.resolve(graph, va)
+            except jumptables.Unproven as why:
+                self.result.unresolved.setdefault(fn.start, {})[va] = str(why)
+                continue
+            found[va] = switch
+            targets = list(dict.fromkeys(
+                t for t in switch.targets if t is not None))
+            for b in jumps[va]:
+                b.edges.pop()
+                b.edges.extend((t, "jump") for t in targets)
+            worklist.extend(targets)
+            progress = True
+        return progress
+
+    def _check_switches(self, fn: Function, found: dict[int, Switch],
+                        complete: bool) -> None:
+        """Every table again on the finished graph: the case blocks can lead
+        back to a switch by a path that did not exist when it was proven."""
+        from . import jumptables
+        graph = jumptables.Graph(fn)
+        for va, old in list(found.items()):
+            why = "truncated" if not complete else ""
+            if not why:
+                try:
+                    new = self._switches.resolve(graph, va)
+                    if (new.table, new.targets) == (old.table, old.targets):
+                        found[va] = new
+                    else:
+                        why = "unstable"
+                except jumptables.Unproven as exc:
+                    why = str(exc)
+            if why:
+                del found[va]
+                self._drop_switch(fn, va, why)
+
+    def _drop_switch(self, fn: Function, jump: int, why: str) -> None:
+        for b in fn.blocks.values():
+            if b.insns and b.insns[-1].addr == jump:
+                b.edges = [e for e in b.edges if e[1] != "jump"]
+                b.edges.append((f"indirect@{jump:X}", "jump_indirect"))
+        self.result.unresolved.setdefault(fn.start, {})[jump] = why
+
+    def _drop_overlapping_tables(self) -> None:
+        """A table that runs into one found later was read too far."""
+        if self._switches is None:
+            return
+        starts = sorted(self._switches.starts)
+        for fn in self.result.functions.values():
+            for switch in list(fn.switches):
+                for lo, hi in self._switches.spans[switch.jump]:
+                    i = bisect_right(starts, lo)
+                    if i < len(starts) and starts[i] < hi:
+                        fn.switches.remove(switch)
+                        self._drop_switch(fn, switch.jump, "tables_overlap")
+                        break
+        self._switches = None
 
     def _decode_block(self, start: int, fn: Function,
                       worklist: list[int], visited: set[int]) -> Block | None:
         r = self.result
-        view = self.view
+        is_exec = self.view.is_exec
         block = Block(start=start)
-        consts: dict[str, int] = {}
         va = start
-        chunk = 0x400
-        budget_left = self.budget - r.insns_decoded
-        while True:
-            data = view.read(va, chunk)
-            if not data:
-                block.end = va
+        starts, functions = self._starts, r.functions
+        for ins in self._insns_from(start):
+            if not is_exec(ins.addr):
                 break
-            insns = self.dec.decode(data, va, 4096)
-            if not insns:
-                block.end = va
+            if (va in starts or va in functions) and self._other_start(va, fn):
+                # ran into the next function, after a call that never returns
+                # as a rule
+                if block.edges[-1:] != [(va, "fallthrough")]:
+                    block.edges.append((va, "fallthrough"))
                 break
-            stop = False
-            for ins in insns:
-                if not self.view.is_exec(ins.addr):
-                    stop = True
-                    break
-                block.insns.append(ins)
-                r.insns_decoded += 1
-                self._track_const(ins, consts)
-                self._collect_dataref(ins)
-                m = ins.mnemonic
-                if m == "call":
-                    self._handle_call(ins, fn, block)
-                    va = ins.end
-                    continue
-                if m == "jmp":
-                    self._handle_jmp(ins, fn, block, worklist, visited,
-                                     consts)
-                    va = ins.end
-                    stop = True
-                    break
-                if m in _JCC:
-                    tgt = ins.imm()
-                    if tgt is not None:
-                        block.edges.append((tgt, "jump"))
-                        if tgt not in visited:
-                            worklist.append(tgt)
-                    block.edges.append((ins.end, "fallthrough"))
-                    if ins.end not in visited:
-                        worklist.append(ins.end)
-                    va = ins.end
-                    stop = True
-                    break
-                if m in _TERMINATORS - {"jmp"}:
-                    va = ins.end
-                    stop = True
-                    break
-                va = ins.end
-            if stop:
-                block.end = va
+            block.insns.append(ins)
+            r.insns_decoded += 1
+            va = ins.end
+            m = ins.mnemonic
+            if m in _CALLS:
+                self._handle_call(ins, fn, block)
+            elif m in _JMPS:
+                self._handle_jmp(ins, fn, block, worklist, visited)
                 break
-            if len(insns) == 0:
-                block.end = va
+            elif m in _JCC:
+                tgt = ins.imm()
+                if tgt is not None:
+                    block.edges.append((tgt, "jump"))
+                    if tgt not in visited:
+                        worklist.append(tgt)
+                block.edges.append((ins.end, "fallthrough"))
+                if ins.end not in visited:
+                    worklist.append(ins.end)
                 break
+            elif m in _TERMINATORS:
+                break
+        block.end = va
+        self._mark(start, va)
         return block
 
+    # -- decoding ----------------------------------------------------------------
+    def _insns_from(self, va: int) -> Iterator[Insn]:
+        """The straight run at *va*, up to the first bytes that do not decode.
+        Each address is decoded once, however many blocks run through it.
+
+        The buffer is read in windows: a window starts where *va* maps and
+        continues with the bytes that follow in the buffer. In a file layout
+        those stop matching the addresses once the window runs past its
+        section, so there is one table per VA-to-offset distance, not one per
+        image.
+        """
+        view = self.view
+        if self._read is None:
+            from . import _csfast
+            self._read = _csfast.open_reader(self.dec)
+        while True:
+            off = view.off_of(va)
+            if off is None:
+                return
+            distance = off - va
+            end = va + min(_WINDOW, len(view._data) - off)
+            table = self._tables.setdefault(distance, {})
+            first = va
+            while True:
+                ins = table.get(va)
+                if ins is None:
+                    at = va + distance
+                    self._read(view._data[at:at + _BATCH_BYTES], va,
+                               _BATCH_INSNS, table)
+                    ins = table.get(va)
+                if ins is None or va + ins.size > end:
+                    break
+                yield ins
+                va = ins.end
+            if va == first:     # nothing decodes here
+                return
+
+    def _drop_decodes(self) -> None:
+        """Free the instruction tables and the reader's byte templates."""
+        self._read = None
+        self._tables = {}
+
     # -- instruction handlers ----------------------------------------------------
-    def _track_const(self, ins: Insn, consts: dict[str, int]) -> None:
-        """Conservative constant tracking: lea reg,[rip+x] and mov reg,imm
-        only; any other write invalidates the slot."""
-        writes = [o for o in ins.ops if o["kind"] == REG]
-        dest = writes[0]["reg"] if writes else None
-        if ins.mnemonic == "lea" and dest:
-            mem = ins.mem()
-            if mem and mem["base"] == "rip" and not mem["index"]:
-                consts[dest] = ins.end + mem["disp"]
-                return
-        if ins.mnemonic == "mov" and dest:
-            iv = ins.imm()
-            if iv is not None:
-                consts[dest] = iv
-                return
-        if dest:
-            consts.pop(dest, None)
+    def _record_refs(self, fn: Function) -> None:
+        """The xrefs and data refs of *fn*. Read off its finished blocks, so a
+        function recovered again leaves none behind."""
+        r = self.result
+        for b in fn.blocks.values():
+            for ins in b.insns:
+                self._collect_dataref(ins)
+                m = ins.mnemonic
+                if m in _CALLS:
+                    dst = self._callee(ins)
+                    if dst is None:
+                        r.indirect_calls.append(ins.addr)
+                    else:
+                        r.add_xref(dst, ins.addr, "call")
+                elif m in _JMPS and ins.imm() is None:
+                    dst = self._callee(ins)
+                    if dst is not None:
+                        r.add_xref(dst, ins.addr, "call")
 
     def _collect_dataref(self, ins: Insn) -> None:
         mem = ins.mem()
@@ -549,251 +924,91 @@ class Engine:
                     {"from": ins.addr, "to": target})
                 self.result.add_xref(target, ins.addr, "data")
         elif not mem["base"] and not mem["index"] and mem["disp"]:
-            target = mem["disp"] & 0xFFFFFFFFFFFFFFFF
+            target = mem["disp"] & self._mask
             if self.view.mapped(target) and not self.view.is_exec(target):
                 self.result.data_refs.append(
                     {"from": ins.addr, "to": target})
                 self.result.add_xref(target, ins.addr, "data")
 
+    def _callee(self, ins: Insn) -> int | str | None:
+        """What a call or jmp names: its target, or dll!name through an import
+        slot; None for any other pointer."""
+        target = ins.imm()
+        if target is not None:
+            return target
+        mem = ins.mem()
+        if mem is None or mem["index"]:
+            return None
+        if mem["base"] == "rip":
+            return self.view.iat_slots.get(ins.end + mem["disp"])
+        if mem["base"]:
+            return None
+        return self.view.iat_slots.get(mem["disp"] & self._mask)
+
     def _handle_call(self, ins: Insn, fn: Function,
                      block: Block) -> None:
-        r = self.result
-        iv = ins.imm()
-        mem = ins.mem()
-        if iv is not None:
-            tgt = iv & 0xFFFFFFFFFFFFFFFF
-            block.edges.append((tgt, "call"))
-            fn.calls.add(tgt)
-            r.add_xref(tgt, ins.addr, "call")
-            block.edges.append((ins.end, "fallthrough"))
-        elif mem is not None:
-            slot = None
-            if mem["base"] == "rip" and not mem["index"]:
-                slot = ins.end + mem["disp"]
-            elif not mem["base"] and not mem["index"]:
-                slot = mem["disp"] & 0xFFFFFFFFFFFFFFFF
-            nm = self.view.iat_slots.get(slot) if slot is not None else None
-            if nm:
-                block.edges.append((nm, "call"))
-                fn.calls.add(nm)
-                r.add_xref(nm, ins.addr, "call")
-            else:
-                block.edges.append((f"indirect@{ins.addr:X}",
-                                    "call_indirect"))
-                fn.calls.add(f"indirect@{ins.addr:X}")
-                r.indirect_calls.append(ins.addr)
-            block.edges.append((ins.end, "fallthrough"))
-        else:
-            block.edges.append((f"indirect@{ins.addr:X}", "call_indirect"))
-            fn.calls.add(f"indirect@{ins.addr:X}")
-            r.indirect_calls.append(ins.addr)
-            block.edges.append((ins.end, "fallthrough"))
+        dst = self._callee(ins)
+        kind = "call"
+        if dst is None:
+            dst, kind = f"indirect@{ins.addr:X}", "call_indirect"
+        block.edges.append((dst, kind))
+        fn.calls.add(dst)
+        block.edges.append((ins.end, "fallthrough"))
+        # a call to the next instruction only reads eip
+        if self._queue is not None and isinstance(dst, int) and dst != ins.end:
+            self._add_start(dst, "call")
+            if block.start <= dst < ins.addr:       # not marked as yet
+                self._absorbed.add(dst)
 
     def _handle_jmp(self, ins: Insn, fn: Function, block: Block,
-                    worklist: list[int], visited: set[int],
-                    consts: dict[str, int]) -> None:
-        r = self.result
+                    worklist: list[int], visited: set[int]) -> None:
         iv = ins.imm()
-        mem = ins.mem()
         if iv is not None:
-            tgt = iv & 0xFFFFFFFFFFFFFFFF
             # Same-function loop/branch vs tail call: resolved post-pass;
             # optimistically treat as a block edge.
-            block.edges.append((tgt, "jump"))
-            if tgt not in visited:
-                worklist.append(tgt)
+            block.edges.append((iv, "jump"))
+            if iv not in visited:
+                worklist.append(iv)
             return
-        if mem is not None:
-            slot = None
-            if mem["base"] == "rip" and not mem["index"]:
-                slot = ins.end + mem["disp"]
-            elif not mem["base"] and not mem["index"]:
-                slot = mem["disp"] & 0xFFFFFFFFFFFFFFFF
-            nm = self.view.iat_slots.get(slot) if slot is not None else None
-            if nm:
-                # import thunk: jmp qword [IAT] — a tail call into the dll
-                block.edges.append((nm, "tail_call"))
-                fn.calls.add(nm)
-                r.add_xref(nm, ins.addr, "call")
-                return
-            targets: list[int] = []
-            if self.dec.bits == 32 and mem["index"] and not mem["base"] \
-                    and mem["disp"] and mem["scale"] == 4:
-                # x86 switch: jmp dword [idx*4 + table] — a base-less
-                # absolute table bounded by the usual cmp/ja guard.
-                insns = block.insns
-                count = self._bound_before(insns, insns.index(ins),
-                                           mem["index"])
-                if count:
-                    targets = self._read_abs_table(
-                        mem["disp"] & 0xFFFFFFFF, count, 4)
-            for t in targets:
-                block.edges.append((t, "jump"))
-                if t not in visited:
-                    worklist.append(t)
-            if not targets:
-                block.edges.append((f"indirect@{ins.addr:X}",
-                                    "jump_indirect"))
+        name = self._callee(ins)
+        if name is not None:
+            # import thunk: jmp qword [IAT] — a tail call into the dll
+            block.edges.append((name, "tail_call"))
+            fn.calls.add(name)
             return
-        # jmp reg — try jump-table recovery before giving up.
-        targets = self._recover_jump_table(ins, fn, block, consts)
-        if targets:
-            for t in targets:
-                block.edges.append((t, "jump"))
-                if t not in visited:
-                    worklist.append(t)
-        else:
-            block.edges.append((f"indirect@{ins.addr:X}",
-                                "jump_indirect"))
-
-    # -- jump-table recovery -------------------------------------------------------
-    def _recover_jump_table(self, ins: Insn, fn: Function,
-                            block: Block, consts: dict[str, int]) -> list[int]:
-        """Recognize the two canonical x64 switch shapes:
-
-        absolute:  jmp qword [base_reg + index*8]  (table of VAs)
-        offset:    mov r32, [table + index*4]; add/sub; jmp reg
-                   (table of signed offsets applied to a base)
-
-        Constants come from the block-local lea/mov tracker; anything we
-        can't prove stays unresolved — never a guessed edge.
-        """
-        jreg = None
-        for o in ins.ops:
-            if o["kind"] == REG:
-                jreg = o["reg"]
-        if not jreg:
-            return []
-        insns = block.insns
-        pos = insns.index(ins)
-        # Shape A — absolute table: jmp [base + idx*8 + disp]
-        mem = ins.mem()
-        if mem and mem["index"]:
-            base_va = consts.get(mem["base"]) if mem["base"] else None
-            if mem["base"] == "rip":
-                base_va = ins.end + mem["disp"]
-                count = self._bound_before(insns, pos, mem["index"])
-                if base_va and count:
-                    return self._read_abs_table(base_va, count, 8)
-            elif base_va:
-                count = self._bound_before(insns, pos, mem["index"])
-                if count:
-                    return self._read_abs_table(base_va + mem["disp"],
-                                                count, mem["scale"])
-        # Shape B — offset table: look back for
-        #   mov/movsxd r32,[base + idx*4 + disp]; ...; jmp reg
-        for back in range(pos - 1, max(pos - 24, -1), -1):
-            p = insns[back]
-            pm = p.mem()
-            if p.mnemonic in ("mov", "movsxd") and pm and pm["index"] \
-                    and pm["scale"] in (1, 2, 4, 8):
-                tbase = consts.get(pm["base"]) if pm["base"] else None
-                if pm["base"] == "rip":
-                    tbase = p.end + pm["disp"]
-                elif tbase is not None:
-                    tbase += pm["disp"]
-                if not tbase:
-                    continue
-                count = self._bound_before(insns, back, pm["index"])
-                if not count:
-                    continue
-                # Find the runtime base the offsets are added to:
-                # nearest lea/mov const on the jmp register before the jump.
-                rt_base = consts.get(jreg)
-                if rt_base is None:
-                    # common idiom: add reg, base_reg — the OTHER reg is base
-                    for f in range(pos - 1, back, -1):
-                        q = insns[f]
-                        if q.mnemonic in ("add", "sub") and q.ops \
-                                and q.ops[0].get("reg") == jreg:
-                            other = [o for o in q.ops
-                                     if o["kind"] == REG
-                                     and o["reg"] != jreg]
-                            if other:
-                                rt_base = consts.get(other[0]["reg"])
-                            else:
-                                iv = q.imm()
-                                if iv is not None and q.mnemonic == "sub":
-                                    rt_base = (consts.get(jreg) or 0) - iv
-                            break
-                if rt_base is None:
-                    continue
-                return self._read_off_table(tbase, count, pm["scale"],
-                                            rt_base)
-        return []
-
-    def _bound_before(self, insns: list[Insn], pos: int,
-                      index_reg: str | None) -> int:
-        """Find the case-count bound: nearest ``cmp <idx>, imm`` guarded by
-        ja/jbe before the table load."""
-        if not index_reg:
-            return 0
-        for back in range(pos - 1, max(pos - 32, -1), -1):
-            p = insns[back]
-            if p.mnemonic == "cmp" and p.ops \
-                    and p.ops[0].get("kind") == REG \
-                    and p.ops[0]["reg"] == index_reg:
-                iv = p.imm()
-                if iv is None:
-                    continue
-                # bounded compare: count = imm+1 for ja/jbe style guards
-                return min(iv + 1, MAX_JT_ENTRIES)
-        return 0
-
-    def _read_abs_table(self, base_va: int, count: int,
-                        stride: int) -> list[int]:
-        out = []
-        import struct as _st
-        for i in range(min(count, MAX_JT_ENTRIES)):
-            b = self.view.read(base_va + i * stride, stride)
-            if len(b) < stride:
-                break
-            if stride == 8:
-                va = _st.unpack_from("<Q", b)[0]
-            else:
-                va = _st.unpack_from("<I", b)[0]
-            if not self.view.is_exec(va):
-                break
-            out.append(va)
-        return out
-
-    def _read_off_table(self, base_va: int, count: int, stride: int,
-                        rt_base: int) -> list[int]:
-        out = []
-        import struct as _st
-        for i in range(min(count, MAX_JT_ENTRIES)):
-            b = self.view.read(base_va + i * stride, stride)
-            if len(b) < stride:
-                break
-            if stride == 4:
-                off = _st.unpack_from("<i", b)[0]
-            elif stride == 8:
-                off = _st.unpack_from("<q", b)[0]
-            elif stride == 2:
-                off = _st.unpack_from("<h", b)[0]
-            else:
-                off = b[0] if b[0] < 128 else b[0] - 256
-            va = (rt_base + off) & 0xFFFFFFFFFFFFFFFF
-            if not self.view.is_exec(va):
-                break
-            out.append(va)
-        return out
+        # a pointer, or a switch: _follow_switches decides
+        block.edges.append((f"indirect@{ins.addr:X}", "jump_indirect"))
 
     # -- post-pass ------------------------------------------------------------------
     def _reclassify_tail_jumps(self) -> None:
         """A 'jump' edge whose target is another function's start is a tail
-        call — fix the edge kind and record the call xref."""
+        call — fix the edge kind and record the call xref. Inside one .pdata
+        family it is one function going on in another range: the edge stays a
+        jump, and Analysis.continues keeps the way in."""
         r = self.result
+        family = self.view.family_of
         starts = set(r.functions)
         for f in r.functions.values():
+            tables = {s.jump for s in f.switches}   # a case is not a tail call
             for b in f.blocks.values():
                 for i, (dst, kind) in enumerate(b.edges):
-                    if kind == "jump" and isinstance(dst, int) \
-                            and dst in starts and dst != f.start:
+                    if kind not in ("jump", "fallthrough") \
+                            or dst not in starts or dst == f.start:
+                        continue
+                    site = b.insns[-1].addr if b.insns else b.start
+                    own = family(site)
+                    if own is not None and own == family(dst):
+                        if kind == "jump":
+                            r.add_xref(dst, site, "jump")
+                        if dst != own:  # back to the first range is a loop
+                            r.continues.setdefault(f.start, set()).add(dst)
+                    elif kind == "jump" and b.insns[-1].addr not in tables:
                         b.edges[i] = (dst, "tail_call")
                         f.calls.add(dst)
-                        r.add_xref(dst, b.insns[-1].addr if b.insns
-                                   else b.start, "call")
+                        r.add_xref(dst, site, "call")
+        for va, f in r.functions.items():
+            f.xrefs_in = {x["from"] for x in r.xrefs_to.get(va, ())
+                          if x["kind"] == "call"}
 
 
 # ---------------------------------------------------------------------------

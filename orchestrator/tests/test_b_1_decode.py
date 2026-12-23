@@ -13,20 +13,20 @@ from typing import Any
 
 import pytest
 
-from pry.mcp.conversions import (
-    ConversionError, decode_buffer, _expand_spec,
-)
-
 from pry.caller import CLIENT_ID
 from pry.clients import ClientRegistry
 from pry.config import PryConfig, TargetConfig
 from pry.findings import FindingsLedger
 from pry.ida_bridge import IdaBridge, IdaConfigLite
 from pry.leases import LeaseManager
+from pry.mcp.conversions import (
+    ConversionError,
+    _expand_spec,
+    decode_buffer,
+)
 from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
-
 
 # --------------------------------------------------------------------------- #
 # decode_buffer — pure-compute

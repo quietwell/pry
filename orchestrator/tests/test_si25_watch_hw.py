@@ -13,9 +13,9 @@ import asyncio
 import json
 
 from pry.mcp.tools.mem import _MEMORY_ACTIONS_MASTER
-from pry.mcp.tools.mem._args import MemArgs
-from pry.mcp.tools.mem._action_help import _MEMORY_ACTION_HELP
 from pry.mcp.tools.mem import watch as _watch_mod
+from pry.mcp.tools.mem._action_help import _MEMORY_ACTION_HELP
+from pry.mcp.tools.mem._args import MemArgs
 
 
 def test_watch_action_still_registered() -> None:
@@ -45,8 +45,8 @@ def test_memargs_carries_hw_watch_fields() -> None:
 
 def test_watch_action_help_mentions_hw_mode() -> None:
     row = _MEMORY_ACTION_HELP["watch"]
-    assert "mode" in row["key_args"]
-    assert "mode='hw'" in row["example"]
+    assert "mode" in row["options"]
+    assert "'mode': 'hw'" in row["example"]
     assert "hw" in row["one_liner"].lower()
 
 

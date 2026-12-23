@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import asyncio
 
-from pry.caller import CLIENT_ID, current_client_id, register_client_id
-
 from _multi_fakes import _FakeRequest
+
+from pry.caller import CLIENT_ID, current_client_id, register_client_id
 
 
 def test_register_client_id_prefers_header() -> None:

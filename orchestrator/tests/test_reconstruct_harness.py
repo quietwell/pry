@@ -23,8 +23,7 @@ from pry.analysis.engine import ImageView  # noqa: E402
 from pry.reconstruct.coverage import coverage, static_function  # noqa: E402
 from pry.reconstruct.harness import Harness, Side, choose_arena  # noqa: E402
 from pry.reconstruct.inputs import parse_case_list  # noqa: E402
-from pry.reconstruct.signature import (bits_float, float_bits,  # noqa: E402
-                                          parse_signature)
+from pry.reconstruct.signature import bits_float, float_bits, parse_signature  # noqa: E402
 
 
 def make(machine: str, src, sig_spec: dict, **kw):

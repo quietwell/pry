@@ -134,9 +134,8 @@ async def test_b_2_va_physical_success(tmp_path, monkeypatch) -> None:
     }
     fake.physical_memory[0x1000] = struct.pack("<Q", 0xDEADBEEF)
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "physical",
-        "from_va": "0xFFFFF80000000000",
-        "size": 8,
+        "action": "read", "space": "physical", "size": 8,
+        "options": {"from_va": "0xFFFFF80000000000"},
     })
     assert body["ok"] is not False
     assert body["physical_address"] == "0x1000"
@@ -151,9 +150,8 @@ async def test_b_2_va_physical_pte_absent(tmp_path, monkeypatch) -> None:
     await _call(server, "target_manage", {"action": "connect"})
     # No va_map entry -> mem_va_translate raises.
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "physical",
-        "from_va": "0xFFFFF80000001000",
-        "size": 8,
+        "action": "read", "space": "physical", "size": 8,
+        "options": {"from_va": "0xFFFFF80000001000"},
     })
     assert body["ok"] is False
     assert body["kind"] == "pte_absent"
@@ -170,9 +168,8 @@ async def test_b_2_va_physical_present_false_is_pte_absent(
         "pa": 0, "present": False, "cr3": 0x1AA000,
     }
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "physical",
-        "from_va": "0xFFFFF80000002000",
-        "size": 8,
+        "action": "read", "space": "physical", "size": 8,
+        "options": {"from_va": "0xFFFFF80000002000"},
     })
     assert body["ok"] is False
     assert body["kind"] == "pte_absent"
@@ -185,9 +182,8 @@ async def test_b_2_from_va_and_address_collision(
     ctx, server = await _build_ctx_and_server(tmp_path, monkeypatch)
     await _call(server, "target_manage", {"action": "connect"})
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "physical",
-        "from_va": "0xFFFFF80000000000",
-        "address": "0x2000", "size": 8,
+        "action": "read", "space": "physical", "address": "0x2000",
+        "size": 8, "options": {"from_va": "0xFFFFF80000000000"},
     })
     assert body["ok"] is False
     assert body["kind"] == "kwarg_collision"
@@ -199,9 +195,8 @@ async def test_b_2_resolve_physical_without_physical_space_errors(
     ctx, server = await _build_ctx_and_server(tmp_path, monkeypatch)
     await _call(server, "target_manage", {"action": "connect"})
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "kernel",
-        "address": "0xFFFFF80000000000",
-        "resolve_physical": True, "size": 8,
+        "action": "read", "space": "kernel", "address": "0xFFFFF80000000000",
+        "size": 8, "options": {"resolve_physical": True},
     })
     assert body["ok"] is False
     assert body["kind"] == "invalid_parameter"
@@ -218,9 +213,8 @@ async def test_b_2_va_physical_with_decode(tmp_path, monkeypatch) -> None:
     }
     fake.physical_memory[0x1000] = struct.pack("<2Q", 0xAA, 0xBB)
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "physical",
-        "from_va": "0xFFFFF80000000000",
-        "size": 16, "decode": "u64[2]",
+        "action": "read", "space": "physical", "size": 16,
+        "decode": "u64[2]", "options": {"from_va": "0xFFFFF80000000000"},
     })
     assert body["ok"] is not False
     assert body["values"] == ["0xaa", "0xbb"]

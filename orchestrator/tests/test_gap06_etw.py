@@ -16,12 +16,15 @@ from __future__ import annotations
 import pytest
 
 from pry.mcp.tools.events import _eff_pid_filter, _filter_rows
-from pry.mcp.tools.events_presets import (ETW_PRESETS, LEVEL_INFORMATION,
-                                           PresetError, apply_preset,
-                                           describe_presets,
-                                           has_classic_provider,
-                                           needs_name_resolution)
-
+from pry.mcp.tools.events_presets import (
+    ETW_PRESETS,
+    LEVEL_INFORMATION,
+    PresetError,
+    apply_preset,
+    describe_presets,
+    has_classic_provider,
+    needs_name_resolution,
+)
 
 # ------------------------------------------------------- presets ----
 

@@ -16,8 +16,12 @@ intersecting three sources:
    ``region_filter_alloc_protect_only``: VAD protection is the
    ALLOCATION-time protection (VirtualProtect never updates it), so
    ``executable``/``writable`` then mean "allocated as", not "is now".
-3. **Scope** — union of ranges from ``mem_heaps`` / ``mem_modules`` /
-   TEB stacks (``thread_list`` + ``mem_read``) when ``scope=`` is set.
+3. **Scope** — when ``scope=`` is set. ``image`` / ``stack`` are unions of
+   ranges from ``mem_modules`` / the TEB stacks (``thread_list`` +
+   ``mem_read``). ``heap`` is committed private memory except every
+   thread's stack reservation: a heap is many regions (segments, large
+   blocks) and runtimes with their own allocators list none of them, so
+   no heap enumeration can bound it.
 
 Final spans = intersect(base, vad_filtered, scope). Coalesced.
 
@@ -38,7 +42,6 @@ StackLimit at ``TEB+0x10``. x86 / WOW64 is a follow-up.
 from __future__ import annotations
 
 from typing import Any, Awaitable, Callable
-
 
 # ---------------------------------------------------------------- flags ----
 
@@ -222,21 +225,43 @@ def _vad_predicate(*, writable: bool, executable: bool, cow: bool,
 
 # --------------------------------------------------------------- scopes ----
 
-async def _heap_spans(c, pid: int) -> tuple[list[tuple[int, int]], list[str]]:
-    notes: list[str] = []
-    try:
-        heaps = await c.mem_heaps(pid=pid)
-    except Exception as exc:  # noqa: BLE001 - surfaced as a note
-        return [], [f"heaps_failed:{type(exc).__name__}"]
-    spans: list[tuple[int, int]] = []
-    for h in heaps or []:
-        base = int(h.get("base") or 0)
-        size = int(h.get("committed") or h.get("reserved") or 0)
-        if base and size:
-            spans.append((base, size))
-    if heaps and not spans:
-        notes.append("heaps_empty")
-    return spans, notes
+# Said when a filter left PAGE_GUARD pages out. No option to offer: neither the
+# driver nor ReadProcessMemory gets a byte out of a page with its guard set.
+GUARDED_TEXT = ("PAGE_GUARD pages were not searched (Windows refuses to read "
+                "them while the guard is set)")
+
+# VadDevicePhysicalMemory, VadImageMap, VadLargePageSection: views, never
+# private memory.
+_VAD_NEVER_PRIVATE = (1, 2, 7)
+
+
+def _vad_may_be_private(row: dict) -> bool:
+    """True unless the VAD row is known not to be private memory."""
+    if int(row.get("vad_type", 0)) in _VAD_NEVER_PRIVATE:
+        return False
+    return bool(row.get("private_memory")) if row.get("ext_valid") else True
+
+
+def _stack_holes(stacks: list[tuple[int, int]],
+                 allocations: list[tuple[int, int, int]]) -> list[tuple[int, int]]:
+    """What scope='heap' leaves out: each thread's whole stack reservation,
+    guard page included. ``allocations`` is (start, end, allocation) per
+    region; ``stacks`` is (StackLimit, size) per thread."""
+    extent: dict[int, tuple[int, int]] = {}
+    for lo, hi, alloc in allocations:
+        a, b = extent.get(alloc, (lo, hi))
+        extent[alloc] = (min(a, lo), max(b, hi))
+    holes: list[tuple[int, int]] = []
+    for limit, size in stacks:
+        top = limit + size
+        lo, hi = next((extent[a] for s, e, a in allocations
+                       if s < top and limit < e), (limit, top))
+        # A block that goes on above StackBase holds more than this stack
+        # (a coroutine stack inside a heap): leave the rest of it in.
+        if hi > top:
+            lo, hi = limit, top
+        holes.append((lo, hi - lo))
+    return _coalesce(holes)
 
 
 async def _image_spans(c, pid: int,
@@ -261,19 +286,25 @@ async def _stack_spans(c, pid: int) -> tuple[list[tuple[int, int]], list[str]]:
     """Walk each thread's TEB to extract StackBase/StackLimit.
 
     x64-only in Wave 1 (TEB layout: StackBase at +0x08, StackLimit at
-    +0x10). Per-thread read failures are counted into ``notes``.
+    +0x10). Threads without a readable TEB are counted into ``notes``.
     """
     notes: list[str] = []
     try:
         res = await c.thread_list(pid=pid)
     except Exception as exc:  # noqa: BLE001
         return [], [f"thread_list_failed:{type(exc).__name__}"]
-    threads = res.get("threads", []) if isinstance(res, dict) else []
+    if not isinstance(res, dict) or res.get("ok") is False:
+        err = res.get("error") if isinstance(res, dict) else "bad reply"
+        return [], [f"thread_list_failed:{err}"]
+    if res.get("truncated"):
+        notes.append("thread_list_truncated")
+    threads = res.get("threads", [])
     failed = 0
     spans: list[tuple[int, int]] = []
     for t in threads or []:
         teb = int(t.get("teb") or 0)
         if not teb:
+            failed += 1
             continue
         try:
             data = await c.mem_read(pid, teb + 0x08, 16, "user",
@@ -309,6 +340,23 @@ def _coalesce(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
         else:
             out.append([s, e])
     return [(s, e - s) for s, e in out]
+
+
+def _subtract(a: list[tuple[int, int]],
+              holes: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """``a`` minus ``holes``. Both must be coalesced + sorted."""
+    out: list[tuple[int, int]] = []
+    for s, sz in a:
+        end = s + sz
+        for h, hsz in holes:
+            if h + hsz <= s or h >= end:
+                continue
+            if h > s:
+                out.append((s, h - s))
+            s = h + hsz
+        if s < end:
+            out.append((s, end - s))
+    return out
 
 
 def _intersect(a: list[tuple[int, int]],
@@ -425,6 +473,9 @@ async def resolve_spans(
     want_types = _mem_types_to_ints(mem_types, notes)
     want_labels, want_ints = _split_mem_types(mem_types, [])
     region_ranges: list[tuple[int, int]] = []
+    allocations: list[tuple[int, int, int]] = []   # every row, filtered or not
+    guarded: list[tuple[int, int]] = []     # left out for PAGE_GUARD alone
+    stacks: list[tuple[int, int]] = []
     regions_rows = None
     qr = getattr(c, "query_regions", None)
     if qr is not None:
@@ -441,16 +492,28 @@ async def resolve_spans(
             writable=writable, executable=executable, cow=cow,
             include_guarded=include_guarded, want_labels=want_labels,
             want_ints=want_ints)
+        reserved_ends: set[tuple[int, int]] = set()
         for row in regions_rows:
-            if int(_as_int(row.get("state", 0x1000))) != 0x1000:
-                continue
+            state = int(_as_int(row.get("state", 0x1000)))
             base_i = _as_int(row.get("base", 0))
             size_i = _as_int(row.get("size", 0))
-            if size_i <= 0:
+            owner = _as_int(row.get("allocation_base", 0)) or base_i
+            if state == 0x2000:
+                reserved_ends.add((base_i + size_i, owner))
+            if state != 0x1000 or size_i <= 0:
                 continue
-            if pred({"protect": _as_int(row.get("protect", 0)),
-                     "type": _as_int(row.get("type", 0))}):
+            allocations.append((base_i, base_i + size_i, owner))
+            if sc == "heap" and _as_int(row.get("type", 0)) != _MEM_PRIVATE:
+                continue
+            protect = _as_int(row.get("protect", 0))
+            mem_type = _as_int(row.get("type", 0))
+            if pred({"protect": protect, "type": mem_type}):
                 region_ranges.append((base_i, size_i))
+            # a stack's own guard page (right above its reserve) does not count
+            elif (protect & _PAGE_GUARD and (base_i, owner) not in reserved_ends
+                  and pred({"protect": protect & ~_PAGE_GUARD,
+                            "type": mem_type})):
+                guarded.append((base_i, size_i))
         info["region_source"] = "virtualquery"
         if want_ints - set(_MEM_TYPE_LABEL):
             notes.append("mem_types_raw_int_ignored_on_regions_path")
@@ -467,7 +530,7 @@ async def resolve_spans(
                               want_types=want_types,
                               want_labels=want_labels or None,
                               want_ints=want_ints)
-        if "mapped" in want_labels and not any(
+        if ("mapped" in want_labels or sc == "heap") and not any(
                 r.get("ext_valid") for r in (vads or [])):
             notes.append("mem_type_private_vs_mapped_unknown")
         for row in vads or []:
@@ -475,21 +538,29 @@ async def resolve_spans(
             end_i = _as_int(row.get("end", 0))
             if end_i <= start_i:
                 continue
+            allocations.append((start_i, end_i, start_i))
+            if sc == "heap" and not _vad_may_be_private(row):
+                continue
+            protect = int(row.get("protect", 0))
             if pred(row):
                 region_ranges.append((start_i, end_i - start_i))
+            elif (protect & _PAGE_GUARD
+                  and pred({**row, "protect": protect & ~_PAGE_GUARD})):
+                guarded.append((start_i, end_i - start_i))
     vad_ranges = _coalesce(region_ranges)
     info["vad_match_count"] = len(vad_ranges)  # legacy key (both sources)
     info["region_match_count"] = len(vad_ranges)
 
     # 3) Scope spans --------------------------------------------------------
-    scope_spans: list[tuple[int, int]] | None
-    if not sc or sc == "all":
-        scope_spans = None
-    elif sc == "heap":
-        s, n = await _heap_spans(c, pid)
+    scope_spans: list[tuple[int, int]] | None = None
+    final: list[tuple[int, int]] = vad_ranges
+    if sc == "heap":
+        stacks, n = await _stack_spans(c, pid)
         notes.extend(n)
-        scope_spans = _coalesce(s)
-        info["scope_heap_span_count"] = len(scope_spans)
+        if n:
+            notes.append("stacks_not_all_excluded")
+        final = _subtract(final, _stack_holes(stacks, allocations))
+        info["scope_heap_span_count"] = len(final)
     elif sc == "image":
         s, n = await _image_spans(c, pid, kernel_lookup)
         notes.extend(n)
@@ -500,23 +571,33 @@ async def resolve_spans(
         notes.extend(n)
         scope_spans = _coalesce(s)
         info["scope_stack_span_count"] = len(scope_spans)
-    else:  # pragma: no cover - validated above
-        scope_spans = None
 
     # 4) Intersect ----------------------------------------------------------
-    final: list[tuple[int, int]] = vad_ranges
     if scope_spans is not None:
         final = _intersect(final, scope_spans)
     if base_spans is not None:
         final = _intersect(final, _coalesce(base_spans))
     info["final_span_count"] = len(final)
 
+    if guarded:
+        skipped = _coalesce(guarded)
+        if sc == "heap":
+            skipped = _subtract(skipped, _stack_holes(stacks, allocations))
+        elif scope_spans is not None:
+            skipped = _intersect(skipped, scope_spans)
+        if base_spans is not None:
+            skipped = _intersect(skipped, _coalesce(base_spans))
+        if skipped:
+            info["guarded_skipped"] = True
+
     if not final:
         return [], info, {
             "ok": False, "kind": "no_match",
             "error": "region_filter: no spans match the given filter",
             "hint": ("drop one of writable/executable/cow/mem_types/scope "
-                     "or widen address+size"),
+                     "or widen address+size"
+                     + (f"; {GUARDED_TEXT}"
+                        if info.get("guarded_skipped") else "")),
         }
     return final, info, None
 
@@ -530,7 +611,6 @@ __all__ = [
     "_region_predicate",
     "_split_mem_types",
     "_mem_types_to_ints",
-    "_heap_spans",
     "_image_spans",
     "_stack_spans",
     "_WRITABLE_MASK",

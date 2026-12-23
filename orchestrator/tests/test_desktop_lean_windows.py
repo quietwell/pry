@@ -19,7 +19,6 @@ from pry.mcp.tools.screen import (
     _project_windows_procs,
 )
 
-
 # One window with every observable field populated — the shape the
 # Smoke run captured on DESKTOP-0QQHNKH for `brave.exe`.
 _FULL_WINDOW: dict[str, Any] = {
@@ -39,6 +38,7 @@ _FULL_WINDOW: dict[str, Any] = {
     "minimized": False,
     "maximized": True,
     "dpi": 96,
+    "found_by": "both",
     # Plumbing (must drop on the lean path).
     "style": "0x17cf0000",
     "exstyle": "0x20200900",
@@ -83,12 +83,13 @@ def test_lean_field_set_is_stable():
         "rect", "client_rect",
         "z_order",
         "visible", "is_foreground", "minimized", "maximized", "dpi",
+        "found_by",
     )
-    # 14 fields exactly — if this count changes, docs/DESKTOP_MCP.md §9
+    # 15 fields exactly — if this count changes, docs/DESKTOP_MCP.md §9
     # must change too. ``process_path`` is intentionally outside the
     # lean set (WindowsApps Appx paths are 100+ chars and
     # ``process_name`` + ``pid`` already identify the process).
-    assert len(_LEAN_WINDOW_FIELDS) == 14
+    assert len(_LEAN_WINDOW_FIELDS) == 15
     assert "process_path" not in _LEAN_WINDOW_FIELDS
 
 

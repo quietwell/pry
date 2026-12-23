@@ -42,9 +42,9 @@ import json
 import struct
 from typing import Any
 
+import _pefixture as fx
 import pytest
 
-import _pefixture as fx
 from pry.mcp._envelope import envelope_from_result
 from pry.mcp._error_class import classify
 from pry.mcp.error_maps import KNOWN_KINDS
@@ -224,7 +224,7 @@ async def test_wow64_stub_path_refused_before_any_allocation():
     body = await _inject(c, direct_entry=False)
     assert body["ok"] is False
     assert body["kind"] == "wow64_unsupported"
-    assert "direct_entry=true" in body["hint"]
+    assert "options={'direct_entry': true}" in body["hint"]
     # Nothing was mutated in the target — the whole point of a preflight.
     assert "alloc" not in c.names()
     assert c.names() == ["modules"]
@@ -293,7 +293,7 @@ async def test_wow64_detection_reads_the_module_paths():
     ("parse imports failed: unknown optional-header magic 0x010b",
      "pe_parse", "dump_module"),
     ("module 'nope.dll' not found in pid 10196", "module_not_found",
-     "action='modules'"),
+     "action='list'"),
     ("parse exports failed: read DOS header", "pe_parse", "paged out"),
     ("Modules: ReadProcessMemory failed (299)", "read_failed", ""),
 ])

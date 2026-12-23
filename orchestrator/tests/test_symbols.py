@@ -6,7 +6,6 @@ import pytest
 
 from pry.symbols import SymbolError, ensure_pdb, format_guid, read_pdb_info
 
-
 # Smallest structurally valid MSF 7.0 PDB: superblock claiming 1 block of
 # 512 bytes, padded to that size (ensure_pdb now rejects truncated or
 # signature-less cache entries).

@@ -14,7 +14,7 @@ tools.
 | `attack_surface_enum` | `machine` (optional), `device` (optional) | Enumerate device/IOCTL/handle attack surface; drill into one device's CTL_CODEs (no sends). |
 | `investigate_finding` | `finding_id` (required), `evidence_id` (optional) | Extend an existing ledger finding with targeted follow-up reads attached back to the same finding. |
 | `bounded_dump_capture` | `machine` (optional) | Plan a bounded snapshot/emulation experiment — fixed ranges, byte caps, watchdog — before any heavy capture. |
-| `driver_decompile_triage` | `module` (optional), `machine` (optional), `address` (optional) | Reverse a driver end-to-end: dump the image, triage IOCTL/IRP surface with `bin_manage`, then decompile the routine of interest in IDA/Ghidra. |
+| `driver_decompile_triage` | `module` (optional), `machine` (optional), `address` (optional) | Reverse a driver end-to-end: fetch its file, triage IOCTL/IRP surface with `bin_manage`, then decompile the routine of interest in IDA/Ghidra. |
 | `debug_session` | `machine` (optional), `pid` (optional), `module` (optional) | Drive a live `debug_manage`+`bp_manage`+`event_manage` session: attach, break, inspect regs/stack at the hit, detach cleanly. |
 | `plugin_automation` | `machine` (optional), `plugin` (optional) | Discover and run a packaged `plugins/` plugin, then pull the finding/evidence it auto-files. |
 | `reconstruct_function` | `sha256` (optional), `func` (optional), `machine` (optional) | Recover one function as C and verify it against the original under emulation: decompile, `reconstruct_manage` call/compile/verify, fix the first mismatch, target uncovered blocks, record the bounded verdict. |

@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..._coverage import coverage as _coverage
 from ....session.sysinfo_cache import security_posture, vbs_hvci_note
+from ..._coverage import coverage as _coverage
 from .._runtime.addrs import _enrich_win32
 from .._runtime.driver_gate import _require_driver
 from .._runtime.envelope import _list_envelope
@@ -129,7 +129,7 @@ def _pe_walk_error(action: str, module: str, pid: int, msg: str) -> dict:
                 "always parsed PE32")
     elif "not found" in low or "no module" in low:
         kind = "module_not_found"
-        hint = (f"memory_manage(action='modules', pid={pid}, "
+        hint = (f"module_manage(action='list', pid={pid}, "
                 "filter=…) to browse the loaded names")
     elif ("dos" in low or "nt signature" in low or "e_lfanew" in low
             or "sizeofimage" in low or "header" in low):
@@ -153,7 +153,7 @@ async def handle_imports(ctx, c, *, pid: int, module: str, name: str,
         return _j({"ok": False, "kind": "bad_arg",
                    "error": "imports requires 'module'"})
     if kernel_lookup:
-        guard = await _require_driver(ctx, "memory_manage", "imports", name)
+        guard = await _require_driver(ctx, "module_manage", "imports", name)
         if guard: return _j(guard)
     try:
         ents = await c.mem_imports(pid, module, kernel_lookup)
@@ -197,7 +197,7 @@ async def handle_exports(ctx, c, *, pid: int, module: str, name: str,
         return _j({"ok": False, "kind": "bad_arg",
                    "error": "exports requires 'module'"})
     if kernel_lookup:
-        guard = await _require_driver(ctx, "memory_manage", "exports", name)
+        guard = await _require_driver(ctx, "module_manage", "exports", name)
         if guard: return _j(guard)
     try:
         ents = await c.mem_exports(pid, module, kernel_lookup)
@@ -217,9 +217,8 @@ async def handle_exports(ctx, c, *, pid: int, module: str, name: str,
     return _hexify_dict(env, add_int_mirror=True)
 
 
-async def handle_heaps(ctx, c, *, pid: int, want_blocks: bool,
-                       max_blocks: int) -> str:
-    heaps = await c.mem_heaps(pid, want_blocks, max_blocks)
+async def handle_heaps(ctx, c, *, pid: int) -> str:
+    heaps = await c.mem_heaps(pid)
     return _j({"count": len(heaps), "heaps": heaps,
                "coverage": _coverage("enumeration", "complete")})
 

@@ -31,8 +31,12 @@ from .floats import (
 )
 from .guid import _bytes_from_guid_windows, _guid_windows_from_bytes, guid_convert
 from .hashing import THREAD_OFFLOAD_BYTES, hash_bytes
-from .ioctl import decode_ctl_code, encode_ctl_code
 from .ints import (
+    _BIN_RE,
+    _BIN_SUFFIX,
+    _HEX_RE,
+    _HEX_SUFFIX,
+    _OCT_RE,
     BYTE_ENCODINGS,
     FLOAT_ALIASES,
     FLOAT_TYPES,
@@ -42,11 +46,6 @@ from .ints import (
     INT_TYPES,
     TEXT_CODECS,
     TIME_TYPES,
-    _BIN_RE,
-    _BIN_SUFFIX,
-    _HEX_RE,
-    _HEX_SUFFIX,
-    _OCT_RE,
     _int_bounds,
     _mask,
     _to_signed,
@@ -55,6 +54,7 @@ from .ints import (
     cast_int_to_int,
     parse_int,
 )
+from .ioctl import decode_ctl_code, encode_ctl_code
 from .pack import (
     cast_bytes_to_int,
     do_cast,

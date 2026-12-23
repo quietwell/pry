@@ -245,6 +245,21 @@ so there is nothing to clean up afterwards.
 Every mutating response carries `state`. `wait` is observational but
 gated for consistency — the lease owner check is cheap.
 
+### Who cleans up
+
+A debugger session belongs to the chat that attached.
+
+- The chat ends, or is removed with `release_peer`: the orchestrator
+  detaches the debugger and the target keeps running.
+- The orchestrator dies or loses the link: it renews a lease on the agent
+  every 10 s (`Debug.KeepAlive`). When that stops, an agent with
+  `debug_lease_version` 1 detaches the debugger and removes the access
+  traces' watchpoints within 45 s, so a target stopped at a breakpoint runs
+  again. With an older agent, detach by hand.
+- The agent is stopped or updated: it detaches first. If it is killed, the
+  target survives but may be left suspended: `process_manage(action='resume')`.
+- An idle chat's session is left alone, however long it idles.
+
 ---
 
 ## 6b. Cancel — abort a wedged engine op

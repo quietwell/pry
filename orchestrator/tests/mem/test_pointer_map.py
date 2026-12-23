@@ -152,3 +152,15 @@ def test_every_verb_refuses_on_pre_v17(verb, handler, extra_kwargs):
     assert env["ok"] is False
     assert env["kind"] == "needs_v17"
     assert env["action"] == verb
+
+
+def test_pointer_map_create_reports_what_the_region_filter_could_not_do():
+    class _Creates(_FakeClient):
+        async def pointer_map_create(self, **kw):
+            return {"ok": True, "map_id": "pm1"}
+
+    out = json.loads(asyncio.run(pm.handle_pointer_map_create(
+        _FakeCtx(_FakeSession(pointer_map_version=1)), _Creates(), pid=4,
+        spans=[(0x1000, 0x1000)], space="user", name="lab2.user",
+        region_notes=["stacks_not_all_excluded"])))
+    assert out["data"]["region_notes"] == ["stacks_not_all_excluded"]

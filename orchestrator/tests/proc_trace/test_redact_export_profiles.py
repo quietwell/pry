@@ -5,13 +5,18 @@ import json
 
 import pytest
 
+from pry._redact import REDACTION_TOKEN
 from pry.trace import models
 from pry.trace.export import ExportError, StreamSink, confine, safe_name, validate_sha256
 from pry.trace.profiles import diff_counts, validate_profile
-from pry.trace.redact import (REVEAL_CATEGORIES, normalize_reveal, redact_cmdline,
-                              redact_detail, redact_path, redact_preview)
-
-from pry._redact import REDACTION_TOKEN
+from pry.trace.redact import (
+    REVEAL_CATEGORIES,
+    normalize_reveal,
+    redact_cmdline,
+    redact_detail,
+    redact_path,
+    redact_preview,
+)
 
 NONE = frozenset()
 

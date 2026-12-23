@@ -8,13 +8,13 @@ so an analysis can switch engines by changing one tool name.
 
 from __future__ import annotations
 
-from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
-from .context import Context
+from .. import _coverage
+
 # Part 3 evidence envelope (detail=/retention) — passthrough actions only.
 from ..evidence.store import split_detail as _ev_split_detail
 from ..evidence.store import with_evidence as _ev_with
-from .. import _coverage
-
+from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
+from .context import Context
 
 # Passthrough shim verbs whose results carry decompiler coverage
 # (decompile + xref per the provenance/coverage plan).
@@ -63,11 +63,11 @@ _GHIDRA_ACTION_HELP = {
     "open_status": {"one_liner": "poll an async open",
                     "key_args": "name",
                     "example": "ghidra_manage(action='open_status', "
-                               "name='big.sys')"},
+                               "name='big')"},
     "close": {"one_liner": "close a Ghidra session (save+release; "
                            "purge=true deletes the program)",
               "key_args": "name, force, args_json (purge)",
-              "example": "ghidra_manage(action='close', name='x.sys')"},
+              "example": "ghidra_manage(action='close', name='x')"},
     "list": {"one_liner": "list open sessions + available bridge tools",
              "key_args": "none",
              "example": "ghidra_manage(action='list')"},
@@ -79,15 +79,16 @@ _GHIDRA_ACTION_HELP = {
                            "one-liners",
               "key_args": "none",
               "example": "ghidra_manage(action='tools')"},
-    "health": {"one_liner": "probe shim/backend liveness (no program open)",
+    "health": {"one_liner": "probe shim liveness (no program open)",
                "key_args": "none",
                "example": "ghidra_manage(action='health')"},
     "dump_layout": {"one_liner": "dump struct/enum layout into the "
                                  "orchestrator's pdb_layout_cache "
                                  "(feeds symbols_manage layout verbs)",
-                    "key_args": "args_json={\"names\":[...]}",
+                    "key_args": "args_json (types = JSON-list text, module, "
+                                "build_id)",
                     "example": "ghidra_manage(action='dump_layout', "
-                               "args_json='{\"names\":[\"_EPROCESS\"]}')"},
+                               "args_json={'types': '[\"_EPROCESS\"]'})"},
     "ghidra_log": {"one_liner": "tail the Ghidra shim log",
                 "key_args": "args_json (lines)",
                 "example": "ghidra_manage(action='ghidra_log')"},
@@ -95,8 +96,10 @@ _GHIDRA_ACTION_HELP = {
                                     "job (slow calls auto-promote anyway)",
                       "key_args": "name, args_json (tool, args_json)",
                       "example": ("ghidra_manage(action='ghidra_job_start', "
-                                  "args_json={'tool': 'decompile', "
-                                  "'args_json': '{}'})")},
+                                  "args_json={'tool': 'decompile_function', "
+                                  "'args_json': "
+                                  "'{\"name_or_address\": "
+                                  "\"0x140001000\"}'})")},
     "ghidra_job_status": {"one_liner": "poll a background job",
                        "key_args": "args_json (job_id)",
                        "example": ("ghidra_manage(action='ghidra_job_status', "
@@ -263,7 +266,9 @@ def register(mcp, ctx: Context) -> None:
                     _register_ida_close(ctx, resolved_name or name,
                                         engine="ghidra")
                 elif action not in ("list", "schemas", "tools", "open_status",
-                                    "ghidra_log", "ghidra_job_status",
+                                    "health", "log", "job_start",
+                                    "job_status", "job_list", "job_cancel",
+                                    "result", "ghidra_log", "ghidra_job_status",
                                     "ghidra_job_list", "ghidra_job_cancel",
                                     "ghidra_result", "ghidra_job_start"):
                     _register_ida_action(ctx, resolved_name or name, action,

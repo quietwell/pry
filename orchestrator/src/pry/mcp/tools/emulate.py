@@ -10,24 +10,13 @@ Every symbol the closure closes over is re-exported by ``.common`` —
 
 from __future__ import annotations
 
+from .. import _artifacts as _art_index
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
-from .follow import (  # noqa: F401 — file_manage closure calls these directly
-    _auto_key,
-    _auto_kick_start,
-    _auto_kick_status,
-    _auto_kick_stop,
-    _follow_key,
-    _follow_list,
-    _follow_poll,
-    _follow_start,
-    _follow_stop,
-)
-
 
 # module-level so the lazy action-enum annotation resolves.
 EMU_ACTIONS = ["create", "load_shellcode", "load_pe", "run", "step",
-               "regs", "set_regs", "mem_read", "mem_write",
+               "api_calls", "regs", "set_regs", "mem_read", "mem_write",
                "map", "unmap", "hook_add", "hook_remove",
                "snapshot", "restore", "seed_from_target",
                "close", "list", "actions"]
@@ -41,81 +30,114 @@ def register(mcp, ctx: Context) -> None:
         "actions": {"one_liner": "this list — per-verb help",
                     "key_args": "none",
                     "example": "emulate_manage(action='actions')"},
-        "create": {"one_liner": "start an emulation session (speakeasy/"
-                                "unicorn)",
-                   "key_args": "arch, mode, engine",
-                   "example": "emulate_manage(action='create', mode='pe')"},
+        "create": {"one_liner": "start an emulation session: speakeasy "
+                                "(default; emulates Windows and its APIs) or "
+                                "unicorn (bare CPU, snapshots, "
+                                "seed_from_target)",
+                   "key_args": "arch, engine",
+                   "example": "emulate_manage(action='create')"},
         "load_shellcode": {"one_liner": "load raw code into the session",
                            "key_args": "session_id, bytes_hex | code | path, "
-                                       "entry",
+                                       "entry (its address)",
                            "example": "emulate_manage(action='load_shellcode', "
-                                      "session_id='e1', bytes_hex='4831c0c3')"},
-        "load_pe": {"one_liner": "load a PE/module image into the session",
-                    "key_args": "session_id, path, image_base, cmdline",
+                                      "session_id='e0001', "
+                                      "bytes_hex='4831c0c3')"},
+        "load_pe": {"one_liner": "load a program, DLL or driver, 32 or 64 bit "
+                                 "(speakeasy)",
+                    "key_args": "session_id, path (a name under artifacts/ or "
+                                "a full path), cmdline",
                     "example": "emulate_manage(action='load_pe', "
-                               "session_id='e1', path='x.sys')"},
-        "run": {"one_liner": "run until exit/stop condition",
-                "key_args": "session_id, until, max_ins, timeout_s",
-                "example": "emulate_manage(action='run', session_id='e1', "
-                           "max_ins=10000)"},
-        "step": {"one_liner": "single-step N instructions",
+                               "session_id='e0001', path='x.sys')"},
+        "run": {"one_liner": "run until the code ends, `until` or a limit; the "
+                             "next run goes on from there. halt_reason 'ok' = "
+                             "it ended. Lists the API calls, and in "
+                             "faked_apis those the emulator only pretends to "
+                             "have; for a driver also its devices and IRP "
+                             "handlers",
+                "key_args": "session_id, until, max_ins, timeout_s, "
+                            "all_entries (also call a DLL's exports / a "
+                            "driver's IRP handlers and unload routine)",
+                "example": "emulate_manage(action='run', "
+                           "session_id='e0001', timeout_s=20)"},
+        "step": {"one_liner": "execute the next n instructions",
                  "key_args": "session_id, n",
-                 "example": "emulate_manage(action='step', session_id='e1', "
-                            "n=10)"},
+                 "example": "emulate_manage(action='step', "
+                            "session_id='e0001', n=10)"},
+        "api_calls": {"one_liner": "every Windows API call since the load, "
+                                   "with arguments and result (run shows only "
+                                   "the first and last ones)",
+                      "key_args": "session_id, filter (part of a line), "
+                                  "offset, limit",
+                      "example": "emulate_manage(action='api_calls', "
+                                 "session_id='e0001', filter='CreateFile')"},
         "regs": {"one_liner": "read the emulated register bank",
                  "key_args": "session_id",
-                 "example": "emulate_manage(action='regs', session_id='e1')"},
+                 "example": "emulate_manage(action='regs', "
+                            "session_id='e0001')"},
         "set_regs": {"one_liner": "write emulated registers",
                      "key_args": "session_id, regs_json",
                      "example": "emulate_manage(action='set_regs', "
-                                "session_id='e1', regs_json='{\"rsp\":\"0x...\"}')"},
+                                "session_id='e0001', "
+                                "regs_json='{\"rsp\":\"0x...\"}')"},
         "mem_read": {"one_liner": "read emulated memory",
                      "key_args": "session_id, address, size",
                      "example": "emulate_manage(action='mem_read', "
-                                "session_id='e1', address='0x...', size=64)"},
+                                "session_id='e0001', address='0x...', "
+                                "size=64)"},
         "mem_write": {"one_liner": "write emulated memory",
                       "key_args": "session_id, address, bytes_hex",
                       "example": "emulate_manage(action='mem_write', "
-                                 "session_id='e1', address='0x10000', "
+                                 "session_id='e0001', address='0x50000000', "
                                  "bytes_hex='90')"},
         "map": {"one_liner": "map a region into the emulated address space",
                 "key_args": "session_id, address, size, prot, label",
-                "example": "emulate_manage(action='map', session_id='e1', "
-                           "address='0x10000', size=0x1000)"},
+                "example": "emulate_manage(action='map', "
+                           "session_id='e0001', address='0x50000000', "
+                           "size=0x1000)"},
         "unmap": {"one_liner": "unmap a region",
                   "key_args": "session_id, address, size",
                   "example": "emulate_manage(action='unmap', "
-                             "session_id='e1', address='0x10000', "
+                             "session_id='e0001', address='0x50000000', "
                              "size=0x1000)"},
-        "hook_add": {"one_liner": "add an api or address hook; "
-                                  "hook_action log|skip|return",
+        "hook_add": {"one_liner": "hook an API ('kernel32!Create*') or an "
+                                  "address. hook_action log: report it in "
+                                  "events | return: answer return_value in "
+                                  "its place | skip: an API answers 0, at an "
+                                  "address one instruction is left out",
                      "key_args": "session_id, kind (api|addr), api | "
-                                 "address, on (pre|post), hook_action, "
-                                 "return_value",
+                                 "address, hook_action, return_value",
                      "example": "emulate_manage(action='hook_add', "
-                                "session_id='e1', kind='api', "
+                                "session_id='e0001', kind='api', "
                                 "api='kernel32!VirtualAlloc', "
                                 "hook_action='log')"},
         "hook_remove": {"one_liner": "remove a hook",
                         "key_args": "session_id, hook_id",
                         "example": "emulate_manage(action='hook_remove', "
-                                   "session_id='e1', hook_id='h1')"},
-        "snapshot": {"one_liner": "capture session state for later restore",
+                                   "session_id='e0001', hook_id='h0001')"},
+        "snapshot": {"one_liner": "capture session state for later restore "
+                                  "(engine='unicorn')",
                      "key_args": "session_id",
                      "example": "emulate_manage(action='snapshot', "
-                                "session_id='e1')"},
+                                "session_id='e0001')"},
         "restore": {"one_liner": "roll back to a snapshot",
                     "key_args": "session_id, snap_id",
                     "example": "emulate_manage(action='restore', "
-                               "session_id='e1', snap_id='s1')"},
-        "seed_from_target": {"one_liner": "seed emulated memory/regs from "
-                                          "the live target",
-                             "key_args": "session_id, pid, address, size",
+                               "session_id='e0001', snap_id='s0001')"},
+        "seed_from_target": {"one_liner": "copy live memory into the session "
+                                          "(engine='unicorn'), and with the "
+                                          "target stopped in debug_manage "
+                                          "also the thread's registers and "
+                                          "TEB; then run or step on from "
+                                          "there",
+                             "key_args": "session_id, pid, address + size | "
+                                         "regions_json",
                              "example": "emulate_manage(action='seed_from_target', "
-                                        "session_id='e1', pid=1234)"},
+                                        "session_id='e0001', pid=1234, "
+                                        "address='0x7ff600000000', size=0x1000)"},
         "close": {"one_liner": "tear down a session",
                   "key_args": "session_id",
-                  "example": "emulate_manage(action='close', session_id='e1')"},
+                  "example": "emulate_manage(action='close', "
+                             "session_id='e0001')"},
         "list": {"one_liner": "list emulation sessions",
                  "key_args": "none",
                  "example": "emulate_manage(action='list')"},
@@ -125,40 +147,39 @@ def register(mcp, ctx: Context) -> None:
     async def emulate_manage(action: Annotated[str, Field(json_schema_extra={"enum": EMU_ACTIONS})],
                               session_id: str = "",
                               arch: str = "x64",
-                              mode: str = "shellcode",
                               engine: str = "speakeasy",
-                              flavor: str = "latest",
                               bytes_hex: str = "",
                               code: str = "",
                               path: str = "",
                               entry: int | str = 0,
-                              image_base: int | str = 0,
                               cmdline: str = "",
                               until: int | str = 0,
-                              max_ins: int = 100_000,
+                              max_ins: int = 0,
                               timeout_s: float = 10.0,
+                              all_entries: bool = False,
                               n: int = 1,
                               address: int | str = 0,
                               size: int = 0,
                               prot: str = "rwx",
                               label: str = "",
                               regs_json: str = "{}",
-                              include_ext: bool = False,
                               kind: str = "api",
                               api: str = "",
-                              on: str = "pre",
                               hook_action: str = "log",
                               return_value: int | str = 0,
                               hook_id: str = "",
                               snap_id: str = "",
                               view: str = "user",
                               pid: int = 0,
-                              tid: int = 0,
                               regions_json: str = "[]",
-                              target: str = "") -> str:
-        """Emulator sessions (Speakeasy Windows veneer by default, Unicorn
-        bare-CPU escape hatch): create → load_shellcode/load_pe → run/
-        step/regs/mem_*/hook_*/snapshot → close. Codegen extra required.
+                              target: str = "",
+                              filter: str = "",
+                              offset: int = 0,
+                              limit: int = 0,
+                              cursor: str = "") -> str:
+        """Run shellcode, programs, DLLs and drivers in an emulator, off
+        the target: create → load_shellcode/load_pe → run/step/regs/mem_*/
+        hook_*/api_calls → close. Codegen extra required.
         To call ONE function of a binary with typed args (and compare it
         with a C reconstruction) use reconstruct_manage call/verify.
         Per-verb help: emulate_manage(action='actions')."""
@@ -182,8 +203,7 @@ def register(mcp, ctx: Context) -> None:
 
             if action == "create":
                 try:
-                    s = _emu.create_session(arch=arch, mode=mode,
-                                             engine=engine, flavor=flavor)
+                    s = _emu.create_session(arch=arch, engine=engine)
                 except _emu.CodegenUnavailable as exc:
                     return _codegen_extra_err(exc)
                 except Exception as exc:
@@ -227,6 +247,17 @@ def register(mcp, ctx: Context) -> None:
                 return await _session_op(s, _emu)
 
         async def _session_op(s, _emu) -> str:
+            def _regs() -> dict[str, str]:
+                return {k: hex(v) for k, v in s.engine.read_regs().items()}
+
+            def _loaded(out: dict) -> str:
+                """Say which load options the engine could not honour."""
+                notes = list(getattr(s.engine, "load_notes", None) or [])
+                if notes:
+                    out["not_applied"] = notes
+                    out["warnings"] = notes
+                return _j_hex(out)
+
             if action == "load_shellcode":
                 data = b""
                 if bytes_hex:
@@ -236,10 +267,11 @@ def register(mcp, ctx: Context) -> None:
                         return _j({"ok": False, "kind": "bad_arg",
                                    "error": f"bytes_hex: {exc}"})
                 elif code:
-                    from ...codegen import assemble as _asm, AssembleError
+                    from ...codegen import AssembleError
+                    from ...codegen import assemble as _asm
                     try:
                         entry_i = _addr(entry, "entry") if entry else 0
-                        data, _cnt, _lbls = _asm(code, arch,
+                        data, _cnt, _lbls = _asm(code, s.engine.code_arch,
                                                    address=entry_i)
                     except AssembleError as exc:
                         return _j({"ok": False, "kind": exc.kind,
@@ -249,7 +281,8 @@ def register(mcp, ctx: Context) -> None:
                 elif path:
                     try:
                         from pathlib import Path
-                        data = Path(path).read_bytes()
+                        data = Path(_art_index.local_source(
+                            ctx.cfg, path)).read_bytes()
                     except Exception as exc:
                         return _j({"ok": False, "kind": "read_failed",
                                    "error": f"path: {exc}"})
@@ -258,61 +291,82 @@ def register(mcp, ctx: Context) -> None:
                                "error": "load_shellcode: supply bytes_hex, code, or path"})
                 entry_i = _addr(entry, "entry") if entry else 0
                 try:
-                    ep = s.engine.load_shellcode(data, entry_i)
+                    ep = await asyncio.to_thread(
+                        s.engine.load_shellcode, data, entry_i)
                 except Exception as exc:
                     return _j({"ok": False, "kind": "load_failed",
                                "error": f"load_shellcode: {exc}"})
                 s.cursor = ep
-                return _j_hex({"ok": True, "entry": ep, "size": len(data)})
+                return _loaded({"ok": True, "entry": hex(ep),
+                                "arch": s.engine.arch, "size": len(data)})
 
             if action == "load_pe":
                 if not path:
                     return _j({"ok": False, "kind": "bad_arg",
                                "error": "load_pe: `path` required"})
+                source = _art_index.local_source(ctx.cfg, path)
                 try:
-                    ep = s.engine.load_pe(path, cmdline=cmdline,
-                                            image_base=_addr(image_base, "image_base"))
+                    ep = await asyncio.to_thread(
+                        s.engine.load_pe, source, cmdline)
+                except _emu.CodegenUnavailable as exc:
+                    return _j({"ok": False, "kind": "not_supported",
+                               "error": f"load_pe: {exc.backend}",
+                               "hint": "create the session with "
+                                       "engine='speakeasy'"})
                 except Exception as exc:
                     return _j({"ok": False, "kind": "load_failed",
                                "error": f"load_pe: {exc}"})
                 s.cursor = ep
-                return _j_hex({"ok": True, "entry": ep, "path": path})
+                return _loaded({"ok": True, "entry": hex(ep),
+                                "image_base": hex(s.engine.base),
+                                "arch": s.engine.arch, "path": source})
 
-            if action == "run":
+            if action in ("run", "step"):
                 try:
-                    result = await asyncio.to_thread(
-                        s.engine.run,
-                        until=_addr(until, "until") if until else 0,
-                        max_ins=int(max_ins),
-                        timeout_s=float(timeout_s),
-                    )
+                    if action == "step":
+                        result = await asyncio.to_thread(
+                            s.engine.step, int(n or 1))
+                    else:
+                        result = await asyncio.to_thread(
+                            s.engine.run,
+                            until=_addr(until, "until") if until else 0,
+                            max_ins=int(max_ins),
+                            timeout_s=float(timeout_s),
+                            **({"all_entries": True} if all_entries else {}))
                 except Exception as exc:
-                    return _j({"ok": False, "kind": "run_failed",
-                               "error": f"run: {exc}"})
-                if "end_ip" in result:
-                    s.cursor = int(result["end_ip"])
-                # Include the current register snapshot for the LLM to
-                # avoid a second round trip.
-                try:
-                    result["final_regs"] = s.engine.read_regs()
-                except Exception:
-                    result["final_regs"] = {}
+                    return _j({"ok": False, "kind": f"{action}_failed",
+                               "error": f"{action}: {exc}"})
+                end = result.pop("end_ip")
+                result["start_ip"] = hex(result["start_ip"])
+                if result["halt_reason"] == "ok":
+                    # It returned out of the code: that address says nothing,
+                    # and the next run starts at the entry.
+                    s.cursor = s.engine.entry
+                else:
+                    s.cursor = end
+                    result["end_ip"] = hex(end)
+                for row in result.get("errors", ()):
+                    for key in ("pc", "address"):
+                        if isinstance(row.get(key), int):
+                            row[key] = hex(row[key])
+                # The registers save the caller a round trip.
+                result["final_regs"] = _regs()
                 return _j_hex({"ok": True, **result})
 
-            if action == "step":
-                try:
-                    result = await asyncio.to_thread(
-                        s.engine.step, int(n or 1))
-                except Exception as exc:
-                    return _j({"ok": False, "kind": "step_failed",
-                               "error": f"step: {exc}"})
-                if "end_ip" in result:
-                    s.cursor = int(result["end_ip"])
-                result["final_regs"] = s.engine.read_regs()
-                return _j_hex({"ok": True, **result})
+            if action == "api_calls":
+                if s.engine.kind != "speakeasy":
+                    return _j({"ok": False, "kind": "not_supported",
+                               "error": "this session has no Windows APIs",
+                               "hint": "create the session with "
+                                       "engine='speakeasy'"})
+                return _j(_list_envelope(
+                    s.engine.api_log, tool="emulate_manage",
+                    action="api_calls", filter=filter, offset=offset,
+                    limit=limit, cursor=cursor, default_limit=200,
+                    global_cap=ctx.cfg.mcp_max_items()))
 
             if action == "regs":
-                return _j_hex({"ok": True, "regs": s.engine.read_regs()})
+                return _j_hex({"ok": True, "regs": _regs()})
 
             if action == "set_regs":
                 try:
@@ -323,7 +377,7 @@ def register(mcp, ctx: Context) -> None:
                 except Exception as exc:
                     return _j({"ok": False, "kind": "bad_arg",
                                "error": f"set_regs: {exc}"})
-                return _j_hex({"ok": True, "regs": s.engine.read_regs()})
+                return _j_hex({"ok": True, "regs": _regs()})
 
             if action == "mem_read":
                 addr_i = _addr(address, "address")
@@ -360,6 +414,9 @@ def register(mcp, ctx: Context) -> None:
                 try:
                     s.engine.mem_map(addr_i, int(size or 0x1000),
                                        prot=prot, label=label)
+                except NotImplementedError as exc:
+                    return _j({"ok": False, "kind": "not_supported",
+                               "error": str(exc)})
                 except Exception as exc:
                     return _j({"ok": False, "kind": "map_failed",
                                "error": f"map: {exc}"})
@@ -371,6 +428,9 @@ def register(mcp, ctx: Context) -> None:
                 addr_i = _addr(address, "address")
                 try:
                     s.engine.mem_unmap(addr_i, int(size or 0x1000))
+                except NotImplementedError as exc:
+                    return _j({"ok": False, "kind": "not_supported",
+                               "error": str(exc)})
                 except Exception as exc:
                     return _j({"ok": False, "kind": "unmap_failed",
                                "error": f"unmap: {exc}"})
@@ -378,8 +438,11 @@ def register(mcp, ctx: Context) -> None:
                                 "size": int(size or 0x1000)})
 
             if action == "hook_add":
-                spec: dict[str, Any] = {"kind": kind, "on": on,
-                                          "action": hook_action}
+                if hook_action not in ("log", "skip", "return"):
+                    return _j({"ok": False, "kind": "bad_arg",
+                               "error": f"hook_action {hook_action!r}: expected "
+                                        "log | skip | return"})
+                spec: dict[str, Any] = {"kind": kind, "action": hook_action}
                 if kind == "api":
                     spec["api"] = api
                 if kind == "addr":
@@ -396,7 +459,12 @@ def register(mcp, ctx: Context) -> None:
                                     for k, v in spec.items()}})
 
             if action == "hook_remove":
-                ok = s.engine.remove_hook(hook_id)
+                try:
+                    ok = s.engine.remove_hook(hook_id)
+                except NotImplementedError as exc:
+                    return _j({"ok": False, "kind": "not_supported",
+                               "error": str(exc), "hook_id": hook_id,
+                               "removed": False})
                 if not ok:
                     return _j({"ok": False, "kind": "unknown_hook",
                                "error": f"hook_remove: no hook_id {hook_id!r}",
@@ -429,10 +497,16 @@ def register(mcp, ctx: Context) -> None:
                 except Exception as exc:
                     return _j({"ok": False, "kind": "restore_failed",
                                "error": f"restore: {exc}"})
-                return _j({"ok": True, "snap_id": snap_id,
-                           "regs": s.engine.read_regs()})
+                return _j_hex({"ok": True, "snap_id": snap_id,
+                               "regs": _regs()})
 
             if action == "seed_from_target":
+                if s.engine.kind != "unicorn":
+                    return _j({"ok": False, "kind": "not_supported",
+                               "error": "seed_from_target: a speakeasy session "
+                                        "has its own Windows, not the target's",
+                               "hint": "emulate_manage(action='create', "
+                                       "engine='unicorn')"})
                 try:
                     regions = json.loads(regions_json)
                     if not isinstance(regions, list):
@@ -440,6 +514,13 @@ def register(mcp, ctx: Context) -> None:
                 except Exception as exc:
                     return _j({"ok": False, "kind": "bad_arg",
                                "error": f"regions_json: {exc}"})
+                if size and not address:
+                    return _j({"ok": False, "kind": "bad_arg",
+                               "error": "seed_from_target: size= needs "
+                                        "address="})
+                if address:
+                    regions.append({"address": _addr(address, "address"),
+                                    "size": int(size or 0x1000)})
                 try:
                     c = ctx.session.require_client(target or view)
                 except Exception as exc:
@@ -449,12 +530,19 @@ def register(mcp, ctx: Context) -> None:
                 try:
                     result = await _emu.seed_from_target(
                         s, client=c,
-                        view=view, pid=pid, tid=tid,
-                        regions=regions,
+                        view=view, pid=pid, regions=regions,
                     )
                 except Exception as exc:
                     return _j({"ok": False, "kind": "seed_failed",
                                "error": f"seed_from_target: {exc}"})
+                if not result["regions_loaded"] and not result["regs_written"]:
+                    result["warnings"] = [
+                        *result.get("warnings", ()),
+                        "nothing was seeded: name memory with address= "
+                        "(plus size=) or regions_json=, and registers need "
+                        "a debug_manage session on the target"]
+                result["regs_written"] = {
+                    k: hex(v) for k, v in result["regs_written"].items()}
                 return _j_hex(result)
 
             return _unknown_action("emulate_manage", action, EMU_ACTIONS, _EMU_ACTION_HELP)

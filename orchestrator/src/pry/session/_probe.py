@@ -90,6 +90,7 @@ async def probe_hosts_concurrent(
     boolean is the signal.
     """
     import time as _time
+
     # Late-bind ``_probe_tcp`` through the ``pry.session`` package so
     # tests that monkeypatch ``pry.session._probe_tcp`` drive this
     # path too (pre-split, both lived in the same module namespace).

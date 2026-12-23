@@ -21,6 +21,26 @@ from ...ida_bridge import IdaBridge
 from ...leases import LeaseHandle
 from ...session import Session
 
+
+def _close_after(client, task: asyncio.Task) -> None:
+    """Make ``client.close()`` wait, briefly, for *task*."""
+    close = getattr(client, "close", None)
+    if close is None:
+        return
+
+    # the session cuts the kernel/user pairing before it closes; a disarm the
+    # sibling view serves still needs it.
+    fallback = getattr(client, "fallback", None)
+
+    async def close_after_task() -> None:
+        client.fallback = fallback
+        await asyncio.wait({task}, timeout=6.0)
+        client.fallback = None
+        await close()
+
+    client.close = close_after_task
+
+
 class Context:
     def __init__(self, cfg, session: Session, ledger: FindingsLedger, bridge: IdaBridge,
                  *, gbridge: "GhidraBridge | None" = None,
@@ -97,11 +117,12 @@ class Context:
         # per-pid debug attach leases. Keyed by (view, pid); the value
         # is the LeaseHandle returned by ctx.leases.acquire() at launch/attach
         # time. debug_manage(detach) releases every handle whose owner matches
-        # the current client for the active view; a peer reap goes through
-        # ctx.leases.release_by_owner(...) and never touches this dict — the
-        # stale entry stays here until the owner calls detach or the process
-        # restarts. Empty when the multi-agent lease layer is disabled
-        # (ctx.leases is None) â€” every debug branch checks that first.
+        # the current client for the active view; drop_debug_state does it
+        # when a view reboots, restarts or is released. A peer reap goes
+        # through ctx.leases.release_by_owner(...) and never touches this
+        # dict — the stale entry stays here until one of the above or the
+        # process restarts. Empty when the multi-agent lease layer is disabled
+        # (ctx.leases is None) — every debug branch checks that first.
         self._attach_leases: dict[tuple[str, int], LeaseHandle] = {}
         # machine registry (artifacts/targets.json) — lazy so test
         # fixtures that build a Context with the bare 4-arg constructor
@@ -217,10 +238,110 @@ class Context:
             pass
 
     def _on_view_released(self, name: str) -> None:
-        """The session tore down view *name*'s client (disconnect /
+        """The session is tearing down view *name*'s client (disconnect /
         owner release / shutdown). The fix-13 health watches polling it
-        stop with it (plan §13.4)."""
+        stop with it (plan §13.4), and so does its debug state."""
         self.stop_health_watches(name)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:  # sync test harness
+            return
+        from ...caller import spawn_background
+        from .debug.access_trace import running_clients
+        clients = running_clients(self, name)
+        dropping = spawn_background(
+            self.drop_debug_state(view=name, reason="view released"),
+            name=f"pry-dropdebug-{name}", owner="orchestrator:teardown")
+        # The session calls this just before client.close() and has nothing
+        # else to await, so the close waits for the traces to disarm.
+        for client in clients:
+            _close_after(client, dropping)
+
+    async def drop_debug_state(self, *, view: str | None = None,
+                               owner: str | None = None, reason: str = "",
+                               rpc: bool = True,
+                               budget_s: float = 5.0) -> dict[str, list[str]]:
+        """End the access traces and release the debug attach leases of a
+        view (reboot, restart, release) and/or of a peer. ``rpc=False`` when
+        the agent that held the debug session is gone.
+
+        A peer's debugger sessions (ended chat, ``release_peer``) are detached
+        before its leases go, so that nobody can attach in between and be
+        detached by us. An expired lease is not that: its chat lives."""
+        from .debug.access_trace import running_jobs, stop_traces
+        from .debug.keepalive import sessions_of
+        if owner is None:
+            # the view goes away, or we do: the agent's lease ends what is left
+            sessions_of(self).abandon(view)
+        traces = await stop_traces(self, view=view, owner=owner,
+                                   reason=reason, rpc=rpc, budget_s=budget_s)
+        detached: list[str] = []
+        failed: list[str] = []
+        if owner is not None and rpc:
+            detached, failed = await sessions_of(self).detach_owned(
+                owner, view=view, budget_s=budget_s)
+        # a trace still taking its session back releases its own lease after
+        busy = ({(j["view"], j["params"]["pid"]) for j in running_jobs(self)
+                 if j.get("own_lease")} if rpc else set())
+        released: list[str] = []
+        for key, handle in list(self._attach_leases.items()):
+            if ((view is not None and key[0] != view)
+                    or (owner is not None and handle.owner != owner)
+                    or key in busy
+                    or self._attach_leases.get(key) is not handle):
+                continue
+            self._attach_leases.pop(key)
+            if self.leases is not None:
+                await self.leases.release(handle)
+            if self.clients is not None:
+                await self.clients.held_attach_remove(handle.owner, *key)
+            released.append(f"{key[0]}:{key[1]}")
+        out = {"access_traces": traces, "attach_leases": released}
+        if detached:
+            out["detached"] = detached
+        if failed:
+            out["detach_failed"] = failed
+        return out
+
+    async def forget_chat(self, client_id: str) -> None:
+        """A chat's process is gone: release everything it held so that no
+        other chat needs ``force``. What runs on the target stays (views,
+        breakpoints, watchdog kickers, jobs), except its access traces and its
+        debugger sessions, which are detached with the target left running."""
+        steps = [lambda: self.drop_debug_state(owner=client_id,
+                                               reason="chat ended")]
+        if self.leases is not None:
+            steps.append(lambda: self.leases.release_by_owner(client_id))
+        if self.ownership is not None:
+            steps.append(lambda: self.ownership.release_by_owner(client_id))
+        if self.clients is not None:
+            steps.append(lambda: self.clients.remove(client_id, "ended"))
+        for step in steps:
+            try:
+                await step()
+            except Exception:  # noqa: BLE001 — the other steps still count
+                _log.warning("forget_chat %s", client_id, exc_info=True)
+        self.session.forget_owner(client_id)
+        for bridge in (self.bridge, self.gbridge):
+            if bridge is not None:
+                bridge.forget_owner(client_id)
+
+    async def watch_chats(self, interval_s: float = 5.0) -> None:
+        """Run :meth:`forget_chat` for every local chat that ends."""
+        from ... import caller
+        while True:
+            await asyncio.sleep(interval_s)
+            # side by side: one dead chat's silent debugger must not hold up
+            # the clean-up of the others
+            await asyncio.gather(*map(self._forget_ended,
+                                      caller.ended_chats()))
+
+    async def _forget_ended(self, client_id: str) -> None:
+        _log.info("chat ended: %s", client_id)
+        try:
+            await self.forget_chat(client_id)
+        except Exception:  # noqa: BLE001 — keep watching
+            _log.exception("forget_chat %s", client_id)
 
     def stop_health_watches(self, view: str | None = None) -> list[str]:
         """Cancel the fix-13 health-watch task(s); ``view=None`` stops
@@ -257,13 +378,15 @@ class Context:
         """Invalidate orchestrator-side state orphaned by a view's
         reboot/agent-restart: log follows streaming from the old lifetime,
         watchdog auto-kicks (watchdog state lives in the driver — gone on a
-        new boot), debug attach leases, deferred run_script temp files
-        (their detached jobs died with the old lifetime), and view-scoped
-        ownership tags.
+        new boot, for every view of the machine; kept across a mere agent
+        restart), access traces and debug attach leases, deferred run_script
+        temp files (their detached jobs died with the old lifetime), and
+        view-scoped ownership tags.
         Agent-side artifacts (resX spill files) are reported by the caller,
         never deleted. Returns a summary dict."""
         swept: dict[str, Any] = {"view": view, "follows": [],
-                                 "auto_kicks": [], "attach_leases": [],
+                                 "auto_kicks": [], "auto_kicks_kept": [],
+                                 "access_traces": [], "attach_leases": [],
                                  "ownership_tags": 0}
         # Follows stream from the primary client only — a secondary view
         # reboot leaves them untouched.
@@ -276,17 +399,34 @@ class Context:
                 st["reason"] = "invalidated: view rebooted/restarted"
                 swept["follows"].append(fid)
             self._follows.clear()
+        from .follow import _noted_boot, _rebooted_since
+        boot_known = bool(_noted_boot(self, view).get("boot_epoch_ms"))
         for key, st in list(self._auto_kicks.items()):
-            if not str(key).startswith(f"{view}:"):
+            kicked_view = str(key).rpartition(":")[0]
+            # a reboot seen through one view ('<m>.user') takes the machine's
+            # other views' watchdogs (on '<m>.kernel') with it.
+            if (kicked_view != view and self.session.machine_of(kicked_view)
+                    != self.session.machine_of(view)):
+                continue
+            if boot_known and st.get("boot_epoch_ms"):
+                if not _rebooted_since(self, st, view):
+                    # the driver and its watchdog outlived the agent: with
+                    # no more kicks the target would bugcheck.
+                    swept["auto_kicks_kept"].append(str(key))
+                    continue
+            elif kicked_view != view:
                 continue
             task = st.get("task")
             if task is not None and not task.done():
                 task.cancel()
             self._auto_kicks.pop(key, None)
             swept["auto_kicks"].append(str(key))
-        for k in [k for k in self._attach_leases if k[0] == view]:
-            self._attach_leases.pop(k, None)
-            swept["attach_leases"].append(f"{k[0]}:{k[1]}")
+        try:
+            swept.update(await self.drop_debug_state(
+                view=view, reason="view rebooted/restarted", rpc=False))
+        except Exception:  # noqa: BLE001 — sweep is best-effort
+            _log.warning("dropping %s debug state failed", view,
+                         exc_info=True)
         try:
             swept["script_cleanup"] = await self.sweep_script_cleanup(view)
         except Exception:  # noqa: BLE001 — sweep is best-effort
@@ -308,9 +448,15 @@ class Context:
 
         With *view*, only that view's entries (its detached jobs died with
         the reboot/agent-restart that triggered the sweep). Without, every
-        remaining entry — the session-shutdown path. Never raises; returns
-        the deleted remote paths."""
+        remaining entry — the session-shutdown path, which also disarms the
+        running access traces while the views are still up. Never raises;
+        returns the deleted remote paths."""
         from .exec_ import _cleanup_script
+        if view is None:
+            try:
+                await self.drop_debug_state(reason="orchestrator shutdown")
+            except Exception:  # noqa: BLE001 — shutdown must go on
+                _log.warning("stopping access traces failed", exc_info=True)
         removed: list[str] = []
         for key in [k for k in self._script_cleanup
                     if view is None or k[0] == view]:
@@ -334,6 +480,21 @@ class Context:
     def _event_pump(self) -> asyncio.Task | None:
         """Back-compat: the primary view's pump task."""
         return self._event_pumps.get(self.session.primary)
+
+    def debug_host_view(self, view: str) -> str:
+        """The view whose agent runs the debug sessions of *view*: the
+        linked sibling for a ``.user`` view (the usermode agent leaves the
+        Debug service unimplemented and the RPC layer reroutes it), else
+        *view* itself."""
+        client = self.session.clients.get(view)
+        sibling = getattr(client, "fallback", None)
+        if (sibling is None or not getattr(client, "auto_fallback", False)
+                or self.session.view_kind_of(view) != "user"):
+            return view
+        for name, other in self.session.clients.items():
+            if other is sibling:
+                return name
+        return view
 
     def start_event_pump(self, view: str | None = None) -> None:
         """Start (idempotently) the debug-event pump for *view* (default:

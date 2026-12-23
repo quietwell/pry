@@ -34,7 +34,6 @@ from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 # --------------------------------------------------------------------------- #
 # Fake Agent 5 client
 # --------------------------------------------------------------------------- #
@@ -181,7 +180,7 @@ class _FakeAgentClient:
                                            "seq": self._session["seq"]}}
         return {"ok": True, "state": self._state()}
 
-    async def debug_regs(self) -> dict[str, Any]:
+    async def debug_regs(self, tid: int = 0) -> dict[str, Any]:
         return dict(self._session["regs"])
 
     async def debug_set_regs(self, **kwargs: Any) -> dict[str, Any]:

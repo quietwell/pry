@@ -19,6 +19,7 @@ import types
 from pathlib import Path
 from typing import Any
 
+import pry.agent_client.files as _files_mod
 from pry.agent_client.files import FilesMixin
 from pry.caller import CLIENT_ID
 from pry.clients import ClientRegistry
@@ -29,9 +30,6 @@ from pry.leases import LeaseManager
 from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
-
-import pry.agent_client.files as _files_mod
-
 
 # --------------------------------------------------------------------- #
 # agent_client level — FilesMixin.file_upload drives the UploadHeader    #

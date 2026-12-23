@@ -10,8 +10,9 @@ the probe clients built here.
 
 from __future__ import annotations
 
+from ....session.boot_monitor import claim_boot_notice, public_notice
+from .._runtime.guard import _dump_summary
 from ..common import *  # noqa: F401,F403 — closure helpers (_j, _guard, ...)
-
 from ._plumbing import _check_allowed, _expand_cidr, _resolve_port
 
 
@@ -36,6 +37,7 @@ async def do_wait_connectable(ctx, *, name: str, host: str, port: int,
     # — the first host that answers wins; the gRPC status
     # roundtrip then runs against that winner.
     import time as _t
+
     from ....session import _probe_tcp
     from ....session import probe_hosts_concurrent as _probe_many
     # name= picks the configured view endpoint ('lab2' ->
@@ -210,6 +212,7 @@ async def do_wait_agent(ctx, *, hosts: list[str] | None, cidr: str,
     # winner's identity. ``strict=True`` additionally
     # requires driver_state == 'loaded'.
     import time as _t
+
     from ....session import probe_hosts_concurrent as _probe_many
     # Build the candidate set.
     cand: list[str] = []
@@ -373,10 +376,11 @@ async def do_wait_boot_change(ctx, *, name: str, timeout_s: float) -> str:
     # (boot_epoch_ms, agent_instance_id) — changes. Same
     # detector as status(), polled with the same bounded
     # backoff as wait_connectable (0.5s ramping to 3s).
-    # A notice the boot monitor already parked also
-    # satisfies the wait. Typical use: driver_load → trigger
-    # a test that may BSOD → wait_boot_change →
-    # wait_connectable → crash_state has the parsed dump.
+    # A notice the boot monitor already parked, and this
+    # chat has not been told in full, also satisfies the
+    # wait. Typical use: driver_load → trigger a test that
+    # may BSOD → wait_boot_change → wait_connectable →
+    # crash_state has the parsed dump.
     import time as _t
     view = ctx.session.resolve_view_name(name)
     client = ctx.session.require_client(view)
@@ -401,36 +405,37 @@ async def do_wait_boot_change(ctx, *, name: str, timeout_s: float) -> str:
             if change is not None and change.get("kind") \
                     not in ("new_boot", "agent_restart"):
                 change = None
-            pending = ctx.session.pending_boot_notices.pop(
-                view, None)
-            if pending is not None:
-                if change is None:
-                    if pending.get("kind") in (
-                            "new_boot", "agent_restart"):
-                        # Monitor won the race — report
-                        # what it parked.
-                        change = pending
-                    else:
-                        # A parked minidump result isn't a
-                        # boot change; re-park it so
-                        # status() still drains it.
-                        ctx.session.pending_boot_notices[
-                            view] = pending
-                elif pending.get("minidump") is not None:
-                    change.setdefault("minidump",
-                                      pending["minidump"])
+            md = None
+            # whoever read a parked notice first saw to its sweep
+            sweep_due = True
+            pending = ctx.session.pending_boot_notices.get(view)
+            # A parked minidump alone isn't a boot change: it is
+            # left for status().
+            if pending is not None and (
+                    change is not None or pending.get("kind") in (
+                        "new_boot", "agent_restart")):
+                unread = not pending.get("told", {}).get("boot")
+                if claim_boot_notice(pending, "boot") \
+                        and change is None:
+                    # Someone else won the race — report
+                    # what they parked.
+                    change = public_notice(pending)
+                    sweep_due = unread
+                if change is not None and pending.get("minidump") \
+                        and claim_boot_notice(pending, "dump"):
+                    md = pending["minidump"]
             if change is not None:
                 elapsed_s = round(_t.monotonic() - started, 3)
-                swept = None
-                if "swept" not in change:
+                swept = change.pop("swept", None)
+                if swept is None and sweep_due:
                     swept = await ctx.sweep_view_state(view)
                 return _j({
                     "ok": True,
                     "action": "wait_boot_change",
                     "view": view,
                     "boot_change": change,
-                    "swept": change.get("swept", swept),
-                    "minidump": change.get("minidump"),
+                    "swept": swept,
+                    "minidump": None if md is None else _dump_summary(md),
                     "attempts": attempts,
                     "elapsed_s": elapsed_s,
                 })

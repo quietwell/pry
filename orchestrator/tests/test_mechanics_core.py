@@ -201,8 +201,9 @@ async def test_memory_manage_refuses_allow_fault_by_default(tmp_path, monkeypatc
     ctx = _ctx(tmp_path, monkeypatch)
     server = build_server(ctx)
     body = await _call_tool(server, "memory_manage", {
-        "action": "read", "address": "0x1000", "size": 8,
-        "space": "kernel", "allow_fault": True})
+        "action": "read", "address": "0x1000", "size": 8, "space": "kernel",
+        "options": {"allow_fault": True},
+    })
     assert body["ok"] is False
     assert body["kind"] == "not_allowed"
     assert "allow_kernel_softfault" in json.dumps(body)
@@ -282,8 +283,9 @@ async def test_read_only_registry_is_a_status_warning(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 
 def test_reused_port_after_the_keepalive_window_is_a_new_identity(monkeypatch):
-    import pry.caller as caller
     from _multi_fakes import _FakeRequest
+
+    import pry.caller as caller
     caller._ENDPOINTS.clear()
     clock = [1000.0]
     monkeypatch.setattr(caller.time, "monotonic", lambda: clock[0])

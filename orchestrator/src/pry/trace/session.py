@@ -42,11 +42,25 @@ from pathlib import Path
 from typing import Any
 
 from ..agent_client._errors import AgentRpcError
-from .models import (ALL_CLASSES, CAPTURE_KINDS, CLASSES, DEFAULT_CLASSES,
-                     DRIVER_STATS_KIND, FILE_CAPTURE_DRIVER_MAX,
-                     LOSS_COUNTERS, SYSCALL_CLASSES, SYSCALL_COST, SYSCALL_REFUSALS,
-                     TERMINAL_STATES, SessionRecord, filetime_to_iso,
-                     driver_stats_hint, is_driver_stats_unavailable, session_loss, utc_iso)
+from .models import (
+    ALL_CLASSES,
+    CAPTURE_KINDS,
+    CLASSES,
+    DEFAULT_CLASSES,
+    DRIVER_STATS_KIND,
+    FILE_CAPTURE_DRIVER_MAX,
+    LOSS_COUNTERS,
+    SYSCALL_CLASSES,
+    SYSCALL_COST,
+    SYSCALL_REFUSALS,
+    TERMINAL_STATES,
+    SessionRecord,
+    driver_stats_hint,
+    filetime_to_iso,
+    is_driver_stats_unavailable,
+    session_loss,
+    utc_iso,
+)
 
 log = logging.getLogger("pry.trace.session")
 

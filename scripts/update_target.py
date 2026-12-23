@@ -576,6 +576,8 @@ async def sweep(c: AgentClient) -> int:
 async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=str(ROOT / "configs" / "local.yaml"))
+    ap.add_argument("--host", default="",
+                    help="target address, when it moved by DHCP since the config was written")
     ap.add_argument("--component", choices=[*COMPONENTS, "all"], default="all")
     ap.add_argument("--src", default="", help="local binary path (single-component runs only)")
     ap.add_argument("--clean", action="store_true", help="quarantine stale files in C:\\pry to prev\\<ts>")
@@ -587,6 +589,7 @@ async def main() -> int:
 
     cfg = yaml.safe_load(Path(args.config).read_text())
     host, port, token = cfg["target"]["host"], cfg["target"]["port"], cfg["target"]["token"]
+    host = args.host or host
     uport = cfg.get("targets", {}).get("user", {}).get("port", 50075)
     expect_sha = local_git_sha()
 

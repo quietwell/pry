@@ -13,9 +13,9 @@ from __future__ import annotations
 import pytest
 
 from pry.mcp.tools.dump import (
-    DUMP_ACTIONS,
     _DEFAULT_MINIDUMP_FLAGS,
     _MINIDUMP_FLAG_MAP,
+    DUMP_ACTIONS,
     _mem_process_snapshot,
     _resolve_minidump_flags,
 )

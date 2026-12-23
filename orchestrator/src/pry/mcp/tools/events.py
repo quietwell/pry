@@ -17,8 +17,8 @@ import asyncio
 import time
 from typing import Any
 
-from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from . import events_presets as _presets
+from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 
 EVENT_ACTIONS = ["subscribe", "poll", "unsubscribe", "list", "stats",
@@ -89,6 +89,30 @@ def _filter_rows(res, pids: list[int]):
     return res
 
 
+async def _note_drain_limit(c, session_name: str, res, limit: int) -> None:
+    """Say whether a drain left events buffered. The drain reply has no field
+    for it, so one that hit *limit* is followed by a Stats read. No version
+    field tells an agent that keeps the rest (etw_consumer.cpp
+    SpscRing::Drain) from an older one that discards it: the note covers
+    both."""
+    if not (isinstance(res, dict) and res.get("ok")):
+        return
+    if limit <= 0 or len(res.get("events") or []) < limit:
+        res["has_more"] = False
+        return
+    res["limit_reached"] = True
+    res["limit_note"] = (
+        "events beyond the limit stay buffered for the next call; an older "
+        "agent discards them instead, without counting them in dropped")
+    try:
+        stats = await c.etw_stats(session_name)
+    except Exception:  # noqa: BLE001 — the drain itself succeeded
+        return
+    if stats.get("ok"):
+        res["ring_used"] = int(stats.get("ring_used") or 0)
+        res["has_more"] = res["ring_used"] > 0
+
+
 # per-verb help for action='actions'.
 _EVENT_ACTION_HELP = {
     "actions": {"one_liner": "this list — per-verb help",
@@ -100,7 +124,8 @@ _EVENT_ACTION_HELP = {
                                "(bp_hit) also needs dangerous_ok",
                   "key_args": "kinds_mask, dangerous_ok",
                   "example": "event_manage(action='subscribe', kinds_mask=3)"},
-    "poll": {"one_liner": "drain buffered events after since_seq; "
+    "poll": {"one_liner": "buffered events after since_seq, oldest first; "
+                          "pass last_seq back as since_seq while has_more; "
                           "dropped/gap fields are honest loss accounting",
              "key_args": "subscription_id, since_seq, limit",
              "example": "event_manage(action='poll', "
@@ -168,6 +193,9 @@ _EVENT_ACTION_HELP = {
                      "example": "event_manage(action='etw_sessions')"},
     "etw_tail": {"one_liner": "drain decoded events since since_seq from "
                                 "the session's SPSC ring; non-blocking. "
+                                "Events beyond etw_limit stay buffered "
+                                "(has_more; an older agent discards them; "
+                                "0 = no limit). "
                                 "pid_filter=[...] keeps only those pids "
                                 "(reported as filtered_out, which is NOT "
                                 "ring loss); the session's start-time "
@@ -177,8 +205,10 @@ _EVENT_ACTION_HELP = {
                    "example": ("event_manage(action='etw_tail', "
                                "etw_session_name='pry-img', "
                                "etw_since_seq=0, etw_limit=256)")},
-    "etw_events": {"one_liner": "pull up to etw_max_events, blocking up "
-                                 "to etw_timeout_ms for data",
+    "etw_events": {"one_liner": "pull up to etw_max_events (default 256), "
+                                 "blocking up to etw_timeout_ms for data; "
+                                 "has_more says the rest is still buffered "
+                                 "(an older agent discards it)",
                     "key_args": ("etw_session_name, etw_max_events, "
                                  "etw_timeout_ms, name"),
                     "example": ("event_manage(action='etw_events', "
@@ -298,7 +328,7 @@ def register(mcp, ctx: Context) -> None:
                 state: dict[str, Any] = {"id": sid, "events": [], "task": None,
                                          "kinds_mask": mask,
                                          "dropped_total": 0, "gap": False,
-                                         "last_seq": 0,
+                                         "last_seq": 0, "evicted_seq": 0,
                                          "target": ctx.session.resolve_view_name(name)}
 
                 async def _consume() -> None:
@@ -326,8 +356,10 @@ def register(mcp, ctx: Context) -> None:
                                     "access": int(getattr(e, "access", 0)),
                                     "irql": int(getattr(e, "irql", 0))})
                                 state["last_seq"] = int(e.seq)
-                            if len(state["events"]) > _SUB_CAP:
-                                del state["events"][:len(state["events"]) - _SUB_CAP]
+                            over = len(state["events"]) - _SUB_CAP
+                            if over > 0:
+                                state["evicted_seq"] = state["events"][over - 1]["seq"]
+                                del state["events"][:over]
                                 state["gap"] = True
                             if chunk.done:
                                 break
@@ -361,11 +393,19 @@ def register(mcp, ctx: Context) -> None:
                     start = next((k for k, e in enumerate(events)
                                   if e["seq"] > since_seq), len(events))
                 batch = events[start:start + max(1, limit)]
+                remaining = len(events) - start - len(batch)
                 return _j({"ok": True, "subscription_id": subscription_id,
                            "events": batch,
-                           "last_seq": events[-1]["seq"] if events else state["last_seq"],
+                           # the caller's next since_seq: the last one
+                           # RETURNED, never past what it has not seen.
+                           "last_seq": batch[-1]["seq"] if batch else since_seq,
+                           "newest_seq": (events[-1]["seq"] if events
+                                          else state["last_seq"]),
+                           "has_more": remaining > 0,
+                           "remaining": remaining,
                            "dropped": state["dropped_total"],
-                           "gap": state["gap"],
+                           "gap": (state["gap"]
+                                   or since_seq < state.get("evicted_seq", 0)),
                            "stream_error": state.get("error", ""),
                            "buffered": len(events)})
 
@@ -604,23 +644,31 @@ def register(mcp, ctx: Context) -> None:
                         return _j({"ok": False, "kind": "bad_arg",
                                    "error": ("etw_tail: etw_session_name= "
                                              "is required")})
+                    res = await c.etw_tail(etw_session_name,
+                                           since_seq=etw_since_seq,
+                                           limit=etw_limit)
+                    # the agent answers last_seq=0 when it has nothing new;
+                    # keep the caller's cursor.
+                    if res.get("ok") and not res.get("events"):
+                        res["last_seq"] = etw_since_seq
+                    await _note_drain_limit(c, etw_session_name, res,
+                                            etw_limit)
                     return _j(_filter_rows(
-                        await c.etw_tail(etw_session_name,
-                                         since_seq=etw_since_seq,
-                                         limit=etw_limit),
-                        _eff_pid_filter(ctx, view, etw_session_name,
-                                        pid_filter)))
+                        res, _eff_pid_filter(ctx, view, etw_session_name,
+                                             pid_filter)))
                 if action == "etw_events":
                     if not etw_session_name:
                         return _j({"ok": False, "kind": "bad_arg",
                                    "error": ("etw_events: etw_session_name= "
                                              "is required")})
+                    res = await c.etw_events(etw_session_name,
+                                             max_events=etw_max_events,
+                                             timeout_ms=etw_timeout_ms)
+                    await _note_drain_limit(c, etw_session_name, res,
+                                            etw_max_events or 256)
                     return _j(_filter_rows(
-                        await c.etw_events(etw_session_name,
-                                           max_events=etw_max_events,
-                                           timeout_ms=etw_timeout_ms),
-                        _eff_pid_filter(ctx, view, etw_session_name,
-                                        pid_filter)))
+                        res, _eff_pid_filter(ctx, view, etw_session_name,
+                                             pid_filter)))
                 if action == "etw_stats":
                     if not etw_session_name:
                         return _j({"ok": False, "kind": "bad_arg",

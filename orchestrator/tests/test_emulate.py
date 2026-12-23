@@ -13,7 +13,6 @@ import pytest
 from pry import codegen as cg
 from pry import emulate as em
 
-
 pytestmark = pytest.mark.skipif(
     not cg.unicorn_available(),
     reason="unicorn not installed (pip install pry[codegen])",
@@ -149,25 +148,11 @@ class TestHooks:
         hid = s.engine.add_hook({"kind": "addr",
                                   "address": entry + 7,
                                   "action": "log"})
-        s.engine.run(max_ins=10)
-        assert any(e.get("kind") == "addr_hook" and e.get("address") == entry + 7
-                   for e in s.engine._events)
+        out = s.engine.run(max_ins=10)
+        assert out["events"] == [{"kind": "addr_hook", "address": entry + 7}]
         assert s.engine.remove_hook(hid)
 
     def test_unicorn_rejects_api_hook(self) -> None:
         s = em.create_session(arch="x64", engine="unicorn")
         with pytest.raises(ValueError):
             s.engine.add_hook({"kind": "api", "api": "kernel32!Foo"})
-
-
-class TestEventRing:
-    def test_ring_wraps(self) -> None:
-        # Push more entries than the ring holds; oldest should drop.
-        s = em.create_session(arch="x64", engine="unicorn")
-        ring = s.engine._events
-        cap = ring.maxlen
-        for i in range(cap + 100):
-            ring.append({"i": i})
-        assert len(ring) == cap
-        # First entry survived should be at index 100 (the earliest 100 dropped).
-        assert ring[0]["i"] == 100

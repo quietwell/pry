@@ -26,7 +26,6 @@ if sys.platform == "win32":
 
 from pry.ida_bridge import IdaBridge, IdaBridgeError, IdaConfigLite
 
-
 FAKE_SERVER = r"""
 import json, sys
 for line in sys.stdin:

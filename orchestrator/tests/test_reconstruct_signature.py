@@ -7,10 +7,8 @@ import json
 import pytest
 
 from pry.reconstruct.errors import ReconError
-from pry.reconstruct.inputs import (encode_case, generate_cases,
-                                       parse_case_list, read_cases_jsonl)
-from pry.reconstruct.signature import (bits_float, float_bits,
-                                          parse_signature)
+from pry.reconstruct.inputs import encode_case, generate_cases, parse_case_list, read_cases_jsonl
+from pry.reconstruct.signature import bits_float, float_bits, parse_signature
 
 CRC = {"ret": "u32", "params": [
     {"name": "crc", "type": "u32"},

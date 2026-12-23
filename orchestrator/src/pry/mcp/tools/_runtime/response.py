@@ -11,17 +11,25 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..._decode_enums import attach_decoded as _decode
+from ..._decode_enums import attach_decoded_list as _decode_list
+from ..._error_enrich import (
+    classify as _classify,
+)
+from ..._error_enrich import (
+    enrich_error as _enrich_error,
+)
+from ..._error_enrich import (
+    enrich_win32 as _enrich_win32_v2,
+)
+from ..._hex_addresses import hexify as _hexify
+
 # Three response utilities.
 #   _hex_addresses    render every address/size as '0x...' with `_int` mirror
 #   _decode_enums     attach `<field>_decoded` (PAGE_EXECUTE_READ, ...) siblings
 #   _error_enrich     classify raw error strings into {kind, hint} pairs
-from ..._hex_addresses import hexify_dict as _hexify_dict, hexify as _hexify
-from ..._decode_enums import attach_decoded_list as _decode_list, attach_decoded as _decode
-from ..._error_enrich import (
-    enrich_error as _enrich_error,
-    enrich_win32 as _enrich_win32_v2,
-    classify as _classify,
-)
+from ..._hex_addresses import hexify_dict as _hexify_dict
+
 # Common Win32 error codes surfaced by the driver / agent as raw
 # "DeviceIoControl gle=87" strings. Enriching in one place keeps the
 # messages readable without touching every call site. Table lives in

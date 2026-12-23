@@ -17,10 +17,9 @@ orchestrator stays view-agnostic here).
 
 from __future__ import annotations
 
+from .._coverage import coverage as _coverage
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
-from .._coverage import coverage as _coverage
-
 
 SVC_ACTIONS = ["list", "get", "dependencies", "drivers", "actions"]
 

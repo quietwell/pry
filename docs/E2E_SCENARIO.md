@@ -112,9 +112,10 @@ These extend the base scenario — they need no new target-side setup.
 
 1. Baseline: `script_manage(action='run', name='irp_hook_check',
    params_json='{"driver_object":"0x<drvobj_va>",
-   "module_path":"<dumped pry.sys>"}')` — expect `matched` on every
-   slot. (`driver_object` is the `_DRIVER_OBJECT` VA — obtain via
-   `!drvobj`, IDA `dt`, or an object-directory walk.)
+   "module_path":"<the driver's file>"}')` — expect `matched` on every slot
+   the driver sets, and `kernel_default` or `framework` on the others.
+   (`driver_object` is the `address` of `object_manage(action='enum',
+   path='\\Driver', filter='<name>')`.)
 2. Patch one live `MajorFunction[]` entry in the lab driver's
    `_DRIVER_OBJECT` (e.g. via `memory_manage write` on `driver_obj+0x70+8*0x0E`).
 3. Re-run — expect `redirected_out` / `patched_inside` on that slot with

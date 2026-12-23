@@ -20,6 +20,10 @@
 
 namespace pry {
 
+namespace session {
+struct Token;
+}
+
 struct DetachedHandle {
     std::string id;             // 24-char hex id
     DWORD pid = 0;
@@ -51,18 +55,19 @@ public:
                                           bool hidden_window,
                                           std::string* err);
 
-    // Spawn variant that layers `extra_env` on top of the agent's
-    // inherited environment. Used by the orchestrator's ``log_path=`` sugar
-    // to force per-runtime unbuffered output (``PYTHONUNBUFFERED=1`` for
-    // python, ``FORCE_COLOR=0`` for node, ...). Empty map behaves exactly
-    // like the 6-arg overload above.
+    // Spawn variant that layers `extra_env` on top of the child's environment
+    // (the agent's, or with `as` that user's own). Used by the orchestrator's
+    // ``log_path=`` sugar to force per-runtime unbuffered output
+    // (``PYTHONUNBUFFERED=1`` for python, ``FORCE_COLOR=0`` for node, ...).
+    // `as`: see LaunchChild in exec.hpp.
     std::shared_ptr<DetachedHandle> Spawn(const std::wstring& cmdline,
                                           const std::wstring& workdir,
                                           const std::wstring& stdout_path,
                                           const std::wstring& stderr_path,
                                           bool hidden_window,
                                           const std::map<std::wstring, std::wstring>& extra_env,
-                                          std::string* err);
+                                          std::string* err,
+                                          const session::Token* as = nullptr);
 
     std::shared_ptr<DetachedHandle> Get(const std::string& id);
     bool Kill(const std::string& id, std::string* err);

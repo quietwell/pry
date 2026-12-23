@@ -12,6 +12,12 @@ from __future__ import annotations
 
 import ntpath
 
+from .. import _artifacts as _art_index  # noqa: E402
+from .. import _remote_text  # noqa: E402
+from .._coverage import coverage as _coverage  # noqa: E402
+from .._envelope.opts import resolve_limit  # noqa: E402
+from .._envelope.paging import decode_cursor  # noqa: E402
+from ._runtime.guard import _raw_call_args  # noqa: E402
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 from .follow import (  # noqa: F401 — file_manage closure calls these directly
@@ -26,8 +32,32 @@ from .follow import (  # noqa: F401 — file_manage closure calls these directly
     _follow_stop,
 )
 
+#: entry cap asked of the agent's ListDir, which stops there without saying so
+_LIST_DIR_CAP = 2000
+_LIST_DIR_PAGE = 200
 
-from .. import _artifacts as _art_index  # noqa: E402
+
+def _one_remote_path(action: str, remote_path: str,
+                     path: str) -> tuple[str, dict | None]:
+    """The target of a verb that takes ``remote_path=`` or its alias
+    ``path=``: ``(target, None)`` or ``("", bad_arg)``. Reading only one of
+    the two sent an EMPTY path to the agent, which lists the drive root."""
+    if remote_path and path and remote_path != path:
+        error = (f"{action}: remote_path= and path= name different targets "
+                 "— pass one")
+    elif not (remote_path or path):
+        error = f"{action}: remote_path=<target path> is required"
+    else:
+        return remote_path or path, None
+    return "", {"ok": False, "kind": "bad_arg", "error": error}
+
+
+def _outside_artifacts(action: str, local_path: str) -> dict:
+    return {"ok": False, "kind": "bad_arg",
+            "error": f"{action}: local_path={local_path!r} leads out of "
+                     "artifacts/",
+            "hint": "a relative local_path is taken from artifacts/; pass an "
+                    "absolute path to write anywhere else"}
 
 
 def _artifact_sha256(p, chunk: int = 1 << 20) -> str:
@@ -83,60 +113,104 @@ async def _download_defaulted(c, art_dir, remote: str) -> dict:
 
     Collision rules, matching ``ingest``'s:
 
-    * free name          -> write straight to it;
+    * free name          -> land on it;
     * same content       -> keep the existing file, report ``reused``;
     * different content   -> ``<stem>_<sha8><suffix>`` beside it.
 
-    The clash path downloads to a per-call temp name first (a concurrent
-    download of the same file never shares a half-written copy) and only
-    then renames — so the existing file survives a failed transfer.
+    Every transfer goes to a per-call temp name first and is then renamed
+    without replacing: two racing downloads both saw a free name and the
+    second overwrote the first. The existing file also survives a failed
+    transfer.
     """
     import uuid as _uuid
     from pathlib import Path as _P
     art = _P(art_dir)
     await asyncio.to_thread(art.mkdir, parents=True, exist_ok=True)
     dest = art / _art_index.safe_basename(remote, default="download.bin")
-    if not dest.exists():
-        return await c.file_download(remote, str(dest))
     tmp = dest.with_name(f".{dest.name}.{_uuid.uuid4().hex[:8]}.part")
-    r = await c.file_download(remote, str(tmp))
     try:
+        r = await c.file_download(remote, str(tmp))
         digest = str((r or {}).get("sha256") or "") or \
             await asyncio.to_thread(_artifact_sha256, tmp)
-        if await asyncio.to_thread(_artifact_sha256, dest) == digest:
-            # Byte-identical: the file on disk already IS the answer.
-            await asyncio.to_thread(tmp.unlink)
-            final, reused = dest, True
-        else:
-            final = art / _art_index.safe_basename(
-                f"{dest.stem}_{digest[:8]}{dest.suffix}",
-                default=f"download_{digest[:8]}.bin")
-            await asyncio.to_thread(os.replace, tmp, final)
-            reused = False
-        out = dict(r or {})
-        out["path"] = str(final)
-        try:
-            out["abs_path"] = str(final.resolve())
-        except Exception:  # noqa: BLE001 — cosmetic
-            out["abs_path"] = str(final)
-        out["name_collision"] = True
-        if reused:
-            out["reused"] = True
-            out["note"] = (f"{dest.name} already held these exact bytes — "
-                           "kept it instead of rewriting")
-        else:
-            out["note"] = (f"{dest.name} already held DIFFERENT bytes — "
-                           f"landed on {final.name} instead of overwriting "
-                           "it (pass local_path= to choose the name)")
-        if digest:
-            _art_index.note_artifact(final, digest)
-        return out
-    except BaseException:
+        names = [dest.name] + [
+            _art_index.safe_basename(
+                f"{dest.stem[:120]}_{sha}{dest.suffix}",
+                default=f"download_{sha}.bin")
+            for sha in (digest[:8], digest)]
+        final, reused = await asyncio.to_thread(
+            _art_index.publish_no_clobber, tmp, names, digest)
+    finally:
         try:
             tmp.unlink()
         except OSError:
             pass
-        raise
+    out = dict(r or {})
+    out["path"] = str(final)
+    try:
+        out["abs_path"] = str(final.resolve())
+    except Exception:  # noqa: BLE001 — cosmetic
+        out["abs_path"] = str(final)
+    if final == dest and not reused:
+        return out
+    out["name_collision"] = True
+    if reused:
+        out["reused"] = True
+        out["note"] = (f"{final.name} already held these exact bytes — "
+                       "kept it instead of rewriting")
+    else:
+        out["note"] = (f"{dest.name} already held DIFFERENT bytes — "
+                       f"landed on {final.name} instead of overwriting "
+                       "it (pass local_path= to choose the name)")
+    if digest:
+        _art_index.note_artifact(final, digest)
+    return out
+
+
+async def _dump_defaulted(c, dumps_dir, machine: str, *, pid: int,
+                          module: str, quiesce: bool, dump_type: str,
+                          kernel: bool) -> dict:
+    """``dump_module`` with no ``local_path``: ``dumps/<module>`` while that
+    name is free or already holds these bytes, else a per-machine/process
+    variant — two processes dumping ``ntdll.dll`` used to overwrite each
+    other. Re-dumping identical bytes refreshes the mtime, which is what
+    bare-module-name lookups go by."""
+    import uuid as _uuid
+    base = module.replace("\\", "/").split("/")[-1] or "module.bin"
+    if "." not in base:
+        base += ".dll"
+    base = _art_index.safe_basename(base, default="module.bin")
+    await asyncio.to_thread(dumps_dir.mkdir, parents=True, exist_ok=True)
+    tmp = dumps_dir / f".{base}.{_uuid.uuid4().hex[:8]}.tmp"
+    try:
+        result = await c.file_dump_module(pid, module, str(tmp),
+                                          quiesce=quiesce,
+                                          dump_type=dump_type, kernel=kernel)
+        if not tmp.is_file():       # nothing landed on disk
+            result["path"] = str(dumps_dir / base)
+            return result
+        # the client's digest first: hashing tmp would index a temp path
+        digest = str(result.get("sha256") or "") or \
+            await asyncio.to_thread(_artifact_sha256, tmp)
+        final, reused = await asyncio.to_thread(
+            _art_index.publish_no_clobber, tmp,
+            _art_index.dump_names(base, machine, pid, kernel, digest), digest)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    if reused:
+        try:
+            os.utime(final)
+        except OSError:
+            pass
+    _art_index.note_artifact(final, digest)
+    result["path"] = str(final)
+    if final.name != base:
+        result.setdefault("warnings", []).append(
+            f"dumps/{base} holds a different image and was kept — this "
+            f"dump is {final}")
+    return result
 
 
 async def _register_dump_async(ctx, dest: str, module: str,
@@ -246,7 +320,7 @@ async def _do_write(c, remote_path: str, content: str, encoding: str, *,
 
 
 FILE_ACTIONS = ["upload", "write", "download", "read", "dump_module", "hash",
-                "list_dir", "delete", "yara", "tail",
+                "list_dir", "delete", "yara", "tail", "search", "wait",
                 "follow_start", "follow_poll", "follow_stop",
                 "follow_list",
                 "grep_artifact",
@@ -282,7 +356,9 @@ _FILE_ACTION_HELP = {
                               "basename under artifacts/ and NEVER "
                               "overwrites: same bytes reuse the file, "
                               "different bytes land on "
-                              "<stem>_<sha8><ext>. recursive=true mirrors "
+                              "<stem>_<sha8><ext>. A local_path you give is "
+                              "overwritten; a relative one is under "
+                              "artifacts/. recursive=true mirrors "
                               "a remote directory tree into "
                               "artifacts/downloads/; the response carries "
                               "path/abs_path for what was actually written",
@@ -301,16 +377,23 @@ _FILE_ACTION_HELP = {
                         "length=4096)"},
     "dump_module": {"one_liner": "dump a loaded module as a VA-layout PE "
                                  "(quiesce/unrelocated options; kernel=true "
-                                 "for .sys)",
-                    "key_args": "pid, module, dump_type, quiesce, kernel",
+                                 "for .sys). Lands on artifacts/dumps/"
+                                 "<module>; a different image already there "
+                                 "is kept and this one gets <stem>_<machine>_"
+                                 "<pid|kernel>_<sha8><ext> — use the returned "
+                                 "path",
+                    "key_args": "pid, module, dump_type, quiesce, kernel, "
+                                "local_path",
                     "example": "file_manage(action='dump_module', "
                                "module='x.sys', kernel=true)"},
     "hash": {"one_liner": "sha256 of a remote file",
              "key_args": "remote_path",
              "example": "file_manage(action='hash', "
                         "remote_path='C:\\\\Windows\\\\x.dll')"},
-    "list_dir": {"one_liner": "list a remote directory",
-                 "key_args": "remote_path, recursive",
+    "list_dir": {"one_liner": "list a remote directory (paged; says so when "
+                              "the agent's 2000-entry cap cut it short)",
+                 "key_args": "remote_path, recursive, limit/offset/cursor, "
+                             "fields, filter, summary",
                  "example": "file_manage(action='list_dir', "
                             "remote_path='C:\\\\Windows\\\\System32\\\\drivers')"},
     "delete": {"one_liner": "guarded remote delete (recycle-bin unless "
@@ -335,6 +418,28 @@ _FILE_ACTION_HELP = {
              "key_args": "remote_path, bytes, line_align",
              "example": "file_manage(action='tail', "
                         "remote_path='C:\\\\log.txt', bytes=65536)"},
+    "search": {"one_liner": "regex over a file on the target, no shell "
+                            "needed: the last max_matches (default 50) with "
+                            "line numbers, context= lines only if passed. "
+                            "Matches line by line, case-sensitive ((?i) "
+                            "ignores case). *, ? in the last path part "
+                            "search up to 50 files, newest first. Scans the "
+                            "last 64 MiB unless tail_bytes (max 1 GiB)",
+               "key_args": "path, pattern, context, max_matches, tail_bytes, "
+                           "limit, fields, filter, summary",
+               "example": "file_manage(action='search', "
+                          "path='C:\\Temp\\*.log', "
+                          "pattern='(?i)error|fail', context=1)"},
+    "wait": {"one_liner": "block server-side (timeout_s default 30, cap 50) "
+                          "until a file exists, until a line matches "
+                          "pattern= (the file may not exist yet) or, with "
+                          "gone=true, until it is gone. Pass the answer's "
+                          "next_offset as from_offset to wait for what comes "
+                          "next; -1 ignores what is already there",
+             "key_args": "path, pattern, timeout_s, from_offset, gone",
+             "example": "file_manage(action='wait', "
+                        "path='C:\\Temp\\run.log', pattern='^DONE', "
+                        "timeout_s=45)"},
     "follow_start": {"one_liner": "tail -f — start streaming new file "
                                   "chunks into a ring buffer",
                      "key_args": "remote_path, from_offset, duration_s",
@@ -359,11 +464,13 @@ _FILE_ACTION_HELP = {
     "read_artifact": {"one_liner": "read back a spilled response payload "
                                    "from artifacts/spill/ — ranged "
                                    "(offset/length), paged (page/"
-                                   "page_size, .jsonl) or from the END "
-                                   "(tail_lines/tail_bytes, no need to "
-                                   "learn the size first)",
+                                   "page_size, .jsonl/.listing; offset is "
+                                   "then a row/line index) or from the END "
+                                   "(tail_lines/tail_bytes). Answers fit the "
+                                   "response budget; next reads on",
                       "key_args": "sha256, offset, length, page, "
-                                  "page_size, tail_lines, tail_bytes",
+                                  "page_size, tail_lines, tail_bytes, "
+                                  "max_bytes",
                       "example": "file_manage(action='read_artifact', "
                                  "sha256='...', tail_lines=50)"},
     "list_artifacts": {"one_liner": "list everything under the local "
@@ -427,6 +534,8 @@ def register(mcp, ctx: Context) -> None:
                           # having to learn the artifact's size first.
                           # Mutually exclusive with offset.
                           tail_lines: int = 0, tail_bytes: int = 0,
+                          # action='wait'
+                          timeout_s: float = 30.0, gone: bool = False,
                           # unified paging (Layer 3)
                           limit: int = 0,
                           cursor: str = "",
@@ -437,8 +546,9 @@ def register(mcp, ctx: Context) -> None:
                           name: str = "") -> str:
         """File transfer (upload/download/read, recursive dir mirrors),
         module dumps (VA-layout PE, quiesce/kernel), hashing, listing,
-        guarded delete, YARA, tail, tail -f follows, and orchestrator-side
-        artifact reads/grep. Per-verb help:
+        guarded delete, YARA, tail, regex search of and waiting on target
+        files (no shell or sleep needed), tail -f follows, and
+        orchestrator-side artifact reads/grep. Per-verb help:
         file_manage(action='actions')."""
         args = {"action": action, "path": path or remote_path, "no_trash": no_trash}
 
@@ -511,7 +621,7 @@ def register(mcp, ctx: Context) -> None:
                         if not sub.is_dir():
                             continue
                         for p in sub.iterdir():
-                            if not p.is_file() or p.name.endswith(".tmp"):
+                            if not p.is_file() or p.name.endswith((".tmp", ".partial")):
                                 continue
                             row = (_spill_row(p) if source == "spill"
                                    else _store_row(p, source))
@@ -597,8 +707,12 @@ def register(mcp, ctx: Context) -> None:
                                           content_encoding,
                                           create_parents=create_parents))
             if action == "upload":
-                res = await c.file_upload(local_path, remote_path,
-                                          create_parents=create_parents)
+                target, bad = _one_remote_path("upload", remote_path, path)
+                if bad:
+                    return _j(bad)
+                res = await c.file_upload(
+                    _art_index.local_source(ctx.cfg, local_path), target,
+                    create_parents=create_parents)
                 # strip default-case noise from the upload ack.
                 # ``error: ""`` on success is uninformative; ``local_sha256``
                 # duplicates ``sha256`` when the upload succeeded (which is
@@ -618,7 +732,7 @@ def register(mcp, ctx: Context) -> None:
                     if (res.get("ok") is False
                             and "cannot open temp file"
                                     in str(res.get("error") or "")):
-                        parent = ntpath.dirname(remote_path)
+                        parent = ntpath.dirname(target)
                         if parent:
                             try:
                                 await c.file_list_dir(parent)
@@ -647,7 +761,8 @@ def register(mcp, ctx: Context) -> None:
                                             "remote_path=<remote dir> "
                                             "required"})
                     try:
-                        entries = await c.file_list_dir(root, recursive=True)
+                        entries = await c.file_list_dir(
+                            root, recursive=True, max_entries=_LIST_DIR_CAP)
                     except Exception as exc:
                         return _j({"ok": False, **_enrich_error(
                             "file_manage", "download",
@@ -659,8 +774,10 @@ def register(mcp, ctx: Context) -> None:
                         * 1024 * 1024
                     safe_root = _re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_",
                                         root).strip("._") or "root"
-                    dest_root = Path(ctx.cfg.artifacts_dir()) / "downloads" \
-                        / safe_root
+                    dest_root = _art_index.local_target(
+                        ctx.cfg, local_path or f"downloads/{safe_root}")
+                    if dest_root is None:
+                        return _j(_outside_artifacts(action, local_path))
                     downloaded: list[dict] = []
                     skipped: list[dict] = []
                     total_bytes = 0
@@ -720,12 +837,27 @@ def register(mcp, ctx: Context) -> None:
                         out["hint"] = ("tree exceeds the download caps; "
                                        "re-run on a subdir or raise "
                                        "security.max_transfer_mb")
+                    if len(entries) >= _LIST_DIR_CAP:
+                        out["capped"] = True
+                        out["listing_truncated"] = True
+                        out["hint"] = ("re-run on each subdirectory of "
+                                       "the tree")
+                        out["warnings"] = [
+                            "INCOMPLETE: the directory listing stopped at "
+                            f"the agent's {_LIST_DIR_CAP}-entry cap (files "
+                            "+ folders), so files beyond it were never "
+                            "seen or downloaded"]
+                        out["coverage"] = _coverage(
+                            "enumeration", "partial", "agent_entry_cap")
                     return _j(out)
                 if local_path:
                     # Caller named the landing point — write exactly
-                    # there, overwrite included. Unchanged behaviour.
-                    r = await c.file_download(remote_path or path,
-                                              str(local_path))
+                    # there, overwrite included.
+                    dest = _art_index.local_file_target(
+                        ctx.cfg, local_path, remote_path or path)
+                    if dest is None:
+                        return _j(_outside_artifacts(action, local_path))
+                    r = await c.file_download(remote_path or path, str(dest))
                 else:
                     r = await _download_defaulted(
                         c, ctx.cfg.artifacts_dir(), remote_path or path)
@@ -835,8 +967,8 @@ def register(mcp, ctx: Context) -> None:
                         payload["text"] = text_data.decode(
                             "utf-8", errors="replace")
                     if decode:
-                        from ..conversions import decode_buffer as _d_buf
                         from ..conversions import ConversionError as _CvE
+                        from ..conversions import decode_buffer as _d_buf
                         try:
                             decoded = _d_buf(data, decode)
                         except _CvE as exc:
@@ -862,11 +994,13 @@ def register(mcp, ctx: Context) -> None:
                         target if _re.fullmatch(r"[0-9a-fA-F]{64}",
                                                 target or "") else "")
                     if sha_val:
-                        from .._spill import read_slice as _read_slice
+                        from .._spill import read_page as _read_page
+                        ask = dict(offset=off, length=want_len,
+                                   budget=ctx.cfg.mcp_max_bytes(),
+                                   max_bytes=max_bytes, verbosity=verbosity)
                         try:
-                            return _j(_read_slice(
-                                sha_val.lower(), ctx.cfg.spill_dir(),
-                                offset=off, length=want_len))
+                            return _read_page(sha_val.lower(),
+                                              ctx.cfg.spill_dir(), **ask)
                         except FileNotFoundError:
                             # whole-store lookup — dumps/ingested
                             # payloads carry their content sha too, not
@@ -884,10 +1018,8 @@ def register(mcp, ctx: Context) -> None:
                                     "hint": "file_manage(action="
                                             "'list_artifacts') to see "
                                             "what's on disk"})
-                            return _j(_read_slice(
-                                hit[1], ctx.cfg.spill_dir(),
-                                offset=off, length=want_len,
-                                path=_P(hit[0])))
+                            return _read_page(hit[1], ctx.cfg.spill_dir(),
+                                              path=_P(hit[0]), **ask)
                         except ValueError as exc:
                             return _j({"ok": False, "kind": "bad_arg",
                                        "error": str(exc)})
@@ -997,15 +1129,25 @@ def register(mcp, ctx: Context) -> None:
                     guard = await _require_driver(ctx, "file_manage",
                                                   "dump_module", name)
                     if guard: return _j(guard)
-                dest = local_path
-                if not dest:
-                    base_name = module.replace("\\", "/").split("/")[-1] or "module.bin"
-                    if "." not in base_name:
-                        base_name += ".dll"
-                    dest = str(ctx.cfg.artifacts_dir() / "dumps" / base_name)
-                result = await c.file_dump_module(pid, module, str(dest),
-                                                  quiesce=quiesce, dump_type=dump_type,
-                                                  kernel=kernel)
+                if local_path:
+                    dest = _art_index.local_file_target(
+                        ctx.cfg, local_path, module)
+                    if dest is None:
+                        return _j(_outside_artifacts(action, local_path))
+                    result = await c.file_dump_module(
+                        pid, module, str(dest), quiesce=quiesce,
+                        dump_type=dump_type, kernel=kernel)
+                else:
+                    try:
+                        machine = ctx.session.machine_of(
+                            ctx.session.resolve_view_name(name))
+                    except Exception:  # noqa: BLE001 — only names a file
+                        machine = ""
+                    result = await _dump_defaulted(
+                        c, ctx.cfg.artifacts_dir() / "dumps", machine,
+                        pid=pid, module=module, quiesce=quiesce,
+                        dump_type=dump_type, kernel=kernel)
+                    dest = result["path"]
                 result["ida_hint"] = ("open via ida_manage(action='open', path='" + str(dest) + "')")
                 # per-section residency — incomplete sections are
                 # named explicitly so a grep over zeroed PAGE/INIT bytes
@@ -1013,9 +1155,9 @@ def register(mcp, ctx: Context) -> None:
                 incomplete = [s["name"] for s in result.get("sections", [])
                               if not s.get("complete")]
                 if incomplete:
-                    result["warnings"] = [
+                    result.setdefault("warnings", []).append(
                         "partial sections (tail reads as zeros): "
-                        + ", ".join(incomplete)]
+                        + ", ".join(incomplete))
                 # auto-breadcrumb: register the dumped binary in the KB
                 # so a peer's about(alias=module) will surface this dump. Best
                 # effort — a hashing/DB failure never fails the dump itself.
@@ -1041,6 +1183,44 @@ def register(mcp, ctx: Context) -> None:
                                "hint": "e.g. remote_path=r'C:\\Users\\Public\\Desktop\\pry_kernel.log'"})
                 return _j(await c.file_tail(target, bytes_wanted=int(bytes),
                                             line_align=line_align))
+            if action in ("search", "wait"):
+                target, bad = _one_remote_path(action, remote_path, path)
+                if bad:
+                    return _j(bad)
+                if action == "wait":
+                    return _j(await _remote_text.wait(
+                        c, target, pattern, timeout_s=timeout_s,
+                        from_offset=from_offset, gone=gone))
+                # context= and max_matches= are shared with grep_artifact,
+                # whose defaults differ: only what the caller sent counts.
+                sent = _raw_call_args("file_manage")
+                asked = max_matches if "max_matches" in sent else limit
+                keep = asked if asked > 0 else _remote_text.SEARCH_MATCHES
+                global_cap = ctx.cfg.mcp_max_items()
+                capped = 0 < global_cap < keep
+                if capped:
+                    keep = global_cap
+                found = await _remote_text.search(
+                    c, target, pattern,
+                    context=int(context) if "context" in sent else 0,
+                    keep=keep, tail_bytes=tail_bytes)
+                if found.get("ok") is False:
+                    return _j(found)
+                cut_off = found["extras"]["match_total"] > len(found["rows"])
+                if capped and cut_off:
+                    found["warnings"].append(
+                        f"max_matches is capped at {global_cap} here: narrow "
+                        "the pattern to see older matches")
+                env = _list_envelope(
+                    found["rows"], tool="file_manage", action="search",
+                    limit=limit or len(found["rows"]), offset=offset,
+                    cursor=cursor, fields=fields or (), filter=filter,
+                    summary=summary, global_cap=global_cap,
+                    extras=found["extras"], warnings=found["warnings"])
+                if cut_off:
+                    env["summary"]["truncated"] = True
+                env["coverage"] = found["coverage"]
+                return _j(env)
             if action == "follow_start":
                 return _j(await _follow_start(
                     ctx, c, remote_path or path,
@@ -1065,7 +1245,39 @@ def register(mcp, ctx: Context) -> None:
                 # artifacts directory. For orchestrator-side artifacts
                 # (auto-spilled tool responses) use
                 # file_manage(action='list_artifacts') instead.
-                return _j({"entries": await c.file_list_dir(path, recursive)})
+                target, bad = _one_remote_path("list_dir", remote_path, path)
+                if bad:
+                    return _j(bad)
+                page_len = resolve_limit(
+                    "file_manage", "list_dir", limit,
+                    default_limit=_LIST_DIR_PAGE,
+                    global_cap=ctx.cfg.mcp_max_items())
+                start = max(0, int(offset)) or decode_cursor(cursor)
+                # Paging past the usual cap asks the agent for more.
+                cap = max(_LIST_DIR_CAP, start + page_len + 1)
+                entries = await c.file_list_dir(target, recursive,
+                                                max_entries=cap)
+                cut = len(entries) >= cap
+                env = _list_envelope(
+                    entries, tool="file_manage", action="list_dir",
+                    items_key="entries", limit=page_len, offset=start,
+                    fields=fields or (), filter=filter, summary=summary,
+                    global_cap=ctx.cfg.mcp_max_items(),
+                    extras={"truncated_agent": True} if cut else None,
+                    warnings=[
+                        f"listing stopped at the agent's {cap}-entry cap: "
+                        "more entries exist, and item_total / filter= cover "
+                        f"only the first {cap}. To read past it, follow "
+                        "next_cursor or raise offset= (without filter=), or "
+                        "list a subdirectory"
+                    ] if cut else (),
+                )
+                if cut:
+                    env["summary"]["truncated"] = True
+                env["coverage"] = (
+                    _coverage("enumeration", "partial", "agent_entry_cap")
+                    if cut else _coverage("enumeration", "complete"))
+                return _j(env)
             if action == "delete":
                 # remote_path is the documented key (key_args above, and what
                 # upload/write/read take); path is kept as an alias. Reading
@@ -1150,15 +1362,10 @@ def register(mcp, ctx: Context) -> None:
                 ))
             if action == "read_artifact":
                 # auto-spill: fetch a spilled response payload back.
-                # Dispatch on the on-disk extension so callers never have
-                # to know which helper (bytes / rows / listing pages) to
-                # request; the artifact's `content_type` in the envelope
-                # already tells them, but the extension is authoritative.
-                from .._spill import (
-                    read_slice as _read_slice,
-                    read_rows as _read_rows,
-                    read_listing_page as _read_listing_page,
-                )
+                # read_page dispatches on the on-disk extension (bytes /
+                # rows / listing lines) and cuts the answer to the budget:
+                # it is never spilled a second time.
+                from .._spill import read_page as _read_page
                 if not sha256:
                     from .._envelope.build import sanitize_received_args
                     return _j({"ok": False, "kind": "bad_arg",
@@ -1171,20 +1378,13 @@ def register(mcp, ctx: Context) -> None:
                                "hint": "the sha256 lives in env.artifact.sha256 "
                                        "of the response that spilled"})
                 spill_dir = ctx.cfg.spill_dir()
+                ask = dict(
+                    offset=offset, length=length, page=page,
+                    page_size=page_size, tail_lines=tail_lines,
+                    tail_bytes=tail_bytes, budget=ctx.cfg.mcp_max_bytes(),
+                    max_bytes=max_bytes, verbosity=verbosity)
                 try:
-                    sha_lower = sha256.lower()
-                    if (spill_dir / f"{sha_lower}.listing").exists():
-                        return _j(_read_listing_page(sha256, spill_dir,
-                                                     page=page,
-                                                     page_size=page_size))
-                    if (spill_dir / f"{sha_lower}.jsonl").exists():
-                        return _j(_read_rows(sha256, spill_dir,
-                                             page=page, page_size=page_size))
-                    # Any remaining suffix (.bin, .txt, .json) — byte-range read.
-                    return _j(_read_slice(sha256, spill_dir,
-                                          offset=offset, length=length,
-                                          tail_lines=tail_lines,
-                                          tail_bytes=tail_bytes))
+                    return _read_page(sha256, spill_dir, **ask)
                 except FileNotFoundError:
                     # the caller may hold a dumps/ingested artifact's
                     # sha — the store index covers those too, not just spill/.
@@ -1198,16 +1398,17 @@ def register(mcp, ctx: Context) -> None:
                                            "spilled; re-run the source tool, "
                                            "or file_manage(action="
                                            "'list_artifacts') to browse"})
-                    return _j(_read_slice(hit[1], spill_dir,
-                                          offset=offset, length=length,
-                                          path=Path(hit[0]),
-                                          tail_lines=tail_lines,
-                                          tail_bytes=tail_bytes))
+                    return _read_page(hit[1], spill_dir, path=Path(hit[0]),
+                                      **ask)
                 except ValueError as exc:
                     return _j({"ok": False, "kind": "bad_arg", "error": str(exc)})
             if action == "yara":
-                from ...yara import (ENGINE_FALLBACK, INSTALL_HINT,
-                                     resolve_engine, yara_scan_remote_file)
+                from ...yara import (
+                    ENGINE_FALLBACK,
+                    INSTALL_HINT,
+                    resolve_engine,
+                    yara_scan_remote_file,
+                )
 
                 # Rule text first: "which engine can run this?" is a
                 # question about the rule, so a missing rule is a bad_arg

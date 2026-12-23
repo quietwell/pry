@@ -8,7 +8,6 @@ import re
 
 from .reader import PryError
 
-
 # ------------------------------------------------------------ coverage map ----
 # a physical/kernel sweep needs to say *which* ranges were
 # read vs skipped, not just how many bytes. The scanner records the raw

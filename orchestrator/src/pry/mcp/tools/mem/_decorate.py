@@ -34,7 +34,6 @@ import logging
 from collections import OrderedDict
 from typing import Any, Awaitable, Callable
 
-
 log = logging.getLogger("pry.mcp.tools.mem._decorate")
 
 

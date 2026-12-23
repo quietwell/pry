@@ -11,7 +11,6 @@ from .common import *  # noqa: F401,F403 — closure helpers (_j, _guard, ...)
 from .context import Context
 from .target import driver as _tgt_driver
 
-
 SELFPROT_ACTIONS = ["config", "status", "actions"]
 
 

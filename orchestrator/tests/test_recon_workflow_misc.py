@@ -23,7 +23,6 @@ from pry.mcp.tools._runtime import driver_gate as _dg
 from pry.mcp.tools.mem import processes as _procs
 from pry.mcp.tools.mem import read as _read
 
-
 # --------------------------------------------------------------------
 
 _PROCS = [
@@ -220,6 +219,17 @@ async def test_detached_wait_until_pattern(monkeypatch):
                                      "v", "h1", timeout_s=5,
                                      pattern=r"READY \d", tail_bytes=0)
     assert out["met"] is True and out["match"] == "READY 1"
+    assert "line" not in out            # it would only repeat the match
+
+
+async def test_detached_wait_gives_the_whole_line(monkeypatch):
+    monkeypatch.setattr(_exec, "_DETACHED_WAIT_POLL_S", 0.0)
+    ctx = SimpleNamespace(_script_cleanup={})
+    log = "boot\r\nADDR=1F0 PID=42\r\nmore\r\n"
+    out = await _exec._detached_wait(ctx, _Detached(100, log), "v", "h1",
+                                     timeout_s=5, pattern="ADDR=",
+                                     tail_bytes=0)
+    assert (out["match"], out["line"]) == ("ADDR=", "ADDR=1F0 PID=42")
 
 
 async def test_process_wait_for_spawn(monkeypatch):

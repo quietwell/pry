@@ -137,6 +137,7 @@ class Call:
     kwargs: list[str]
     where: str
     text: str
+    option_keys: tuple[str, ...] = ()     # keys of a literal options={...}
 
 
 def extract_calls(text: str, where: str, *, python_source: bool = False
@@ -170,13 +171,19 @@ def extract_calls(text: str, where: str, *, python_source: bool = False
             continue
         kw = [k.arg for k in node.keywords if k.arg]
         action = None
+        option_keys: tuple[str, ...] = ()
         for k in node.keywords:
             if k.arg == "action" and isinstance(k.value, ast.Constant):
                 action = str(k.value.value)
+            elif k.arg == "options" and isinstance(k.value, ast.Dict):
+                option_keys = tuple(
+                    str(key.value) for key in k.value.keys
+                    if isinstance(key, ast.Constant))
         line = text.count("\n", 0, m.start()) + 1
         calls.append(Call(tool=m.group(1), action=action, kwargs=kw,
                           where=f"{where}:{line}",
-                          text=f"{m.group(1)}({inner})"[:160]))
+                          text=f"{m.group(1)}({inner})"[:160],
+                          option_keys=option_keys))
     return calls, skipped
 
 
@@ -193,6 +200,15 @@ def check_call(surface: Surface, call: Call) -> list[str]:
         if k not in props:
             problems.append(f"{call.where}: {call.tool} has no param {k!r} "
                             f"in {call.text}")
+    # a tool with settings folded into options= names them per verb
+    row = surface.help.get(call.tool, {}).get(call.action or "") or {}
+    names = row.get("options")
+    if names is not None:
+        for k in call.option_keys:
+            if k not in names.split(", "):
+                problems.append(f"{call.where}: {call.tool} "
+                                f"action={call.action!r} has no option {k!r} "
+                                f"in {call.text}")
     return problems
 
 

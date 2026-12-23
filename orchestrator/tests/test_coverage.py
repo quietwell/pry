@@ -21,7 +21,6 @@ from pry.mcp import _coverage
 from pry.mcp._coverage import APPROVED_SCOPES, attach, coverage, merge
 from pry.mcp._envelope import envelope_ok
 
-
 # ---------------------------------------------------------------------------
 # Builder
 # ---------------------------------------------------------------------------
@@ -147,8 +146,8 @@ def test_attach_skips_error_envelopes_and_json_round_trips() -> None:
     err = {"ok": False, "error": "boom"}
     assert attach(err, block) is err
     assert "coverage" not in err
-    as_str = json.dumps(legacy)
-    out = attach(as_str, block)
+    # An uncovered payload: ``legacy`` already carries the block.
+    out = attach(json.dumps({"ok": True, "count": 0}), block)
     assert isinstance(out, str)
     assert json.loads(out)["coverage"]["scope"] == "mem-read"
     # Already-covered payloads are untouched.

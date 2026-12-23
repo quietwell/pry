@@ -82,15 +82,15 @@ enum class ScanStatus : std::uint8_t {
     Cancelled,
     Error,
     Interrupted,
-    Capped,
+    Capped,   // first scan hit max_results with work left over
     TimedOut,
 };
 
 struct ScanProgressSnapshot {
-    std::uint64_t bytes_scanned{};
+    std::uint64_t bytes_scanned{};  // bytes actually read (holes excluded)
     std::uint64_t bytes_total{};
     std::uint64_t chunks_read{};
-    std::uint64_t chunks_skipped{};
+    std::uint64_t chunks_skipped{};  // unreadable pages: scan was partial
     std::uint64_t hits_so_far{};
     std::uint64_t reads_failed{};
 };

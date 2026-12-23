@@ -18,8 +18,8 @@ dependencies = [
     # decoder used by both driver paths to extract the effective address
     # of a BP_HIT's data access from the instruction at RIP. Promoted
     # from the [codegen] optional extra so AccessTrace works out of the
-    # box.
-    "capstone>=5.0",
+    # box. Below 6: analysis/_csfast.py reads the binding's structs.
+    "capstone>=5.0,<6",
     # `pry` CLI (pry.cli): tables/spinners and interactive prompts.
     # Imported lazily, so pry-server startup doesn't load them.
     "rich>=13",
@@ -42,8 +42,10 @@ codegen = [
     # P4 (AccessTrace); kept here would double-declare the pin, so the
     # [codegen] extra now only ships the write-side primitives.
     "keystone-engine>=0.9.2",
-    "unicorn>=2.0",
-    "speakeasy-emulator>=1.5.9",
+    "unicorn>=2.1.4",
+    # Exact: emulate/speakeasy_engine.py reaches into its internals and
+    # refuses any other version.
+    "speakeasy-emulator==2.2.0",
 ]
 mitm = [
     # Engine for mitm_manage (HTTPS interception). pry owns lifecycle,
@@ -80,6 +82,10 @@ packages = ["src/pry"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# Keep the files of failed tests only, and only of the last run: a full run
+# leaves over a gigabyte otherwise.
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1
 
 [tool.ruff]
 line-length = 100
@@ -120,7 +126,6 @@ ignore = [
 # legacy: pre-existing dead locals, not worth pre-gate churn
 "src/pry/analysis/engine.py" = ["F841"]
 "src/pry/dashboard/api.py" = ["F841"]
-"src/pry/emulate/unicorn_engine.py" = ["F841"]
 "src/pry/mcp/_envelope/paging.py" = ["F841"]
 "src/pry/mcp/conversions/floats.py" = ["F841"]
 "src/pry/snapshot.py" = ["F841"]

@@ -13,8 +13,61 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Any
 
+from ..caller import current_client_id, first_call_at
+
 if TYPE_CHECKING:
     from ..agent_client import AgentClient
+
+#: How long a parked notice is still news to a chat that arrived after it.
+NOTICE_RECENT_S = 600.0
+
+
+def park_boot_notice(notices: dict[str, dict[str, Any]], view: str,
+                     notice: dict[str, Any]) -> None:
+    """Park ``notice`` for ``view`` in place of an older one. It stays
+    there; :func:`claim_boot_notice` tells each chat once."""
+    notice.setdefault("at", time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                          time.gmtime()))
+    notice["parked"] = time.monotonic()
+    notices[view] = notice
+
+
+def attach_dump(notice: dict[str, Any], dump: dict[str, Any]) -> None:
+    """Add a parsed crash dump. It is news again to every chat; the reboot
+    itself is not, so it cannot satisfy a second wait_boot_change."""
+    notice["minidump"] = dump
+    notice["dump_parked"] = time.monotonic()
+    for part in ("dump", "alert"):
+        notice.get("told", {}).pop(part, None)
+
+
+def claim_boot_notice(notice: dict[str, Any], part: str) -> bool:
+    """Is the current chat due this part of the notice? Marks it told.
+
+    ``boot`` is the status / wait_boot_change block, ``dump`` its crash
+    dump, ``alert`` the one-line form that either of them stands in for.
+    A chat that arrived after the notice holds nothing stale, so it only
+    gets it while recent."""
+    cid = current_client_id()
+    told = notice.setdefault("told", {})
+    if cid in told.get(part, ()):
+        return False
+    parked = notice.get("parked")
+    if part != "boot":
+        parked = notice.get("dump_parked", parked)
+    first = first_call_at(cid)
+    if (parked is not None and first is not None and first > parked
+            and time.monotonic() - parked > NOTICE_RECENT_S):
+        return False
+    for p in (part, "alert"):
+        told.setdefault(p, set()).add(cid)
+    return True
+
+
+def public_notice(notice: dict[str, Any]) -> dict[str, Any]:
+    """The notice as answers carry it: no bookkeeping, no parsed dump."""
+    return {k: v for k, v in notice.items()
+            if k not in ("told", "parked", "dump_parked", "minidump")}
 
 
 class SessionBootMonitorMixin:
@@ -55,6 +108,10 @@ class SessionBootMonitorMixin:
 
         Pre-v14 agents report neither field and are treated as
         indeterminate — recorded only when present, never flagged.
+
+        A reboot or restart is parked in ``pending_boot_notices`` for the
+        other chats; a caller that answers one with the returned record
+        calls :meth:`boot_change_told`.
         """
         boot = int(status.get("boot_epoch_ms") or 0)
         inst = str(status.get("agent_instance_id") or "")
@@ -78,23 +135,36 @@ class SessionBootMonitorMixin:
             # drop the cached security posture so the next consumer
             # refetches. Cheap, and the cache is best-effort anyway.
             self.invalidate_sysinfo(name)
-            return {"kind": "new_boot", "view": name,
-                    "prev_boot_epoch_ms": prev_boot,
-                    "boot_epoch_ms": boot,
-                    "agent_instance_id": inst,
-                    "delta_ms": delta,
-                    "prev_instance_id": prev_inst or None}
+            return self._park_change(name, {
+                "kind": "new_boot", "view": name,
+                "prev_boot_epoch_ms": prev_boot,
+                "boot_epoch_ms": boot,
+                "agent_instance_id": inst,
+                "delta_ms": delta,
+                "prev_instance_id": prev_inst or None})
         if inst and prev_inst and prev_inst != inst:
             # An agent restart can carry an upgraded probe set (e.g. the
             # 10b VBS/HVCI running probe appearing) — refetch rather than
             # keep trusting the old agent's answers.
             self.invalidate_sysinfo(name)
-            return {"kind": "agent_restart", "view": name,
-                    "boot_epoch_ms": boot,
-                    "agent_instance_id": inst,
-                    "delta_ms": delta,
-                    "prev_instance_id": prev_inst}
+            return self._park_change(name, {
+                "kind": "agent_restart", "view": name,
+                "boot_epoch_ms": boot,
+                "agent_instance_id": inst,
+                "delta_ms": delta,
+                "prev_instance_id": prev_inst})
         return None
+
+    def _park_change(self, name: str, change: dict[str, Any]
+                     ) -> dict[str, Any]:
+        park_boot_notice(self.pending_boot_notices, name, dict(change))
+        return change
+
+    def boot_change_told(self, name: str) -> None:
+        """The current answer reports the reboot of view ``name``."""
+        notice = self.pending_boot_notices.get(name)
+        if notice is not None and notice.get("kind"):
+            claim_boot_notice(notice, "boot")
 
     def boot_identity(self, name: str) -> dict[str, Any]:
         """Last boot identity recorded for view ``name`` by
@@ -111,7 +181,7 @@ class SessionBootMonitorMixin:
         named view and pushes the reply through
         :meth:`note_boot_identity` — the same detector ``status()`` uses,
         just timely rather than lazy. A change record is parked in
-        ``pending_boot_notices`` (drained by the next status call) and
+        ``pending_boot_notices`` by :meth:`note_boot_identity` and
         ``on_change(name, change)`` runs for orchestrator-side followup
         (state sweep, auto minidump pull). While the view stays quiet
         for ``scan_idle_s`` straight, ``on_scan(name, boot_epoch_ms)``
@@ -170,8 +240,9 @@ class SessionBootMonitorMixin:
             if change is not None and change.get("kind") in (
                     "new_boot", "agent_restart"):
                 last_scan = now
-                change.setdefault("source", "boot_monitor")
-                self.pending_boot_notices[name] = change
+                # the parked record: on_change adds to it
+                change = self.pending_boot_notices[name]
+                change["source"] = "boot_monitor"
                 if on_change is not None:
                     try:
                         await on_change(name, change)

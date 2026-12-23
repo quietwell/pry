@@ -58,7 +58,8 @@ async def handle_resolve_range(ctx, c, *, action: str, pid: int,
                             "for kernel VAs (the driver rejects "
                             "pid=0 user reads with "
                             "STATUS_INVALID_PARAMETER)"})
-    n = min(int(size), 0x100000)
+    requested = int(size)
+    n = min(requested, 0x100000)    # per-call window
     try:
         got = await c.mem_read(pid, start, n, space,
                                allow_fault=allow_fault,
@@ -151,30 +152,41 @@ async def handle_resolve_range(ctx, c, *, action: str, pid: int,
     else:
         kept = [r for r in rows if r["class"] in keep_ptr]
         env_filter = "" if flt in ("", "ptr") else filter
+    bad_filter: list[str] = []
     if compact or verbosity == "compact":
         if env_filter:
             # Row filters operate on dicts — apply before the
             # text-line collapse (a dict filter on str rows
             # would crash _filter_rows).
             from ..._envelope.paging import _filter_rows as _fr
+            from ..._envelope.paging import unknown_filter_warning
+            bad_filter = unknown_filter_warning(kept, env_filter)
             kept = _fr(kept, env_filter)
             env_filter = ""
         kept = [f"off={r['off']:#06x}  0x{r['va']:016X}  "
                 f"{r['name']}" for r in kept]
     extras: dict[str, Any] = {
         "start": hex(start), "space": space,
-        "scanned": len(data), "requested": n,
+        "scanned": len(data), "requested": requested,
         "qwords": qwords,
         "pointers": pointers, "resolved": resolved,
-        "truncated": len(data) < n,
+        "truncated": len(data) < requested,
     }
+    limits: list[str] = []
+    warnings: list[str] = list(bad_filter)
+    if requested > n:
+        limits.append("size_cap_reached")
+        extras["next_address"] = hex(start + n)
+        warnings.append(
+            f"{action} covers at most {n:#x} bytes per call: continue with "
+            f"address='{start + n:#x}', size={requested - n:#x}")
     if meta.get("first_bad_offset"):
         extras["first_bad_offset"] = meta["first_bad_offset"]
     if meta.get("first_bad_offset") or len(data) < n:
-        cov = _coverage("mem-read", "partial",
-                        "read_failed_mid_buffer")
-    else:
-        cov = _coverage("mem-read", "complete")
+        limits.append("read_failed_mid_buffer")
+    cov = _coverage("mem-read", "partial" if limits else "complete", *limits)
+    if bad_filter:
+        cov = _coverage("mem-read", "unknown", *limits, "unknown_filter_key")
     env = _list_envelope(
         kept, tool="memory_manage", action=action,
         limit=limit or max_results, offset=offset,
@@ -183,6 +195,7 @@ async def handle_resolve_range(ctx, c, *, action: str, pid: int,
         summary=summary,
         global_cap=ctx.cfg.mcp_max_items(),
         extras=extras,
+        warnings=warnings,
     )
     env["coverage"] = cov
     return _hexify_dict(env, add_int_mirror=True)
@@ -241,8 +254,8 @@ async def handle_dt(ctx, c, *, pid: int, addr: int, size: int,
                 _looks_invalid_addr(str(exc)):
             return _j(_kernel_va_err("dt", exc))
         raise
-    from ...conversions import decode_typed_buffer as _dty
     from ...conversions import ConversionError as _ConvErr
+    from ...conversions import decode_typed_buffer as _dty
     try:
         decoded = _dty(
             data, lay["members"],
@@ -411,11 +424,14 @@ async def handle_idt(ctx, c, *, pid: int, all_cpus: bool, path: str,
             extras["handler_drift"] = drifted[:64]
             extras["handler_drift_total"] = len(drifted)
     env_filter = filter
+    bad_filter: list[str] = []
     if compact or verbosity == "compact":
         if env_filter:
             # Apply dict/str row filters before the text-line
             # collapse (see resolve_range).
             from ..._envelope.paging import _filter_rows as _fr
+            from ..._envelope.paging import unknown_filter_warning
+            bad_filter = unknown_filter_warning(rows, env_filter)
             rows = _fr(rows, env_filter)
             env_filter = ""
         rows = [
@@ -432,8 +448,11 @@ async def handle_idt(ctx, c, *, pid: int, all_cpus: bool, path: str,
         summary=summary,
         global_cap=ctx.cfg.mcp_max_items(),
         extras=extras,
+        warnings=bad_filter,
     )
-    env["coverage"] = _coverage("enumeration", "complete")
+    env["coverage"] = (
+        _coverage("enumeration", "unknown", "unknown_filter_key")
+        if bad_filter else _coverage("enumeration", "complete"))
     return _hexify_dict(env, add_int_mirror=True)
 
 
@@ -445,16 +464,16 @@ async def handle_walk_list(ctx, c, *, pid: int, addr: int, size: int,
     # hopping `next_offset` bytes into each node to read the next
     # pointer. Every kernel-object walk used to hand-roll this in
     # exec_idapython or repeated memory_manage pattern_scans.
-    from ...conversions import decode_buffer as _decode_buf
     from ...conversions import ConversionError as _ConvErr
+    from ...conversions import decode_buffer as _decode_buf
     next_off_raw = value or "0"
     try:
         next_off = _addr(next_off_raw, name="next_offset")
     except ValueError as exc:
         return _j({"ok": False, "kind": "bad_arg",
                    "error": f"walk_list: {exc}",
-                   "hint": "pass value=<offset-of-next-pointer> "
-                           "(int or hex string) — e.g. value='0x8'"})
+                   "hint": "options={'next_offset': '0x8'}: where the next "
+                           "pointer sits in a node (int or hex string)"})
     # count -> max_hops override; max_results -> back-compat.
     max_hops = count if count and count != 64 else max_results or 64
     # want_names doubles as `stop_when_self`; default True. We
@@ -518,11 +537,27 @@ async def handle_walk_list(ctx, c, *, pid: int, addr: int, size: int,
         node["next_va"] = hex(next_va)
         nodes.append(node)
         va_cur = next_va
-    return _j({"base": hex(int(addr)),
-               "next_offset": hex(next_off),
-               "node_count": len(nodes),
-               "stopped_at": stopped_at,
-               "nodes": nodes})
+    if stopped_at == "max_hops":    # the last allowed node may end the list
+        if va_cur == 0:
+            stopped_at = "null"
+        elif va_cur in visited:
+            stopped_at = "self"
+    warnings: list[str] = []
+    if stopped_at == "max_hops":
+        warnings.append(
+            f"the list goes on after {len(nodes)} nodes: "
+            f"options={{'max_hops': {4 * len(nodes)}}} or address={va_cur:#x}")
+    elif (stopped_at == "next_read_failed" and space == "kernel"
+          and not allow_fault
+          and getattr(ctx.cfg.security, "allow_kernel_softfault", False)):
+        warnings.append("a paged-out kernel page reads only with "
+                        "options={'allow_fault': true}")
+    out: dict[str, Any] = {
+        "base": hex(int(addr)), "next_offset": hex(next_off),
+        "node_count": len(nodes), "stopped_at": stopped_at, "nodes": nodes}
+    if warnings:
+        out["warnings"] = warnings
+    return _j(out)
 
 
 async def handle_read_qwords(ctx, c, *, pid: int, addr: int,

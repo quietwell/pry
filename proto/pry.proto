@@ -89,20 +89,8 @@ message StatusResponse {
   //       ``Dissect.Compare`` lands.
   // See an internal plan §A.0.
   uint32 dissect_version = 17;
-  // advertises
-  // ``Memory.HeapAttribLookup`` availability — a per-pid interval-tree
-  // reverse index built on top of WalkHeaps, so ``VA -> {heap_handle,
-  // segment, chunk_base, chunk_size, flags, size_class}`` is O(log n)
-  // after the first snapshot. Lives alongside WalkHeaps on the kernel
-  // view; the umagent view does not carry the handler and reports 0.
-  //   0 — handler absent (older agent, or a view with no
-  //       HeapAttrib registration). Orchestrator refuses the new verb
-  //       with ``kind='feature_unavailable'`` and the caller sees a
-  //       named hint pointing at the gate.
-  //   1 — handler registered; the orchestrator routes
-  //       ``memory_manage(action='heap_attrib')`` through it.
-  // See an internal plan §7.
-  uint32 memory_heap_attrib_version = 18;
+  reserved 18;
+  reserved "memory_heap_attrib_version";
   // Driver ABI gate, reported so the
   // orchestrator can refuse a mismatched driver instead of misparsing it.
   //   driver_abi_version — PRY_PING_OUT.AbiVersion of the loaded
@@ -166,6 +154,12 @@ message StatusResponse {
   // ListWindows honours pid in list mode and include_children /
   // include_props; ListWindowProps returns real EnumPropsExW rows.
   // 0 = top-level windows only and ListWindowProps answers empty.
+  // 2 = top-level windows are the EnumWindows + FindWindowExW union
+  // (WindowDetail.found_by); below 2 immersive (UWP) apps' windows are
+  // missing from ListWindows and the desktop-rooted GetWindowTree.
+  // 3 = a window's children are the GetWindow + FindWindowExW +
+  // EnumChildWindows union; below 3 a child owned by another process can
+  // be missing from GetWindowTree and include_children.
   uint32 window_walk_version = 28;
   // ThreadInspect.Columns (batched per-thread columns) is served.
   // 0 = per-tid RPCs only.
@@ -173,6 +167,19 @@ message StatusResponse {
   // The agent loads the driver on service start (agent config
   // load_driver_on_start, crash-loop guarded). Informational.
   bool driver_load_on_start = 30;
+  // Exec.* honours run_as ("user" / "user_elevated": the person logged in
+  // at the active session, on their desktop) and reports ran_as.
+  // 0 = the agent ignores run_as and would run the command as SYSTEM, so
+  // the orchestrator must refuse instead of sending it.
+  uint32 run_as_version = 31;
+  // Input.* works when this process is a session-0 service: it goes
+  // through a helper in the active session. Also serves Input.Scroll.
+  // 0 = input reaches the desktop only from an interactive umagent.
+  uint32 input_version = 32;
+  // Debug.KeepAlive is served: the agent ends the debugger session and the
+  // traces' hardware watchpoints when the orchestrator stops renewing it.
+  // 0 = they stay until somebody removes them.
+  uint32 debug_lease_version = 33;
 }
 
 // Unauthenticated identity probe. The ONLY
@@ -437,7 +444,7 @@ message WindowDetail {
   WindowRect rect = 3;          // WINDOWINFO.rcWindow
   bool is_foreground = 4;
   bool is_minimized = 5;
-  int32 z_order = 6;            // EnumWindows order, 0 = top-most
+  int32 z_order = 6;            // top-level walk order, 0 = top-most
   // ---- v15 detailed metadata (populated when include_details, default
   // true); mirrors the JSON keys emitted by window_enum.cpp 1:1 ----
   string class_name = 7;        // GetClassNameW
@@ -471,6 +478,13 @@ message WindowDetail {
   // is legal here. ----
   repeated WindowProp props = 31;        // EnumPropsExW output
   repeated WindowDetail children = 32;   // depth-capped tree builder
+  // ---- window_walk_version >= 2: on top-level windows (children of the
+  // desktop): "both" | "enum_windows" | "find_window_ex"; the last is a
+  // window EnumWindows skips (an immersive / UWP app's).
+  // window_walk_version >= 3: on a deeper child, set only when the
+  // GetWindow chain missed it: "find_window_ex" | "enum_child_windows" |
+  // "find_window_ex+enum_child_windows" (empty = GetWindow saw it). ----
+  string found_by = 33;
 }
 
 // one EnumPropsExW entry.
@@ -673,10 +687,25 @@ message InputResponse {
   OpStatus status = 1;
 }
 
+// Mouse wheel. Served from input_version >= 1.
+message InputScrollRequest {
+  // screen-space position of the wheel event (the window under the cursor
+  // scrolls). x == -1 && y == -1 = the current cursor position.
+  int32 x = 1;
+  int32 y = 2;
+  // Wheel notches (one notch = WHEEL_DELTA). dy > 0 scrolls down, dx > 0
+  // scrolls right.
+  int32 dy = 3;
+  int32 dx = 4;
+  uint32 modifiers = 5;          // same bits as InputClickRequest
+  bool force = 6;
+}
+
 service Input {
   rpc Click(InputClickRequest) returns (InputResponse);
   rpc Type(InputTypeRequest) returns (InputResponse);
   rpc Key(InputKeyRequest) returns (InputResponse);
+  rpc Scroll(InputScrollRequest) returns (InputResponse);
 }
 
 // --------------------------------------------------------------- Memory ----
@@ -848,7 +877,7 @@ message VadEntry {
   uint32 raw_protection = 7; // 5-bit MI protection index
   bool private_memory = 8;   // _MMVAD_FLAGS.PrivateMemory (valid iff ext_valid)
   bool ext_valid = 9;        // driver filled flags/raw_protection/private_memory
-  bool mem_commit = 10;      // _MMVAD_FLAGS1.MemCommit (valid iff ext_valid)
+  bool mem_commit = 10;      // VAD MemCommit flag; private VADs only (valid iff ext_valid)
 }
 message VadRequest {
   uint32 pid = 1;
@@ -986,23 +1015,15 @@ message ModuleExportsResponse {
   repeated ExportEntry entries = 2;
 }
 
-message HeapBlock {
-  uint64 address = 1;
-  uint64 size = 2;
-  uint32 flags = 3;            // RTL_HEAP_ENTRY flags (BUSY/EXTRA/...)
-}
 message HeapEntry {
   uint64 handle = 1;           // HEAP* (target VA)
   uint32 flags = 2;
   uint64 base = 3;
   uint64 committed = 4;
-  uint64 reserved = 5;
-  repeated HeapBlock blocks = 6;   // populated iff want_blocks
+  uint64 allocated = 5;        // bytes in use, of those committed
 }
 message HeapListRequest {
   uint32 pid = 1;
-  bool want_blocks = 2;
-  uint32 max_blocks = 3;       // per-heap cap, 0 = 4096 default
 }
 message HeapListResponse {
   OpStatus status = 1;
@@ -1170,54 +1191,6 @@ message WatchEvent {
   bool read_failed = 8;       // when true, `now` is empty (last MemRead failed)
 }
 
-// ---- HeapAttrib — VA -> allocation ----
-//
-// Batched reverse index on top of WalkHeaps. The agent builds an
-// interval tree per (pid, epoch) on the first lookup and answers
-// O(log n) thereafter. Cache invalidation combines three signals: an
-// age TTL (default 2000 ms), a committed-sum delta probe (rebuild if
-// the new WalkHeaps summary moves by max(1 MiB, 1%)), and the explicit
-// ``refresh=true`` request flag. All three paths return
-// ``index_from_cache=false`` and a fresh ``cache_epoch`` in the
-// response. See an internal plan §7.
-message HeapAttribRequest {
-  uint32 pid = 1;
-  // One or more VAs to attribute in a single round-trip. Capped at
-  // 4096 entries per call (HEAPATTRIB_MAX_VAS below); callers that
-  // need more should page explicitly. An empty list is refused with
-  // ``kind='bad_arg'``.
-  repeated uint64 vas = 2;
-  // Force a fresh WalkHeaps + index rebuild before answering, even
-  // when the cache is within its TTL. Callers who need
-  // moment-of-call freshness pass this; routine lookups ride the LRU.
-  bool refresh = 3;
-}
-
-message HeapAttribRecord {
-  uint64 va = 1;              // echoes the input VA so callers can zip
-  bool found = 2;             // false when no heap block covers this VA
-  uint64 heap_handle = 3;
-  uint64 segment_base = 4;
-  uint64 chunk_base = 5;
-  uint64 chunk_size = 6;
-  uint32 flags = 7;           // RTL_HEAP_ENTRY flags (BUSY/EXTRA/...)
-  uint32 size_class = 8;      // nearest power-of-2 >= chunk_size (0 if unavailable)
-}
-
-message HeapAttribResponse {
-  OpStatus status = 1;
-  // One record per input VA, in request order. On a batch refusal
-  // (``pid=0``, empty ``vas``, cap overflow) ``records`` is empty and
-  // the status carries the kind.
-  repeated HeapAttribRecord records = 2;
-  // false when this call rebuilt the per-pid index (TTL expired,
-  // committed-sum delta tripped, or ``refresh=true``). true otherwise.
-  bool index_from_cache = 3;
-  uint32 cache_epoch = 4;     // bumped on every rebuild
-  uint64 cache_age_ms = 5;    // age of the served index at service time
-  uint64 cache_committed_sum = 6;  // sum of committed bytes across heaps at index time
-}
-
 service Memory {
   rpc Read(MemoryReadRequest) returns (MemoryReadResponse);
   rpc Write(MemoryWriteRequest) returns (MemoryWriteResponse);
@@ -1250,50 +1223,6 @@ service Memory {
   // continuing to sweep — the handler polls ctx->IsCancelled() between
   // chunks and returns immediately when the client disconnects.
   rpc ScanStream(PatternScanRequest) returns (stream PatternScanChunk);
-  // segment-heap decode. Separate from the
-  // existing HeapList (which is a per-heap summary) — HeapInfo decodes
-  // _SEGMENT_HEAP contents (SegContexts, page descriptors, LFH buckets).
-  rpc HeapInfo(HeapInfoRequest) returns (HeapInfoResponse);
-  // batched VA -> heap allocation
-  // attribution. See HeapAttribRequest / HeapAttribResponse for the
-  // cache/invalidation contract; gated on
-  // StatusResponse.memory_heap_attrib_version >= 1 by the
-  // orchestrator.
-  rpc HeapAttribLookup(HeapAttribRequest) returns (HeapAttribResponse);
-}
-
-// ---- segment-heap decode ----
-message HeapInfoRequest {
-  uint32 pid = 1;
-  uint64 heap_filter = 2;      // 0 => every heap in the process
-  bool include_segments = 3;   // SegContext page-descriptor walk
-  bool include_lfh_buckets = 4; // LFH bucket + variable-size state
-}
-message HeapInfoSegment {
-  uint64 va = 1;               // segment base
-  string kind = 2;             // "backend" | "variable_size" | "large"
-  uint64 committed = 3;
-  uint64 reserved = 4;
-  uint32 descriptors_count = 5;
-}
-message HeapInfoEntry {
-  uint64 handle = 1;
-  string heap_class = 2;       // "nt_heap" | "segment_heap"
-  string size_type = 3;        // "small" | "large" | "huge"
-  string front_end_type = 4;   // "lookaside" | "lfh" | "none"
-  string lock_status = 5;      // "unlocked" | "locked_by_tid=N"
-  string class_name = 6;       // "default" | "shared" | "debug"
-  uint32 global_flags = 7;
-  uint64 total_reserved_pages = 8;
-  uint64 total_committed_pages = 9;
-  repeated HeapInfoSegment segments = 10;
-  string warnings = 11;        // "unknown_build" / "pattern_fallback" / ...
-}
-message HeapInfoResponse {
-  OpStatus status = 1;
-  repeated HeapInfoEntry heaps = 2;
-  string coverage = 3;         // "complete" | "partial"
-  string hint = 4;             // populated on partial coverage
 }
 
 // ---------------------------------------------------------------- Debug ----
@@ -1733,6 +1662,20 @@ message ExceptionFilterResponse {
   OpStatus status = 1;
 }
 
+// The orchestrator renews this while it has a debugger session or an access
+// trace on this agent. When no renewal arrives for lease_ms the agent
+// detaches the debugger (the target keeps running) and removes the traces'
+// hardware watchpoints: whoever could have done that is gone.
+message DebugKeepAliveRequest {
+  uint32 lease_ms = 1;         // 0 = drop the lease, clean nothing up
+}
+message DebugKeepAliveResponse {
+  OpStatus status = 1;
+  bool attached = 2;           // a debugger session exists right now
+  uint32 pid = 3;              // its target
+  uint32 watchpoints = 4;      // hardware watchpoints a lapse would remove
+}
+
 service Debug {
   rpc Launch(LaunchRequest) returns (LaunchResponse);
   // Attach/Detach/Continue return wrappers carrying StopInfo.
@@ -1763,6 +1706,8 @@ service Debug {
   rpc ExceptionFilter(ExceptionFilterRequest) returns (ExceptionFilterResponse);
   // SetInterrupt-backed abort for a wedged engine op.
   rpc Cancel(CancelRequest) returns (CancelResponse);
+  // debug_lease_version >= 1.
+  rpc KeepAlive(DebugKeepAliveRequest) returns (DebugKeepAliveResponse);
 }
 
 //                                                            Breakpoints ----
@@ -2026,6 +1971,10 @@ message RunExeRequest {
   string working_dir = 3;
   uint64 timeout_ms = 4;      // 0 = 30s default
   bool hidden_window = 5;     // default true
+  // run_as_version >= 1. "" = the agent's own account (SYSTEM as a
+  // service); "user" = the logged-in user; "user_elevated" = the same user
+  // with their administrator token. Any other value is refused.
+  string run_as = 6;
 }
 message RunExeResponse {
   OpStatus status = 1;
@@ -2052,6 +2001,7 @@ message RunExeResponse {
   // not tell "old agent omitted" from "false", which is why the new
   // scalars are `optional`.
   optional bool survivors_known = 8;
+  string ran_as = 9;           // DOMAIN\\user; empty unless run_as was set
 }
 
 message RunShellRequest {
@@ -2066,6 +2016,7 @@ message RunShellRequest {
   // over command when both are set and shell==POWERSHELL. Empty on
   // callers that predate this field.
   string encoded_command = 5;
+  string run_as = 6;           // see RunExeRequest.run_as
 }
 message RunShellResponse {
   OpStatus status = 1;
@@ -2088,15 +2039,18 @@ message RunShellResponse {
   // fix14 presence sentinel for survivor_pids, same contract as
   // RunExeResponse.survivors_known.
   optional bool survivors_known = 7;
+  string ran_as = 8;           // DOMAIN\\user; empty unless run_as was set
 }
 
 message StartShellRequest {
   ShellKind shell = 1;
   string working_dir = 2;
+  string run_as = 3;           // see RunExeRequest.run_as
 }
 message StartShellResponse {
   OpStatus status = 1;
   uint32 session_id = 2;
+  string ran_as = 3;           // DOMAIN\\user; empty unless run_as was set
 }
 message WriteConsoleRequest {
   uint32 session_id = 1;
@@ -2135,6 +2089,9 @@ message RunDetachedRequest {
   // to force per-runtime unbuffered output (``PYTHONUNBUFFERED=1`` etc.)
   // without the caller having to set it on their own shell.
   map<string, string> env = 6;
+  // See RunExeRequest.run_as. With run_as set a GUI program shows its
+  // window on the user's desktop unless hidden_window is true.
+  string run_as = 7;
 }
 message RunDetachedResponse {
   OpStatus status = 1;
@@ -2143,6 +2100,7 @@ message RunDetachedResponse {
   string stdout_path = 4;      // absolute path chosen by the agent
   string stderr_path = 5;
   uint64 started_ts = 6;       // unix millis
+  string ran_as = 7;           // DOMAIN\\user; empty unless run_as was set
 }
 message DetachedHandleRequest { string handle_id = 1; }
 message DetachedStatusResponse {

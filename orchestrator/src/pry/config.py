@@ -281,6 +281,16 @@ class ArtifactsConfig:
 
 
 @dataclass
+class ScratchpadConfig:
+    """Working files worth a look but not worth keeping: the scripts
+    run_script was given as text, the logs of the IDA and Ghidra helpers.
+    0 switches a limit off."""
+    dir: str = "scratchpad"
+    keep_hours: float = 48.0    # since a file was last used
+    max_mb: float = 1024.0      # past this the longest unused go first
+
+
+@dataclass
 class IdaConfig:
     enabled: bool = True
     ida_path: str = ""  # local IDA install, e.g. D:\\Apps\\IDA
@@ -506,6 +516,7 @@ class PryConfig:
     ida: IdaConfig = field(default_factory=IdaConfig)
     ghidra: GhidraConfig = field(default_factory=GhidraConfig)
     plugins: PluginsConfig = field(default_factory=PluginsConfig)
+    scratchpad: ScratchpadConfig = field(default_factory=ScratchpadConfig)
     symbols: SymbolsConfig = field(default_factory=SymbolsConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     clients: ClientsConfig = field(default_factory=ClientsConfig)
@@ -616,6 +627,13 @@ class PryConfig:
         if envd:
             return Path(envd)
         return self._anchored(self.artifacts.dir)
+
+    def scratchpad_dir(self) -> Path:
+        """PRY_SCRATCHPAD_DIR (absolute) > scratchpad.dir anchored at the
+        repo root."""
+        import os
+        envd = (os.environ.get("PRY_SCRATCHPAD_DIR") or "").strip()
+        return Path(envd) if envd else self._anchored(self.scratchpad.dir)
 
     def reports_dir(self) -> Path:
         return self._anchored(self.artifacts.reports_dir)
@@ -817,7 +835,7 @@ def _merge(dc: Any, data: dict[str, Any] | None, *, where: str = "",
 _SECTIONS = ("security", "mcp", "dashboard", "artifacts", "ida", "ghidra",
              "plugins", "symbols", "logging", "clients", "leases",
              "watchdog", "snapshots", "monitor", "reconstruct", "mitm",
-             "trace", "routing")
+             "trace", "routing", "scratchpad")
 
 
 def _load_machine(alias: str, data: dict[str, Any],

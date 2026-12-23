@@ -19,7 +19,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from contextlib import AsyncExitStack
@@ -35,7 +34,7 @@ from .backend import (
     _backend_env,
     _free_port,
 )
-from .logging import _log, _open_bounded_log, _tail_log
+from .logging import _log, _open_bounded_log, _tail_log, scratch_dir
 
 
 # session_id -> {"program", "path", "lock"}; path key -> session_id;
@@ -49,7 +48,7 @@ LOCKS: dict[str, asyncio.Lock] = {}
 # The single shared backend: {"proc", "port", "session", "lock",
 # "log_fh", "pump"} — the SSE MCP client to pry_pyghidra_ext.
 BACKEND: dict = {}
-BACKEND_LOG = Path(tempfile.gettempdir()) / "pry_pyghidra_backend.log"
+BACKEND_LOG = scratch_dir() / "pry_pyghidra_backend.log"
 
 REG_LOCK = asyncio.Lock()
 SPAWN_LOCK = asyncio.Lock()

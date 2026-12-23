@@ -1,209 +1,80 @@
-"""HeapAttrib handler for ``memory_manage`` (Memory scanner wave 3 P2).
-
-Composes :meth:`AgentClient.heap_attrib` — the agent-side
-``Memory.HeapAttribLookup`` — with:
-
-* a per-call feature gate on
-  ``StatusResponse.memory_heap_attrib_version >= 1`` so callers on a
-  older agent (or on the umagent view, which has no WalkHeaps
-  wiring) see ``kind='feature_unavailable'`` instead of an
-  ``UNIMPLEMENTED`` gRPC transport exception;
-* orchestrator-side input validation (``pid`` required, ``vas``
-  non-empty, ``vas`` within ``HEAPATTRIB_MAX_VAS`` cap) so the
-  typical bad-input case never leaves the orchestrator;
-* a scalar/``va=`` convenience: callers can pass a single address as
-  ``va=`` and the response still comes back record-wise.
-
-See an internal plan §7 for the full
-contract.
-"""
+"""``memory_manage(action='heap_attrib')``: the Windows heap block that holds
+each address."""
 from __future__ import annotations
 
-import logging
 from typing import Any
 
+from ....heap.attribute import attribute
+from ....heap.offsets import HeapError
+from ....heap.reader import OutOfBudget, OutOfTime
+from ..._coverage import coverage as _coverage
+from ..._hex_addresses import HEX_ADDRESS_KEYS
+from .._runtime.envelope import _list_envelope
 from .._runtime.response import _hexify_dict, _j
+from .heap_open import Refused, hint, open_target
+
+MAX_VAS = 4096
+
+_ADDRESS_KEYS = HEX_ADDRESS_KEYS | {"heap", "segment_base", "block", "user_base"}
+_NOT_IN_HEAP = ("not_in_heap: no Windows heap covers the address. JIT code, .NET GC "
+                "objects and plain VirtualAlloc memory are not heap memory; "
+                "action='regions' shows what is mapped there.")
+_VERB = "heap_attrib"
 
 
-log = logging.getLogger("pry.mcp.tools.mem")
-
-# Mirrors ``agent/src/pe/heap_walker.hpp`` HEAPATTRIB_MAX_VAS. Kept in
-# lock-step via this chunk's proto test, which asserts the constant
-# against the plan.
-HEAPATTRIB_MAX_VAS = 4096
-
-# once-per-session WARN gate for the
-# version-cache broad-except fallback — mirrors the
-# ``_v17_gate_warn_logged`` pattern in ``pointer_map.py``.
-_version_gate_warn_logged = False
-
-
-def _feature_unavailable_envelope() -> str:
-    env = {
-        "ok": False,
-        "kind": "feature_unavailable",
-        "tool": "memory_manage",
-        "action": "heap_attrib",
-        "error": ("heap_attrib: this view does not advertise "
-                  "memory_heap_attrib_version>=1. The verb lives on "
-                  "the kernel-agent view; the umagent view has no "
-                  "WalkHeaps wiring. Rebuild + redeploy the agent per "
-                  "the Wave 3 P2 note in README."),
-        "hint": ("flip set_memory_heap_attrib_version to 1 on the "
-                 "view(s) with the handler registered after "
-                 "build-verify, then redeploy. On umagent, use the "
-                 "kernel-agent view instead."),
-    }
-    return _j(env)
-
-
-def _heap_attrib_version(ctx, name: str) -> int:
-    """Return the cached ``memory_heap_attrib_version`` for a view key
-    or bare machine label. 0 means an older agent or the umagent view.
-
-    Mirrors ``_pointer_map_version`` / ``_dissect_version`` structure —
-    same broad-except warn-once fallback so a stale session cache
-    doesn't silently flip callers to the refusal path with no log
-    hint.
-    """
-    global _version_gate_warn_logged
-    try:
-        sess = ctx.session
-        info_map = sess._machine_info or {}
-        view = name or ""
-        if not view and hasattr(sess, "focus_view"):
-            view = sess.focus_view()
-        info = info_map.get(view)
-        if info:
-            return int(info.get("memory_heap_attrib_version") or 0)
-        # Bare-machine-name path — scan every view on the machine for
-        # one that advertises the feature. (The handler is kernel-only
-        # today, but this future-proofs a hypothetical umagent port.)
-        if hasattr(sess, "machine_of") and name:
-            machine = sess.machine_of(name)
-            for k, v in info_map.items():
-                key_machine = (sess.machine_of(k)
-                               if hasattr(sess, "machine_of") else k)
-                if key_machine == machine:
-                    ver = int(
-                        (v or {}).get("memory_heap_attrib_version") or 0)
-                    if ver >= 1:
-                        return ver
-        return 0
-    except Exception:  # noqa: BLE001 — session cache shape is best-effort
-        if not _version_gate_warn_logged:
-            log.warning(
-                "_heap_attrib_version: session cache lookup raised; "
-                "falling back to version=0 (feature_unavailable) for "
-                "name=%r. Subsequent occurrences will be silent.",
-                name)
-            _version_gate_warn_logged = True
-        return 0
-
-
-def _wrap(data: dict[str, Any], *, view: str = "") -> str:
-    ok = bool(data.get("ok", True))
-    kind: str = "heap_attrib"
-    if not ok:
-        existing_kind = str(data.get("kind") or "")
-        agent_kind = str(data.get("agent_kind") or "")
-        if existing_kind:
-            kind = existing_kind
-        elif agent_kind:
-            kind = agent_kind
-    env = {
-        "ok": ok,
-        "kind": kind,
-        "tool": "memory_manage",
-        "action": "heap_attrib",
-        "data": {k: v for k, v in data.items() if k not in ("ok", "kind")},
-    }
-    if view:
-        env["target"] = view
-    return _j(_hexify_dict(env, add_int_mirror=True))
-
-
-def _coerce_va(v: Any) -> int:
-    if isinstance(v, bool):  # bool is int — reject before the int coerce
-        raise ValueError("va must be an integer, not bool")
-    if isinstance(v, int):
-        return v
-    if isinstance(v, str) and v:
-        return int(v, 0)
-    raise ValueError(f"va: unparseable value {v!r}")
+def _addresses(vas: list[Any]) -> list[int]:
+    out = []
+    for value in vas:
+        va = value if type(value) is int else int(value, 0) if isinstance(value, str) else -1
+        if not 0 <= va < 1 << 64:
+            raise ValueError(f"not an address: {value!r}")
+        out.append(va)
+    return out
 
 
 async def handle_heap_attrib(
-    ctx, c,
-    *,
-    pid: int,
-    va: Any = 0,
-    vas: list[Any] | None = None,
-    refresh: bool = False,
-    name: str = "",
+    ctx, c, *, pid: int, vas: list[Any] | None = None, timeout_s: float = 0.0,
+    name: str = "", filter: Any = "", summary: bool = False,
+    fields: list[str] | None = None, limit: int = 0, offset: int = 0,
+    max_results: int = 0,
 ) -> str:
-    """``memory_manage(action='heap_attrib', ...)`` dispatcher.
-
-    Accepts either a single ``va=`` (scalar) or a ``vas=[...]`` list
-    for ergonomic parity — internally always goes to the agent as a
-    batch. See the module docstring for the response envelope.
-    """
-    # ---- input validation (orchestrator-side so the agent never sees
-    # the bad-call case, matching the plan's "refuse pid=0 with
-    # kind='bad_arg'" clause) ----
-    if int(pid or 0) == 0:
-        return _wrap({
-            "ok": False,
-            "kind": "bad_arg",
-            "error": "heap_attrib: pid > 0 required",
-            "hint": ("pass the target pid; the agent indexes heap "
-                     "attribution per-process."),
-            "records": [],
-        }, view=name)
-
-    # Merge scalar va + list vas into a single input list, deduped in
-    # order (repeated VAs are a legitimate caller tactic for cache
-    # probes, so we keep them — just reject the empty-batch case).
-    merged: list[int] = []
+    """One row per address, in input order."""
     try:
-        if va:
-            merged.append(_coerce_va(va))
-        if vas:
-            for v in vas:
-                merged.append(_coerce_va(v))
-    except ValueError as exc:
-        return _wrap({
-            "ok": False,
-            "kind": "bad_arg",
-            "error": f"heap_attrib: {exc}",
-            "records": [],
-        }, view=name)
+        if not vas:
+            raise Refused(_VERB, "bad_arg", "pass vas=[address, ...]")
+        if len(vas) > MAX_VAS:
+            raise Refused(_VERB, "too_many_vas",
+                          f"{len(vas)} addresses, the most per call is {MAX_VAS}",
+                          "split vas into several calls")
+        try:
+            addresses = _addresses(vas)
+        except ValueError as exc:
+            raise Refused(_VERB, "bad_arg", str(exc)) from None
+        try:
+            target = await open_target(ctx, c, verb=_VERB, pid=pid, timeout_s=timeout_s,
+                                       name=name)
+            rows = await attribute(target, addresses)
+        except HeapError as exc:
+            raise Refused(_VERB, exc.kind, str(exc), exc.hint) from None
+        except (OutOfBudget, OutOfTime) as exc:      # before any heap was reached
+            why = "timeout" if isinstance(exc, OutOfTime) else "read_budget"
+            rows = [{"va": va, "verdict": "unknown", "reason": why} for va in addresses]
+    except Refused as refusal:
+        return refusal.body
 
-    if not merged:
-        return _wrap({
-            "ok": False,
-            "kind": "bad_arg",
-            "error": ("heap_attrib: pass at least one VA via va= or "
-                      "vas=[...]"),
-            "records": [],
-        }, view=name)
-
-    if len(merged) > HEAPATTRIB_MAX_VAS:
-        return _wrap({
-            "ok": False,
-            "kind": "too_many_vas",
-            "error": (f"heap_attrib: vas count {len(merged)} exceeds "
-                      f"the per-call cap {HEAPATTRIB_MAX_VAS}"),
-            "hint": ("page the batch orchestrator-side or raise the "
-                     "agent cap (HEAPATTRIB_MAX_VAS in "
-                     "heap_walker.hpp)."),
-            "records": [],
-        }, view=name)
-
-    # ---- feature gate ----
-    if _heap_attrib_version(ctx, name) < 1:
-        return _feature_unavailable_envelope()
-
-    # ---- happy path ----
-    res = await c.heap_attrib(pid=int(pid), vas=merged, refresh=bool(refresh))
-    return _wrap(res, view=name)
+    reasons = sorted({r["reason"] for r in rows if "reason" in r})
+    extras: dict[str, Any] = {}
+    if any(r["verdict"] == "not_in_heap" for r in rows):
+        extras["note"] = _NOT_IN_HEAP
+    if reasons:
+        extras["hint"] = hint(reasons, "ask about fewer addresses")
+    env = _list_envelope(
+        [_hexify_dict(r, add_int_mirror=True, addr_keys=_ADDRESS_KEYS) for r in rows],
+        tool="memory_manage", action="heap_attrib",
+        limit=limit or max_results or len(rows), offset=offset, fields=fields or (),
+        filter=filter, summary=summary, global_cap=ctx.cfg.mcp_max_items(),
+        extras=extras)
+    status = ("complete" if not reasons
+              else "unknown" if all("reason" in r for r in rows) else "partial")
+    env["coverage"] = _coverage("heap-info", status, *reasons)
+    return _j(env)

@@ -25,7 +25,7 @@ from __future__ import annotations
 from ..codegen import CodegenUnavailable
 from .base import (
     EMU_SESSIONS,
-    EVENT_RING_DEFAULT,
+    EVENTS_CAP,
     SESSION_TTL_S,
     _Engine,
     _next_id,
@@ -47,7 +47,7 @@ from .unicorn_engine import _UnicornEngine
 __all__ = [
     "CodegenUnavailable",
     "EMU_SESSIONS",
-    "EVENT_RING_DEFAULT",
+    "EVENTS_CAP",
     "SESSION_TTL_S",
     "EmuSession",
     "_Engine",

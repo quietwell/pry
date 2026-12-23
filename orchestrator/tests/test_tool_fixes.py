@@ -30,15 +30,13 @@ import hashlib
 from pathlib import Path
 
 import pytest
+from _multi_fakes import _build_ctx_and_server, _call_as, _RichFakeAgentClient
+from _pefixture import IMAGE_BASE, SEC_RAW, TEXT_RVA, build_pe
 
-from _multi_fakes import _RichFakeAgentClient, _build_ctx_and_server, _call_as
-from _pefixture import build_pe, IMAGE_BASE, TEXT_RVA, SEC_RAW
-
-from pry.mcp.value_eval import EvalError, evaluate
-from pry.mcp.tools.exec_ import _sniff_script_shell
 from pry.ida_bridge import IdaBridge, IdaConfigLite
 from pry.ida_bridge.lifecycle import IdaLifecycleMixin
-
+from pry.mcp.tools.exec_ import _sniff_script_shell
+from pry.mcp.value_eval import EvalError, evaluate
 
 # ---------------------------------------------------------------------------
 # Fakes

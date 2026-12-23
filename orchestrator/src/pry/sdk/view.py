@@ -8,7 +8,6 @@ from typing import Any
 from ..agent_client import AgentClient
 from .reader import PAGE_READWRITE
 
-
 # ------------------------------------------------------------------ APIs ----
 
 class MemoryView:
@@ -51,9 +50,8 @@ class MemoryView:
     async def exports(self, pid: int, module: str, kernel: bool = False) -> list[dict[str, Any]]:
         return await self.client.mem_exports(pid, module, kernel)
 
-    async def heaps(self, pid: int, want_blocks: bool = False,
-                    max_blocks: int = 0) -> list[dict[str, Any]]:
-        return await self.client.mem_heaps(pid, want_blocks, max_blocks)
+    async def heaps(self, pid: int) -> list[dict[str, Any]]:
+        return await self.client.mem_heaps(pid)
 
     async def processes(self) -> list[dict[str, Any]]:
         return await self.client.mem_processes()

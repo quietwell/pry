@@ -11,6 +11,7 @@ bit-identical to the original response — the "do-not-break" matrix
 
 from __future__ import annotations
 
+import difflib
 from typing import Any
 
 from ..._coverage import coverage as _coverage
@@ -18,7 +19,6 @@ from .._runtime.driver_gate import _require_driver
 from .._runtime.envelope import _envelope_ok, _list_envelope
 from .._runtime.response import _hexify_dict, _j
 from .._runtime.row_filters import _apply_modules_filter
-
 
 # SI #8 columns the enrichment pass merges onto each module row. Kept in
 # one place so the row filter / fields= projection sees the same list
@@ -105,13 +105,35 @@ async def _enrich_signatures(c, mods: list[dict[str, Any]],
     return mods, meta
 
 
+def _exact_modules(mods: list[dict[str, Any]],
+                   wanted: str) -> list[dict[str, Any]]:
+    """Rows named *wanted*, case-insensitively; failing that, rows whose
+    name minus its extension is *wanted*."""
+    low = wanted.casefold()
+    hits = [m for m in mods if str(m.get("name", "")).casefold() == low]
+    return hits or [
+        m for m in mods
+        if str(m.get("name", "")).casefold().rpartition(".")[0] == low]
+
+
+def _close_module_names(mods: list[dict[str, Any]], wanted: str) -> list[str]:
+    by_low = {str(m.get("name", "")).casefold(): str(m.get("name", ""))
+              for m in mods}
+    low = wanted.casefold()
+    stem = low.rpartition(".")[0] or low
+    close = [n for n in by_low if stem in n]
+    close += difflib.get_close_matches(low, list(by_low), n=5)
+    return [by_low[n] for n in dict.fromkeys(close)][:5]
+
+
 async def handle_modules(ctx, c, *, pid: int, space: str, kernel: bool,
                          name: str, name_regex: str, name_glob: str,
                          path_contains: str, compact: bool, summary: bool,
                          filter: Any, fields: list[str] | None,
                          limit: int, offset: int, max_results: int,
                          verify_signatures: bool = False,
-                         force_recheck: bool = False) -> str:
+                         force_recheck: bool = False,
+                         exact_name: str = "") -> str:
     # `filter` is case-insensitive substring; dict
     # form ANDs {field: value} case-insensitive substring per
     # field. For exact match, pass a compiled regex:
@@ -120,7 +142,7 @@ async def handle_modules(ctx, c, *, pid: int, space: str, kernel: bool,
     # kwargs for modules — they surface named errors on typos.
     use_kernel = kernel or space in ("kernel", "physical")
     if use_kernel:
-        guard = await _require_driver(ctx, "memory_manage", "modules", name)
+        guard = await _require_driver(ctx, "module_manage", "list", name)
         if guard: return _j(guard)
     mods_all = await c.mem_modules(pid, use_kernel)
     mods = list(mods_all)
@@ -140,6 +162,21 @@ async def handle_modules(ctx, c, *, pid: int, space: str, kernel: bool,
                        "error": f"name_regex compile error: {exc}",
                        "hint": "escape metacharacters or drop the "
                                "regex and use name_glob instead"})
+    # module_manage get: the one module of that name (WOW64 can map two),
+    # never a substring neighbour.
+    if exact_name:
+        found = _exact_modules(mods, exact_name)
+        if not found:
+            close = _close_module_names(mods, exact_name)
+            return _j({
+                "ok": False, "kind": "not_found",
+                "error": f"no module named {exact_name!r}",
+                "close_names": close,
+                "hint": (f"close names: {', '.join(close)}" if close else
+                         "module_manage(action='list') shows the loaded "
+                         "modules")})
+        mods = found
+        max_results = len(found)
     # Layer 3: single uniform list envelope. Old knobs
     # (`filter` str/dict, `fields`, `compact`, `summary`,
     # `max_results`) route through apply_page_opts.

@@ -29,10 +29,8 @@ from pry.config import PryConfig
 from pry.findings import FindingsLedger
 from pry.mcp.tools import scripts as _scripts
 from pry.mcp.tools.context import Context
-from pry.plugins import (PluginTimeoutError, discover, load_meta,
-                            plugin_dir, run_plugin)
+from pry.plugins import PluginTimeoutError, discover, load_meta, plugin_dir, run_plugin
 from pry.session import Session
-
 
 # ---------------------------------------------------------------------------
 # Plugin fixtures. Each one lives on disk under tmp_path so PryConfig can

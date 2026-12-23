@@ -23,8 +23,8 @@ _ORCH_DIR = Path(__file__).resolve().parents[2]
 if str(_ORCH_DIR) not in sys.path:
     sys.path.insert(0, str(_ORCH_DIR))
 
-from src.pry.mcp.tools.mem import pointer_map as pm  # noqa: E402
 from src.pry.mcp.tools.mem import dissect as ds  # noqa: E402
+from src.pry.mcp.tools.mem import pointer_map as pm  # noqa: E402
 
 
 class _FakeSession:
@@ -206,11 +206,11 @@ def test_dissect_version_zero_falls_back_to_v16_path():
         async def dissect(self, **kw):  # should NOT be called
             raise AssertionError("dissect fast path reached on version=0")
 
-        async def mem_read(self, **kw):
-            return {"ok": False, "error": "read failed in test"}
+        async def mem_read(self, pid, address, size, space="user"):
+            raise RuntimeError("read failed in test")
 
-        async def list_modules(self, pid):
-            return {"ok": False, "modules": []}
+        async def mem_modules(self, pid, kernel=False):
+            raise RuntimeError("no module list in test")
 
     env = json.loads(asyncio.run(ds.handle_dissect(
         ctx, _FbClient(), pid=1234, address=0x1000, size=64,
@@ -258,11 +258,11 @@ def test_dissect_version_zero_with_pointer_map_version_one_still_falls_back():
             raise AssertionError(
                 "fast path taken on dissect_version=0 agent")
 
-        async def mem_read(self, **kw):
-            return {"ok": True, "data": b"\x00" * 64}
+        async def mem_read(self, pid, address, size, space="user"):
+            return b"\x00" * 64
 
-        async def list_modules(self, pid):
-            return {"ok": True, "modules": []}
+        async def mem_modules(self, pid, kernel=False):
+            return []
 
     env = json.loads(asyncio.run(ds.handle_dissect(
         ctx, _Watchdog(), pid=1234, address=0x1000, size=64,
@@ -379,20 +379,16 @@ def test_dissect_v16_fallback_order_invariant():
         async def dissect(self, **kw):
             raise AssertionError("fast path should not fire on version=0")
 
-        async def mem_read(self, **kw):
+        async def mem_read(self, pid, address, size, space="user"):
             # Three slots: one pointer into kernel32, one into ntdll,
             # one anonymous.
-            return {"ok": True,
-                    "data": struct.pack("<QQQ",
-                                         0x7ff800001234,   # kernel32
-                                         0x7ff900005678,   # ntdll
-                                         0x7ffabcdef000)}  # other
+            return struct.pack("<QQQ",
+                               0x7ff800001234,   # kernel32
+                               0x7ff900005678,   # ntdll
+                               0x7ffabcdef000)   # other
 
-        async def list_modules(self, pid):
-            return {"ok": True,
-                    "modules": [{"name": m["name"], "base": m["base"],
-                                 "size": m["size"]}
-                                for m in self._mods]}
+        async def mem_modules(self, pid, kernel=False):
+            return [dict(m) for m in self._mods]
 
     envs = []
     for mods in (mods_unsorted, mods_sorted):

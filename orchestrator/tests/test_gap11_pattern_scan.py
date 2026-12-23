@@ -34,9 +34,9 @@ import json as _json
 import struct
 from pathlib import Path
 
+import _pefixture as fx
 import pytest
 
-import _pefixture as fx
 from pry.analysis import patterns as _pat
 from pry.analysis import pe as _pe
 from pry.analysis.engine import ImageView, wrap_blob
@@ -361,8 +361,10 @@ async def test_ground_truth_on_the_real_artifact(tmp_path):
 
 
 @pytest.fixture
-def clean_jobs():
-    """Job registry + analysis cache are module globals."""
+def clean_jobs(monkeypatch):
+    """Job registry + analysis cache are module globals. The inline limit is
+    lowered so BIG takes the job path."""
+    monkeypatch.setattr(_be, "_ENGINE_SYNC_MAX", 512 * 1024)
     _be._AJOBS.clear()
     _be._ANALYSIS_CACHE.clear()
     _be._AJOB_SEQ[0] = 0
@@ -372,7 +374,7 @@ def clean_jobs():
     _be._AJOB_SEQ[0] = 0
 
 
-BIG = b"\x90" * (600 * 1024)   # over _ENGINE_SYNC_MAX exec bytes
+BIG = b"\x90" * (600 * 1024)   # over the limit clean_jobs sets
 
 
 async def _kick(action: str = "funcs", budget: int = 2_000_000):
@@ -383,6 +385,19 @@ async def _kick(action: str = "funcs", budget: int = 2_000_000):
         if job is not None and job.get("task") is not None:
             await job["task"]
     return out
+
+
+async def test_up_to_4_mb_of_code_is_analyzed_inline():
+    """ntdll (1.4 MB of code) answers in one call; only code past the limit
+    goes through the job surface."""
+    def kick(size: int):
+        return _be.maybe_start_job("funcs", b"\x90" * size, None, 0, 1000,
+                                   "artifact:size.bin", "owner-a")
+    assert kick(4 * 1024 * 1024) is None
+    out = kick(4 * 1024 * 1024 + 1)
+    assert out["kind"] == "analysis_running"
+    await _be._AJOBS.pop(out["analyze_id"])["task"]
+    _be._ANALYSIS_CACHE.clear()
 
 
 async def test_new_kinds_are_registered():
@@ -556,9 +571,9 @@ def _x86_pe() -> bytes:
     return bytes(data)
 
 
-async def test_missing_function_blames_the_seeding_not_the_binary(tmp_path):
-    """An image with no .pdata is covered only as far as its exports and
-    entry call — "no function for X" alone was a lie."""
+async def test_a_missing_function_says_what_the_inventory_cannot_know(tmp_path):
+    """Without .pdata a function nothing refers to is not in the inventory —
+    "no function for X" alone would be a lie."""
     _ctx, server, art = await _ctx_server(tmp_path)
     (art / "fix.sys").write_bytes(_fixture_pe(b"\x48\x31\xc0\xc3"))
     body = await _call(server, "bin_manage", {
@@ -566,8 +581,8 @@ async def test_missing_function_blames_the_seeding_not_the_binary(tmp_path):
         "func": hex(fx.IMAGE_BASE + fx.TEXT_RVA + 0x40)})
     assert body["ok"] is False
     assert body["kind"] == "func_not_found"
-    assert body["seeds"] >= 1
-    assert "no .pdata exception directory" in body["coverage_note"]
+    assert body["code_reached"].endswith(" KB")
+    assert "nothing refers to" in body["coverage_note"]
     assert "pattern_scan" in body["coverage_note"]
 
 

@@ -1,6 +1,7 @@
 #include <grpcpp/grpcpp.h>
 
 #include "grpc_auth.hpp"
+#include "services_input.hpp"
 #include "token_file.hpp"
 #include "um_services.hpp"
 #include "umem.hpp"
@@ -108,6 +109,11 @@ int RunAsServiceOrConsole(bool console, int (*fn)(int, char**), int argc, char**
 
 int main(int argc, char** argv)
 {
+    // The input helper: a session-0 umagent re-launches this exe inside the
+    // user's session. A plain process, never through the SCM dispatcher.
+    if (argc > 1 && !strcmp(argv[1], "--input-helper")) {
+        return um::input::HelperMain(argc - 2, argv + 2);
+    }
     bool console = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dev")) {

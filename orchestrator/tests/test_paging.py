@@ -16,7 +16,6 @@ from pry.mcp._envelope import (
     resolve_limit,
 )
 
-
 # ---------------------------------------------------------------------------
 # resolve_limit — default table + caps
 # ---------------------------------------------------------------------------
@@ -129,6 +128,19 @@ def test_apply_dict_filter_and_projection():
     for r in items:
         # Only pid survives projection.
         assert list(r.keys()) == ["pid"]
+
+
+def test_apply_dict_filter_with_a_number():
+    """It is the field's value, not digits found anywhere in it: size 40
+    used to bring 140 and 400 along."""
+    rows = [{"size": 40}, {"size": 140}, {"size": "400"}, {"size": "0x28"}, {"size": "40"},
+            {"size": None}, {}, {"size": "n/a"}]
+    got, *_ = apply_page_opts(rows, tool="memory_manage", action="modules",
+                              filter={"size": 40})
+    assert got == [{"size": 40}, {"size": "0x28"}, {"size": "40"}]
+    got, *_ = apply_page_opts([{"load": 1.5}, {"load": "1.5"}, {"load": 11.5}],
+                              tool="memory_manage", action="modules", filter={"load": 1.5})
+    assert len(got) == 2
 
 
 def test_apply_dict_filter_with_regex():

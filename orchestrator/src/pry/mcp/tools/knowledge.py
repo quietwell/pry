@@ -10,6 +10,11 @@ Every symbol the closure closes over is re-exported by ``.common`` —
 
 from __future__ import annotations
 
+# Part 3 evidence envelope: retained-record read/prune surface.
+from .._spill import FIT_KEY as _FIT_KEY
+from .._spill import fit_rows as _fit_rows
+from ..evidence import store as _ev_store
+from ..evidence import views as _ev_views
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 from .follow import (  # noqa: F401 — file_manage closure calls these directly
@@ -23,9 +28,9 @@ from .follow import (  # noqa: F401 — file_manage closure calls these directly
     _follow_start,
     _follow_stop,
 )
-# Part 3 evidence envelope: retained-record read/prune surface.
-from ..evidence import store as _ev_store
-from ..evidence import views as _ev_views
+
+#: Hits a search fetches; the envelope pages and counts within them.
+_SEARCH_HITS = 1000
 
 
 def _ev_int(v: Any) -> int:
@@ -227,13 +232,14 @@ def register(mcp, ctx: Context) -> None:
                    "example": "knowledge_manage(action='record', "
                               "title='pool tag X is owned by Y.sys', "
                               "artifact_sha='...')"},
-        "list": {"one_liner": "list findings, narrowed by EVERY selector "
+        "list": {"one_liner": "list findings, newest first, narrowed by "
+                              "EVERY selector "
                               "given (AND): session_id, status, "
                               "finding_id, artifact_sha, alias, module, "
                               "address, function, agent, severity, "
                               "target. filter={'stale': 1} reaches any "
-                              "other column; q= / since= route to search "
-                              "for ranked rows. A selector this verb "
+                              "other column; since= filters by age, q= "
+                              "routes to search (ranked). A selector this verb "
                               "cannot apply comes back in warnings — it "
                               "is never dropped silently",
                  "key_args": "module, artifact_sha, alias, address, "
@@ -285,8 +291,10 @@ def register(mcp, ctx: Context) -> None:
                  "key_args": "finding_id, artifact_sha/module/address",
                  "example": "knowledge_manage(action='link', "
                             "finding_id='f-123', artifact_sha='...')"},
-        "mark_stale": {"one_liner": "flag a finding as stale with a reason",
-                       "key_args": "finding_id, stale_reason",
+        "mark_stale": {"one_liner": "flag findings as stale with a reason; "
+                                    "every selector given must match",
+                       "key_args": "finding_id | module | target, "
+                                   "stale_reason",
                        "example": "knowledge_manage(action='mark_stale', "
                                   "finding_id='f-123', stale_reason='rebased')"},
         "artifacts": {"one_liner": "version index — every sha256 under an "
@@ -480,7 +488,8 @@ def register(mcp, ctx: Context) -> None:
                         # q= search narrowed by module= returns hits in
                         # that module instead of the unscoped set.
                         hits = led.search(q, since=since_v, agent=agent,
-                                          kind=search_kind, limit=eff_limit,
+                                          kind=search_kind,
+                                          limit=_SEARCH_HITS,
                                           module=module,
                                           artifact_sha=artifact_sha,
                                           address=address,
@@ -507,14 +516,14 @@ def register(mcp, ctx: Context) -> None:
                         return _j(env)
                     # since-only path: no FTS query, filter the plain
                     # list_findings output.
-                    rows_all = [f.__dict__ for f in
-                                led.list_findings(**_list_sel())]
+                    rows_all = [f.__dict__ for f in led.list_findings(
+                        newest_first=True, **_list_sel())]
                     if since_v is not None:
                         rows_all = [r for r in rows_all
                                     if float(r.get("created") or 0)
                                     >= since_v]
                     return _j(_list_envelope(
-                        rows_all[:eff_limit], tool="knowledge_manage",
+                        rows_all, tool="knowledge_manage",
                         action="list",
                         limit=eff_limit, offset=offset,
                         fields=fields or (),
@@ -523,7 +532,8 @@ def register(mcp, ctx: Context) -> None:
                         global_cap=ctx.cfg.mcp_max_items(),
                         warnings=_selector_warnings("list"),
                     ))
-                rows = [f.__dict__ for f in led.list_findings(**_list_sel())]
+                rows = [f.__dict__ for f in led.list_findings(
+                    newest_first=True, **_list_sel())]
                 eff_limit = limit or max_results
                 return _j(_list_envelope(
                     rows, tool="knowledge_manage", action="list",
@@ -534,9 +544,20 @@ def register(mcp, ctx: Context) -> None:
                     global_cap=ctx.cfg.mcp_max_items(),
                     warnings=_selector_warnings("list"),
                 ))
+            if action in ("update", "add_evidence"):
+                if not finding_id:
+                    return _j({"ok": False, "kind": "bad_arg",
+                               "error": f"{action} requires finding_id="})
+                if led.get_finding(finding_id) is None:
+                    return _j({"ok": False, "kind": "not_found",
+                               "error": f"no finding with id {finding_id!r}"})
             if action == "update":
+                # severity= defaults to "info": only apply one the caller
+                # sent, or every other update reset it.
+                sent = "severity" in _raw_args() or severity != "info"
                 led.update(finding_id, status or None, title or None,
-                           description or None, severity or None)
+                           description or None,
+                           (severity or None) if sent else None)
                 return _j({"ok": True})
             if action == "add_evidence":
                 eid = led.add_evidence(finding_id, evidence_kind, content)
@@ -561,6 +582,7 @@ def register(mcp, ctx: Context) -> None:
                 path_note = ""
                 if path and not eff_sha:
                     from pathlib import Path as _P
+
                     from .._artifacts import resolve_artifact_path as _rap
                     cand = _P(path).expanduser()
                     if not cand.is_file():
@@ -625,7 +647,7 @@ def register(mcp, ctx: Context) -> None:
                                        "error": f"unparseable since: {since!r}"})
                 eff_limit = limit or max_results or 50
                 hits = led.search(q, since=since_v, agent=agent,
-                                  kind=search_kind, limit=eff_limit,
+                                  kind=search_kind, limit=_SEARCH_HITS,
                                   module=module, artifact_sha=artifact_sha,
                                   address=address, function=function)
                 # fields/filter/offset/summary were accepted and ignored
@@ -671,13 +693,19 @@ def register(mcp, ctx: Context) -> None:
                     return _j({"ok": False, "kind": "bad_arg",
                                "error": ("mark_stale requires finding_id OR"
                                          " module OR target")})
+                if finding_id and led.get_finding(finding_id) is None:
+                    return _j({"ok": False, "kind": "not_found",
+                               "error": f"no finding with id {finding_id!r}"})
                 n = led.mark_stale(
                     finding_id=finding_id or None,
-                    filter_module=(module or None) if not finding_id else None,
-                    filter_target=(target or None) if not finding_id else None,
+                    filter_module=module or None,
+                    filter_target=target or None,
                     reason=stale_reason,
                 )
-                return _j({"ok": True, "marked": n})
+                return _j({"ok": True, "marked": n, "filters": {
+                    k: v for k, v in (("finding_id", finding_id),
+                                      ("module", module),
+                                      ("target", target)) if v}})
             if action == "artifacts":
                 eff_limit = limit or max_results or 100
                 # The help says "alias | module" and the verb only ever
@@ -754,18 +782,35 @@ def register(mcp, ctx: Context) -> None:
                     lim = max(1, min(lim, 4096))
                     page, total, truncated = _ev_views.page_view(
                         rec, offset=off, limit=lim)
-                    page_len = len(page) if isinstance(page, (str, list)) else 1
-                    return _j(_envelope_ok(
+                    budget = (-1 if verbosity == "raw"
+                              else ctx.cfg.mcp_max_bytes())
+
+                    # this is how a spilled answer is read back, so it is
+                    # cut to the budget rather than spilled again
+                    def _fit(env: dict) -> None:
+                        def _count(k: int) -> None:
+                            summ = env["summary"]
+                            summ["item_count"] = k
+                            summ.pop("truncated", None)
+                            summ.pop("next_cursor", None)
+                            if off + k < total:
+                                summ["truncated"] = True
+                                summ["next_cursor"] = f"offset:{off + k}"
+
+                        _fit_rows(env, budget, "content", _count)
+
+                    answer: Any = _envelope_ok(
                         {"evidence_id": evidence_id,
                          "field": _ev_views.main_field(rec),
-                         "offset": off, "content": page},
+                         "offset": off, "content": page, _FIT_KEY: _fit},
                         kind=_resolve_kind("knowledge_manage", "evidence_get"),
                         tool="knowledge_manage", action="evidence_get",
-                        item_count=page_len, item_total=total,
+                        item_count=len(page), item_total=total,
                         truncated=True if truncated else None,
-                        next_cursor=(f"offset:{off + page_len}"
+                        next_cursor=(f"offset:{off + len(page)}"
                                      if truncated else None),
-                    ))
+                    )
+                    return answer
                 out = _ev_views.summary_view(rec)
                 row = ctx.ledger.evidence_record(evidence_id)
                 if row:

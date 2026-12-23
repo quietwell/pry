@@ -23,7 +23,10 @@ from ..._decode_enums import vad_mem_type
 from .._runtime.envelope import _envelope_err, _envelope_ok, _list_envelope
 from .._runtime.response import _decode_list, _hexify_dict
 from .._runtime.row_filters import (
-    FilterError, VAD_FILTER_KEYS, _apply_vad_filter, _vad_summary,
+    VAD_FILTER_KEYS,
+    FilterError,
+    _apply_vad_filter,
+    _vad_summary,
 )
 
 ALLOC_PROTECT_NOTE = (

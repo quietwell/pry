@@ -17,7 +17,6 @@ import pytest
 
 from pry.mcp.conversions import decode_typed_buffer
 
-
 _MEMBERS = [
     {"name": "Pcb", "offset": 0x0, "size": 0x10, "type": "_KPROCESS"},
     {"name": "UniqueProcessId", "offset": 0x10, "size": 0x8,

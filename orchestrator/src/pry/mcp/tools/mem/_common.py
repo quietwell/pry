@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-
 __all__ = [
     "_KERNEL_QWORD_MIN",
     "_USER_QWORD_MIN",
@@ -30,6 +29,7 @@ __all__ = [
     "_lookup_mod",
     "_ptr_symbol",
     "_fmt_modsym",
+    "_iter_readable",
 ]
 
 
@@ -45,6 +45,57 @@ _USER_QWORD_MAX = 0x800000000000
 # exactly what lights up here.
 _IDT_ALLOW_PREFIXES = ("ntoskrnl", "ntkrnlmp", "hal", "kd", "cng",
                        "ksecdd", "pry")
+
+
+# ---- readable-bytes walk ------------------------------------------------ #
+
+async def _iter_readable(c: Any, pid: int, start: int, end: int, space: str,
+                         *, overlap: int = 0, chunk: int = 0x100000,
+                         allow_fault: bool = False,
+                         should_stop: Any = None, on_hole: Any = None):
+    """Yield ``(va, buf, carried)`` over the readable bytes of [start, end).
+
+    Reads ``chunk`` bytes at a time. A read that fails or comes back short
+    is redone one page at a time up to the end of that chunk, so only the
+    unreadable pages are lost; ``on_hole(va)`` is called once per such
+    page. The first ``carried`` bytes of ``buf`` are the last (up to
+    ``overlap``) bytes of the previous yield, kept while the two are
+    contiguous, so a value across a read boundary is still seen whole.
+    ``should_stop(va)`` is asked before every read, with the address the
+    walk has reached.
+    """
+    cursor = start
+    page_until = start      # single-page reads below this address
+    tail = b""
+    extra = {"allow_fault": True} if allow_fault else {}
+    while cursor < end:
+        if should_stop is not None and should_stop(cursor):
+            return
+        next_page = (cursor & ~0xFFF) + 0x1000
+        stop = min(end, next_page if cursor < page_until else cursor + chunk)
+        n = stop - cursor
+        try:
+            data = await c.mem_read(pid, cursor, n, space,
+                                    partial=(space != "user"), **extra)
+            if isinstance(data, tuple):
+                data = data[0]
+        except Exception:  # noqa: BLE001 - unreadable is an answer here
+            data = b""
+        data = bytes(data or b"")
+        if data:
+            buf = tail + data
+            yield cursor - len(tail), buf, len(tail)
+            tail = buf[-overlap:] if overlap else b""
+        if len(data) >= n:
+            cursor += n
+        elif cursor + n > next_page:
+            page_until = cursor + n
+            cursor += len(data)
+        else:
+            if on_hole is not None:
+                on_hole(cursor + len(data))
+            tail = b""
+            cursor = next_page
 
 
 # ---- module-range lookup ------------------------------------------------ #
@@ -151,7 +202,8 @@ def _looks_mmio_guard(msg: str) -> bool:
 
 
 _MMIO_BLOCKED_HINT = (
-    "address is outside RAM ranges. Pass allow_mmio=True to attempt — "
+    "address is outside RAM ranges. Pass options={'allow_mmio': true} to "
+    "attempt — "
     "WARNING: reading PCI device MMIO (xHCI, GPU, NIC) can wedge the "
     "driver. Prefer the hv UC-alias path for device inspection.")
 

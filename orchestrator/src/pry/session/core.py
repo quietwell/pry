@@ -93,8 +93,8 @@ class Session(SessionConnectMixin, SessionBootMonitorMixin,
         # and feeds every reply through note_boot_identity, making
         # reboot/agent-restart detection timely instead of lazy. The
         # change record the monitor produced is parked in
-        # pending_boot_notices so the next status()/wait_boot_change call
-        # still surfaces it to the caller (drain-and-clear).
+        # pending_boot_notices, where each chat's status() /
+        # wait_boot_change finds it once (claim_boot_notice).
         self.pending_boot_notices: dict[str, dict[str, Any]] = {}
         self._boot_monitors: dict[str, asyncio.Task] = {}
         # item 12a: per-view security-posture cache (VBS/HVCI running

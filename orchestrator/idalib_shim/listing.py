@@ -10,14 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tempfile
-from pathlib import Path
 
 import mcp.types as types
 from mcp import ClientSession
 from mcp.server.lowlevel import Server
 
-from .logging import _log, _tail_log
+from .logging import _log, _tail_log, scratch_dir
 
 
 PREVIEW_BYTES = 2048
@@ -125,7 +123,7 @@ async def _log_tail(database: str = "", name: str = "", lines: int = 40,
         st = SESSIONS.get(sid)
     if st is None:
         # Not tracked — try to find the log by preferred name anyway.
-        candidate = Path(tempfile.gettempdir()) / f"pry_idalib_{key or sid}.log"
+        candidate = scratch_dir() / f"pry_idalib_{key or sid}.log"
         if candidate.exists():
             return json.dumps({"session_id": key or sid, "backend_alive": False,
                                "log_path": str(candidate),
@@ -133,7 +131,7 @@ async def _log_tail(database: str = "", name: str = "", lines: int = 40,
         return json.dumps({"ok": False,
                            "error": f"unknown session {key!r}; "
                                     "no log file at " + str(candidate)})
-    log_path = Path(tempfile.gettempdir()) / f"pry_idalib_{sid}.log"
+    log_path = scratch_dir() / f"pry_idalib_{sid}.log"
     proc = st.get("proc")
     return json.dumps({
         "session_id": sid,

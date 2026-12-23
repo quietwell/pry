@@ -127,6 +127,8 @@ class GhidraLifecycleMixin:
         env["PRY_MCP_SPILL_DIR"] = str(
             (self.artifacts_dir / "spill").resolve())
         env["PRY_ARTIFACTS_DIR"] = str(self.artifacts_dir.resolve())
+        if self.cfg.scratchpad_dir:
+            env["PRY_SCRATCHPAD_DIR"] = self.cfg.scratchpad_dir
         if self.cfg.ghidra_dir:
             env["PRY_GHIDRA_DIR"] = self.cfg.ghidra_dir
         if self.cfg.java_home:

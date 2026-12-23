@@ -151,8 +151,8 @@ async def test_hash_sha256_returns_digest_no_hex(tmp_path, monkeypatch) -> None:
     ctx, server = await _connected(tmp_path, monkeypatch)
     ctx.session.require_client().payloads[0x1000] = DATA
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "kernel",
-        "address": "0x1000", "size": len(DATA), "hash": "sha256",
+        "action": "read", "space": "kernel", "address": "0x1000",
+        "size": len(DATA), "options": {"hash": "sha256"},
     })
     assert body["ok"] is not False
     assert body["sha256"] == hashlib.sha256(DATA).hexdigest()
@@ -168,9 +168,8 @@ async def test_compare_hash_match_true(tmp_path, monkeypatch) -> None:
     ctx.session.require_client().payloads[0x1000] = DATA
     digest = hashlib.sha256(DATA).hexdigest()
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "kernel",
-        "address": "0x1000", "size": len(DATA),
-        "compare_hash": digest.upper(),
+        "action": "read", "space": "kernel", "address": "0x1000",
+        "size": len(DATA), "options": {"compare_hash": digest.upper()},
     })
     assert body["hash_match"] is True
     assert body["sha256"] == digest
@@ -183,8 +182,8 @@ async def test_compare_hash_wrong_digest(tmp_path, monkeypatch) -> None:
     ctx, server = await _connected(tmp_path, monkeypatch)
     ctx.session.require_client().payloads[0x1000] = DATA
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "kernel",
-        "address": "0x1000", "size": len(DATA), "compare_hash": "0" * 64,
+        "action": "read", "space": "kernel", "address": "0x1000",
+        "size": len(DATA), "options": {"compare_hash": "0" * 64},
     })
     assert body["hash_match"] is False
     assert body["sha256"] == hashlib.sha256(DATA).hexdigest()
@@ -199,12 +198,13 @@ async def test_batch_per_row_hash_overrides_top_level(
     fake.payloads[0x1000] = DATA
     fake.payloads[0x2000] = DATA2
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "kernel", "hash": "sha256",
+        "action": "read", "space": "kernel",
         "reads": [
             {"va": "0x1000", "size": len(DATA)},
             {"va": "0x2000", "size": len(DATA2), "hash": "md5",
              "compare_hash": hashlib.md5(DATA2).hexdigest()},
         ],
+        "options": {"hash": "sha256"},
     })
     assert body["ok"] is not False
     rows = body["results"]
@@ -224,9 +224,9 @@ async def test_decode_plus_hash_keeps_values(tmp_path, monkeypatch) -> None:
     ctx, server = await _connected(tmp_path, monkeypatch)
     ctx.session.require_client().payloads[0x1000] = raw
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "kernel",
-        "address": "0x1000", "size": len(raw),
-        "decode": ["u32", "u32"], "hash": "sha256",
+        "action": "read", "space": "kernel", "address": "0x1000",
+        "size": len(raw), "decode": ["u32", "u32"],
+        "options": {"hash": "sha256"},
     })
     assert body["values"] == [0x11, 0x22]
     assert "layout" in body
@@ -241,8 +241,8 @@ async def test_short_read_hashes_what_was_read(tmp_path, monkeypatch) -> None:
     ctx, server = await _connected(tmp_path, monkeypatch)
     ctx.session.require_client().payloads[0x1000] = got
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "kernel",
-        "address": "0x1000", "size": 8, "hash": "sha256",
+        "action": "read", "space": "kernel", "address": "0x1000", "size": 8,
+        "options": {"hash": "sha256"},
     })
     assert body["sha256"] == hashlib.sha256(got).hexdigest()
     assert body["hashed_bytes"] == len(got)
@@ -256,8 +256,8 @@ async def test_partial_read_hashes_prefix(tmp_path, monkeypatch) -> None:
     ctx, server = await _connected(tmp_path, monkeypatch)
     ctx.session.require_client().payloads[0x1000] = got
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "kernel",
-        "address": "0x1000", "size": 8, "partial": True, "hash": "sha256",
+        "action": "read", "space": "kernel", "address": "0x1000", "size": 8,
+        "options": {"partial": True, "hash": "sha256"},
     })
     assert body["partial"] is True
     assert body["sha256"] == hashlib.sha256(got).hexdigest()
@@ -270,8 +270,8 @@ async def test_stream_read_hashes_bytes(tmp_path, monkeypatch) -> None:
     ctx, server = await _connected(tmp_path, monkeypatch)
     ctx.session.require_client().payloads[0x1000] = DATA
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "kernel",
-        "address": "0x1000", "size": 5 * 1024 * 1024, "hash": "sha256",
+        "action": "read", "space": "kernel", "address": "0x1000",
+        "size": 5 * 1024 * 1024, "options": {"hash": "sha256"},
     })
     assert body["stream"] is True
     assert body["sha256"] == hashlib.sha256(DATA).hexdigest()
@@ -286,8 +286,8 @@ async def test_from_va_physical_hashes_bytes(tmp_path, monkeypatch) -> None:
     fake.va_map[0x1000] = {"pa": 0x2000, "present": True, "cr3": 0x1AD000}
     fake.payloads[0x2000] = DATA
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "physical",
-        "from_va": "0x1000", "size": len(DATA), "hash": "sha256",
+        "action": "read", "space": "physical", "size": len(DATA),
+        "options": {"from_va": "0x1000", "hash": "sha256"},
     })
     assert body["ok"] is not False
     assert body["physical_address"] == "0x2000"
@@ -299,8 +299,8 @@ async def test_hash_rejects_unknown_algo(tmp_path, monkeypatch) -> None:
     """An unsupported hash algorithm is refused before any read."""
     ctx, server = await _connected(tmp_path, monkeypatch)
     body = await _call(server, "memory_manage", {
-        "action": "read", "space": "kernel",
-        "address": "0x1000", "size": 8, "hash": "crc32",
+        "action": "read", "space": "kernel", "address": "0x1000", "size": 8,
+        "options": {"hash": "crc32"},
     })
     assert body["ok"] is False
     assert body["kind"] == "invalid_parameter"

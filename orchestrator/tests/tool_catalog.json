@@ -111,7 +111,9 @@
         "click",
         "displays",
         "key",
+        "scroll",
         "type",
+        "wait_window",
         "window_by_thread",
         "window_props",
         "window_tree",
@@ -149,6 +151,7 @@
     {
       "actions": [
         "actions",
+        "api_calls",
         "close",
         "create",
         "hook_add",
@@ -210,6 +213,7 @@
         "run_powershell",
         "run_script",
         "shells",
+        "sleep",
         "start_shell",
         "stop_shell",
         "write_console"
@@ -235,8 +239,10 @@
         "list_dir",
         "read",
         "read_artifact",
+        "search",
         "tail",
         "upload",
+        "wait",
         "write",
         "yara"
       ],

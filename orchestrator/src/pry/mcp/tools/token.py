@@ -21,10 +21,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from .._coverage import coverage as _coverage
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
-from .._coverage import coverage as _coverage
-
 
 TOKEN_ACTIONS = [
     "view", "lookup_sid", "well_known_sids", "logon_sessions",

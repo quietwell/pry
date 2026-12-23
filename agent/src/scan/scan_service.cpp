@@ -127,6 +127,37 @@ double TolFromBits(std::uint64_t bits, const std::string& value_type)
     return 0.0;
 }
 
+// ---------------- request operands --------------------------------------
+
+constexpr std::size_t MAX_STRING_BYTES = 32;  // proto: values are max 32 bytes
+
+bool IsStringType(const std::string& value_type)
+{
+    return value_type == "string" || value_type == "utf16";
+}
+
+// The probes and refine predicates read ``width`` bytes of every operand
+// their op uses: a shorter one is read past its end, an empty one through a
+// null pointer. Returns why to refuse the request, or "".
+std::string CheckOperands(const std::string& value_type, const std::string& op,
+                          std::size_t width, std::size_t value_size,
+                          std::size_t value_hi_size, std::size_t delta_size)
+{
+    auto bad = [&](const char* name, std::size_t got) {
+        return std::string("bad_operand: ") + name + " must be " +
+               std::to_string(width) + " bytes for this " + value_type +
+               " scan, got " + std::to_string(got);
+    };
+    if ((op == "eq" || op == "lt" || op == "gt" || op == "between") &&
+            value_size != width)
+        return bad("value", value_size);
+    if (op == "between" && value_hi_size != width)
+        return bad("value_hi", value_hi_size);
+    if ((op == "increased_by" || op == "decreased_by") && delta_size != width)
+        return bad("delta", delta_size);
+    return {};
+}
+
 // Returns a predicate over (buf, off) that evaluates the first-scan op.
 // The returned closure captures value_le/value_hi_le by reference, so the
 // caller keeps them alive for the duration of the scan.
@@ -302,13 +333,31 @@ std::shared_ptr<ScanEntry> ScanRegistry::Create(
     e->tolerance_bits = req.tolerance_bits();
     e->max_results = req.max_results() ? req.max_results() : 4096;
     e->width = WidthOf(e->value_type, e->value_le.size());
+    // A string value sets the width itself, so it is bounded here.
+    if (IsStringType(e->value_type) &&
+            (e->value_le.empty() || e->value_le.size() > MAX_STRING_BYTES)) {
+        err = "bad_operand: value must be 1.." +
+              std::to_string(MAX_STRING_BYTES) + " bytes for a " +
+              e->value_type + " scan, got " +
+              std::to_string(e->value_le.size());
+        return nullptr;
+    }
     if (!e->width) {
         err = "value_scan: unknown value_type";
         return nullptr;
     }
+    // Create has no delta: its probe builder refuses the delta ops.
+    err = CheckOperands(e->value_type, e->op, e->width, e->value_le.size(),
+                        e->value_hi_le.size(), e->width);
+    if (!err.empty()) return nullptr;
     e->spans.reserve(req.spans_size());
     std::uint64_t total = 0;
     for (const auto& s : req.spans()) {
+        // Ending exactly at 2^64 is fine; past it the range wraps.
+        if (s.va() && s.size() > 0 - s.va()) {
+            err = "bad_span: va + size wraps the address space";
+            return nullptr;
+        }
         e->spans.emplace_back(s.va(), s.size());
         total += s.size();
     }
@@ -337,7 +386,20 @@ std::shared_ptr<ScanEntry> ScanRegistry::Create(
     MemReadFn reader = reader_;
     std::thread([weak_e, reader] {
         if (auto s = weak_e.lock()) {
-            RunFirstScan(s, reader);
+            // An exception leaving this thread ends the process, and the
+            // request sizes the hit vectors: fail the scan instead.
+            try {
+                RunFirstScan(s, reader);
+            } catch (const std::exception& ex) {
+                std::lock_guard<std::mutex> elk(s->m);
+                // Free the memory; never leave vas and raw uneven.
+                std::vector<std::uint64_t>().swap(s->vas);
+                std::vector<std::uint8_t>().swap(s->raw);
+                s->progress.hits_so_far = 0;
+                s->error = std::string("first scan aborted: ") + ex.what();
+                s->status = ScanStatus::Error;
+                s->touched_ts_ms = NowMs();
+            }
         }
     }).detach();
     return e;
@@ -453,13 +515,14 @@ void RunFirstScan(std::shared_ptr<ScanEntry> e, const MemReadFn& reader)
     }
 
     constexpr std::size_t CHUNK = 0x100000;  // 1 MiB
+    constexpr std::size_t PAGE = 0x1000;     // smallest read around a hole
     const std::uint32_t align = std::max<std::uint32_t>(1, e->align);
     const std::uint32_t width = e->width;
     const std::uint32_t overlap = width > 1 ? (width - 1) : 0;
     const std::uint64_t max_results = e->max_results;
 
+    // One chunk plus the bytes carried over from the previous read.
     std::vector<std::uint8_t> buf(CHUNK + overlap);
-    std::uint64_t completed = 0;
 
     // Local accumulators merged into the entry per-chunk.
     std::vector<std::uint64_t> local_vas;
@@ -469,6 +532,7 @@ void RunFirstScan(std::shared_ptr<ScanEntry> e, const MemReadFn& reader)
     std::uint64_t cur_chunks_skipped = 0;
     std::uint64_t cur_bytes_scanned = 0;
     bool spilled_once = false;  // review H3: spill once, not per hit
+    bool capped = false;        // max_results left memory or matches over
 
     auto flush_chunk = [&](bool mark_spill_this_pass) {
         std::lock_guard<std::mutex> elk(e->m);
@@ -482,7 +546,6 @@ void RunFirstScan(std::shared_ptr<ScanEntry> e, const MemReadFn& reader)
         e->progress.chunks_skipped  = cur_chunks_skipped;
         e->progress.bytes_scanned   = cur_bytes_scanned;
         e->progress.hits_so_far     = e->vas.size();
-        cur_hit_count = e->vas.size();
         if (mark_spill_this_pass && !e->spilled) {
             // First crossing of SCAN_RAM_BUDGET — snapshot to disk
             // once and mark the entry spilled. Subsequent appends go
@@ -503,57 +566,81 @@ void RunFirstScan(std::shared_ptr<ScanEntry> e, const MemReadFn& reader)
 
     for (const auto& [sstart, ssize] : e->spans) {
         if (e->cancel.load()) { bail_cancelled(); return; }
-        std::uint64_t cur = sstart;
-        std::uint64_t end = sstart + ssize;
-        // Align cursor relative to span start
-        std::uint64_t misalign = (cur - sstart) % align;
-        if (misalign) cur += (align - misalign);
-        while (cur < end && cur_hit_count < max_results) {
+        // Positions are offsets from the span start: alignment is relative
+        // to it, and with len clamped at 2^64, sstart + pos cannot wrap.
+        const std::uint64_t len =
+            (sstart && ssize > 0 - sstart) ? 0 - sstart : ssize;
+        std::uint64_t pos = 0;     // next byte to read
+        std::size_t carry = 0;     // readable bytes kept from just below pos
+        std::size_t want = CHUNK;  // shrinks at a hole, grows back after it
+        while (pos < len) {
             if (e->cancel.load()) { bail_cancelled(); return; }
-            std::size_t n = (std::size_t)std::min<std::uint64_t>(CHUNK, end - cur);
+            if (cur_hit_count >= max_results) {
+                // Capped only if a candidate is still unexamined.
+                std::uint64_t next = pos - carry;
+                next += (align - next % align) % align;
+                if (next <= len && len - next >= width) { capped = true; break; }
+            }
+            const std::uint64_t va = sstart + pos;
+            const std::size_t to_page = PAGE - (std::size_t)(va % PAGE);
+            std::size_t n = (std::size_t)std::min<std::uint64_t>(want, len - pos);
+            // A one-page read never crosses into the next page; a larger one
+            // ends on a page boundary.
+            if (want == PAGE) n = std::min(n, to_page);
+            else if (n < len - pos) n -= (std::size_t)((va + n) % PAGE);
             std::size_t got = 0;
-            bool ok = reader ? reader(e->pid, cur, buf.data(), n, e->space, &got)
+            bool ok = reader ? reader(e->pid, va, buf.data() + carry, n, e->space, &got)
                               : false;
             if (!ok || got == 0) {
-                cur_chunks_skipped++;
-                std::uint64_t adv = std::max<std::uint64_t>(0x1000, align);
-                cur += adv;
+                // The readers are all-or-nothing: one unreadable page fails
+                // the whole read. Halve until that page is isolated, then
+                // skip only that one.
+                if (n > to_page) {
+                    want = std::max<std::size_t>(PAGE, (n / 2) & ~(PAGE - 1));
+                } else {
+                    cur_chunks_skipped++;  // one per unreadable page
+                    pos += n;
+                    carry = 0;             // never match across a hole
+                    want = PAGE;
+                    flush_chunk(false);
+                }
                 continue;
             }
+            got = std::min(got, n);
             cur_chunks_read++;
-            cur_bytes_scanned = std::min(
-                completed + (cur - sstart) + got, e->progress.bytes_total);
-            // Iterate aligned offsets inside the chunk
-            std::size_t rel_start = (std::size_t)((cur - sstart) % align);
-            std::size_t off = rel_start ? (align - rel_start) : 0;
-            while (off + width <= got) {
-                if (probe(buf.data() + off)) {
-                    std::uint64_t hit = cur + off;
-                    local_vas.push_back(hit);
-                    const std::uint8_t* p = buf.data() + off;
-                    local_raw.insert(local_raw.end(), p, p + width);
-                    cur_hit_count++;
-                    if (!spilled_once &&
-                            (cur_hit_count * sizeof(std::uint64_t)
-                             + cur_hit_count * width
-                             > SCAN_RAM_BUDGET)) {
-                        spilled_once = true;  // trigger single disk snapshot
-                    }
-                    if (cur_hit_count >= max_results) break;
+            cur_bytes_scanned += got;  // bytes really read; holes don't count
+            want = std::min(CHUNK, want * 2);
+            // Iterate the aligned offsets not tried yet. The carry is shorter
+            // than a value, so a value spanning two reads matches exactly once.
+            const std::size_t total = carry + got;
+            const std::uint64_t base = pos - carry;  // span offset of buf[0]
+            std::size_t off = (std::size_t)((align - base % align) % align);
+            for (; off + width <= total; off += align) {
+                if (!probe(buf.data() + off)) continue;
+                if (cur_hit_count >= max_results) { capped = true; break; }
+                std::uint64_t hit = sstart + base + off;
+                local_vas.push_back(hit);
+                const std::uint8_t* p = buf.data() + off;
+                local_raw.insert(local_raw.end(), p, p + width);
+                cur_hit_count++;
+                if (!spilled_once &&
+                        (cur_hit_count * sizeof(std::uint64_t)
+                         + cur_hit_count * width
+                         > SCAN_RAM_BUDGET)) {
+                    spilled_once = true;  // trigger single disk snapshot
                 }
-                off += align;
             }
+            pos += got;
+            carry = std::min<std::size_t>(overlap, total);
+            std::memmove(buf.data(), buf.data() + total - carry, carry);
             flush_chunk(spilled_once && !e->spilled);
-            if (cur + got >= end) break;
-            std::size_t advance = got > overlap ? (got - overlap) : got;
-            cur += advance;
-            std::uint64_t rel = (cur - sstart) % align;
-            if (rel) cur += (align - rel);
+            if (capped) break;
         }
-        completed += ssize;
+        if (capped) break;
     }
 
-    // Final flush + transition to Done.
+    // Final flush, spill mirror, then Done, or Capped when the cap cut it
+    // short.
     bool need_final_spill = false;
     {
         std::lock_guard<std::mutex> elk(e->m);
@@ -565,21 +652,22 @@ void RunFirstScan(std::shared_ptr<ScanEntry> e, const MemReadFn& reader)
         e->progress.chunks_skipped  = cur_chunks_skipped;
         e->progress.bytes_scanned   = cur_bytes_scanned;
         e->progress.hits_so_far     = e->vas.size();
-        e->status = ScanStatus::Done;
-        e->touched_ts_ms = NowMs();
         need_final_spill = e->spilled;
     }
+    // Written unlocked, so it must finish while the status is still Running:
+    // refine, which replaces vas / raw, is refused until then.
+    bool wrote = true;
     if (need_final_spill) {
         // Review M8: capture the disk write status so a failing spill
         // surfaces instead of silently dropping the on-disk mirror.
-        bool wrote = WriteRawToDisk(e->spill_dir, e->vas, e->raw, e->generation);
-        if (!wrote) {
-            std::lock_guard<std::mutex> elk(e->m);
-            e->error = "final spill WriteRawToDisk failed";
-            // Keep status Done — the snapshot is still in RAM; the
-            // operator loses disk durability, nothing else.
-        }
+        wrote = WriteRawToDisk(e->spill_dir, e->vas, e->raw, e->generation);
     }
+    std::lock_guard<std::mutex> elk(e->m);
+    // A failed write leaves the status alone — the snapshot is still in RAM;
+    // the operator loses disk durability, nothing else.
+    if (!wrote) e->error = "final spill WriteRawToDisk failed";
+    e->status = capped ? ScanStatus::Capped : ScanStatus::Done;
+    e->touched_ts_ms = NowMs();
 }
 
 // ------------------------- RunRefine ------------------------------------
@@ -791,16 +879,32 @@ void RunRefine(std::shared_ptr<ScanEntry> e,
                std::string* err)
 {
     std::lock_guard<std::mutex> elk(e->m);
+    if (e->status == ScanStatus::Error) {  // no hits or previous values
+        if (err) *err = "scan failed: " + e->error;
+        return;
+    }
     const std::uint32_t width = e->width;
     std::vector<std::uint8_t> value_le(req.value_le().begin(), req.value_le().end());
     std::vector<std::uint8_t> value_hi_le(req.value_hi_le().begin(), req.value_hi_le().end());
     std::vector<std::uint8_t> delta_le(req.delta_le().begin(), req.delta_le().end());
+
+    const std::string problem = CheckOperands(
+        e->value_type, req.op(), width, value_le.size(), value_hi_le.size(),
+        delta_le.size());
+    if (!problem.empty()) {
+        if (err) *err = problem;
+        return;
+    }
 
     auto pred = BuildRefine(e->value_type, req.op(), value_le, value_hi_le,
                             delta_le, req.tolerance_bits(), width, err);
     if (!pred) {
         return;
     }
+
+    // Cancel stops the operation in flight. One left over from the first
+    // scan, or sent after it finished, must not stop this refine at once.
+    e->cancel.store(false);
 
     // Save undo frame
     UndoFrame frame;
@@ -828,17 +932,18 @@ void RunRefine(std::shared_ptr<ScanEntry> e,
     new_raw.reserve(e->raw.size());
 
     std::vector<std::uint8_t> buf(BATCH + width);
+    std::vector<std::uint8_t> one(width);  // a hit re-read on its own
     std::uint64_t reads_failed = 0;
+    auto bail_cancelled = [&] {
+        if (err) *err = "cancelled";
+        // Roll back undo push
+        const auto& f = e->undo.back();
+        e->undo_bytes -= f.vas.size() * sizeof(std::uint64_t) + f.raw.size();
+        e->undo.pop_back();
+    };
     std::size_t i = 0;
     while (i < order.size()) {
-        if (e->cancel.load()) {
-            if (err) *err = "cancelled";
-            // Roll back undo push
-            const auto& f = e->undo.back();
-            e->undo_bytes -= f.vas.size() * sizeof(std::uint64_t) + f.raw.size();
-            e->undo.pop_back();
-            return;
-        }
+        if (e->cancel.load()) { bail_cancelled(); return; }
         std::uint64_t win_start = e->vas[order[i]];
         std::uint64_t win_end = win_start + width;
         std::size_t j = i;
@@ -851,17 +956,25 @@ void RunRefine(std::shared_ptr<ScanEntry> e,
         std::size_t got = 0;
         bool ok = reader ? reader(e->pid, win_start, buf.data(), n, e->space, &got)
                           : false;
-        if (!ok) {
-            reads_failed += (j - i);
-            i = j;
-            continue;
-        }
+        if (!ok) got = 0;  // covers no hit: each is re-read below
         for (std::size_t k = i; k < j; ++k) {
             std::size_t idx = order[k];
             std::uint64_t va = e->vas[idx];
             std::size_t inner = (std::size_t)(va - win_start);
-            if (inner + width > got) { reads_failed++; continue; }
             const std::uint8_t* curr = buf.data() + inner;
+            if (inner + width > got) {
+                // The window also covers the gaps between hits, and one
+                // unreadable page fails all of it, so only the hit's own
+                // read decides whether it is dropped.
+                if (e->cancel.load()) { bail_cancelled(); return; }
+                std::size_t one_got = 0;
+                if (!reader || !reader(e->pid, va, one.data(), width, e->space, &one_got)
+                        || one_got < width) {
+                    reads_failed++;
+                    continue;
+                }
+                curr = one.data();
+            }
             const std::uint8_t* prev = e->raw.data() + idx * width;
             if (pred(prev, curr)) {
                 new_vas.push_back(va);
@@ -970,7 +1083,9 @@ grpc::Status ScanServiceImpl::Refine(grpc::ServerContext*,
     resp->set_hit_count(e->vas.size());
     resp->set_dropped(dropped);
     resp->set_reads_failed(reads_failed);
-    resp->set_status_s("done");
+    // Refine never brings back what the first scan did not reach, so a
+    // "capped" scan stays "capped".
+    resp->set_status_s(StatusToString(e->status));
     return grpc::Status::OK;
 }
 
@@ -1060,7 +1175,7 @@ grpc::Status ScanServiceImpl::Fetch(grpc::ServerContext*,
         pry::ScanFetchChunk chunk;
         chunk.mutable_status()->set_ok(true);
         chunk.set_generation(gen);
-        std::uint64_t end = std::min<std::uint64_t>(off + limit, total);
+        std::uint64_t end = off + std::min<std::uint64_t>(limit, total - off);
         for (std::uint64_t i = off; i < end; ++i) {
             auto* row = chunk.add_rows();
             row->set_va(vas[i]);

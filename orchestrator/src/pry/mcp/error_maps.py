@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from typing import Any
 
-
 # ---------------------------------------------------------------------------
 # KNOWN_KINDS registry. Every ``error.kind`` slug a tool
 # response is allowed to carry lives here. Two sources feed the set:
@@ -73,6 +72,8 @@ KNOWN_KINDS: frozenset[str] = frozenset({
     # multi-view/no-focus selector ambiguity (session.AmbiguousTargetError;
     # the envelope also carries a `machines` list + a use(...) hint).
     "ambiguous_target",
+    # one module name, several loaded modules (`candidates` lists them)
+    "ambiguous_module",
     "bad_arg", "busy", "confirm_required",
     "read_failed", "write_failed",
     "unsafe_default",  # PRY_MEM_FLAG_ALLOW_SOFTFAULT gate
@@ -110,6 +111,7 @@ KNOWN_KINDS: frozenset[str] = frozenset({
     # ------ bin_manage surface ------
     "bad_magic",          # source buffer isn't a parseable PE
     "module_not_found",   # module= selector matched nothing live
+    "heap_not_found",     # base= is no heap of the process
     "enum_failed",        # live module-list enumeration failed
     "func_not_found",     # func=/target= selector matched no function
 
@@ -267,12 +269,19 @@ KNOWN_KINDS: frozenset[str] = frozenset({
     "live_kernel_dump_failed",   # NtSystemDebugControl bailed
 
     # ------ segment-heap decode ------
-    "heap_info_failed",          # heap walk raised / umagent is too old
+
+    # ------ heap_attrib ------
+    "symbols_unavailable",       # the target ntdll's PDB cannot be had
+    "unsupported_build",         # its heap structures lack a needed field
 
     # ------ window verbs ------
     "window_props",              # EnumPropsExW success row kind
     "window_tree",               # EnumChildWindows success row kind
     "window_by_thread",          # window-by-thread success row kind
+    "window_not_found",          # no window meets the capture / input target
+    "window_minimized",          # it exists but has nothing on screen
+    "capture_failed",            # it exists and could not be captured
+    "input_failed", "desktop_locked",
     "no_rows",                   # fan-out returned zero rows (not an error)
 
     # ------ deprecated-alias hard cut ------

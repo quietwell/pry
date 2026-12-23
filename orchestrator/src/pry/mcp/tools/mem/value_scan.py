@@ -6,7 +6,7 @@ registry (in :mod:`mem.scan`), one envelope shape, and one scan_id
 prefix (``v####``):
 
 * **v15 fallback** — orchestrator-RAM snapshot. ``resolve_spans`` to
-  pick spans, ``scan_range_with_stats`` to read, typed probe at each
+  pick spans, ``_iter_readable`` to read, typed probe at each
   aligned offset. Snapshot stored as packed ``array('Q')`` VAs +
   ``bytearray`` raw values (plan §2.6). Capped at
   ``SCAN_SNAPSHOT_MAX_BYTES = 128 MiB``. Works against the current
@@ -33,14 +33,21 @@ import struct
 import time
 from typing import Any, Callable
 
-from ....caller import current_client_id
+from ....caller import current_client_id, is_foreign_owner
+from ..._coverage import coverage as _coverage
 from .._runtime.breadcrumbs import _pattern_scan_breadcrumb
-from .._runtime.envelope import _list_envelope
+from .._runtime.envelope import _envelope_ok, _list_envelope, _resolve_kind
 from .._runtime.response import _hexify_dict, _j
-from .region_filter import _any_region_flag_set, resolve_spans as _resolve_spans
 from . import scan as _mem_scan
+from ._common import _iter_readable
+from .region_filter import (
+    GUARDED_TEXT,
+    _any_region_flag_set,
+)
+from .region_filter import (
+    resolve_spans as _resolve_spans,
+)
 from .scan import _owner_bucket
-
 
 # ======================================================================
 # Config constants — see plan §2.7
@@ -50,6 +57,16 @@ SCAN_SNAPSHOT_MAX_BYTES = 128 * 1024 * 1024   # v15 fallback cap
 SCAN_UNDO_DEPTH = 4
 SCAN_UNDO_BYTES_TOTAL = 256 * 1024 * 1024
 BATCH_READ_BYTES = 0x40000  # 256 KiB (next_scan coalesce window)
+DEFAULT_MAX_RESULTS = 4096  # value_scan hit cap when the caller passes none
+# on-target scans: how long value_scan waits for the result (well below the
+# MCP host's ~60 s call deadline) and how fast it polls, growing
+V16_WAIT_S = 20.0
+V16_POLL_S = 0.05
+V16_POLL_MAX_S = 1.0
+_V16_MAX_VALUE_BYTES = 32   # proto limit on value_le
+# a next_scan above this many hits fetches only its preview, not the set
+V16_CACHE_MAX_HITS = 100_000
+_BG_TASKS: set = set()      # keeps fire-and-forget cancels alive
 SYNC_SPAN_MAX_BYTES = 64 * 1024 * 1024  # above => too_wide, use scan_start
 
 _FLOAT_DEFAULT_TOL = 1e-4
@@ -331,12 +348,13 @@ def _validate_create_args(*, value_type: str, op: str, endian: str,
         # endian is ignored for strings; being strict surfaces caller
         # confusion early.
         return {"ok": False, "kind": "bad_arg",
-                "error": "value_scan: endian= is ignored for string/utf16; "
-                         "drop it or use the encoding= kwarg"}
+                "error": "value_scan: the endian option is ignored for "
+                         "string/utf16; drop it or use "
+                         "options={'encoding': 'utf16be'}"}
     if tolerance and value_type not in ("float", "double"):
         return {"ok": False, "kind": "bad_arg",
-                "error": "value_scan: tolerance= is only valid for "
-                         "float / double"}
+                "error": "value_scan: the tolerance option is only valid "
+                         "for float / double"}
     if op == "between" and (value_hi is None or value_hi == ""):
         return {"ok": False, "kind": "bad_arg",
                 "error": "value_scan: op='between' requires value_hi"}
@@ -370,92 +388,72 @@ async def _run_first_scan_v15(entry: dict[str, Any], c, *,
     Mutates ``entry`` in place; honours ``entry['cancel']`` and
     ``SCAN_SNAPSHOT_MAX_BYTES``.
     """
-    from ....sdk import scan_range_with_stats  # noqa: E402  (local; sdk is heavy)
-
     vas: array.array = entry["snapshot_vas"]
     raw: bytearray = entry["snapshot_raw"]
     progress = entry["progress"]
     cancel = entry["cancel"]
 
-    chunk_size = 0x100000  # 1 MiB
     overlap = max(0, width - 1)
     total_bytes = sum(sz for _, sz in spans)
     progress["bytes_total"] = int(total_bytes)
     completed = 0
 
+    def note_hole(_va: int) -> None:
+        progress["chunks_skipped"] = int(progress.get("chunks_skipped", 0)) + 1
+        entry["coverage_status"] = "partial"
+        reason = f"reads_failed:{progress['chunks_skipped']}"
+        notes = entry.setdefault("notes", [])
+        # Replace the last reads_failed:* note to avoid an N-long
+        # list of near-duplicates.
+        if notes and str(notes[-1]).startswith("reads_failed:"):
+            notes[-1] = reason
+        else:
+            notes.append(reason)
+
+    capped = False     # the cap left memory or matches unexamined
     for span_start, span_size in spans:
-        if cancel.is_set() or len(vas) >= max_results:
-            if cancel.is_set():
-                entry["coverage_status"] = "partial"
-                entry.setdefault("notes", []).append("cancelled")
+        if len(vas) >= max_results and span_size >= width:
+            capped = True
+        if cancel.is_set() or capped:
             break
-        cursor = span_start
-        end = span_start + span_size
-        # Align cursor relative to span start (plan §2.12).
-        align_off = (cursor - span_start) % align
-        if align_off:
-            cursor += (align - align_off)
-        while cursor < end and len(vas) < max_results:
-            if cancel.is_set():
-                entry["status"] = "cancelled"
-                entry["coverage_status"] = "partial"
-                entry.setdefault("notes", []).append("cancelled")
-                return
-            n = min(chunk_size, end - cursor)
-            try:
-                data = await c.mem_read(pid, cursor, n, space_r,
-                                        partial=(space_r != "user"))
-                if isinstance(data, tuple):
-                    data = data[0]
-            except Exception:  # noqa: BLE001
-                progress["chunks_skipped"] = int(progress.get("chunks_skipped", 0)) + 1
-                entry["coverage_status"] = "partial"
-                reason = f"reads_failed:{progress['chunks_skipped']}"
-                notes = entry.setdefault("notes", [])
-                # Replace the last reads_failed:* note to avoid an N-long
-                # list of near-duplicates.
-                if notes and str(notes[-1]).startswith("reads_failed:"):
-                    notes[-1] = reason
-                else:
-                    notes.append(reason)
-                adv = max(0x1000, align)
-                cursor += adv
-                continue
-            if not data:
-                break
+        async for base, data, _carried in _iter_readable(
+                c, pid, span_start, span_start + span_size, space_r,
+                overlap=overlap, should_stop=lambda _va: cancel.is_set(),
+                on_hole=note_hole):
             progress["chunks_read"] = int(progress.get("chunks_read", 0)) + 1
             progress["bytes_scanned"] = min(
-                completed + (cursor - span_start) + len(data), total_bytes)
-            # Iterate aligned offsets inside the chunk.
-            rel_start = (cursor - span_start) % align
-            if rel_start:
-                off = align - rel_start
-            else:
-                off = 0
+                completed + (base - span_start) + len(data), total_bytes)
+            # Iterate aligned offsets (relative to span start, plan §2.12).
+            # The carried bytes are fewer than ``width``, so no hit repeats.
+            off = (span_start - base) % align
             data_len = len(data)
             while off + width <= data_len:
                 if probe(data, off):
-                    hit_va = cursor + off
-                    vas.append(hit_va)
+                    if len(vas) >= max_results:
+                        capped = True
+                        break
+                    vas.append(base + off)
                     raw += data[off:off + width]
                     if _snapshot_bytes_total(entry) > SCAN_SNAPSHOT_MAX_BYTES:
-                        entry["status"] = "capped"
-                        entry.setdefault("notes", []).append(
-                            "snapshot_cap_hit")
+                        _mem_scan._mark_capped(entry, "snapshot_cap_hit")
                         return
-                    if len(vas) >= max_results:
-                        break
                 off += align
             progress["hits_so_far"] = len(vas)
-            got = data_len
-            if cursor + got >= end:
-                break
-            cursor = (cursor + got - overlap) if got > overlap else (cursor + got)
-            # Re-align after overlap.
-            rel = (cursor - span_start) % align
-            if rel:
-                cursor += (align - rel)
+            if len(vas) >= max_results:
+                # first aligned offset (from span start) not examined yet
+                nxt = base + data_len - width + 1 - span_start
+                nxt += -nxt % align
+                capped = capped or nxt + width <= span_size
+                if capped:
+                    break
         completed += span_size
+
+    if cancel.is_set():
+        entry["status"] = "cancelled"
+        entry["coverage_status"] = "partial"
+        entry.setdefault("notes", []).append("cancelled")
+    elif capped:
+        _mem_scan._mark_capped(entry, "max_results_reached")
 
 
 # ======================================================================
@@ -587,26 +585,32 @@ async def _run_refine_v15(entry: dict[str, Any], c, *,
     survivors_raw = bytearray()
     rows_preview: list[dict[str, Any]] = []
 
+    async def read(va: int, size: int) -> bytes:
+        try:
+            data = await c.mem_read(pid, va, size, space_r, partial=True)
+        except Exception:  # noqa: BLE001
+            return b""
+        if isinstance(data, tuple):
+            data = data[0]
+        return bytes(data or b"")
+
     for (win_start, win_size, idxs) in read_windows:
         if entry["cancel"].is_set():
             return {"err": {"ok": False, "kind": "cancelled",
                             "error": "next_scan: cancelled"}}
-        try:
-            data = await c.mem_read(pid, win_start, win_size, space_r,
-                                    partial=True)
-            if isinstance(data, tuple):
-                data = data[0]
-        except Exception:  # noqa: BLE001
-            reads_failed += len(idxs)
-            continue
-        if not data:
-            reads_failed += len(idxs)
-            continue
+        data = await read(win_start, win_size)
         for idx in idxs:
             va = int(vas_old[idx])
             prev_raw = bytes(raw_old[idx * width:(idx + 1) * width])
             inner = va - win_start
-            curr_raw = bytes(data[inner:inner + width])
+            curr_raw = data[inner:inner + width]
+            if len(curr_raw) < width and (va, width) != (win_start, win_size):
+                # The window stopped short of this hit (e.g. an unmapped gap
+                # before it): only its own read says whether it is gone.
+                if entry["cancel"].is_set():
+                    return {"err": {"ok": False, "kind": "cancelled",
+                                    "error": "next_scan: cancelled"}}
+                curr_raw = await read(va, width)
             if len(curr_raw) < width:
                 reads_failed += 1
                 continue
@@ -654,6 +658,54 @@ def _new_scan_id() -> str:
     return f"v{_SCAN_NONCE}_{_mem_scan._SCAN_SEQ[0]:04d}"
 
 
+def _region_notes(entry: dict[str, Any]) -> dict[str, Any]:
+    """What the region filter could not apply when the spans were picked."""
+    notes = ((entry.get("args") or {}).get("sinfo") or {}).get("notes")
+    return {"region_notes": list(notes)} if notes else {}
+
+
+# The next_scan ops whose answer depends on the float tolerance.
+_TOLERANCE_OPS = ("eq", "changed", "unchanged", "increased_by", "decreased_by")
+_DEFAULT_TOL_TEXT = {"float": "1e-4", "double": "1e-7"}
+
+
+def _no_hit_note(entry: dict[str, Any]) -> list[str]:
+    """For a first scan that found nothing: the settings left at their default
+    that could have hidden a hit."""
+    args = entry["args"]
+    value_type, op = entry["value_type"], entry["op"]
+    if op == "unknown":
+        return []
+    tips: list[str] = []
+    if entry["align"] > 1 and not args.get("align_given"):
+        tips.append(f"options={{'align': 1}} (only {entry['align']}-byte "
+                    "aligned addresses were tried)")
+    if value_type in _DEFAULT_TOL_TEXT and op == "eq" \
+            and not args.get("tolerance"):
+        tips.append("options={'tolerance': 0.01} (the default is "
+                    f"{_DEFAULT_TOL_TEXT[value_type]})")
+    if value_type == "string":
+        tips.append("value_type='utf16' for wide text")
+    elif value_type == "utf16" and not entry.get("encoding"):
+        tips.append("options={'encoding': 'utf16be'} for big-endian text")
+    notes = ["0 hits. Also possible: " + "; ".join(tips)] if tips else []
+    if (args.get("sinfo") or {}).get("guarded_skipped"):
+        notes.append(GUARDED_TEXT)
+    return notes
+
+
+def _refine_note(entry: dict[str, Any], op: str, tolerance: float,
+                 before: int, after: int) -> list[str]:
+    """For a next_scan that dropped every float hit on the default tolerance."""
+    value_type = entry["value_type"]
+    if (after or not before or tolerance or op not in _TOLERANCE_OPS
+            or value_type not in _DEFAULT_TOL_TEXT):
+        return []
+    return [f"0 hits left at the default tolerance "
+            f"{_DEFAULT_TOL_TEXT[value_type]}: scan_undo, then repeat with "
+            "options={'tolerance': 0.01}"]
+
+
 def _value_scan_response(entry: dict[str, Any], *,
                           limit: int, offset: int,
                           global_cap: int) -> str:
@@ -676,6 +728,12 @@ def _value_scan_response(entry: dict[str, Any], *,
         val = _decode_from_raw(bytes(raw[i * width:(i + 1) * width]),
                                0, width, value_type, endian, encoding)
         rows.append({"va": hex(va), "value": val})
+    disclosure = _mem_scan._scan_disclosure(entry)
+    notes = list(disclosure.get("warnings", ()))
+    if (not n and not entry.get("_agent_hit_count")
+            and not entry.get("generation")
+            and entry.get("status", "done") == "done"):
+        notes += _no_hit_note(entry)
     env = _list_envelope(
         rows, tool="memory_manage", action="value_scan",
         limit=int(limit or 0), offset=int(offset or 0),
@@ -683,6 +741,7 @@ def _value_scan_response(entry: dict[str, Any], *,
         filter="",
         summary=False,
         global_cap=global_cap,
+        warnings=notes,
         extras={
             "scan_id": entry["scan_id"],
             "scan_kind": "value",
@@ -693,6 +752,9 @@ def _value_scan_response(entry: dict[str, Any], *,
             "op": entry["op"],
             "value": entry["args"].get("value"),
             "hit_count": n,
+            **_region_notes(entry),
+            **({"unreadable_pages": disclosure["unreadable_pages"]}
+               if "unreadable_pages" in disclosure else {}),
             "generation": int(entry.get("generation", 0)),
             "coverage": {"status": entry.get("coverage_status", "complete"),
                          "reasons": list(entry.get("notes", []))},
@@ -704,6 +766,8 @@ def _value_scan_response(entry: dict[str, Any], *,
             "fallback": entry.get("agent_abi", "v15") == "v15",
         },
     )
+    if disclosure:
+        env["coverage"] = disclosure["coverage"]
     return _j(_hexify_dict(env, add_int_mirror=True))
 
 
@@ -720,8 +784,11 @@ def _agent_abi_from_session(ctx, name: str) -> str:
         sess = ctx.session
         info_map = (sess._machine_info or {})
         view = name or ""
-        if not view:
-            view = sess.focus_view() if hasattr(sess, "focus_view") else ""
+        if (view not in info_map and hasattr(sess, "resolve_view_name")
+                and (view in ("", "kernel", "user") or "." in view)):
+            view = sess.resolve_view_name(view)     # -> the view key
+        elif not view and hasattr(sess, "focus_view"):
+            view = sess.focus_view()
         # Exact-view path.
         info = info_map.get(view)
         if info:
@@ -765,7 +832,8 @@ async def handle_value_scan(ctx, c, *, pid: int, address: int,
     op = str(op or "").strip().lower()
     endian = str(endian or "le").strip().lower()
     encoding = str(encoding or "").strip().lower()
-    if align in ("auto", "", 0, None):
+    align_given = align not in ("auto", "", 0, None)
+    if not align_given:
         align = (_INT_TYPES.get(value_type, ("", 1, False, False))[1]
                  if not _is_string_type(value_type) else 1)
     try:
@@ -790,9 +858,9 @@ async def handle_value_scan(ctx, c, *, pid: int, address: int,
         if not confirm_full_space:
             return _j({"ok": False, "kind": "would_exceed",
                        "error": "value_scan: whole-space sweep refused — "
-                                "pass confirm_full_space=True or narrow "
-                                "with address+size / sections / scope / "
-                                "writable=True",
+                                "pass options={'confirm_full_space': true} "
+                                "or narrow with address+size / sections / "
+                                "scope / writable=True",
                        "hint": "typical: scope='heap', writable=True"})
         eff_writable = True  # at least narrow to writable VADs
 
@@ -824,14 +892,18 @@ async def handle_value_scan(ctx, c, *, pid: int, address: int,
         return _j({"ok": False, "kind": "too_wide",
                    "error": (f"value_scan: span total {total_bytes} B "
                              f"exceeds sync cap {SYNC_SPAN_MAX_BYTES} B"),
-                   "hint": "narrow with sections=/scope=, or use "
-                           "memory_manage(action='scan_start', "
-                           f"value_type={value_type!r}, ...) for the "
-                           "async path"})
+                   "hint": ("narrow with address= + size=, sections= or "
+                            "scope=, or search the value's bytes with "
+                            "memory_manage(action='scan_start', "
+                            "pattern_hex='...'), which has no such cap")})
 
     # 3) Pre-flight snapshot cap
     width = _width_of(value_type, encoding, value if op != "unknown" else "x" * 1)
-    est_hits = min(int(max_results or 4096), total_bytes // max(1, align))
+    # max_results is 0 when the caller did not pass one.
+    cap = int(max_results or 0)
+    if cap <= 0:
+        cap = DEFAULT_MAX_RESULTS
+    est_hits = min(cap, total_bytes // max(1, align))
     est_bytes = est_hits * (8 + width)
     if est_bytes > SCAN_SNAPSHOT_MAX_BYTES:
         return _j({"ok": False, "kind": "would_exceed",
@@ -850,15 +922,20 @@ async def handle_value_scan(ctx, c, *, pid: int, address: int,
         return _j({"ok": False, "kind": "bad_arg",
                    "error": f"value_scan: probe build failed: {exc}"})
 
-    # 5) Routing decision: v16 agent if available, else v15 RAM path
-    agent_abi = _agent_abi_from_session(ctx, name)
+    # 5) Routing decision: v16 agent if available, else v15 RAM path. The
+    # scan stays bound to this view for every later verb.
+    view = _mem_scan.resolve_view(ctx, name)
+    agent_abi = _agent_abi_from_session(ctx, view or name)
+    if agent_abi == "v16" and not _agent_can_scan(
+            value_type, op, value, value_hi, endian, encoding):
+        agent_abi = "v15"
     scan_id = _new_scan_id()
     owner = _owner_bucket(current_client_id())
 
     # Allocate entry in shared _SCANS registry
     entry: dict[str, Any] = {
         "scan_id": scan_id, "scan_kind": "value",
-        "owner": owner, "machine": name or "",
+        "owner": owner, "machine": name or "", "view": view,
         "agent_abi": agent_abi,
         "value_type": value_type, "endian": endian,
         "encoding": encoding, "align": align, "width": width,
@@ -877,10 +954,10 @@ async def handle_value_scan(ctx, c, *, pid: int, address: int,
         "args": {"pid": int(pid), "start": hex(spans[0][0]),
                  "size": int(total_bytes), "space": space,
                  "value": value, "value_hi": value_hi,
-                 "tolerance": tolerance,
+                 "tolerance": tolerance, "align_given": align_given,
                  "spans": [{"va": s0, "size": sz} for s0, sz in spans],
                  "sinfo": sinfo,
-                 "max_results": int(max_results or 4096)},
+                 "max_results": cap},
         "started_ts": time.time(), "finished_ts": None,
         "cancel": asyncio.Event(),
         "notes": [],
@@ -899,7 +976,7 @@ async def handle_value_scan(ctx, c, *, pid: int, address: int,
                 value_hi_le=_le_bytes(value_hi, value_type, endian,
                                       encoding, width) if value_hi not in (None, "") else b"",
                 tolerance_bits=_float_tol_bits(tolerance, value_type),
-                spans=spans, max_results=int(max_results or 4096),
+                spans=spans, max_results=cap,
                 owner_client_id=owner, disk_spill_mode="auto")
         except Exception as exc:  # noqa: BLE001
             entry["status"] = "error"
@@ -907,14 +984,11 @@ async def handle_value_scan(ctx, c, *, pid: int, address: int,
             agent_resp = {"ok": False}
         if agent_resp.get("ok"):
             entry["status"] = agent_resp.get("status") or "running"
-            return _j({
-                "ok": True, "tool": "memory_manage", "action": "value_scan",
-                "scan_id": scan_id, "scan_kind": "value",
-                "agent_abi": "v16", "fallback": False,
-                "status": entry["status"],
-                "hint": "poll memory_manage(action='scan_status', "
-                        f"scan_id={scan_id!r})",
-            })
+            _mem_scan._note_agent_reply(entry, agent_resp)
+            _breadcrumb(ctx, value_type, op, space, spans[0][0],
+                        total_bytes, module)
+            return await _finish_agent_scan(
+                ctx, c, entry, limit=limit, offset=offset)
         # v16 call failed or returned not-ok — fall through to the v15
         # inline path. Reset the entry's agent_abi so follow-up
         # next_scan / scan_undo / scan_destroy stay orchestrator-side
@@ -929,26 +1003,169 @@ async def handle_value_scan(ctx, c, *, pid: int, address: int,
         await _run_first_scan_v15(
             entry, c, pid=int(pid), space_r=space,
             spans=spans, probe=probe, align=align, width=width,
-            max_results=int(max_results or 4096))
+            max_results=cap)
     except Exception as exc:  # noqa: BLE001
         entry["status"] = "error"
+        entry["error"] = f"{type(exc).__name__}: {exc}"
         entry["notes"].append(f"scan_failed:{type(exc).__name__}")
     else:
         if entry.get("status") not in ("cancelled", "capped"):
             entry["status"] = "done"
     entry["finished_ts"] = time.time()
 
-    try:
-        _pattern_scan_breadcrumb(
-            ctx, pattern=f"value_scan[{value_type}][{op}]",
-            space=space, address=spans[0][0], size=int(total_bytes),
-            module=module)
-    except Exception:  # noqa: BLE001  pragma: no cover
-        pass
+    _breadcrumb(ctx, value_type, op, space, spans[0][0], total_bytes, module)
+    if entry["status"] == "error":
+        return _scan_failed("value_scan", entry)
+    if entry["status"] == "cancelled":
+        return _scan_cancelled(entry, len(entry["snapshot_vas"]))
 
     return _value_scan_response(
         entry, limit=limit, offset=offset,
         global_cap=ctx.cfg.mcp_max_items())
+
+
+def _breadcrumb(ctx, value_type: str, op: str, space: str, address: int,
+                size: int, module: str) -> None:
+    try:
+        _pattern_scan_breadcrumb(
+            ctx, pattern=f"value_scan[{value_type}][{op}]",
+            space=space, address=address, size=int(size), module=module)
+    except Exception:  # noqa: BLE001  pragma: no cover
+        pass
+
+
+def _agent_can_scan(value_type: str, op: str, value: Any, value_hi: Any,
+                    endian: str, encoding: str) -> bool:
+    """False when the on-target scanner would not give the Python path's
+    answer: it compares native little-endian values, takes at most 32 value
+    bytes, has no 8 / 16-bit ``between`` and reads past a value that could
+    not be packed."""
+    if _is_string_type(value_type):
+        return op == "eq" and 0 < len(_encode_string(
+            str(value or ""), value_type, encoding)) <= _V16_MAX_VALUE_BYTES
+    if endian != "le":
+        return False
+    if op == "unknown":
+        return True
+    if op == "between":
+        if _INT_TYPES[value_type][1] < 4:
+            return False
+        if not _le_bytes(value_hi, value_type, "le", encoding, 0):
+            return False
+    return bool(_le_bytes(value, value_type, "le", encoding, 0))
+
+
+def _scan_failed(action: str, entry: dict[str, Any]) -> str:
+    return _j({"ok": False, "kind": "run_failed",
+               "scan_id": entry["scan_id"],
+               "error": (f"{action}: scan {entry['scan_id']!r} failed: "
+                         f"{entry.get('error') or 'on-target scan error'}")})
+
+
+def _scan_cancelled(entry: dict[str, Any], hits: int) -> str:
+    sid = entry["scan_id"]
+    return _j({"ok": False, "kind": "cancelled", "scan_id": sid,
+               "hit_count": hits,
+               "error": f"value_scan: scan {sid!r} was cancelled",
+               "hint": (f"memory_manage(action='scan_result', "
+                        f"scan_id={sid!r}) returns the partial hits")})
+
+
+async def _wait_agent_scan(entry: dict[str, Any], c) -> tuple[bool, str]:
+    """Poll an on-target scan until it ends or V16_WAIT_S passes. Returns
+    (the agent lost it, why the last status call failed)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + V16_WAIT_S
+    delay = V16_POLL_S
+    failure = ""
+    asked = False
+    while True:
+        if entry["status"] == "running":
+            if entry["cancel"].is_set():    # give the agent a moment to stop
+                deadline = min(deadline, loop.time() + 2.0)
+            left = deadline - loop.time()
+            if left <= 0:
+                break
+            await asyncio.sleep(min(delay, left))
+            delay = min(delay * 2, V16_POLL_MAX_S)
+        elif asked:
+            break
+        asked = True
+        try:
+            async with asyncio.timeout(max(1.0, deadline - loop.time())):
+                st = await c.scan_status(entry["scan_id"])
+        except Exception as exc:  # noqa: BLE001 - retried until the deadline
+            failure = str(exc) or type(exc).__name__
+            continue
+        if _mem_scan._agent_lost(st):
+            return True, ""
+        failure = "" if st.get("ok") else str(st.get("error") or "failed")
+        if st.get("ok"):
+            _mem_scan._apply_agent_status(entry, st)
+    return False, failure
+
+
+async def _finish_agent_scan(ctx, c, entry: dict[str, Any], *,
+                             limit: int, offset: int) -> str:
+    """value_scan on the agent: wait for it and answer like the v15 path,
+    or hand back a running scan with the calls that follow it."""
+    scan_id = entry["scan_id"]
+    try:
+        lost, failure = await _wait_agent_scan(entry, c)
+    except asyncio.CancelledError:
+        # the caller gave up and never learned the scan_id: stop the scan
+        task = asyncio.ensure_future(c.scan_cancel(scan_id))
+        _BG_TASKS.add(task)
+        task.add_done_callback(_BG_TASKS.discard)
+        raise
+    if lost:
+        return _j(_mem_scan._lost_error("value_scan", entry))
+    status = entry["status"]
+    if status == "running":
+        if failure:
+            return _j({"ok": False, "kind": "agent_rpc_failed",
+                       "scan_id": scan_id,
+                       "error": f"value_scan: scan status: {failure}",
+                       "hint": ("the scan may still run: memory_manage("
+                                f"action='scan_status', scan_id={scan_id!r})")})
+        return _running_response(entry)
+    entry["finished_ts"] = time.time()
+    if status == "error":
+        return _scan_failed("value_scan", entry)
+    if status == "cancelled":
+        return _scan_cancelled(entry, int(entry.get("_agent_hit_count") or 0))
+    failure = await _mem_scan._fetch_agent_rows(entry, c)
+    if failure:
+        return _j({"ok": False, "kind": "agent_rpc_failed",
+                   "scan_id": scan_id,
+                   "error": (f"value_scan: the scan finished but its hits "
+                             f"could not be fetched: {failure}"),
+                   "hint": ("memory_manage(action='scan_result', "
+                            f"scan_id={scan_id!r})")})
+    return _value_scan_response(
+        entry, limit=limit, offset=offset,
+        global_cap=ctx.cfg.mcp_max_items())
+
+
+def _running_response(entry: dict[str, Any]) -> str:
+    scan_id = entry["scan_id"]
+    disclosure = _mem_scan._scan_disclosure(entry)
+    data = {"scan_id": scan_id, "scan_kind": "value", "status": "running",
+            "agent_abi": "v16", "fallback": False, "owner": entry["owner"],
+            "progress": dict(entry["progress"]),
+            "hint": ("still scanning on the target: poll with next.poll, "
+                     "then read the hits with next.result")}
+    env = _envelope_ok(
+        data, tool="memory_manage", action="value_scan",
+        kind=_resolve_kind("memory_manage", "value_scan", None),
+        warnings=disclosure.get("warnings", ()),
+        coverage=_coverage("scan-window", "unknown", "scan_running"))
+    env["next"] = {
+        step: {"tool": "memory_manage", "action": verb,
+               "args": {"action": verb, "scan_id": scan_id}}
+        for step, verb in (("poll", "scan_status"), ("result", "scan_result"),
+                           ("cancel", "scan_cancel"))}
+    return _j(env)
 
 
 def _le_bytes(value: Any, value_type: str, endian: str,
@@ -960,17 +1177,110 @@ def _le_bytes(value: Any, value_type: str, endian: str,
         return _encode_string(str(value), value_type, encoding)[:32]
     try:
         v = _coerce_number(value, value_type)
+        if value_type not in ("float", "double") and isinstance(v, float) \
+                and v.is_integer():
+            v = int(v)      # 100.0 for an int type
         return struct.pack(_struct_fmt(value_type, "le"), v)[:32]
     except Exception:  # noqa: BLE001
         return b""
 
 
 def _float_tol_bits(tolerance: float, value_type: str) -> int:
-    if not tolerance or value_type not in ("float", "double"):
+    if value_type not in ("float", "double"):
         return 0
+    # the agent applies no default of its own
+    tolerance = tolerance or _default_tolerance(value_type)
     if value_type == "float":
         return int.from_bytes(struct.pack("<f", float(tolerance)), "little")
     return int.from_bytes(struct.pack("<d", float(tolerance)), "little")
+
+
+def _refine_gaps(entry: dict[str, Any], reads_failed: int) -> dict[str, Any]:
+    """``coverage`` + ``warnings`` for a next_scan / scan_undo reply."""
+    reasons: list[str] = []
+    warnings: list[str] = []
+    if reads_failed:
+        reasons.append(f"reads_failed:{reads_failed}")
+        warnings.append(f"{reads_failed} hit(s) were dropped because their "
+                        "own read failed, not because they stopped matching.")
+    if entry.get("capped"):
+        reasons.append(entry["capped"])
+        warnings += _mem_scan._scan_disclosure(entry, holes=False)["warnings"]
+    return {"coverage": {"status": "partial" if reasons else "complete",
+                         "reasons": reasons},
+            "warnings": warnings}
+
+
+def _agent_refine_problem(entry: dict[str, Any], op: str, value: Any,
+                          value_hi: Any, delta: Any) -> str:
+    """Why these values must not reach the on-target refine ("" = fine):
+    it reads exactly ``width`` bytes of a value, even one it was not sent."""
+    value_type = entry["value_type"]
+    encoding = entry.get("encoding", "")
+    if _is_string_type(value_type):
+        if op == "eq" and len(_encode_string(
+                str(value), value_type, encoding)) != entry["width"]:
+            return (f"value must encode to {entry['width']} bytes, like the "
+                    "string this scan searched for")
+        return ""
+    needed: list[tuple[str, Any]] = []
+    if op in ("eq", "lt", "gt", "between"):
+        needed.append(("value", value))
+    if op == "between":
+        needed.append(("value_hi", value_hi))
+    if op in ("increased_by", "decreased_by"):
+        needed.append(("delta", delta))
+    for label, v in needed:
+        if not _le_bytes(v, value_type, "le", encoding, 0):
+            return f"{label}={v!r} does not fit {value_type}"
+    return ""
+
+
+def _agent_error(action: str, entry: dict[str, Any],
+                 reply: dict[str, Any]) -> str:
+    """An agent's refusal of a refine / undo."""
+    if _mem_scan._agent_lost(reply):
+        return _j(_mem_scan._lost_error(action, entry))
+    why = str(reply.get("error") or "refused")
+    kind = why if why in ("not_ready", "no_undo") else (
+        reply.get("kind") or "agent_error")
+    return _j({"ok": False, "kind": kind, "scan_id": entry["scan_id"],
+               "error": f"{action}: {why}"})
+
+
+async def _refresh_running(action: str, entry: dict[str, Any], c) -> str:
+    """Catch up with an on-target scan last seen running. Returns the
+    error reply when the agent lost it, else ""."""
+    if entry.get("agent_abi") != "v16" or entry.get("status") != "running":
+        return ""
+    try:
+        st = await c.scan_status(entry["scan_id"])
+    except Exception:  # noqa: BLE001 - the verb's own RPC reports it
+        return ""
+    if _mem_scan._agent_lost(st):
+        return _j(_mem_scan._lost_error(action, entry))
+    if st.get("ok"):
+        _mem_scan._apply_agent_status(entry, st)
+    return ""
+
+
+def _agent_preview(entry: dict[str, Any], vas, raw,
+                   prev: dict[int, bytes]) -> list[dict[str, Any]]:
+    """The first 32 surviving rows, shaped like the v15 refine preview."""
+    width = entry["width"]
+
+    def decode(b: bytes) -> Any:
+        return _decode_from_raw(b, 0, width, entry["value_type"],
+                                entry["endian"], entry.get("encoding", ""))
+
+    rows: list[dict[str, Any]] = []
+    for i, va in enumerate(vas[:32]):
+        row: dict[str, Any] = {"va": hex(va)}
+        if va in prev:
+            row["prev_value"] = decode(prev[va])
+        row["curr_value"] = decode(bytes(raw[i * width:(i + 1) * width]))
+        rows.append(row)
+    return rows
 
 
 async def handle_next_scan(ctx, c, *, scan_id: str, op: str,
@@ -987,10 +1297,15 @@ async def handle_next_scan(ctx, c, *, scan_id: str, op: str,
                    "error": "next_scan: scan_id is a pattern scan; "
                             "pattern scans have no snapshot to refine"})
     current = _owner_bucket(current_client_id())
-    if entry["owner"] != current:
+    if is_foreign_owner(entry["owner"], current):
         return _j({"ok": False, "kind": "foreign_owned",
                    "error": f"next_scan: scan {scan_id!r} owned by "
                             f"{entry['owner']!r}"})
+    lost = await _refresh_running("next_scan", entry, c)
+    if lost:
+        return lost
+    if entry.get("status") == "error":
+        return _scan_failed("next_scan", entry)
     if entry.get("status") == "running":
         return _j({"ok": False, "kind": "not_ready",
                    "error": f"next_scan: scan {scan_id!r} still running",
@@ -1017,8 +1332,8 @@ async def handle_next_scan(ctx, c, *, scan_id: str, op: str,
                    "error": f"next_scan: op={op!r} requires delta"})
     if tolerance and entry.get("value_type") not in ("float", "double"):
         return _j({"ok": False, "kind": "bad_arg",
-                   "error": "next_scan: tolerance= is only valid for "
-                            "float / double"})
+                   "error": "next_scan: the tolerance option is only "
+                            "valid for float / double"})
     if _is_string_type(entry.get("value_type", "")) and op not in (
             "eq", "changed", "unchanged"):
         return _j({"ok": False, "kind": "bad_arg",
@@ -1026,6 +1341,18 @@ async def handle_next_scan(ctx, c, *, scan_id: str, op: str,
                             "op='eq' or op='changed'/'unchanged'"})
 
     if entry.get("agent_abi") == "v16":
+        problem = _agent_refine_problem(entry, op, value, value_hi, delta)
+        if problem:
+            return _j({"ok": False, "kind": "bad_arg",
+                       "error": f"next_scan: {problem}"})
+        # the current values, for prev_value in the preview
+        prev: dict[int, bytes] = {}
+        if int(entry.get("_agent_hit_count") or 0) <= V16_CACHE_MAX_HITS \
+                and not await _mem_scan._fetch_agent_rows(entry, c):
+            width = entry["width"]
+            old_raw = entry["snapshot_raw"]
+            prev = {va: bytes(old_raw[i * width:(i + 1) * width])
+                    for i, va in enumerate(entry["snapshot_vas"])}
         try:
             r = await c.scan_refine(
                 scan_id=scan_id, op=op,
@@ -1043,6 +1370,8 @@ async def handle_next_scan(ctx, c, *, scan_id: str, op: str,
         except Exception as exc:  # noqa: BLE001
             return _j({"ok": False, "kind": "agent_rpc_failed",
                        "error": f"next_scan: {exc}"})
+        if not r.get("ok"):
+            return _agent_error("next_scan", entry, r)
         # Mirror agent-side generation + op into the local entry so the
         # next scan_result re-fetches from the agent instead of serving
         # a stale cache.
@@ -1052,10 +1381,42 @@ async def handle_next_scan(ctx, c, *, scan_id: str, op: str,
         entry["args"]["value"] = value
         entry["args"]["value_hi"] = value_hi
         entry["_fetch_cached_generation"] = -1
-        return _j({**r, "action": "next_scan"})
+        before = int(entry.get("_agent_hit_count") or 0)
+        entry["_agent_hit_count"] = int(r.get("hit_count") or 0)
+        _mem_scan._note_agent_reply(entry, r)
+        if entry.get("capped") != "max_results_reached":
+            entry["status"] = r.get("status") or entry["status"]
+        reads_failed = int(r.get("reads_failed") or 0)
+        gaps = _refine_gaps(entry, reads_failed)
+        gaps["warnings"] += _refine_note(entry, op, tolerance, before,
+                                         entry["_agent_hit_count"])
+        if entry["_agent_hit_count"] <= V16_CACHE_MAX_HITS:
+            failure = await _mem_scan._fetch_agent_rows(entry, c)
+            vas, raw = entry["snapshot_vas"], entry["snapshot_raw"]
+        else:
+            failure, vas, raw = await _mem_scan._read_agent_rows(
+                entry, c, head=32)
+        if failure:
+            gaps["warnings"].append(
+                f"the refine is done but its hits could not be fetched "
+                f"({failure}); read them with scan_result")
+        return _j({
+            "ok": True, "tool": "memory_manage", "action": "next_scan",
+            "scan_id": scan_id, "generation": int(entry["generation"]),
+            "op": op,
+            "hit_count": entry["_agent_hit_count"],
+            "dropped": int(r.get("dropped") or 0),
+            "hits": ([] if failure
+                     else _agent_preview(entry, vas, raw, prev)),
+            **gaps,
+            "status": entry["status"],
+            "owner": entry["owner"],
+            "agent_abi": "v16", "fallback": False,
+        })
 
     # v15 RAM path: push undo, run refine, write back
     _push_undo(entry)
+    before = len(entry["snapshot_vas"])
     out = await _run_refine_v15(
         entry, c, op=op, value=value, value_hi=value_hi,
         delta=delta, tolerance=tolerance)
@@ -1067,9 +1428,8 @@ async def handle_next_scan(ctx, c, *, scan_id: str, op: str,
             entry["snapshot_vas"].frombytes(vas_b)
             entry["snapshot_raw"] = bytearray(raw_b)
         return _j(out["err"])
-    cov_status = "complete" if not out["reads_failed"] else "partial"
-    cov_reasons: list[str] = (
-        [f"reads_failed:{out['reads_failed']}"] if out["reads_failed"] else [])
+    gaps = _refine_gaps(entry, out["reads_failed"])
+    gaps["warnings"] += _refine_note(entry, op, tolerance, before, out["kept"])
     return _j({
         "ok": True, "tool": "memory_manage", "action": "next_scan",
         "scan_id": scan_id, "generation": int(entry["generation"]),
@@ -1077,7 +1437,8 @@ async def handle_next_scan(ctx, c, *, scan_id: str, op: str,
         "hit_count": out["kept"],
         "dropped": out["dropped"],
         "hits": out["rows_preview"],
-        "coverage": {"status": cov_status, "reasons": cov_reasons},
+        **gaps,
+        "status": entry.get("status", "done"),
         "owner": entry["owner"],
         "agent_abi": "v15", "fallback": True,
     })
@@ -1092,7 +1453,7 @@ async def handle_scan_undo(ctx, c, *, scan_id: str) -> str:
         return _j({"ok": False, "kind": "bad_arg",
                    "error": "scan_undo: pattern scans have no undo stack"})
     current = _owner_bucket(current_client_id())
-    if entry["owner"] != current:
+    if is_foreign_owner(entry["owner"], current):
         return _j({"ok": False, "kind": "foreign_owned",
                    "error": f"scan_undo: scan {scan_id!r} owned by "
                             f"{entry['owner']!r}"})
@@ -1103,7 +1464,27 @@ async def handle_scan_undo(ctx, c, *, scan_id: str) -> str:
         except Exception as exc:  # noqa: BLE001
             return _j({"ok": False, "kind": "agent_rpc_failed",
                        "error": f"scan_undo: {exc}"})
-        return _j({**r, "action": "scan_undo"})
+        if not r.get("ok"):
+            return _agent_error("scan_undo", entry, r)
+        entry["generation"] = int(r.get("generation") or 0)
+        entry["_agent_hit_count"] = int(r.get("hit_count") or 0)
+        entry["_fetch_cached_generation"] = -1
+        # The undo reply carries no status; the Status RPC does.
+        try:
+            st = await c.scan_status(scan_id)
+        except Exception:  # noqa: BLE001 - the undo itself succeeded
+            st = {}
+        if st.get("ok"):
+            _mem_scan._apply_agent_status(entry, st)
+        return _j({
+            "ok": True, "tool": "memory_manage", "action": "scan_undo",
+            "scan_id": scan_id, "generation": entry["generation"],
+            "hit_count": entry["_agent_hit_count"],
+            "status": entry["status"],
+            **(_refine_gaps(entry, 0) if entry.get("capped")
+               else {"coverage": {"status": "complete"}}),
+            "agent_abi": "v16", "fallback": False,
+        })
 
     frame = _pop_undo(entry)
     if frame is None:
@@ -1119,7 +1500,9 @@ async def handle_scan_undo(ctx, c, *, scan_id: str) -> str:
         "ok": True, "tool": "memory_manage", "action": "scan_undo",
         "scan_id": scan_id, "generation": entry["generation"],
         "hit_count": len(entry["snapshot_vas"]),
-        "coverage": {"status": "complete"},
+        "status": entry.get("status", "done"),
+        **(_refine_gaps(entry, 0) if entry.get("capped")
+           else {"coverage": {"status": "complete"}}),
         "agent_abi": "v15", "fallback": True,
     })
 
@@ -1130,18 +1513,19 @@ async def handle_scan_destroy(ctx, c, *, scan_id: str) -> str:
         return _j({"ok": False, "kind": "unknown_scan",
                    "error": f"scan_destroy: scan_id {scan_id!r} not found"})
     current = _owner_bucket(current_client_id())
-    if entry["owner"] != current:
+    if is_foreign_owner(entry["owner"], current):
         return _j({"ok": False, "kind": "foreign_owned",
                    "error": f"scan_destroy: scan {scan_id!r} owned by "
                             f"{entry['owner']!r}"})
-    if entry.get("status") == "running":
+    gone = bool(await _refresh_running("scan_destroy", entry, c))
+    if not gone and entry.get("status") == "running":
         return _j({"ok": False, "kind": "busy",
                    "error": "scan_destroy: scan is still running; "
                             "scan_cancel first"})
 
     ram_bytes = _snapshot_bytes_total(entry) + _undo_bytes_total(entry)
     disk_bytes = 0
-    if entry.get("agent_abi") == "v16":
+    if entry.get("agent_abi") == "v16" and not gone:
         try:
             r = await c.scan_destroy(scan_id)
         except Exception as exc:  # noqa: BLE001
@@ -1157,6 +1541,12 @@ async def handle_scan_destroy(ctx, c, *, scan_id: str) -> str:
         # for a rehomed scan), do NOT drop the local entry — otherwise
         # the on-target scan orphans with no way to reach it.
         if not r.get("ok"):
+            # the refusal does not say whether the agent has the scan at all
+            try:
+                gone = _mem_scan._agent_lost(await c.scan_status(scan_id))
+            except Exception:  # noqa: BLE001 - keep the entry
+                gone = False
+        if not r.get("ok") and not gone:
             return _j({"ok": False, "kind": r.get("kind") or "busy",
                        "error": (r.get("error")
                                  or f"scan_destroy: agent refused {scan_id!r}"),
@@ -1172,4 +1562,5 @@ async def handle_scan_destroy(ctx, c, *, scan_id: str) -> str:
         "scan_id": scan_id,
         "disk_bytes_freed": disk_bytes,
         "ram_bytes_freed": ram_bytes,
+        **({"note": "the agent no longer had this scan"} if gone else {}),
     })

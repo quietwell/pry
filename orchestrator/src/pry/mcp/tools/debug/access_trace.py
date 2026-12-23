@@ -20,25 +20,36 @@ Four verbs:
                                last_hit_ts, elapsed_ms, hits: [...]}
 
   access_trace_stop(job_id) -> disarm (WatchHw.Remove or
-                               bp_manage.remove); state -> 'cancelled'
+                               bp_manage.remove, then the dbgeng detach);
+                               state -> 'cancelled'
 
   access_trace_list()      -> mirror of ``script_manage.jobs``
 
 The orchestrator ring is capped at 4096 entries; older hits age out
 with ``ring_truncated=True`` on the status.
+
+No watchdog is armed for a trace: a driver watchdog does not release debug
+registers on expiry, it bugchecks the target (driver/src/Watchdog.c). The
+drivers disarm on stop, timeout, max_hits and error, and ``stop_traces``
+ends them when their view is released or the server shuts down. When the
+orchestrator process or the link dies, the agent disarms them itself once the
+renewals stop (``keepalive.py``); an older agent does not: see the start help.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections import OrderedDict
 from typing import Any
 
+from ...._redact import apply_hit_redaction
 from ._dbgeng_driver import run_dbgeng_driver
 from ._watchhw_driver import WatchhwJobCtx, run_watchhw_driver
-from ...._redact import apply_hit_redaction
+from .keepalive import lease_version, sessions_of
 
+_log = logging.getLogger(__name__)
 
 # MCP verb enum — appended to DEBUG_ACTIONS by debug/__init__.py.
 ACCESS_TRACE_VERBS: tuple[str, ...] = (
@@ -54,7 +65,16 @@ ACCESS_TRACE_HELP: dict[str, dict] = {
         "one_liner": ("arm a HW watchpoint on (pid, address); drain BP_HIT "
                       "events, decode the memop at RIP, record a hit ring "
                       "(cap 4096). driver='watchhw'|'dbgeng'|'auto'; the "
-                      "watchhw path needs security.allow_hw_bp_hook=true"),
+                      "watchhw path needs security.allow_hw_bp_hook=true; "
+                      "the dbgeng path attaches a debugger to the process "
+                      "and holds its debug lease. Stop/timeout disarm; after "
+                      "an orchestrator crash or lost link the agent does it "
+                      "within 45 s. An older agent does not: a watchhw slot "
+                      "stays until process exit, reboot, or "
+                      "bp_manage(action='list') then "
+                      "bp_manage(action='remove', "
+                      "bp_id=1000000+watch_cookie); a dbgeng session stays "
+                      "attached until debug_manage(action='detach')"),
         "key_args": ("pid, address, size, access, tid, driver, max_hits, "
                      "timeout_s"),
         "example": ("debug_manage(action='access_trace_start', pid=1234, "
@@ -89,11 +109,8 @@ _ATJOBS: "OrderedDict[str, dict]" = OrderedDict()
 _ATJOB_SEQ = [0]
 _ATJOB_CAP = 8                   # max concurrent jobs retained
 _ATJOB_RING_CAP = 4096            # per-job hit ring cap (plan §4)
-
-# Watchdog id reserved for AccessTrace jobs — stays stable so repeat
-# starts kick the same slot. 0x414353 = 'ACS' (AccessTrace),
-# high enough to avoid clashing with lab-tooling choices.
-_ATJOB_WDG_ID = 0x4154_4341   # 'ATCA'
+_ARM_WAIT_S = 20.0                # start/stop wait for the arm calls
+_STOP_WAIT_S = 10.0               # stop waits this long for the disarm
 
 
 def _symbolize_batcher(ctx, view: str, pid: int):
@@ -118,64 +135,28 @@ def _symbolize_batcher(ctx, view: str, pid: int):
     return _call
 
 
-async def _watchdog_kick_start(ctx, c, job_id: str) -> None:
-    """Register a 10 s watchdog kick on the AccessTrace slot so the
-    DR auto-releases if the orchestrator crashes."""
-    try:
-        if not hasattr(c, "watchdog_arm"):
-            return
-        # Arm (deadline 60 s, cookie derived from job_id) + fire the
-        # background kicker at 10 s cadence.
-        wid = _ATJOB_WDG_ID
-        try:
-            cookie = int(job_id[2:], 10)
-        except ValueError:
-            cookie = 0
-        arm = await c.watchdog_arm(
-            wid, deadline_ms=60_000,
-            bugcheck_code=0, flags=1, cookie=cookie,
-            label=f"accesstrace:{job_id}")
-        if not arm.get("ok"):
-            return
-        async def _kick():
-            try:
-                while True:
-                    await asyncio.sleep(10.0)
-                    try:
-                        await c.watchdog_kick(wid, deadline_ms=60_000,
-                                              cookie=cookie)
-                    except Exception:
-                        continue
-            except asyncio.CancelledError:
-                raise
-        # Stash the kicker task on the job row so stop() can cancel it.
-        job = _ATJOBS.get(job_id)
-        if job is not None:
-            job["_watchdog_task"] = asyncio.create_task(
-                _kick(), name=f"at-watchdog-{job_id}")
-    except Exception:
-        # Watchdog is advisory — never fail the job start over it.
-        pass
+def _left_behind(job: dict) -> str:
+    """How to clear by hand what a job armed."""
+    arm = job.get("arm") or {}
+    if job["driver_used"] == "watchhw":
+        return ("bp_manage(action='list'), then bp_manage(action='remove', "
+                f"bp_id={1_000_000 + int(arm.get('watch_cookie') or 0)})")
+    return ("debug_manage(action='detach'); a breakpoint left in a session "
+            "you attached yourself is removed with "
+            f"bp_manage(action='remove', bp_id={int(arm.get('bp_id') or 0)})")
 
 
-async def _watchdog_kick_stop(c, job: dict) -> None:
-    t = job.pop("_watchdog_task", None)
-    if t is not None and not t.done():
-        t.cancel()
-        try:
-            await asyncio.wait_for(t, timeout=1.0)
-        except (asyncio.CancelledError, asyncio.TimeoutError):
-            pass
-    try:
-        if hasattr(c, "watchdog_disarm"):
-            await c.watchdog_disarm(_ATJOB_WDG_ID)
-    except Exception:
-        pass
+async def _wait_armed(job: dict) -> None:
+    """Wait until the driver has armed, or has given up."""
+    deadline = time.monotonic() + _ARM_WAIT_S
+    while (not job.get("arm") and not job["task"].done()
+           and time.monotonic() < deadline):
+        await asyncio.sleep(0.01)
 
 
 def _env(job: dict) -> dict:
     """Public projection used by ``status`` / ``list``."""
-    return {
+    out = {
         "job_id": job["job_id"],
         "state": job["state"],
         "driver_used": job["driver_used"],
@@ -188,6 +169,20 @@ def _env(job: dict) -> dict:
         "last_hit_ts": job.get("last_hit_ts") or 0.0,
         "elapsed_ms": int((time.time() - job["started_ts"]) * 1000),
     }
+    arm = job.get("arm") or {}
+    out.update({k: arm[k] for k in ("bp_id", "watch_cookie", "slot")
+                if k in arm})
+    out.update({k: job[k] for k in ("error", "warning", "disarm_error",
+                                    "detach_error", "events_lost", "ended_by")
+                if job.get(k)})
+    if job.get("disarm_error") or job.get("detach_error"):
+        out["cleanup_hint"] = _left_behind(job)
+    elif (job.get("no_rpc") and job.get("arm")
+          and job["driver_used"] == "watchhw"):
+        out["cleanup_hint"] = (
+            "nothing was disarmed: a reboot frees the slot, but after a mere "
+            "agent restart it is still armed: " + _left_behind(job))
+    return out
 
 
 def _resolve_driver(ctx, pid: int, driver_req: str, view: str) -> str:
@@ -220,9 +215,10 @@ async def at_start(ctx, *, c, view: str, owner: str, name: str,
                     pid: int, address: int, size: int, access: str,
                     tid: int, driver: str, max_hits: int,
                     symbolize: bool, disasm: bool, stackwalk: bool,
-                    timeout_s: int, redact_regs: bool) -> dict[str, Any]:
+                    timeout_s: int, redact_regs: bool,
+                    wait_s: float = 0.0) -> dict[str, Any]:
     """``access_trace_start``. Allocates a job row, spawns the driver
-    task, kicks the watchdog, returns ``{job_id, driver_used, ...}``.
+    task, waits for it to arm, returns ``{job_id, driver_used, ...}``.
 
     This function is reachable only after ``_guard`` has run
     ``assert_allowed`` (session/core gates the watchhw driver on
@@ -257,6 +253,17 @@ async def at_start(ctx, *, c, view: str, owner: str, name: str,
                 "hint": ("pass driver='dbgeng' for the fallback path, or "
                          "enable security.allow_hw_bp_hook in the orchestrator "
                          "config once the agent + driver are known-good")}
+    if driver_used == "dbgeng":
+        # One dbgeng session per agent: a second trace would end up without
+        # its session when the first one detaches.
+        busy = next((j["job_id"] for j in _ATJOBS.values()
+                     if j["view"] == view and j["driver_used"] == "dbgeng"
+                     and j["state"] == "running"), None)
+        if busy:
+            return {"ok": False, "kind": "busy",
+                    "error": f"access_trace {busy} is using dbgeng on {view}",
+                    "hint": ("debug_manage(action='access_trace_stop', "
+                             f"job_id='{busy}') first")}
 
     _ATJOB_SEQ[0] += 1
     job_id = f"at{_ATJOB_SEQ[0]:04d}"
@@ -285,7 +292,10 @@ async def at_start(ctx, *, c, view: str, owner: str, name: str,
             "timeout_s": int(timeout_s or 300),
         },
         "task": None,
-        "arm_result": None,
+        "arm": None,            # ids of what is armed, as soon as it is
+        "arm_result": None,     # the driver's return value
+        "wait_s": float(wait_s or 0.0),
+        "ctx": ctx, "client": c,
     }
     _ATJOBS[job_id] = job
     # Trim registry if we'd blow the cap.
@@ -327,35 +337,36 @@ async def at_start(ctx, *, c, view: str, owner: str, name: str,
             job["error"] = f"{type(exc).__name__}: {exc}"
         finally:
             job["finished_ts"] = time.time()
-            try:
-                await _watchdog_kick_stop(c, job)
-            except Exception:
-                pass
+            if job.get("disarm_error") or job.get("detach_error"):
+                sessions_of(ctx).let_lapse(view)
+            sessions_of(ctx).poke(view)
 
     job["task"] = asyncio.create_task(_run(), name=f"pry-at-{job_id}")
-    # Kick the watchdog AFTER the task is live, so a crash before the
-    # DR is armed still rings the slot (the watchdog's goal is a dead
-    # DR after our death, not a dead DR inside a race window).
-    await _watchdog_kick_start(ctx, c, job_id)
-    # Give the driver a tick to report its arm result before we return
-    # (so the envelope can carry watch_cookie / bp_id / slot /
-    # hvci_fallback — plan §4 wants them in the start envelope).
-    for _ in range(50):
-        if job.get("arm_result") is not None:
-            break
-        if job["state"] != "running":
-            break
-        await asyncio.sleep(0.01)
-    arm = job.get("arm_result") or {}
+    # Wait for the driver to arm before we return, so the envelope can carry
+    # watch_cookie / bp_id / slot / hvci_fallback (plan §4) and a refusal or
+    # arm failure is the start's own answer.
+    await _wait_armed(job)
+    arm = {**(job.get("arm") or {}), **(job.get("arm_result") or {})}
     env = {"ok": True, "job_id": job_id, "driver_used": driver_used,
            "state": job["state"],
            "hint": ("poll with debug_manage(action='access_trace_status', "
                     f"job_id='{job_id}') or stop with "
                     f"action='access_trace_stop'")}
-    if arm.get("ok") is False:
+    if arm.get("ok") is False or job["state"] == "error":
         env["ok"] = False
         env["kind"] = arm.get("kind") or "arm_failed"
-        env["error"] = arm.get("error")
+        env["error"] = arm.get("error") or job.get("error")
+        env.update({k: arm[k] for k in ("hint", "held_by", "since_iso",
+                                        "waited_s", "pid", "resource")
+                    if k in arm})
+    elif job.get("arm"):
+        env["if_orphaned"] = (
+            "nothing to do: if the orchestrator or link dies, the agent "
+            "disarms it within 45 s"
+            if sessions_of(ctx).renewing(view) and await lease_version(c)
+            else _left_behind(job))
+    if job.get("warning"):
+        env["warning"] = job["warning"]
     if "watch_cookie" in arm:
         env["watch_cookie"] = int(arm.get("watch_cookie") or 0)
     if "bp_id" in arm:
@@ -406,7 +417,7 @@ def at_status(*, job_id: str, limit: int, offset: int,
 
 async def at_cancel(ctx, *, c, job_id: str) -> dict[str, Any]:
     """``access_trace_stop``. Cancels the driver task, which triggers
-    the driver's own ``finally`` disarm path; also disarms the watchdog.
+    the driver's own ``finally`` disarm path.
     """
     if not job_id:
         return {"ok": False, "kind": "bad_arg",
@@ -420,20 +431,91 @@ async def at_cancel(ctx, *, c, job_id: str) -> dict[str, Any]:
                 "note": "already finished"}
     task = job.get("task")
     if task is not None and not task.done():
-        task.cancel()
-        try:
-            await asyncio.wait_for(task, timeout=2.0)
-        except (asyncio.CancelledError, asyncio.TimeoutError):
-            pass
-    job["state"] = "cancelled"
-    await _watchdog_kick_stop(c, job)
-    return {"ok": True, "job_id": job_id, "state": "cancelled"}
+        # Cancel once, and only after the arm calls have answered: a second
+        # cancel would interrupt the disarm, one during arming loses the id.
+        await _wait_armed(job)
+        if not job.get("stopping"):
+            job["stopping"] = True
+            task.cancel()
+        # asyncio.wait, unlike wait_for, never cancels the task on timeout.
+        await asyncio.wait({task}, timeout=_STOP_WAIT_S)
+        if not task.done():
+            return {"ok": True, "job_id": job_id, "state": job["state"],
+                    "note": ("the disarm is still running; poll "
+                             "access_trace_status")}
+    if job["state"] == "running":
+        job["state"] = "cancelled"
+    out = {"ok": True, "job_id": job_id, "state": job["state"]}
+    out.update({k: job[k] for k in ("disarm_error", "detach_error")
+                if job.get(k)})
+    if len(out) > 3:
+        out["cleanup_hint"] = _left_behind(job)
+    return out
 
 
 def at_jobs() -> dict[str, Any]:
     """``access_trace_list``. Mirrors ``script_manage.jobs`` output."""
     rows = [_env(j) for j in reversed(_ATJOBS.values())]
     return {"ok": True, "count": len(rows), "jobs": rows}
+
+
+def running_jobs(ctx, view: str | None = None,
+                 owner: str | None = None) -> list[dict]:
+    return [j for j in _ATJOBS.values()
+            if j.get("ctx") is ctx and j["state"] == "running"
+            and (view is None or j["view"] == view)
+            and (owner is None or j["owner"] == owner)]
+
+
+def running_clients(ctx, view: str) -> list:
+    """The clients that running traces on *view* will disarm through."""
+    return list({id(j["client"]): j["client"]
+                 for j in running_jobs(ctx, view)}.values())
+
+
+async def stop_traces(ctx, *, view: str | None = None,
+                      owner: str | None = None, reason: str,
+                      rpc: bool = True, budget_s: float = 5.0) -> list[str]:
+    """End *ctx*'s running traces (all, or a view's / an owner's) because the
+    view rebooted or is being released, or the server is shutting down.
+    ``rpc=False``: the agent holding the session is gone, so cleanup stays
+    local. Waits at most *budget_s*; returns the job ids."""
+    jobs = running_jobs(ctx, view, owner)
+    deadline = time.monotonic() + budget_s
+    # a self-healing RPC can get here from inside a trace: never wait on it.
+    current = asyncio.current_task()
+    for job in jobs:
+        job["ended_by"] = reason
+        job["no_rpc"] = not rpc
+    # a cancel while arming loses the id of what was armed
+    while rpc and time.monotonic() < deadline and any(
+            not j.get("arm") and not j["task"].done() for j in jobs):
+        await asyncio.sleep(0.01)
+    for job in jobs:
+        task = job["task"]
+        if task is not current and not task.done() and not job.get("stopping"):
+            job["stopping"] = True
+            task.cancel()
+    waiting = {j["task"] for j in jobs
+               if j["task"] is not current and not j["task"].done()}
+    if waiting:
+        await asyncio.wait(waiting,
+                           timeout=max(0.0, deadline - time.monotonic()))
+    for job in jobs:
+        if rpc and job["task"] is not current and not job["task"].done():
+            _log.warning("access_trace %s is still cleaning up (%s); if it "
+                         "is cut off: %s", job["job_id"], reason,
+                         _left_behind(job))
+    return [j["job_id"] for j in jobs]
+
+
+def running_dbgeng_pid(job_id: str) -> int:
+    """Pid whose debug lease a running dbgeng trace holds, else 0."""
+    job = _ATJOBS.get(job_id)
+    if (job is None or job["driver_used"] != "dbgeng"
+            or job["state"] != "running"):
+        return 0
+    return int(job["params"]["pid"])
 
 
 # Test helpers ------------------------------------------------------

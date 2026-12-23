@@ -31,7 +31,6 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
-
 # Section-name heuristics. Case-insensitive; checked against ``name``
 # field on each mismatch row (populated by the C++ side) or against the
 # section layout the caller passes in.

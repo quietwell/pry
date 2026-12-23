@@ -213,8 +213,7 @@ async def test_signer_shape_parity_identical_rows() -> None:
     same semantics") is satisfied when the two views emit the same
     column names and the same classification bucket for a given input.
     """
-    from pry.mcp.tools.mem.modules import (_SIG_COLS, _apply_sig_cols,
-                                               _empty_sig_cols)
+    from pry.mcp.tools.mem.modules import _SIG_COLS, _apply_sig_cols, _empty_sig_cols
 
     base_row_umagent = {"name": "ntoskrnl.exe",
                          "path": r"C:\Windows\System32\ntoskrnl.exe"}

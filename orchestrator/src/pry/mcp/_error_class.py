@@ -32,7 +32,8 @@ _EXACT: dict[str, str] = {
     "bad_arg": "bad_arg", "unknown_action": "bad_arg",
     "unknown_kwarg": "bad_arg", "kwarg_collision": "bad_arg",
     "invalid_parameter": "bad_arg", "invalid_address": "bad_arg",
-    "ambiguous_target": "bad_arg", "moved": "bad_arg",
+    "ambiguous_target": "bad_arg", "ambiguous_module": "bad_arg",
+    "moved": "bad_arg",
     "removed_action": "bad_arg", "cidr_too_broad": "bad_arg",
     "too_wide": "bad_arg", "too_many_vas": "bad_arg",
     "too_many_instances": "bad_arg", "would_exceed": "bad_arg",
@@ -57,6 +58,7 @@ _EXACT: dict[str, str] = {
     "feature_unavailable": "unavailable", "not_implemented": "unavailable",
     "not_supported": "unavailable", "wave_3_pending": "unavailable",
     "pdb_missing": "unavailable", "pdb_layout_missing": "unavailable",
+    "symbols_unavailable": "unavailable", "unsupported_build": "unavailable",
     "udt_details_unavailable": "unavailable", "no_session": "unavailable",
     "ida_backend_dead": "unavailable", "pending_boot": "unavailable",
     "not_ready": "unavailable", "pid_lookup_unavailable": "unavailable",
@@ -67,6 +69,7 @@ _EXACT: dict[str, str] = {
     # A missing optional dependency is a setup fact, not a bug: the
     # generic `_absent` suffix has no rule, so name it here.
     "yara_absent": "unavailable",
+    "desktop_locked": "unavailable", "window_minimized": "unavailable",
     # The prerequisite (a complete, still-held function inventory) is
     # missing — same shape as not_ready, and explicitly NOT retryable:
     # the identical call cannot succeed, it needs refresh=true or a

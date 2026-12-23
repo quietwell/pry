@@ -7,12 +7,12 @@ list-returning actions.
 """
 from __future__ import annotations
 
+import difflib
 import re
 from typing import Any, Iterable
 
 from .build import envelope_ok
 from .opts import resolve_kind, resolve_limit
-
 
 # The opaque ``next_cursor`` we emit is ``"offset:N"``. Decode it here so a
 # caller can hand the echoed cursor straight back as ``cursor=...`` instead of
@@ -126,8 +126,8 @@ def _hex_row_match(row: Any, needle: str) -> bool:
 
 def _filter_rows(rows: list, spec: Any) -> list:
     """Filter `rows` by a substring/predicate spec. Str -> substring match
-    over `str(row)`. Dict -> AND of {field: needle} where needle can be a
-    plain value (equality) or a compiled regex."""
+    over `str(row)`. Dict -> AND of {field: needle}: a number equals the
+    field, a compiled regex searches it, anything else is a substring of it."""
     if not spec:
         return rows
     if isinstance(spec, str):
@@ -141,11 +141,24 @@ def _filter_rows(rows: list, spec: Any) -> list:
         for k, v in spec.items():
             if isinstance(v, _re.Pattern):
                 preds.append(lambda r, k=k, v=v: bool(v.search(str(r.get(k, "")))))
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                preds.append(lambda r, k=k, n=v: _is_number(r.get(k), n))
             else:
                 needle = str(v).lower()
                 preds.append(lambda r, k=k, n=needle: n in str(r.get(k, "")).lower())
         return [r for r in rows if all(p(r) for p in preds)]
     return rows
+
+
+def _is_number(cell: Any, number: float) -> bool:
+    """Whether a field is this number, written out or not: ``4``, ``'4'``,
+    ``'0x4'``."""
+    if isinstance(cell, str):
+        try:
+            cell = int(cell, 0)
+        except ValueError:
+            return cell == str(number)
+    return cell == number
 
 
 def _project(row: Any, fields: list[str]) -> Any:
@@ -185,9 +198,12 @@ def list_envelope(
     ``items_key`` renames the payload list for a verb whose established
     response names it something else (``hits``, ``artifacts``).
     """
+    fields = [f for f in (fields or ()) if f]
     warnings = [str(w) for w in (warnings or []) if w]
     warnings += unknown_fields_warning(rows, fields)
     warnings += empty_fields_warning(rows, fields)
+    bad_filter = unknown_filter_warning(rows, filter)
+    warnings += bad_filter
     items, count, total, next_offset, truncated = apply_page_opts(
         rows, tool=tool, action=action,
         limit=limit, offset=offset, cursor=cursor, fields=fields, filter=filter,
@@ -205,7 +221,7 @@ def list_envelope(
         # Opaque cursor — we only encode `offset:N` for now, but future
         # spilled-list follow-up may replace it with a sha256 pointer.
         next_cursor = f"offset:{next_offset}"
-    return envelope_ok(
+    env = envelope_ok(
         data,
         kind=resolve_kind(tool, action, kind),
         tool=tool, action=action,
@@ -215,6 +231,50 @@ def list_envelope(
         next_cursor=next_cursor,
         warnings=warnings,
     )
+    # Notes for ``finalize``, which removes the key. Coverage is set by the
+    # caller after this returns, so it cannot be adjusted here.
+    shaping: dict[str, Any] = {}
+    if fields:
+        shaping["projected"] = True
+    if bad_filter:
+        shaping["coverage_limit"] = "unknown_filter_key"
+    if shaping:
+        env["_shaping"] = shaping
+    return env
+
+
+def unknown_filter_warning(rows: list, spec: Any) -> list[str]:
+    """A warning when a dict ``filter=`` names a key no row has. Such a
+    predicate matches nothing, which reads as "there is no such row"
+    (``{'name': ...}`` on rows keyed ``image_name``). Every row is checked,
+    since a column may be left out where it is empty; no rows -> no warning.
+    """
+    if not isinstance(spec, dict) or not spec:
+        return []
+    keys: set[str] = set()
+    for r in rows:
+        if isinstance(r, dict):
+            keys.update(r)
+    unknown = [k for k in spec if k not in keys]
+    if not keys or not unknown:
+        return []
+    near = [f"{k!r} -> {c!r}" for k in unknown
+            if (c := _closest_column(str(k), keys))]
+    hint = f" (closest: {', '.join(near)})" if near else ""
+    return [f"filter= key(s) {unknown} are not on any row, so nothing can "
+            f"match them{hint}; available: {sorted(keys)}"]
+
+
+def _closest_column(name: str, keys: set[str]) -> str:
+    """``name`` -> ``image_name``: a column containing the word first, else
+    the nearest spelling."""
+    low = name.lower()
+    containing = sorted((k for k in keys if low and low in k.lower()),
+                        key=lambda k: (len(k), k))
+    if containing:
+        return containing[0]
+    near = difflib.get_close_matches(name, sorted(keys), n=1, cutoff=0.6)
+    return near[0] if near else ""
 
 
 def unknown_fields_warning(rows: list, fields: Iterable[str]) -> list[str]:
@@ -269,5 +329,4 @@ def empty_fields_warning(rows: list, fields: Iterable[str]) -> list[str]:
     if not blank:
         return []
     return [f"fields= {blank} exist but are empty on every returned row "
-            "(the column is real; the rows have no value for it) — the "
-            "compact row rendering omits empty values"]
+            "(the column is real; the rows have no value for it)"]

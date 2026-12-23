@@ -254,6 +254,10 @@ std::string DbgSession::RunOnEngine(std::function<std::string()> f)
 
 void DbgSession::Shutdown()
 {
+    // Windows ends a debugged process with its debugger: let go of it first.
+    if (active_) {
+        Release();
+    }
     shutdown_ = true;
     {
         std::lock_guard<std::mutex> lk(qm_);
@@ -638,7 +642,7 @@ std::string DbgSession::WaitForStop(UINT32 timeoutMs, StopInfoRec* out)
                     + std::chrono::milliseconds(timeoutMs);
     for (;;) {
         auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
+        if (now >= deadline || releaseWaits_) {
             break;
         }
         auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();

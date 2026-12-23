@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -25,7 +25,6 @@ from pry.audit import (
 )
 from pry.config import PryConfig
 from pry.session import Session
-
 
 # ---------------------------------------------------------------------------
 # E-2a — writer behavior
@@ -278,7 +277,7 @@ def test_e_2c_persistent_true_reads_audit_sink(tmp_path, monkeypatch):
         data = env.get("data") or {}
         assert data.get("persistent") is True
         assert data.get("count") == 3
-        methods = [r.get("action") for r in data.get("ops", [])]
+        methods = [r.get("action") for r in data.get("items", [])]
         assert methods == ["read", "add", "read"]
 
     asyncio.run(go())
@@ -311,7 +310,7 @@ def test_e_2c_persistent_filter_by_method_and_owner(tmp_path, monkeypatch):
         env = _flat(result)
         data = env.get("data") or {}
         assert data.get("count") == 1
-        row = data["ops"][0]
+        row = data["items"][0]
         assert row["tool"] == "memory_manage"
         assert row["owner"] == "peer-B"
 

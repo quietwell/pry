@@ -17,7 +17,6 @@ import pytest
 from pry.mcp._error_enrich import classify, enrich_error
 from pry.mcp.error_maps import KNOWN_KINDS, is_known_kind
 
-
 # --------------------------------------------------------------------------- #
 # F-2a — schema_mismatch / schema_missing_field classifier
 # --------------------------------------------------------------------------- #

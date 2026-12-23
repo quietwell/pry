@@ -19,7 +19,9 @@ from ..._decode_enums import decode_mem_state, decode_protect, vad_mem_type
 from .._runtime.envelope import _envelope_err, _envelope_ok, _list_envelope
 from .._runtime.response import _decode_list, _hexify_dict
 from .._runtime.row_filters import (
-    FilterError, REGION_FILTER_KEYS, _apply_region_filter,
+    REGION_FILTER_KEYS,
+    FilterError,
+    _apply_region_filter,
 )
 
 _MEM_TYPE_LABEL = {0x20000: "private", 0x40000: "mapped", 0x1000000: "image"}

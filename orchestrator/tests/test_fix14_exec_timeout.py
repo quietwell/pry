@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import json as _json
 
-from test_exec_background import _ExecFake, _build_ctx_and_server, _call
+from test_exec_background import _build_ctx_and_server, _call, _ExecFake
 
 from pry.caller import CLIENT_ID
 from pry.mcp.tools.exec_ import _run_outer_deadline

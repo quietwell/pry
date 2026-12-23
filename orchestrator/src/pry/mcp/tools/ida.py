@@ -10,12 +10,13 @@ Every symbol the closure closes over is re-exported by ``.common`` —
 
 from __future__ import annotations
 
-from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
-from .context import Context
+from .. import _coverage
+
 # Part 3 evidence envelope (detail=/retention) — passthrough actions only.
 from ..evidence.store import split_detail as _ev_split_detail
 from ..evidence.store import with_evidence as _ev_with
-from .. import _coverage
+from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
+from .context import Context
 from .follow import (  # noqa: F401 — file_manage closure calls these directly
     _auto_key,
     _auto_kick_start,
@@ -27,7 +28,6 @@ from .follow import (  # noqa: F401 — file_manage closure calls these directly
     _follow_start,
     _follow_stop,
 )
-
 
 # Passthrough shim verbs whose results carry decompiler coverage
 # (decompile + xref per the provenance/coverage plan).
@@ -73,14 +73,14 @@ _IDA_ACTION_HELP = {
     "open_status": {"one_liner": "poll an async open",
                     "key_args": "name",
                     "example": "ida_manage(action='open_status', "
-                                "name='big.sys')"},
+                                "name='big')"},
     "apply_pdb": {"one_liner": "re-apply and verify the cached PDB on a "
                                "live session; fall back to dbghelp names",
                   "key_args": "name",
-                  "example": "ida_manage(action='apply_pdb', name='udwm.dll')"},
+                  "example": "ida_manage(action='apply_pdb', name='udwm')"},
     "close": {"one_liner": "close an IDA session",
               "key_args": "name, force",
-              "example": "ida_manage(action='close', name='x.sys')"},
+              "example": "ida_manage(action='close', name='x')"},
     "list": {"one_liner": "list open sessions + available bridge tools",
              "key_args": "none",
              "example": "ida_manage(action='list')"},
@@ -92,15 +92,18 @@ _IDA_ACTION_HELP = {
                            "one-liners",
               "key_args": "none",
               "example": "ida_manage(action='tools')"},
-    "health": {"one_liner": "probe shim/backend liveness (no db open)",
+    "health": {"one_liner": "probe shim liveness (no db open)",
                "key_args": "none",
                "example": "ida_manage(action='health')"},
     "dump_layout": {"one_liner": "dump struct/enum layout into the "
                                  "orchestrator's pdb_layout_cache "
                                  "(feeds symbols_manage layout verbs)",
-                    "key_args": "args_json={\"names\":[...]}",
+                    "key_args": "args_json (module, build_id, types = "
+                                "JSON-list text)",
                     "example": "ida_manage(action='dump_layout', "
-                               "args_json='{\"names\":[\"_EPROCESS\"]}')"},
+                               "args_json={'module': 'ntoskrnl.exe', "
+                               "'build_id': '26100', "
+                               "'types': '[\"_EPROCESS\"]'})"},
     "ida_log": {"one_liner": "tail the idalib shim log",
                 "key_args": "args_json (lines)",
                 "example": "ida_manage(action='ida_log')"},
@@ -108,8 +111,9 @@ _IDA_ACTION_HELP = {
                                     "job (slow calls auto-promote anyway)",
                       "key_args": "name, args_json (tool, args_json)",
                       "example": ("ida_manage(action='ida_job_start', "
-                                  "args_json={'tool': 'decompile', "
-                                  "'args_json': '{}'})")},
+                                  "args_json={'tool': 'decompile_function', "
+                                  "'args_json': "
+                                  "'{\"address\": \"0x140001000\"}'})")},
     "ida_job_status": {"one_liner": "poll a background job",
                        "key_args": "args_json (job_id)",
                        "example": ("ida_manage(action='ida_job_status', "
@@ -134,7 +138,7 @@ _IDA_ACTION_HELP = {
                      "declare_c_type, ...)",
         "key_args": "args_json — per-tool args (see action='schemas')",
         "example": "ida_manage(action='decompile', "
-                   "args_json='{\"func\":\"0x140001000\"}')"},
+                   "args_json='{\"address\":\"0x140001000\"}')"},
 }
 
 
@@ -276,7 +280,10 @@ def register(mcp, ctx: Context) -> None:
                 elif action == "close":
                     _register_ida_close(ctx, resolved_name or name)
                 elif action not in ("list", "schemas", "tools", "open_status",
-                                    "ida_log", "ida_job_status", "ida_job_list",
+                                    "health", "log", "job_start",
+                                    "job_status", "job_list", "job_cancel",
+                                    "result", "ida_log", "ida_job_status",
+                                    "ida_job_list",
                                     "ida_job_cancel", "ida_result",
                                     "ida_job_start"):
                     _register_ida_action(ctx, resolved_name or name, action, call_args)

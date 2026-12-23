@@ -9,8 +9,9 @@
 //     +0x018 StartingVpn u32, +0x01c EndingVpn u32 (inclusive)
 //     +0x020 StartingVpnHigh u8, +0x021 EndingVpnHigh u8, +0x022 CommitChargeHigh u8
 //     +0x030 u.LongFlags u32: VadType bits 4..6, Protection bits 7..11
-//     +0x034 u1.LongFlags1 u32: CommitCharge bits 0..30, MemCommit bit 31
-//            (22000+; the whole word was previously read as commit charge)
+//            PrivateMemory bit 21; private VADs only (u.PrivateVadFlags,
+//            _MM_PRIVATE_VAD_FLAGS): MemCommit bit 25
+//     +0x034 CommitCharge u32 (the whole word; there is no _MMVAD_FLAGS1)
 // PsGetProcessVadRoot is NOT exported on 24H2+ — read EPROCESS.VadRoot via the
 // build-keyed offset (dynamic resolution first for older builds).
 
@@ -29,8 +30,6 @@
 #define PRY_VAD_FLAG_PROT_SHIFT 7
 #define PRY_VAD_FLAG_PROT_MASK  0x1F
 
-#define PRY_VAD_COMMIT_MASK     0x7FFFFFFFu // CommitCharge:31 (bit 31 is MemCommit)
-
 #define PRY_VAD_MAX_ENTRIES 8192
 #define PRY_VAD_MAX_DEPTH 128
 
@@ -42,21 +41,31 @@
 //                    newer ones (bit 21). MUST be verified per build with
 //                    `dt nt!_MMVAD_FLAGS` on the lab kernel; a wrong bit makes
 //                    PRY_VAD_F_PRIVATE report garbage.
-//   MemCommitBit     bit index of _MMVAD_FLAGS1.MemCommit inside u1.LongFlags1
-//                    (+0x34). CommitCharge:31 / MemCommit:1 on 22000+, so the
-//                    commit charge is masked to the low 31 bits.
+//   MemCommitOff/Bit where MemCommit lives. 26100+: bit 25 of u.LongFlags
+//                    (+0x30, _MM_PRIVATE_VAD_FLAGS). Older layouts: bit 31 of
+//                    u1.LongFlags1 (+0x34, _MMVAD_FLAGS1). Only read for
+//                    private VADs: in a shared VAD's flags bit 25 is undefined.
+//   CommitMask       CommitCharge bits of the +0x34 word: all 32 on 26100+,
+//                    the low 31 where bit 31 is MemCommit.
 // The protection index -> Win32 decode lives in comm/abi/vad_prot.h
 // (PryVadMmProtectToWin32). The VAD protection is the ALLOCATION-time one.
 typedef struct _PRY_VAD_LAYOUT {
     UINT32 EprocVadRootOff;
     UINT32 PrivateMemoryBit;
+    UINT32 MemCommitOff;
     UINT32 MemCommitBit;
+    UINT32 CommitMask;
 } PRY_VAD_LAYOUT;
 
-// 26100/26200: VadRoot verified live; PrivateMemory/MemCommit bits UNVERIFIED
-static const PRY_VAD_LAYOUT PryVadLayout_26100 = { 0x558, 21, 31 };
+// 26100/26200: VadRoot verified live; flag bits and CommitCharge from the
+// ntkrnlmp PDB (GUID C29EBFB06B78B3C020DCA66D99713F9E, age 1)
+static const PRY_VAD_LAYOUT PryVadLayout_26100 = {
+    0x558, 21, PRY_VAD_FLAGS_OFF, 25, 0xFFFFFFFFu
+};
 // 22000-22621: all fields UNVERIFIED - check with kd
-static const PRY_VAD_LAYOUT PryVadLayout_Legacy = { 0x7C8, 20, 31 };
+static const PRY_VAD_LAYOUT PryVadLayout_Legacy = {
+    0x7C8, 20, PRY_VAD_COMMIT_OFF, 31, 0x7FFFFFFFu
+};
 
 static const PRY_VAD_LAYOUT* PryVadLayoutForBuild(VOID)
 {
@@ -158,7 +167,7 @@ NTSTATUS PryVadList(_In_ UINT64 Pid, _Out_writes_bytes_(CapacityBytes) PVOID Buf
                 node = *(PVOID*)((PUCHAR)node + PRY_VAD_LEFT_OFF);
             } else {
                 UINT64 vpnStart, vpnEnd, commit;
-                UINT32 flags, flags1, ext;
+                UINT32 flags, ext;
 
                 node = stack[--sp];
                 vpnStart = *(UINT32*)((PUCHAR)node + PRY_VAD_START_VPN_OFF) |
@@ -166,15 +175,14 @@ NTSTATUS PryVadList(_In_ UINT64 Pid, _Out_writes_bytes_(CapacityBytes) PVOID Buf
                 vpnEnd = *(UINT32*)((PUCHAR)node + PRY_VAD_END_VPN_OFF) |
                          ((UINT64)*(UCHAR*)((PUCHAR)node + PRY_VAD_END_HIGH_OFF) << 32);
                 flags = *(UINT32*)((PUCHAR)node + PRY_VAD_FLAGS_OFF);
-                flags1 = *(UINT32*)((PUCHAR)node + PRY_VAD_COMMIT_OFF);
-                commit = (flags1 & PRY_VAD_COMMIT_MASK) |
+                commit = (*(UINT32*)((PUCHAR)node + PRY_VAD_COMMIT_OFF) & layout->CommitMask) |
                          ((UINT64)*(UCHAR*)((PUCHAR)node + PRY_VAD_COMMIT_HIGH_OFF) << 32);
                 ext = PRY_VAD_F_EXT_VALID;
                 if ((flags >> layout->PrivateMemoryBit) & 1) {
                     ext |= PRY_VAD_F_PRIVATE;
-                }
-                if ((flags1 >> layout->MemCommitBit) & 1) {
-                    ext |= PRY_VAD_F_MEM_COMMIT;
+                    if ((*(UINT32*)((PUCHAR)node + layout->MemCommitOff) >> layout->MemCommitBit) & 1) {
+                        ext |= PRY_VAD_F_MEM_COMMIT;
+                    }
                 }
                 if (vpnEnd >= vpnStart) {
                     if (cap && written < cap && out) {

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ....session.boot_monitor import claim_boot_notice, public_notice
+from .._runtime.guard import _dump_summary
 from ..common import *  # noqa: F401,F403 — closure helpers (_j, _guard, ...)
 
 
@@ -23,11 +25,7 @@ async def do_timeline(ctx, *, name: str, since_iso: str, until_iso: str,
     # fresh minidumps. Windowed by since_iso/until_iso when
     # the caller passes them; defaults to the current ring.
     import datetime as _dt
-    try:
-        view = ctx.session.resolve_view_name(name) if name \
-            else ctx.session.primary
-    except Exception:
-        view = ctx.session.primary
+    view = ctx.session.resolve_view_name(name)
     events: list[dict[str, Any]] = []
 
     def _parse_iso(s: str) -> float:
@@ -101,16 +99,22 @@ async def do_timeline(ctx, *, name: str, since_iso: str, until_iso: str,
     pending = ctx.session.pending_boot_notices.get(view)
     if pending:
         boot_ms = int(pending.get("boot_epoch_ms") or 0)
+        notice = public_notice(pending)
+        if pending.get("minidump") is not None:
+            notice["minidump"] = _dump_summary(pending["minidump"])
         events.append({
             "ts": boot_ms / 1000.0 if boot_ms else 0.0,
             "kind": "boot_notice",
-            "notice": dict(pending),
+            "notice": notice,
         })
     # Sort newest-first, cap.
     events.sort(key=lambda e: float(e.get("ts") or 0),
                 reverse=True)
     cap = int(samples) if samples else 100
     events = events[:cap]
+    if pending and any(e["kind"] == "boot_notice" for e in events):
+        # shown here, so the one-line alert need not repeat it
+        claim_boot_notice(pending, "alert")
     return _j({
         "ok": True,
         "action": "timeline",

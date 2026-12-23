@@ -21,8 +21,10 @@ newline, so regeneration is byte-idempotent.
 
 from __future__ import annotations
 
+import atexit
 import importlib
 import json
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -95,9 +97,9 @@ TOOL_PURPOSE: dict[str, str] = {
     'bp_manage':
         'add / remove / enable / disable / list for software (int3 via dbgeng) and hardware (DR0–3 via the driver, per-thread or `global`) breakpoints; events drains hw-BP hits (kernel int1 hook, DbgEng debug-port fallback for user-space bps).',
     'exec_manage':
-        "run_exe (args_list for quoting-safe args), run_cmd, run_powershell (script_b64 for -EncodedCommand), run_script (upload local_path / inline script=, shell auto-detect); background=true detaches any run_* verb; run_detached + detached_status / detached_tail / detached_kill / detached_follow for anything that can hang; persistent shells (start_shell / write_console / read_console / stop_shell / shells); call (synchronous in-context function call, gated by `security.allow_function_call`). Process kill / suspend / resume live on process_manage.",
+        "run_exe (args_list for quoting-safe args), run_cmd, run_powershell (script_b64 for -EncodedCommand), run_script (upload local_path / inline script=, shell auto-detect; inline text is kept in the scratchpad for a while and can be run again by its `script_file` name); background=true detaches any run_* verb; run_detached + detached_status / detached_tail / detached_kill / detached_follow for anything that can hang; run_as='user' or 'user_elevated' on every run verb (the logged-in user and their desktop instead of SYSTEM); sleep; persistent shells (start_shell / write_console / read_console / stop_shell / shells); call (synchronous in-context function call, gated by `security.allow_function_call`). Process kill / suspend / resume live on process_manage.",
     'file_manage':
-        "upload / download (recursive=true mirrors a remote dir tree into artifacts/downloads/), read (inline ranged file bytes, decode=, side='orchestrator' for artifacts), dump_module (user + kernel PE dumps), hash, list_dir (remote FS), delete, yara, tail, follow_start / follow_poll / follow_stop / follow_list (streamed `tail -f`); orchestrator-side artifacts: read_artifact, grep_artifact, list_artifacts, ingest (local file → artifacts/).",
+        "upload / download (recursive=true mirrors a remote dir tree into artifacts/downloads/), read (inline ranged file bytes, decode=, side='orchestrator' for artifacts), dump_module (user + kernel PE dumps), hash, list_dir (remote FS), delete, yara, tail, search (regex over remote files), wait (for a file or a log line), follow_start / follow_poll / follow_stop / follow_list (streamed `tail -f`); orchestrator-side artifacts: read_artifact, grep_artifact, list_artifacts, ingest (local file → artifacts/).",
     'ida_manage':
         'Headless idalib-mcp sessions: open, open_async, open_status, apply_pdb, list, close, schemas; shim extensions create_function, exec_idapython, idb_save, ida_status, ida_log, get_struct_member; every other action forwards verbatim as an idalib-mcp tool name.',
     'ghidra_manage':
@@ -105,7 +107,7 @@ TOOL_PURPOSE: dict[str, str] = {
     'emulate_manage':
         'CPU-emulation sessions (speakeasy default, unicorn escape hatch; codegen extra): create, load_shellcode / load_pe, run, step, regs / set_regs, mem_read / mem_write / map / unmap, hook_add / hook_remove, snapshot / restore, seed_from_target, list, close.',
     'bin_manage':
-        'Static binary analysis without IDA — artifact `path`/`sha256` or a live module image (`source="memory"`). Parse: info, sections, imports, exports, hashes, imphash, sec, caps. Byte surface: strings, iocs, entropy, scan (built-in signatures), pattern_scan (IDA-style wildcard byte pattern over the artifact itself — hits located by file offset / RVA / VA / section; the live-memory twin is memory_manage pattern_scan). Engine: funcs, disasm_func, cfg, xrefs, paths, callgraph — images over ~512 KiB exec background the inventory build (`analyze`, `analyze_status`, `analyze_list`; re-issue once `ready` and it hits the warm cache, and if that cache aged out the re-issue says `analysis_incomplete` instead of queueing another build). Recovery is seeded from .pdata + exports + entry, so on an image with no exception directory a small function count means not-reached, not not-present. Drivers: irp_surface, ioctl_surface. Plus audit, diff, pseudo and the ROP passes gadgets, gadget_check, chain_check.',
+        'Static binary analysis without IDA — artifact `path`/`sha256` or a live module image (`source="memory"`). Parse: info, sections, imports, exports, hashes, imphash, sec, caps. Byte surface: strings, iocs, entropy, scan (built-in signatures), pattern_scan (IDA-style wildcard byte pattern over the artifact itself — hits located by file offset / RVA / VA / section; the live-memory twin is memory_manage pattern_scan). Engine: funcs, disasm_func, cfg, xrefs, paths, callgraph — images over 4 MiB of code background the inventory build (`analyze`, `analyze_status`, `analyze_list`; re-issue once `ready` and it hits the warm cache, and if that cache aged out the re-issue says `analysis_incomplete` instead of queueing another build). Recovery is seeded from .pdata + exports + entry, so on an image with no exception directory a small function count means not-reached, not not-present. cfg and pseudo follow the switches whose jump table is proven. Drivers: irp_surface (handlers, proven or heuristic), ioctl_surface (codes per handler; `partial` says what was not read). Plus audit, diff, pseudo and the ROP passes gadgets, gadget_check, chain_check.',
     'reconstruct_manage':
         'Reconstruct-and-verify one function: compile a C reconstruction into a DLL (host MSVC or clang-cl, x64 or x86; gated by `security.allow_host_compile`), then verify it against the original under Unicorn — explicit + boundary + coverage-guided inputs, every declared output compared, the original\'s block coverage reported. toolchains, compile, call (one run, no gate), verify. A pass is bounded by its inputs and coverage.',
     'symbols_manage':
@@ -133,7 +135,7 @@ TOOL_PURPOSE: dict[str, str] = {
     'dump_manage':
         "Kernel/usermode crash-dump triage without leaving MCP: `latest` pulls the newest `C:\\Windows\\Minidump\\*.dmp` off the target and parses it (bugcheck code+name, the 4 params, context, stack qwords — resolved to module!sym+off when the dump is same-boot-fresh); `parse` takes a local `path`, an artifact-store `sha256`, or a `remote_path` pulled first. Pry-watchdog bugchecks self-identify (`fired_by='pry_watchdog'`).",
     'process_manage':
-        "Process inventory: list / get / mitigations (or `verify_mitigations=True` on list) / hidden / kill / suspend / resume.",
+        "Process inventory: list / get / mitigations (or `verify_mitigations=True` on list) / hidden / wait; kill / suspend / resume by pid or exact image name.",
     'thread_manage':
         "Thread inventory: list / get / stack (kernel+user frame walk) plus one verb per ThreadInspect column — wait / irp (kernel view) and impersonation / com / rpc / power / fiber (user view); `include_*` kwargs on `list` add the same columns to every row.",
     'module_manage':
@@ -143,9 +145,9 @@ TOOL_PURPOSE: dict[str, str] = {
     'kernel_manage':
         "Kernel structures: pool_scan (pool tag / content scan), idt, struct_read (named struct, decoded). Not generic kernel memory — use memory_manage(space='kernel') for raw bytes.",
     'memory_manage':
-        "Memory R/W + address-space + scan/forensics surface: read / write / alloc / free / protect, vad / heaps / heap_info, pattern & value scans (scan_start + scan_*, next_scan), pointer maps / pointer scans, dissect / dissect_compare / heap_attrib, walk_list, follow_chain, leak_scan, watch, disasm / assemble. resolve takes module!symbol via a local image's PDB or, failing that, the live module's export table. inject on a 32-bit (WOW64) target runs only with direct_entry=true (the x64 marshalling stub cannot execute there) and is refused up front otherwise, before anything is allocated. Verbs with a canonical home elsewhere answer with a `moved` pointer.",
+        "Memory R/W + address-space + scan/forensics surface: read / write / alloc / free / protect, vad / heaps / heap_info / heap_attrib (the heap block behind an address), pattern & value scans (scan_start + scan_*, next_scan), pointer maps / pointer scans, dissect / dissect_compare, walk_list, follow_chain, leak_scan, watch, disasm / assemble. resolve takes module!symbol via a local image's PDB or, failing that, the live module's export table. inject on a 32-bit (WOW64) target runs only with the default direct_entry option (the x64 marshalling stub cannot execute there) and is refused up front otherwise, before anything is allocated. Per-verb settings go in `options={...}`; its description names them all. Verbs with a canonical home elsewhere answer with a `moved` pointer.",
     'desktop_manage':
-        "Desktop/window inspection: capture / displays / windows / window_props / window_tree / window_by_thread; SendInput click / type / key (actuator-trust gated).",
+        "Desktop/window inspection: capture / displays / windows / window_props / window_tree / window_by_thread / wait_window (block until a window appears or is gone); SendInput click / scroll / type / key on the logged-in user's desktop (actuator-trust gated).",
     'token_manage':
         "Token / privilege / SID viewer + mutators: view / lookup_sid / well_known_sids / logon_sessions / enable_privilege / disable_privilege / remove_privilege / set_integrity_level / set_virtualization / impersonate / stop_impersonate / modify_default_dacl. Mutators gated by `security.allow_token_adjust`.",
     'net_manage':
@@ -185,11 +187,12 @@ def _minimal_context():
     global _TEMP_ROOT
     if _TEMP_ROOT is None:
         _TEMP_ROOT = Path(tempfile.mkdtemp(prefix="pry-tool-catalog-"))
+        atexit.register(shutil.rmtree, _TEMP_ROOT, ignore_errors=True)
     artifacts = _TEMP_ROOT / "artifacts"
     artifacts.mkdir(parents=True, exist_ok=True)
     cfg = PryConfig()
     cfg.artifacts.dir = str(artifacts)
-    ledger = FindingsLedger(artifacts / "findings.db")
+    ledger = FindingsLedger(":memory:")     # an open file could not be removed
     bridge = IdaBridge(IdaConfigLite.from_config(cfg.ida), artifacts)
     return Context(cfg=cfg, session=Session(cfg), ledger=ledger, bridge=bridge)
 

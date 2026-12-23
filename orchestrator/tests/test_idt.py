@@ -28,7 +28,6 @@ from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 _NT_BASE = 0xFFFFF80000000000
 _EVIL_BASE = 0xFFFFF90000000000
 

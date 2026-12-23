@@ -68,9 +68,11 @@ bool LockedCopyViaVss(const std::wstring& src, std::wstring* out_path,
 
 // Hash a file, transparently falling back to a VSS shadow copy when the
 // live file is share-locked. via_snapshot is set true when the digest is
-// of the snapshot; gle_out = the first open's Win32 error.
+// of the snapshot; gle_out = the first open's Win32 error. `limit` hashes
+// only the first bytes, for a file that may be growing.
 std::string Sha256HexFile(const std::wstring& path,
                           DWORD* gle_out = nullptr,
-                          bool* via_snapshot = nullptr);
+                          bool* via_snapshot = nullptr,
+                          UINT64 limit = ~0ull);
 
 } // namespace pry

@@ -33,7 +33,6 @@ from pry.ida_bridge import (  # noqa: E402
     IdaConfigLite,
 )
 
-
 FAKE_SERVER = r"""
 import json, sys
 for line in sys.stdin:

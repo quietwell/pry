@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from typing import Any
 
-
 # ---------------------------------------------------------------------------
 # Compact-by-default post-processors
 # ---------------------------------------------------------------------------
@@ -196,24 +195,17 @@ def _text_line_regions(rows: list) -> list[str]:
 
 
 def _text_line_heaps(rows: list) -> list[str]:
-    """``{handle, base, committed, reserved, flags, blocks?}`` →
-    ``"heap=0x…  base=0x…  committed=… reserved=… flags=0x… blocks=N"``."""
+    """``{handle, committed, allocated, flags}`` →
+    ``"heap=0x…  committed=… allocated=… flags=0x…"``."""
     out: list[str] = []
     for r in rows:
         if not isinstance(r, dict):
             out.append(str(r))
             continue
         handle = _fmt_hex_or_int(r.get("handle") or 0)
-        base = _fmt_hex_or_int(r.get("base") or 0)
-        committed = r.get("committed", 0)
-        reserved = r.get("reserved", 0)
         flags = _fmt_hex_or_int(r.get("flags") or 0)
-        blocks = r.get("blocks") or []
-        n_blocks = len(blocks) if isinstance(blocks, list) else 0
-        out.append(
-            f"heap={handle}  base={base}  committed={committed}  "
-            f"reserved={reserved}  flags={flags}  blocks={n_blocks}"
-        )
+        out.append(f"heap={handle}  committed={r.get('committed', 0)}  "
+                   f"allocated={r.get('allocated', 0)}  flags={flags}")
     return out
 
 
@@ -404,6 +396,7 @@ COMPACT_TRANSFORMS: dict[tuple[str, str], tuple[str, Any]] = {
     ("memory_manage", "vad"):     ("items",   _text_line_vad),
     ("memory_manage", "regions"): ("items",   _text_line_regions),
     ("memory_manage", "heaps"):   ("heaps",   _text_line_heaps),
+    ("memory_manage", "heap_info"): ("items", _text_line_kv),
     ("memory_manage", "exports"): ("items",   _text_line_exports),
     ("memory_manage", "imports"): ("items",   _text_line_imports),
     # generic kv-collapse for the other high-volume list actions.
@@ -437,3 +430,54 @@ def _apply_compact_transform(env: dict) -> None:
     if not isinstance(rows, list):
         return
     data[source_key] = fn(rows)
+    if rows:
+        # A caller that indexes rows by column must be able to tell.
+        env.setdefault("summary", {})["row_format"] = "text"
+
+
+# Verbs that build their rows under a name of their own. On the wire every
+# list is ``data.items``, so a caller needs no per-verb knowledge to read
+# one; a single-object ``get`` answers one row there, like a list would.
+ROWS_KEY: dict[tuple[str, str], str] = {
+    ("bp_manage", "list"): "breakpoints",
+    ("debug_manage", "access_trace_list"): "jobs",
+    ("desktop_manage", "displays"): "displays",
+    ("emulate_manage", "list"): "sessions",
+    ("event_manage", "etw_sessions"): "sessions",
+    ("event_manage", "list"): "subscriptions",
+    ("exec_manage", "shells"): "session_ids",
+    ("file_manage", "follow_list"): "follows",
+    ("file_manage", "list_dir"): "entries",
+    ("knowledge_manage", "artifacts"): "artifacts",
+    ("knowledge_manage", "search"): "hits",
+    ("knowledge_manage", "list"): "hits",         # q= is served by search
+    ("machines_manage", "list"): "machines",
+    ("memory_manage", "watch_list"): "watches",
+    ("process_manage", "kill"): "processes",
+    ("process_manage", "resume"): "processes",
+    ("process_manage", "suspend"): "processes",
+    ("script_manage", "jobs"): "jobs",
+    ("script_manage", "list"): "plugins",
+    ("svc_manage", "get"): "item",
+    ("target_manage", "list_peers"): "peers",
+    ("target_manage", "recent_ops"): "ops",
+    ("token_manage", "logon_sessions"): "sessions",
+    ("token_manage", "well_known_sids"): "rows",
+    ("trace_manage", "list"): "sessions",
+    ("watchdog_manage", "list"): "watchdogs",
+}
+
+
+def rows_under_items(env: dict) -> None:
+    """Move the rows of a :data:`ROWS_KEY` verb to ``data.items``. Leaves
+    a spilled payload (its rows are in the artifact) alone."""
+    key = ROWS_KEY.get((env.get("tool"), env.get("action")))  # type: ignore[arg-type]
+    data = env.get("data")
+    if key is None or not isinstance(data, dict) or "items" in data \
+            or not isinstance(data.get(key), (list, dict)):
+        return
+    rows = data[key]
+    env["data"] = {("items" if k == key else k):
+                   ((rows if isinstance(rows, list) else [rows])
+                    if k == key else v)
+                   for k, v in data.items()}

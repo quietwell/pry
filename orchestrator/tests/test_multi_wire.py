@@ -30,7 +30,7 @@ async def test_list_peers_reflects_connected_callers(tmp_path, monkeypatch) -> N
     assert resp_b.get("shared") is True
     assert resp_b.get("primary_owner") == "peer-A"
     peers = await _call_as("peer-A", server, "target_manage", {"action": "list_peers"})
-    ids = {p["client_id"] for p in peers.get("peers", [])}
+    ids = {p["client_id"] for p in peers.get("items", [])}
     assert {"peer-A", "peer-B"} <= ids
 
 
@@ -48,7 +48,7 @@ async def test_bp_add_attributes_ownership_and_refuses_foreign(tmp_path, monkeyp
 
     # list from peer-A: their own bp is not foreign; peer-B's is
     listing = await _call_as("peer-A", server, "bp_manage", {"action": "list"})
-    rows = {r["bp_id"]: r for r in listing["breakpoints"]}
+    rows = {r["bp_id"]: r for r in listing["items"]}
     assert rows[bp_a]["owner"] == "peer-A" and rows[bp_a]["foreign"] is False
     assert rows[bp_b]["owner"] == "peer-B" and rows[bp_b]["foreign"] is True
 

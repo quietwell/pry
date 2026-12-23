@@ -15,7 +15,6 @@ import pytest
 
 from pry import plugins
 
-
 # ---------------------------------------------------------------- plugins --
 
 def _plugin(root: Path, name: str, body: str, params: str = "{}") -> None:

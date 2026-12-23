@@ -34,8 +34,15 @@ from .compare import Diff, compare_runs, show_ret
 from .coverage import coverage, static_function
 from .errors import bad_arg
 from .harness import UNSUPPORTED, Harness, RunResult, Side, choose_arena
-from .inputs import (INPUT_MODES, Case, GuidedGen, case_key, encode_case,
-                     generate_cases, preview_value)
+from .inputs import (
+    INPUT_MODES,
+    Case,
+    GuidedGen,
+    case_key,
+    encode_case,
+    generate_cases,
+    preview_value,
+)
 from .signature import Signature
 
 MAX_REPORTED_MISMATCHES = 5

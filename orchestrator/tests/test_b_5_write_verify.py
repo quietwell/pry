@@ -139,9 +139,8 @@ async def test_b_5_write_verify_pass(tmp_path, monkeypatch) -> None:
     await _call(server, "target_manage", {"action": "connect"})
     body = await _call(server, "memory_manage", {
         "action": "write", "space": "kernel",
-        "address": "0xFFFFF80000000000",
-        "data_hex": "deadbeefcafebabe",
-        "verify": True,
+        "address": "0xFFFFF80000000000", "data_hex": "deadbeefcafebabe",
+        "options": {"verify": True},
     })
     assert body["ok"] is True
     assert body["verified"] is True
@@ -164,9 +163,8 @@ async def test_b_5_write_verify_diff(tmp_path, monkeypatch) -> None:
     fake_client.seed_readback = bytes.fromhex("deadff00cafebabe")
     body = await _call(server, "memory_manage", {
         "action": "write", "space": "kernel",
-        "address": "0xFFFFF80000000000",
-        "data_hex": "deadbeefcafebabe",
-        "verify": True,
+        "address": "0xFFFFF80000000000", "data_hex": "deadbeefcafebabe",
+        "options": {"verify": True},
     })
     assert body["ok"] is True
     assert body["verified"] is False
@@ -191,9 +189,8 @@ async def test_b_5_write_verify_readback_fails(tmp_path, monkeypatch) -> None:
     fake_client.seed_readback_error = "STATUS_ACCESS_VIOLATION"
     body = await _call(server, "memory_manage", {
         "action": "write", "space": "kernel",
-        "address": "0xFFFFF80000000000",
-        "data_hex": "aabbccdd",
-        "verify": True,
+        "address": "0xFFFFF80000000000", "data_hex": "aabbccdd",
+        "options": {"verify": True},
     })
     assert body["ok"] is True
     assert body["verified"] is False
@@ -212,9 +209,8 @@ async def test_b_5_write_verify_large_warns(tmp_path, monkeypatch) -> None:
     big = b"\xAB" * (72 * 1024)
     body = await _call(server, "memory_manage", {
         "action": "write", "space": "kernel",
-        "address": "0xFFFFF80000000000",
-        "data_hex": big.hex(),
-        "verify": True,
+        "address": "0xFFFFF80000000000", "data_hex": big.hex(),
+        "options": {"verify": True},
     })
     assert body["ok"] is True
     assert body["verified"] is True

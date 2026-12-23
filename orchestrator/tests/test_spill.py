@@ -231,6 +231,7 @@ def test_read_rows_on_bin_artifact_raises(tmp_path):
 
 def test_emit_spills_when_over_budget(tmp_path, monkeypatch):
     from types import SimpleNamespace
+
     from pry.mcp import tools as tools_mod
 
     # Fake ctx exposing cfg with a spill_dir/budget/preview.

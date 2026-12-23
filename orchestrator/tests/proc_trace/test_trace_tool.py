@@ -124,6 +124,7 @@ def test_every_verb_has_complete_help() -> None:
 
 async def test_trace_manage_is_on_the_live_server() -> None:
     import _catalog
+
     from pry.mcp.tools import build_server
 
     server = build_server(_catalog._minimal_context())

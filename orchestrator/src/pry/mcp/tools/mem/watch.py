@@ -15,7 +15,6 @@ from typing import Any
 from .._runtime.addrs import _enrich_win32
 from .._runtime.response import _j
 
-
 # Orchestrator-side registry of active watches. Each entry is
 #   {watch_id, task, events: [...], started_ts, tag, target}
 # The gRPC stream is drained by a background task; the MCP caller
@@ -104,7 +103,7 @@ async def handle_watch(ctx, c, *, pid: int, addr: int, size: int,
     return _j({"ok": True, "watch_id": watch_id, "mode": "background",
                "hint": "poll with memory_manage(action='watch_list') then "
                        "read events (currently on the bucket); "
-                       "stop with watch_stop(name=watch_id)"})
+                       f"stop with watch_stop(watch_id={watch_id!r})"})
 
 
 def handle_watch_list() -> str:
@@ -226,8 +225,8 @@ async def _handle_watch_hw(ctx, c, *, pid: int, tid: int, addr: int,
         return _j({"ok": False, "kind": "hw_bp_hook_disabled",
                    "error": ("watch(hw): refused — security.allow_hw_bp_hook "
                              "is false"),
-                   "hint": ("mode='poll' needs no driver hook; set "
-                            "security.allow_hw_bp_hook=true in the config "
+                   "hint": ("the default poll mode needs no driver hook; "
+                            "set security.allow_hw_bp_hook=true in the config "
                             "for the int1-hook-backed hardware watchpoint "
                             "(lab-only)"),
                    "fallback": "poll"})
@@ -245,13 +244,15 @@ async def _handle_watch_hw(ctx, c, *, pid: int, tid: int, addr: int,
     if _abi and _abi < _PRY_ABI_MIN_HW_WATCH:
         return _j({"ok": False,
                    "error": f"watch(hw): driver ABI v{_abi} < v{_PRY_ABI_MIN_HW_WATCH}",
-                   "hint": "rebuild driver with ABI v14 or pass mode='poll'",
+                   "hint": ("rebuild driver with ABI v14, or leave the "
+                            "mode option at 'poll'"),
                    "abi_version": _abi, "fallback": "poll"})
     if not hasattr(c, "bp_hw_watch_add"):
         return _j({"ok": True,
                    "mode": "hw_pending",
                    "note": ("watch(hw): this view's client has no WatchHw "
-                            "binding (bp_hw_watch_add) — pass mode='poll'"),
+                            "binding (bp_hw_watch_add) — leave the mode "
+                            "option at 'poll'"),
                    "address": hex(addr), "size": size,
                    "access": _access, "pid": pid, "tid": tid,
                    "slot": slot, "preempt_ok": preempt_ok,
@@ -311,8 +312,9 @@ async def _handle_watch_hw(ctx, c, *, pid: int, tid: int, addr: int,
            "hvci_fallback": hvci_fallback,
            "hint": ("hits ring through event_manage (class=bp, bit 6) and "
                     "route by watch_cookie; stop with "
-                    f"memory_manage(action='watch_stop', module={watch_id!r})")}
+                    f"memory_manage(action='watch_stop', watch_id={watch_id!r})")}
     if hvci_fallback:
         out["note"] = ("HVCI/hypervisor refuses the int1 hook — DRs "
-                       "arm but hits won't ring; prefer mode='poll'")
+                       "arm but hits won't ring; prefer the default poll "
+                       "mode")
     return _j(out)

@@ -16,9 +16,8 @@ fragments with free text) is skipped, not failed.
 
 from __future__ import annotations
 
-import pytest
-
 import _callsites
+import pytest
 
 
 @pytest.fixture(scope="module")

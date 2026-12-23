@@ -113,7 +113,7 @@ typedef struct _PRY_PROC_LIST_HDR {
 #define PRY_VAD_F_EXT_VALID 0x00000001  // set by new drivers: Protect uses the fixed
                                         // table; PRIVATE/MEM_COMMIT/RawProtection valid
 #define PRY_VAD_F_PRIVATE 0x00000002    // _MMVAD_FLAGS.PrivateMemory
-#define PRY_VAD_F_MEM_COMMIT 0x00000004 // _MMVAD_FLAGS1.MemCommit (u1 bit 31)
+#define PRY_VAD_F_MEM_COMMIT 0x00000004 // MemCommit; only ever set together with PRIVATE
 
 typedef struct _PRY_VAD_ENTRY {
     UINT64 StartVA;   // inclusive
@@ -122,7 +122,7 @@ typedef struct _PRY_VAD_ENTRY {
                       // protection (guard/nocache/writecombine variants
                       // included). Never the live per-page protection.
     UINT32 VadType;   // PRY_VAD_TYPE_* (nt!_MI_VAD_TYPE)
-    UINT64 CommitCharge; // pages, masked to 31 bits (+ CommitChargeHigh)
+    UINT64 CommitCharge; // pages (CommitChargeHigh in bits 32..39)
     UINT32 Flags;     // PRY_VAD_F_* (0 from drivers predating EXT_VALID)
     UINT32 RawProtection; // 5-bit MI protection index (valid with EXT_VALID)
 } PRY_VAD_ENTRY, *PPRY_VAD_ENTRY;

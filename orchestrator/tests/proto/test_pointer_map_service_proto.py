@@ -25,7 +25,6 @@ if str(_ORCH_DIR) not in sys.path:
 from src.pry.generated import pry_pb2 as pb  # noqa: E402
 from src.pry.generated import pry_pb2_grpc as pbg  # noqa: E402
 
-
 # ----------------------------------------------- PointerMapService surface ---
 
 def test_pointer_map_service_stub_exists():

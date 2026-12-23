@@ -20,8 +20,10 @@ Two contracts worth stating plainly, because getting them wrong is what
 makes a tool like this untrustworthy:
 
 * **Arming records what was there before.** ``disarm`` restores the
-  prior values, or deletes the key when it did not exist. Without that,
-  "arm" is a one-way machine-wide change.
+  prior values with their types, removes only the values arm added, and
+  deletes a key only when arm created it and nothing else is in it.
+  Without that, "arm" is a one-way machine-wide change. Settings that
+  cannot be read cannot be restored, so arm refuses to overwrite them.
 * **The setting applies to processes started AFTER the write.** An
   already-running target must be restarted for it to take effect. The
   arm response says so in a sentence — one that was worth an hour.
@@ -29,6 +31,7 @@ makes a tool like this untrustworthy:
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -52,6 +55,13 @@ DUMP_TYPE_FULL = 2
 DEFAULT_DUMP_DIR = r"C:\pry\crashdumps"
 DEFAULT_DUMP_COUNT = 10
 
+#: The values arm writes, and the field each one has in ``prior``.
+_VALUES = (("DumpFolder", "dump_folder"), ("DumpCount", "dump_count"),
+           ("DumpType", "dump_type"))
+#: The agent reports an absent key or value as ``... gle=2 ...``
+#: (ERROR_FILE_NOT_FOUND); anything else means it could not tell.
+_ABSENT = re.compile(r"\bgle=2\b")
+
 
 def _key_for(image: str) -> str:
     return f"{_LOCALDUMPS}\\{image}"
@@ -68,33 +78,73 @@ def _sz(v: str) -> bytes:
 async def _image_for_pid(c, pid: int) -> str:
     """Image basename for *pid*, or ``""``."""
     try:
-        rows = await c.process_list()
+        rows = await c.mem_processes()
     except Exception:  # noqa: BLE001
         return ""
     if isinstance(rows, dict):
         rows = rows.get("processes") or rows.get("rows") or []
     for r in rows or []:
         if isinstance(r, dict) and int(r.get("pid") or 0) == pid:
-            img = str(r.get("image") or r.get("name") or "")
+            img = str(r.get("image_name") or "")
             return img.rsplit("\\", 1)[-1]
     return ""
 
 
+async def _list_key(c, key: str) -> dict[str, Any] | None:
+    """``reg_enum`` of *key*, or ``None`` when it does not exist. Raises
+    when that cannot be told."""
+    try:
+        return await c.reg_enum(_HIVE, key)
+    except Exception as exc:  # noqa: BLE001
+        if _ABSENT.search(str(exc)):
+            return None
+        raise
+
+
 async def _read_prior(c, image: str) -> dict[str, Any]:
-    """What the LocalDumps subkey holds now, so disarm can restore it."""
-    prior: dict[str, Any] = {"existed": False}
+    """What LocalDumps holds now, so disarm can restore it. Raises when it
+    cannot be read: "absent" and "unreadable" are not the same thing."""
     key = _key_for(image)
-    for name, field in (("DumpFolder", "dump_folder"),
-                        ("DumpCount", "dump_count"),
-                        ("DumpType", "dump_type")):
-        try:
-            got = await c.reg_get(_HIVE, key, name)
-        except Exception:  # noqa: BLE001 — absent key reads as absent
+    prior: dict[str, Any] = {"existed": False, "parent_existed": True,
+                             "values": {}}
+    listing = await _list_key(c, key)
+    if listing is None:
+        # An EMPTY LocalDumps key already turns dumps on for every process,
+        # so disarm has to know whether arming created it.
+        prior["parent_existed"] = (
+            await _list_key(c, _LOCALDUMPS) is not None)
+        return prior
+    prior["existed"] = True
+    present = {str(v.get("name") or "").lower()
+               for v in listing.get("values") or []}
+    for name, field in _VALUES:
+        if name.lower() not in present:
             continue
-        if isinstance(got, dict) and got.get("ok"):
-            prior["existed"] = True
-            prior[field] = got.get("value", got.get("str", got.get("qword")))
+        got = await c.reg_get(_HIVE, key, name, raw_hex=True)
+        rtype = int(got["type"])
+        prior["values"][name] = {"type": rtype, "hex": got["hex"]}
+        prior[field] = (got["str"] if rtype in (_REG_SZ, _REG_EXPAND_SZ)
+                        else got["qword"])
     return prior
+
+
+def _check(res: Any, what: str, *, absent_ok: bool = False) -> None:
+    """``reg_set`` / ``reg_delete`` report a refusal instead of raising."""
+    if isinstance(res, dict) and res.get("ok") is False:
+        error = str(res.get("error") or "refused")
+        if not (absent_ok and _ABSENT.search(error)):
+            raise RuntimeError(f"{what}: {error}")
+
+
+async def _delete_if_empty(c, key: str) -> bool:
+    """Delete *key* when it has no values and no subkeys. True once gone."""
+    listing = await _list_key(c, key)
+    if listing is None:
+        return True
+    if listing.get("values") or listing.get("subkeys"):
+        return False
+    _check(await c.reg_delete(_HIVE, key), f"delete {key}", absent_ok=True)
+    return True
 
 
 async def do_arm(ctx, c, *, pid: int = 0, image: str = "",
@@ -118,41 +168,71 @@ async def do_arm(ctx, c, *, pid: int = 0, image: str = "",
     dc = int(dump_count) or DEFAULT_DUMP_COUNT
     key = _key_for(img)
 
-    prior = await _read_prior(c, img)
+    try:
+        view = ctx.session.resolve_view_name(name)
+    except Exception:  # noqa: BLE001
+        view = name or ""
+    slot = (view, img.lower())
+    rec = ctx._crash_arm.get(slot)
+    if rec:
+        # Re-arm: disarm restores what was there before the FIRST arm.
+        prior = rec["prior"]
+    else:
+        try:
+            prior = await _read_prior(c, img)
+        except Exception as exc:  # noqa: BLE001
+            return _j({"ok": False, "kind": "read_failed",
+                       "error": ("arm_crash_dumps: cannot read the current "
+                                 f"LocalDumps settings: {exc}"),
+                       "hint": ("nothing was written: what cannot be read "
+                                "cannot be restored by disarm")})
+        # LocalDumps may exist only because an earlier arm created it.
+        if any(k[0] == view and not r["prior"].get("parent_existed", True)
+               for k, r in ctx._crash_arm.items()):
+            prior["parent_existed"] = False
+
+    def _remember(written: list[str]) -> None:
+        # Remember the prior state for disarm / session teardown.
+        ctx._crash_arm[slot] = {
+            "image": img, "prior": prior, "dump_dir": folder,
+            "written": sorted({*(rec or {}).get("written", []), *written}),
+            "armed_at_ms": int(time.time() * 1000),
+        }
+
     writes = [("DumpFolder", _REG_EXPAND_SZ, _sz(folder)),
               ("DumpCount", _REG_DWORD, _u32(dc)),
               ("DumpType", _REG_DWORD, _u32(dt))]
     done: list[str] = []
     for vname, vtype, data in writes:
+        failed, maybe_written = "", False
         try:
             res = await c.reg_set(_HIVE, key, vname, vtype, data,
                                    create_subkey=True)
         except Exception as exc:  # noqa: BLE001
+            # No answer: the write may have landed.
+            failed, maybe_written = str(exc), True
+        else:
+            if isinstance(res, dict) and res.get("ok") is False:
+                failed = str(res.get("error"))
+                # the key was already created when setting the value failed.
+                maybe_written = "RegSetValueExW" in failed
+        if failed:
+            armed = bool(done) or maybe_written
+            if armed:
+                _remember(done + ([vname] if maybe_written else []))
+            # The common case: HKLM needs elevation. A refusal is not
+            # useful without saying so.
             return _j({"ok": False, "kind": "write_failed",
-                       "error": f"arm_crash_dumps: {vname}: {exc}",
+                       "error": f"arm_crash_dumps: {vname}: {failed}",
                        "written": done, "prior": prior,
-                       "hint": "an HKLM write needs an elevated agent"})
-        if isinstance(res, dict) and res.get("ok") is False:
-            # The common case: HKLM needs elevation. Same hint as the
-            # raised path — a refusal is not useful without it.
-            return _j({"ok": False, "kind": "write_failed",
-                       "error": (f"arm_crash_dumps: {vname}: "
-                                 f"{res.get('error')}"),
-                       "written": done, "prior": prior,
-                       "hint": ("an HKLM write needs an elevated agent; "
-                                "nothing was left half-armed — "
-                                "'written' lists what did go through")})
+                       "hint": ("an HKLM write needs an elevated agent; " + (
+                           "part of it may have been written: "
+                           "dump_manage(action='disarm_crash_dumps', "
+                           f"image='{img}') restores what was there"
+                           if armed or rec else "nothing was written"))})
         done.append(vname)
 
-    # Remember the prior state for disarm / session teardown.
-    try:
-        view = ctx.session.resolve_view_name(name)
-    except Exception:  # noqa: BLE001
-        view = name or ""
-    ctx._crash_arm[(view, img.lower())] = {
-        "image": img, "prior": prior, "dump_dir": folder,
-        "armed_at_ms": int(time.time() * 1000),
-    }
+    _remember(done)
 
     mkdir_note = ""
     try:
@@ -191,7 +271,8 @@ async def do_disarm(ctx, c, *, image: str = "", pid: int = 0,
         view = ctx.session.resolve_view_name(name)
     except Exception:  # noqa: BLE001
         view = name or ""
-    rec = ctx._crash_arm.pop((view, img.lower()), None)
+    # Kept until the restore succeeds, so a refused one can be retried.
+    rec = ctx._crash_arm.get((view, img.lower()))
     key = _key_for(img)
     prior = (rec or {}).get("prior") or {}
 
@@ -207,37 +288,50 @@ async def do_disarm(ctx, c, *, image: str = "", pid: int = 0,
                             f"reg_manage(action='delete', hive='{_HIVE}', "
                             f"subkey='{key}') if that is what you want")})
 
-    if not prior.get("existed"):
-        try:
-            res = await c.reg_delete(_HIVE, key, recursive=True)
-        except Exception as exc:  # noqa: BLE001
-            return _j({"ok": False, "kind": "write_failed",
-                       "error": f"disarm_crash_dumps: delete: {exc}"})
-        ok = not (isinstance(res, dict) and res.get("ok") is False)
-        return _j({"ok": ok, "image": img, "restored": "deleted",
-                   "key": f"{_HIVE}\\{key}",
-                   "note": "the subkey did not exist before arming, so it "
-                           "was removed"})
-
+    values = prior.get("values") or {}
+    written = rec.get("written") or []
     restored: list[str] = []
-    for field, vname, vtype in (("dump_folder", "DumpFolder",
-                                 _REG_EXPAND_SZ),
-                                ("dump_count", "DumpCount", _REG_DWORD),
-                                ("dump_type", "DumpType", _REG_DWORD)):
-        if field not in prior:
-            continue
-        val = prior[field]
-        data = (_u32(int(val)) if vtype == _REG_DWORD
-                else _sz(str(val)))
-        try:
-            await c.reg_set(_HIVE, key, vname, vtype, data)
-            restored.append(vname)
-        except Exception as exc:  # noqa: BLE001
-            return _j({"ok": False, "kind": "write_failed",
-                       "error": f"disarm_crash_dumps: {vname}: {exc}",
-                       "restored": restored})
-    return _j({"ok": True, "image": img, "restored": restored,
-               "prior": prior, "key": f"{_HIVE}\\{key}"})
+    removed: list[str] = []
+    key_deleted = False
+    try:
+        for vname, _field in _VALUES:
+            if vname in values:
+                old = values[vname]
+                _check(await c.reg_set(
+                    _HIVE, key, vname, old["type"],
+                    bytes.fromhex(old["hex"]), create_subkey=True), vname)
+                restored.append(vname)
+            elif vname in written:
+                _check(await c.reg_delete(_HIVE, key, value=vname), vname,
+                       absent_ok=True)
+                removed.append(vname)
+        if not prior.get("existed"):
+            key_deleted = await _delete_if_empty(c, key)
+            if not prior.get("parent_existed", True):
+                await _delete_if_empty(c, _LOCALDUMPS)
+    except Exception as exc:  # noqa: BLE001
+        return _j({"ok": False, "kind": "write_failed",
+                   "error": f"disarm_crash_dumps: {exc}",
+                   "restored": restored, "removed": removed,
+                   "hint": ("the arm record is kept: fix the cause and call "
+                            "disarm_crash_dumps again")})
+    ctx._crash_arm.pop((view, img.lower()), None)
+
+    out: dict[str, Any] = {"ok": True, "image": img,
+                           "key": f"{_HIVE}\\{key}"}
+    if key_deleted:
+        out["restored"] = "deleted"
+        out["note"] = ("the subkey did not exist before arming, so it was "
+                       "removed")
+    else:
+        out["restored"] = restored
+        out["prior"] = prior
+        if removed:
+            out["removed"] = removed
+        if not prior.get("existed"):
+            out["note"] = ("the values arm wrote were removed; the key has "
+                           "other settings added since, so it stays")
+    return _j(out)
 
 
 async def do_collect(ctx, c, *, image: str = "", pid: int = 0,

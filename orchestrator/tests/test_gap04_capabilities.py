@@ -25,7 +25,6 @@ import pytest
 from pry.mcp.tools._runtime import capabilities as C
 from pry.mcp.tools.target import caps as K
 
-
 # --------------------------------------------------- registry ----
 
 def test_needs_driver_field_exists_and_is_populated():
@@ -191,20 +190,20 @@ def test_driver_present_flag_counts_as_loaded():
 
 
 def test_feature_version_gate():
-    cap = _cap(tool="memory_manage", action="heap_attrib")
+    cap = _cap(tool="memory_manage", action="dissect")
     row = _classify(cap, status={"driver_state": "DRIVER_SERVICE",
                                  "driver_abi_ok": True,
-                                 "memory_heap_attrib_version": 0})
+                                 "dissect_version": 0})
     assert row["available"] is False
     assert row["reason"] == "feature_version"
-    assert "memory_heap_attrib_version=0" in row["detail"]
+    assert "dissect_version=0" in row["detail"]
 
 
 def test_feature_version_satisfied():
-    cap = _cap(tool="memory_manage", action="heap_attrib")
+    cap = _cap(tool="memory_manage", action="dissect")
     row = _classify(cap, status={"driver_state": "DRIVER_SERVICE",
                                  "driver_abi_ok": True,
-                                 "memory_heap_attrib_version": 1})
+                                 "dissect_version": 1})
     assert row["available"] is True
 
 
@@ -442,4 +441,4 @@ async def test_feature_versions_echoed_per_view():
     fv = body["views"]["lab2.user"]["feature_versions"]
     assert fv["scan_service"] == 1
     assert fv["dissect"] == 2
-    assert fv["memory_heap_attrib"] == 0
+    assert fv["pointer_map"] == 0

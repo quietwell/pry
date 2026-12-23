@@ -10,14 +10,16 @@ Every symbol the closure closes over is re-exported by ``.common`` —
 
 from __future__ import annotations
 
-from ..common import *  # noqa: F401,F403 — closures rely on module-scope helpers
-from ..context import Context
 from ..._coverage import coverage as _coverage  # noqa: F401 — result stamps
+
 # Part 3 evidence envelope (detail=/retention); aliased to keep the
 # closure namespace untouched. split_detail disambiguates the legacy
 # disasm bool from the new "summary"|"complete" selector sharing the name.
 from ...evidence.store import split_detail as _ev_split_detail
 from ...evidence.store import with_evidence as _ev_with
+from .._runtime.surface import CALL_INFO as _CALL_INFO
+from ..common import *  # noqa: F401,F403 — closures rely on module-scope helpers
+from ..context import Context
 from ..follow import (  # noqa: F401 — file_manage closure calls these directly
     _auto_key,
     _auto_kick_start,
@@ -36,17 +38,17 @@ from ..follow import (  # noqa: F401 — file_manage closure calls these directl
 # ``from ..common import *`` as explicit kwargs. The dispatcher inside
 # ``register()`` collapses to one-line delegations.
 from . import alloc as _mem_alloc
-from . import inject as _mem_inject
 from . import codegen as _mem_codegen
 from . import coherency as _mem_coherency
 from . import extraction as _mem_extraction
-from . import hidden_proc as _mem_hidden_proc
 from . import forensics as _mem_forensics
 from . import global_find as _mem_global_find
 from . import handle_ops as _mem_handle_ops
 from . import handles as _mem_handles
 from . import heap_attrib as _mem_heap_attrib
 from . import heap_info as _mem_heap_info
+from . import hidden_proc as _mem_hidden_proc
+from . import inject as _mem_inject
 from . import modules as _mem_modules
 from . import obj_browse as _mem_obj_browse
 from . import pointer as _mem_pointer
@@ -54,14 +56,15 @@ from . import pool as _mem_pool
 from . import probes as _mem_probes
 from . import processes as _mem_processes
 from . import read as _mem_read
+from . import regions as _mem_regions
 from . import resolve as _mem_resolve
 from . import scan as _mem_scan
 from . import stack_walk as _mem_stack_walk
 from . import threads as _mem_threads
 from . import vad as _mem_vad
-from . import regions as _mem_regions
 from . import watch as _mem_watch
 from . import write as _mem_write
+from ._action_help import _MEMORY_ACTION_HELP
 from ._common import (  # noqa: F401 — referenced inside ``register()``
     _IDT_ALLOW_PREFIXES,
     _KERNEL_QWORD_MIN,
@@ -77,13 +80,25 @@ from ._common import (  # noqa: F401 — referenced inside ``register()``
     _ptr_symbol,
 )
 from ._envelope import _scan_window_cov  # noqa: F401 — pool_scan + scan
-from ._action_help import _MEMORY_ACTION_HELP
 
 # shared closure reference so ``memory_manage`` (new canonical
 # tool in ``tools/memory.py``) can forward every call into memory_manage's full
 # dispatcher without duplicating the ~500-line body. Set during
 # :func:`register`; ``memory.py``'s forwarder reads it at call time.
 _MEMORY_MANAGE_FN = None
+
+
+def _passed_max_results(value: int) -> int:
+    """``max_results`` when the caller passed one, else 0.
+
+    The tool's one shared default (64) must not become the cap of a verb
+    that has its own (value_scan, pointer_map_create).
+    """
+    info = _CALL_INFO.get()
+    if (info and info.get("tool") == "memory_manage"
+            and "max_results" not in (info.get("args") or {})):
+        return 0
+    return int(value or 0)
 
 
 # module-level so the lazy action-enum annotation resolves
@@ -193,14 +208,28 @@ _MEMORY_ACTIONS_MASTER = ["read", "write", "alloc", "free", "protect",
                # multi-instance
                # structure compare. Gated on dissect_version >= 2.
                "dissect_compare",
-               # VA -> heap allocation
-               # attribution. Batched; gated on
-               # memory_heap_attrib_version>=1 (kernel view only; the
-               # umagent view has no WalkHeaps wiring). See
-               # an internal plan §7.
+               # batched VA -> heap block, parsed from memory reads
+               # (pry.heap); both views.
                "heap_attrib",
                # discoverability
                "actions"]
+
+# The verbs whose reads pass allow_fault on to the driver.
+_FAULT_VERBS = ("read", "write", "disasm", "walk_list", "read_qwords",
+                "read_unicode_string", "read_ansi_string", "strings", "iocs",
+                "entropy", "resolve_range", "dps", "dt", "follow_chain",
+                "leak_scan")
+
+
+def _slot_align(align: Any) -> Any:
+    """dissect's ``align``: unset is 4. Text that reads as a number counts;
+    anything else goes on to be refused."""
+    if align in ("auto", "", 0, None):
+        return 4
+    try:
+        return int(str(align), 0)
+    except ValueError:
+        return align
 
 
 def register(mcp, ctx: Context) -> None:
@@ -225,7 +254,7 @@ def register(mcp, ctx: Context) -> None:
     async def memory_manage(action: Annotated[str, Field(json_schema_extra={"enum": _MEMORY_ACTIONS_MASTER})],
                      pid: int = 0, address: int | str = 0, size: int = 0,
                      data_hex: str = "", space: str = "user", protect: int = 0,
-                     kernel: bool = False, pattern_hex: str = "", mask: str = "",
+                     pattern_hex: str = "", mask: str = "",
                      pattern: str = "", base: int | str = 0, max_results: int = 64,
                      want_names: bool = False, module: str = "",
                      filter: Any = "",
@@ -237,7 +266,7 @@ def register(mcp, ctx: Context) -> None:
                      compact: bool = False,
                      summary: bool = False,
                      fields: list[str] | None = None,
-                     want_blocks: bool = False, max_blocks: int = 0,
+                     level: str = "",
                      allow_fault: bool = False, allow_map_write: bool = False,
                      allow_mmio: bool = False,
                      partial: bool = False,
@@ -368,15 +397,8 @@ def register(mcp, ctx: Context) -> None:
                      window_size: int = 0,
                      shared_ptr_min_vote: int = 0,
                      min_instances_for_class: int = 0,
-                     # Wave 3 Phase C (P2): HeapAttrib — batched VA ->
-                     # heap allocation. `vas=[...]` is the batched
-                     # form; `va=` is a scalar convenience that the
-                     # handler merges into the batch. `refresh=True`
-                     # bypasses the agent-side TTL + committed-sum
-                     # cache and rebuilds the per-pid index.
-                     vas: list[int] | None = None,
-                     refresh: bool = False,
-                     va: int | str = 0,
+                     # heap_attrib: the addresses to attribute
+                     vas: list[int | str] | None = None,
                      # ---- action='inject' -------------------------
                      # The blob comes from data_hex= (inline) or
                      # sha256= (a stored artifact). It must be
@@ -408,18 +430,13 @@ def register(mcp, ctx: Context) -> None:
         """User/kernel/physical memory R/W, alloc/free/protect, module +
         process lists, pattern scan, VAD/handle tables, decode/dt,
         disasm/assemble, scan jobs, resolve_range/idt forensics.
-        name='user' routes through the usermode umagent view (no driver);
-        kernel=True is a legacy alias for space='kernel'. Addresses take
-        int, '0x...' or 'module+offset'. List verbs take limit/offset
+        name='user' routes through the usermode umagent view (no driver).
+        Addresses take int, '0x...' or 'module+offset'. List verbs take limit/offset
         (cursor=), fields=[...], filter=, summary=true, and
         verbosity='compact'|'normal'|'full' to trade detail for tokens;
         action='read' takes reads=[...] for batched reads. Per-verb help:
         memory_manage(action='actions')."""
-        # promote the legacy `kernel=True` shorthand into the canonical
-        # space so read/write dispatch matches what the caller asked for. The
-        # docstring has always promised this; only pattern_scan was honoring it.
-        if kernel and space == "user":
-            space = "kernel"
+        kernel = space == "kernel"
         args = {"action": action, "name": name, "pid": pid,
                 "address": address, "size": size, "space": space,
                 # Forward the response-shaping kwargs so _guard's
@@ -435,10 +452,13 @@ def register(mcp, ctx: Context) -> None:
         _ev_detail, _disasm_detail = _ev_split_detail(detail)
 
         async def run() -> str:
+            nonlocal name
             # Reject unknown actions BEFORE we require a connected client so
             # "unknown action X" beats "not connected" as an error.
             if action not in _MEMORY_ACTIONS_MASTER:
-                return _unknown_action("memory_manage", action, _MEMORY_ACTIONS_MASTER, _MEMORY_ACTION_HELP)
+                return _unknown_action("memory_manage", action,
+                                       list(_MEMORY_ACTION_HELP),
+                                       _MEMORY_ACTION_HELP)
             if action == "actions":
                 # pure-compute discovery — answers unconnected.
                 return _actions_help("memory_manage", _MEMORY_ACTION_HELP)
@@ -447,25 +467,26 @@ def register(mcp, ctx: Context) -> None:
             # IOCTL context wedged the lab VM twice. Refused unless the
             # operator opted in (the agent client also strips the flag
             # from every read when the switch is off).
-            if allow_fault and not getattr(
-                    ctx.cfg.security, "allow_kernel_softfault", False):
+            if (action in _FAULT_VERBS and allow_fault and not getattr(
+                    ctx.cfg.security, "allow_kernel_softfault", False)):
                 return _j({
                     "ok": False, "kind": "not_allowed",
-                    "error": ("memory_manage: allow_fault=true refused — "
-                              "security.allow_kernel_softfault is false"),
+                    "error": ("memory_manage: options={'allow_fault': true} "
+                              "refused — security.allow_kernel_softfault is "
+                              "false"),
                     "hint": ("a driver soft-fault of a non-resident kernel "
                              "page can wedge the target. Retry without "
-                             "allow_fault (partial=true reads the resident "
+                             "allow_fault (for a read, "
+                             "options={'partial': true} returns the resident "
                              "prefix), or set security.allow_kernel_softfault"
                              "=true in the orchestrator config for a lab "
                              "box you may wedge")})
             # `name=` selects a target view (`kernel`|`user`),
             # never a row filter. Callers who wanted to filter modules by
-            # substring have always been supposed to use `filter=` or the
-            # typed `name_regex=` / `name_glob=`. Refuse the misuse with a
-            # named error so the collision doesn't quietly route to the
-            # wrong view. '<machine>'/'<machine>.<kind>' selectors
-            # pass through — their machine token must resolve.
+            # substring have always been supposed to use `filter=`. Refuse
+            # the misuse with a named error so the collision doesn't quietly
+            # route to the wrong view. '<machine>'/'<machine>.<kind>'
+            # selectors pass through — their machine token must resolve.
             if name not in (PRIMARY_TARGET, "user", "kernel", "") \
                     and ctx.session._match_machine(
                         name.rsplit(".", 1)[0]) is None:
@@ -473,10 +494,9 @@ def register(mcp, ctx: Context) -> None:
                            "kind": "kwarg_collision",
                            "error": ("'name' selects a target view ('kernel'|"
                                      "'user'), not a row filter. Use 'filter' "
-                                     "or 'name_regex' to select rows."),
-                           "hint": "filter='tcpip' or name_regex='^tcpip\\\\.sys$' "
-                                   "for a modules row filter; name='kernel'/"
-                                   "'user' picks the view"})
+                                     "to select rows."),
+                           "hint": "filter='tcpip' narrows the rows; "
+                                   "name='kernel' or 'user' picks the view"})
             # Pure-compute short-circuit: `disasm` with a raw hex buffer and
             # `assemble` with no `write_to` do not need a target. Handle
             # them BEFORE `require_client` so the LLM can round-trip bytes
@@ -495,6 +515,19 @@ def register(mcp, ctx: Context) -> None:
                     code=code, arch=arch, address=_addr(address, "address"),
                     write_to=0, dry_run=True, allow_map_write=allow_map_write,
                 )
+            # alloc / free / protect: settle the address space before any
+            # RPC.
+            if action in ("alloc", "free", "protect"):
+                refusal = _mem_alloc.check_space(action, pid=pid, space=space)
+                if refusal:
+                    return _j(refusal)
+            if action in _mem_scan.SCAN_ID_VERBS:
+                # a value scan stays on the view it was made on
+                name, refusal = _mem_scan.bind_scan_view(
+                    ctx, action, scan_id, name)
+                args["name"] = name     # the target stamp names that view
+                if refusal:
+                    return _j(refusal)
             c = ctx.session.require_client(name)
             # every kernel-view memory_manage action routes through the
             # pry driver — preflight it ONCE here so a missing driver
@@ -518,14 +551,6 @@ def register(mcp, ctx: Context) -> None:
             # are pure usermode APIs. Both views answer; no driver.
             if action == "hidden_proc":
                 _driver_free.add("hidden_proc")
-            # segment-heap decode. Pure
-            # usermode reads on both views (agent view uses the driver
-            # as the UserReadFn ONLY for PPL targets, same contract as
-            # SI #1 image coherency). Preflight gate stays off so a
-            # driver-less lab still gets the honest ``dyn_data_wave_3
-            # _pending`` envelope rather than ``driver_absent``.
-            if action == "heap_info":
-                _driver_free.add("heap_info")
             # inject is the usermode VirtualAllocEx/WriteProcessMemory/
             # CreateRemoteThread family — the umagent serves all of it,
             # so the driver preflight must not refuse it.
@@ -540,12 +565,12 @@ def register(mcp, ctx: Context) -> None:
             # fallback (user_read_fallback_version >= 1) no longer needs
             # the driver — do not refuse it while the driver is absent
             # (e.g. after every reboot: the service is demand-start).
-            if action == "read" and space == "user" and not reads \
+            if action in ("read", "heap_attrib", "heap_info") and space == "user" and not reads \
                     and ctx.session.view_kind_of(name) != "user":
                 try:
                     _st = await c.status()
                     if int(_st.get("user_read_fallback_version") or 0) >= 1:
-                        _driver_free.add("read")
+                        _driver_free.add(action)
                 except Exception:  # noqa: BLE001 - keep today's preflight
                     pass
             if ctx.session.view_kind_of(name) != "user" \
@@ -560,11 +585,23 @@ def register(mcp, ctx: Context) -> None:
                                        pid=pid, name="address")
             base_i = await _addr_resolve(base, c, kernel=_kernel_lookup,
                                          pid=pid, name="base")
+            # `base=` is the start address too (as for pattern_scan and
+            # scan_start) on the verbs that read a range from `address=`.
+            if action in ("read", "strings", "iocs", "entropy", "value_scan",
+                          "pointer_map_create"):
+                if base not in (None, "", 0):
+                    if address not in (None, "", 0) and addr != base_i:
+                        return _j({
+                            "ok": False, "kind": "bad_arg",
+                            "error": (f"{action}: address={address!r} and "
+                                      f"base={base!r} differ - pass one")})
+                    addr = base_i
             if action == "read":
                 return await _mem_read.handle_read(
                     ctx, c, pid=pid, addr=addr, size=size, space=space,
                     decode=decode, reads=reads, from_va=from_va,
-                    resolve_physical=resolve_physical, address=address,
+                    resolve_physical=resolve_physical,
+                    address=address or base,
                     module=module, path=path, include_ascii=include_ascii,
                     allow_fault=allow_fault, allow_mmio=allow_mmio,
                     partial=partial, timeout_s=timeout_s, offset=offset,
@@ -616,11 +653,11 @@ def register(mcp, ctx: Context) -> None:
             if action == "alloc":
                 return await _mem_alloc.handle_alloc(
                     ctx, c, pid=pid, size=size, protect=protect,
-                    kernel=kernel,
+                    kernel=space == "kernel",
                 )
             if action == "free":
                 return await _mem_alloc.handle_free(
-                    ctx, c, pid=pid, addr=addr, kernel=kernel,
+                    ctx, c, pid=pid, addr=addr, kernel=space == "kernel",
                 )
             if action == "protect":
                 return await _mem_alloc.handle_protect(
@@ -726,7 +763,8 @@ def register(mcp, ctx: Context) -> None:
                     sections=sections, module=module,
                     writable=writable, executable=executable, cow=cow,
                     include_guarded=include_guarded, mem_types=mem_types,
-                    scope=scope, max_results=max_results,
+                    scope=scope,
+                    max_results=_passed_max_results(max_results),
                     confirm_full_space=confirm_full_space,
                     name=name,
                     limit=limit, offset=offset,
@@ -780,8 +818,10 @@ def register(mcp, ctx: Context) -> None:
                 return await _mem_pmap.handle_pointer_map_create(
                     ctx, c, pid=pid, spans=list(_spans or []),
                     space=space, name=name,
-                    max_candidates=int(max_candidates or max_results),
-                    disk_spill_mode=disk_spill_mode, map_id=map_id)
+                    max_candidates=int(
+                        max_candidates or _passed_max_results(max_results)),
+                    disk_spill_mode=disk_spill_mode, map_id=map_id,
+                    region_notes=_info.get("notes"))
             if action == "pointer_map_status":
                 from . import pointer_map as _mem_pmap
                 return await _mem_pmap.handle_pointer_map_status(
@@ -815,7 +855,8 @@ def register(mcp, ctx: Context) -> None:
                 return await _mem_pmap.handle_pointer_scan(
                     ctx, c, name=name, map_id=map_id, target_va=_tva,
                     max_depth=max_depth, max_offset=max_offset,
-                    static_only=static_only, max_results=max_results,
+                    static_only=static_only,
+                    max_results=_passed_max_results(max_results),
                     fanout_per_level=fanout_per_level, wall_ms=wall_ms,
                     decorate=bool(decorate), pid=int(pid or 0))
             if action == "pointer_map_diff":
@@ -831,15 +872,13 @@ def register(mcp, ctx: Context) -> None:
                     _decode = [str(d) for d in decode]
                 elif isinstance(decode, str) and decode:
                     _decode = [decode]
-                _align = int(align) if isinstance(align, int) else 0
                 return await _mem_dissect.handle_dissect(
                     ctx, c, pid=pid, address=addr, size=size,
                     space=space, with_modules=with_modules,
-                    decode=_decode, align=_align or 4, name=name,
+                    decode=_decode, align=_slot_align(align), name=name,
                     decorate=bool(decorate))
             if action == "dissect_compare":
                 from . import dissect as _mem_dissect
-                _align_c = int(align) if isinstance(align, int) else 0
                 _bases: list[int] = []
                 for v in (base_vas or []):
                     try:
@@ -849,7 +888,7 @@ def register(mcp, ctx: Context) -> None:
                 return await _mem_dissect.handle_dissect_compare(
                     ctx, c, pid=pid, base_vas=_bases,
                     window_size=int(window_size or 0),
-                    align=_align_c or 4,
+                    align=_slot_align(align),
                     space=space, with_modules=bool(with_modules),
                     shared_ptr_min_vote=int(shared_ptr_min_vote or 0),
                     min_instances_for_class=int(
@@ -857,17 +896,10 @@ def register(mcp, ctx: Context) -> None:
                     decorate=bool(decorate), name=name,
                 )
             if action == "heap_attrib":
-                # Wave 3 P2: coerce the scalar `va=` so both `va='0x…'`
-                # and `va=0x…` reach the handler as an int. The
-                # handler already accepts both scalar and list forms.
-                _scalar_va: int | str = 0
-                if isinstance(va, int):
-                    _scalar_va = va
-                elif isinstance(va, str) and va:
-                    _scalar_va = va
                 return await _mem_heap_attrib.handle_heap_attrib(
-                    ctx, c, pid=pid, va=_scalar_va,
-                    vas=vas, refresh=bool(refresh), name=name)
+                    ctx, c, pid=pid, vas=vas, timeout_s=timeout_s, name=name,
+                    filter=filter, summary=summary, fields=fields, limit=limit,
+                    offset=offset, max_results=_passed_max_results(max_results))
             if action == "walk_list":
                 return await _mem_forensics.handle_walk_list(
                     ctx, c, pid=pid, addr=addr, size=size, space=space,
@@ -919,26 +951,13 @@ def register(mcp, ctx: Context) -> None:
                     offset=offset, max_results=max_results,
                 )
             if action == "heaps":
-                return await _mem_probes.handle_heaps(
-                    ctx, c, pid=pid, want_blocks=want_blocks,
-                    max_blocks=max_blocks,
-                )
+                return await _mem_probes.handle_heaps(ctx, c, pid=pid)
             if action == "heap_info":
-                # segment-heap decode. The
-                # umagent view fails on PPL (ReadProcessMemory ->
-                # access_denied); the agent view decodes via the driver
-                # read path. Both views degrade to coverage='partial' +
-                # hint='dyn_data_wave_3_pending' while Wave 3 lands the
-                # signed segment-heap offset table.
                 return await _mem_heap_info.handle_heap_info(
-                    ctx, c, pid=pid,
-                    heap_filter=(int(base_i or 0) or int(base or 0)),
-                    include_segments=bool(want_blocks),
-                    include_lfh_buckets=bool(include_ascii),
-                    space=space, filter=filter,
-                    summary=summary, fields=fields, limit=limit,
-                    offset=offset, max_results=max_results,
-                )
+                    ctx, c, pid=pid, base=base_i or addr, level=level,
+                    timeout_s=timeout_s, name=name, filter=filter,
+                    summary=summary, fields=fields, limit=limit, offset=offset,
+                    max_results=_passed_max_results(max_results))
             if action == "phys_ranges":
                 return await _mem_probes.handle_phys_ranges(ctx, c)
             if action == "pool_scan":
@@ -995,7 +1014,8 @@ def register(mcp, ctx: Context) -> None:
             if action in ("strings", "iocs"):
                 return await _mem_extraction.handle_strings_iocs(
                     ctx, c, action=action, pid=pid, addr=addr, size=size,
-                    space=space, min_len=min_len, allow_fault=allow_fault,
+                    space=space, allow_fault=allow_fault,
+                    min_len=min_len if action == "strings" else 0,
                     partial=partial, timeout_s=timeout_s, filter=filter,
                     summary=summary, fields=fields, limit=limit,
                     offset=offset, max_results=max_results,
@@ -1043,6 +1063,7 @@ def register(mcp, ctx: Context) -> None:
                     max_results=max_results,
                     kernel_lookup=_kernel_lookup,
                     allow_fault=allow_fault,
+                    cursor=cursor,
                 )
             if action == "global_find":
                 # SI #7: shape overlaps pattern+scan_id usage. `pattern`
@@ -1129,7 +1150,9 @@ def register(mcp, ctx: Context) -> None:
                     max_results=max_results,
                 )
 
-            return _unknown_action("memory_manage", action, _MEMORY_ACTIONS_MASTER, _MEMORY_ACTION_HELP)
+            return _unknown_action("memory_manage", action,
+                                   list(_MEMORY_ACTION_HELP),
+                                   _MEMORY_ACTION_HELP)
 
         return await _guard(ctx, "memory_manage", action, args,
                             _ev_with(ctx, "memory_manage", action, args, run,

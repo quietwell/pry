@@ -16,9 +16,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from pry.mcp import tools as tools_mod
 from pry.mcp._envelope import (
-    EnvelopeOpts,
     KIND_OVERRIDES,
+    EnvelopeOpts,
     PageOpts,
     envelope_err,
     envelope_from_result,
@@ -26,7 +27,6 @@ from pry.mcp._envelope import (
     finalize,
     resolve_kind,
 )
-from pry.mcp import tools as tools_mod
 
 
 def _out_env(out):

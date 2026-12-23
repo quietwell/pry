@@ -33,7 +33,6 @@ from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 # --------------------------------------------------------------------------- #
 # fakes
 # --------------------------------------------------------------------------- #
@@ -190,7 +189,7 @@ async def test_pr5_t31_physical_read_without_allow_mmio_blocks(
     assert body.get("ok") is False, body
     assert body.get("kind") == "mmio_blocked", body
     hint = body.get("hint", "")
-    assert "allow_mmio=True" in hint
+    assert "options={'allow_mmio': true}" in hint
     assert "wedge" in hint.lower()
     # The orchestrator forwarded exactly one mem_read, with allow_mmio=False
     # (default) — same byte path the driver guard is matching against.
@@ -213,9 +212,11 @@ async def test_pr5_t31_physical_read_allow_mmio_true_passes_through(
     fake.phys_bytes = bytes.fromhex("de ad be ef ca fe ba be".replace(" ", ""))
 
     body = await _call(server, "memory_manage",
-                        {"action": "read", "space": "physical",
-                         "address": 0xFE60_0000, "size": 8,
-                         "allow_mmio": True})
+                        {
+                            "action": "read", "space": "physical",
+                            "address": 0xFE60_0000, "size": 8,
+                            "options": {"allow_mmio": True},
+                        })
     assert body.get("ok") is not False, body
     # Bytes echo through unchanged.
     assert body.get("hex", "").lower() == "deadbeefcafebabe"

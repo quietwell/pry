@@ -2,11 +2,11 @@
 disasm_func / cfg fast path."""
 from __future__ import annotations
 
+import asyncio
 import struct
 
-import pytest
-
 import _pefixture as fx
+import pytest
 from test_bin_manage import _call, _ctx
 
 from pry.analysis import pe as _pe
@@ -105,3 +105,129 @@ async def test_unresolvable_name_still_queues_the_job(tmp_path, monkeypatch):
     body = await _call(server, "bin_manage", {"action": "disasm_func", "path": path,
                                 "func": "no_such_symbol"})
     assert body.get("mode") != "single_function"
+
+
+class _Live:
+    """A target whose module changes a data byte with every read."""
+
+    def __init__(self, code: bytes) -> None:
+        self.reads = 0
+        self.code = code
+
+    async def mem_modules(self, pid, kernel=False):
+        return [{"name": "live.sys", "path": "live.sys", "base": fx.IMAGE_BASE,
+                 "size": len(self.image())}]
+
+    def image(self) -> bytes:
+        out = bytearray(_image_layout(fx.build_pe(code=self.code)))
+        *_rest, data = _pe.parse(bytes(out), layout="image").sections
+        flags = 0x188 + 40 * len(_rest) + 36
+        struct.pack_into("<I", out, flags, data.characteristics | _pe.SEC_W)
+        out[data.va + 0x1F0] = self.reads & 0xFF
+        return bytes(out)
+
+    async def mem_read(self, pid, base, size, space, partial=False, want_meta=False):
+        self.reads += 1
+        return self.image()[:size], {}
+
+
+async def _live(tmp_path, monkeypatch, code: bytes, big: bool):
+    pytest.importorskip("capstone")
+    if big:
+        monkeypatch.setattr(_be, "_ENGINE_SYNC_MAX", 0)
+    monkeypatch.setattr(_be, "_ANALYSIS_CACHE", _be.OrderedDict())
+    monkeypatch.setattr(_be, "_AJOBS", _be.OrderedDict())
+    ctx, server = await _ctx(tmp_path)
+    target = _Live(code)
+    monkeypatch.setattr(ctx.session, "require_client", lambda _name="": target)
+    monkeypatch.setattr(ctx.session, "resolve_view_name", lambda name="": "lab.kernel")
+
+    async def ask(action: str, **kw) -> dict:
+        return await _call(server, "bin_manage", {
+            "action": action, "module": "live.sys", "source": "memory",
+            "kernel": True, **kw})
+    return target, ask
+
+
+async def test_a_big_live_module_is_analysed_once(tmp_path, monkeypatch):
+    """Its data differs with every read: known by its bytes, each call would
+    start another build and none would ever be found again."""
+    _target, ask = await _live(tmp_path, monkeypatch, b"\x31\xC0\xC3", big=True)
+    first = await ask("funcs")
+    assert first["kind"] == "analysis_running" and "refresh=true" in first["hint"]
+    for _ in range(100):
+        body = await ask("funcs")
+        if body.get("kind") != "analysis_running":
+            break
+        await asyncio.sleep(0.02)
+    assert body["items"] and len(_be._AJOBS) == 1
+
+
+async def test_a_live_function_is_shown_as_it_is_now(tmp_path, monkeypatch):
+    """A hook written after the analysis must not be hidden by it."""
+    target, ask = await _live(tmp_path, monkeypatch, b"\x31\xC0\xC3", big=True)
+    await ask("analyze")
+    await _be._AJOBS["a%04d" % _be._AJOB_SEQ[0]]["task"]
+    target.code = b"\x0F\x0B"               # ud2
+    body = await ask("disasm_func", func=hex(fx.IMAGE_BASE + fx.TEXT_RVA))
+    assert "ud2" in str(body["lines"])
+
+
+async def test_a_small_live_module_is_known_by_its_code(tmp_path, monkeypatch):
+    target, ask = await _live(tmp_path, monkeypatch, b"\x31\xC0\xC3", big=False)
+    await ask("funcs")
+    await ask("funcs")
+    assert len(_be._ANALYSIS_CACHE) == 1
+    target.code = b"\x31\xC0\x90\xC3"
+    await ask("funcs")
+    assert len(_be._ANALYSIS_CACHE) == 2
+
+
+async def test_funcs_lists_every_function_and_says_when_it_does_not(tmp_path):
+    pytest.importorskip("capstone")
+    ctx, server = await _ctx(tmp_path)
+    path = _seed(ctx, fx.build_pe(
+        code=b"\x31\xC0\xC3".ljust(16, b"\xCC") * 6,
+        pdata=[(fx.TEXT_RVA + 16 * i, fx.TEXT_RVA + 16 * i + 3) for i in range(6)]))
+    ask = {"action": "funcs", "path": path}
+    result = await server.call_tool("bin_manage", ask)
+    whole = result.structured_content
+    found = whole["data"]["functions"]
+    assert found == 6 and whole["summary"]["item_total"] == found
+    cut = (await server.call_tool("bin_manage", {**ask, "max_functions": 3})
+           ).structured_content
+    assert cut["summary"]["item_total"] == 3
+    assert cut["coverage"]["status"] == "partial"
+    assert "max_functions" in cut["coverage"]["limits"]
+
+
+def test_funcs_has_no_silent_cap():
+    """ntoskrnl has 38 000 functions; a filter over the first 20 000 of them
+    would miss a match without a word."""
+    import inspect
+
+    from pry.mcp.tools import bin as b
+    assert "max_functions: int = 20000" not in inspect.getsource(b)
+
+
+async def test_two_modules_of_one_name_are_told_apart_by_their_path(
+        tmp_path, monkeypatch):
+    """A 32-bit process has two ntdll.dll; the 64-bit one was read, without a
+    word. And ``live.sys`` is not ``notlive.sys``."""
+    target, ask = await _live(tmp_path, monkeypatch, b"\x31\xC0\xC3", big=False)
+    size = len(target.image())
+    rows = [("notlive.sys", r"C:\x\notlive.sys", 0x1000),
+            ("live.sys", r"C:\Windows\System32\live.sys", fx.IMAGE_BASE),
+            ("live.sys", r"C:\Windows\SysWOW64\live.sys", 0x2000)]
+
+    async def modules(pid, kernel=False):
+        return [{"name": n, "path": p, "base": b, "size": size}
+                for n, p, b in rows]
+    monkeypatch.setattr(target, "mem_modules", modules)
+    body = await ask("info")
+    assert body["kind"] == "ambiguous_module" and len(body["candidates"]) == 2
+    assert "SysWOW64" in body["hint"]
+    body = await ask("info", module=r"system32\live.sys")
+    assert int(str(body["image_base"]), 0) == fx.IMAGE_BASE, body
+    del rows[2]
+    assert (await ask("info")).get("kind") != "ambiguous_module"

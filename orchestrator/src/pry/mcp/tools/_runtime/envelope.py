@@ -14,18 +14,33 @@ from typing import Any
 
 from ..._envelope import (
     EnvelopeOpts as _EnvelopeOpts,
+)
+from ..._envelope import (
     envelope_err as _envelope_err,
-    envelope_ok as _envelope_ok,
+)
+from ..._envelope import (
     envelope_from_result as _envelope_from_result,
+)
+from ..._envelope import (
+    envelope_ok as _envelope_ok,
+)
+from ..._envelope import (
     finalize as _envelope_finalize,
-    resolve_kind as _resolve_kind,
+)
+from ..._envelope import (
     list_envelope as _list_envelope,
+)
+from ..._envelope import (
+    resolve_kind as _resolve_kind,
+)
+from ..._envelope import (
     warn as _envelope_warn,
 )
-from ..._spill import maybe_spill as _maybe_spill
 from ..._provenance import stamp as _stamp_provenance
-
+from ..._spill import FIT_KEY as _FIT_KEY
+from ..._spill import maybe_spill as _maybe_spill
 from .response import _j
+from .verb_params import warning_text as _ignored_warning_text
 
 
 def _coerce_to_envelope(result: Any, *, tool: str, action: str,
@@ -92,13 +107,22 @@ def _emit(env: dict, *, ctx=None,
     through here on its way out.
 
     Spill is skipped when ctx is None (the pure builders in tests) or when
-    the caller passed `verbosity="raw"` / `max_bytes=-1`.
+    the caller passed `verbosity="raw"` / `max_bytes=-1`. A read-back answer
+    (``_spill.FIT_KEY`` in `data`) is cut to its own budget instead.
 
     Part 3: `request` (the post-binding args from _guard) feeds the
     evidence retention on spill — None on legacy call sites, which keep
     the exact pre-evidence behavior."""
+    _warn_ignored_params(env)       # before finalize: counted in size/budget
+    data = env.get("data")
+    fit = data.pop(_FIT_KEY, None) if isinstance(data, dict) else None
     _envelope_finalize(env, opts=opts)
-    if ctx is not None and env.get("kind") != "error":
+    if fit is not None:
+        # measure the cut with room for the size written afterwards
+        env.setdefault("summary", {})["size_bytes"] = 10 ** 8
+        fit(env)
+        _set_size_bytes(env)
+    elif ctx is not None and env.get("kind") != "error":
         cfg = ctx.cfg
         budget = int(opts.max_bytes) if (opts and opts.max_bytes) else cfg.mcp_max_bytes()
         if budget > 0:
@@ -114,17 +138,37 @@ def _emit(env: dict, *, ctx=None,
                 ledger=getattr(ctx, "ledger", None),
                 request=request,
             )
-            # Refresh size_bytes after spill.
-            try:
-                env.setdefault("summary", {})["size_bytes"] = len(
-                    json.dumps(env, default=str)
-                )
-            except (TypeError, ValueError):
-                pass
+            _set_size_bytes(env)
     if ctx is not None and env.get("kind") != "error":
         _retain_inventory_from_env(ctx, env)
     _agent_postprocess(env)
     return _j(env)
+
+
+def _set_size_bytes(env: dict) -> None:
+    """Re-measure after the payload was spilled or cut."""
+    try:
+        env.setdefault("summary", {})["size_bytes"] = len(
+            json.dumps(env, default=str))
+    except (TypeError, ValueError):
+        pass
+
+
+def _warn_ignored_params(env: dict) -> None:
+    """Warn about params the middleware found the called verb never reads
+    (see :mod:`.verb_params`). Never raises."""
+    try:
+        from .surface import CALL_INFO
+        found = (CALL_INFO.get() or {}).get("ignored")
+        if found is None:
+            return
+        warnings = env.get("warnings")
+        warnings = list(warnings) if isinstance(warnings, list) else []
+        text = _ignored_warning_text(found, warnings)
+        if text:
+            env["warnings"] = warnings + [text]
+    except Exception:  # noqa: BLE001 — a warning never masks a result
+        pass
 
 
 # Background-job starts -> the calls that follow them. Every job family
@@ -189,6 +233,7 @@ def _agent_postprocess(env: dict) -> None:
     * forwarded verbs report the *public* tool/action the caller used
       (``process_manage list`` used to answer as ``memory_manage
       process_list``);
+    * list rows sit under ``data.items`` whatever the verb calls them;
     * error bodies carry a coarse ``class`` + ``retryable`` next to the
       fine-grained ``kind`` (see :mod:`pry.mcp._error_class`);
     * background-job starts carry ``next`` (see :data:`_JOB_NEXT`).
@@ -209,6 +254,9 @@ def _agent_postprocess(env: dict) -> None:
                 # Same public tool, internal verb (process_manage get
                 # answered as action='process_list').
                 env["action"] = info["action"]
+        # failed answers too: a kill of three processes can fail for one
+        from ..._envelope.render import rows_under_items
+        rows_under_items(env)
         err = env.get("error")
         if env.get("ok") is False and isinstance(err, dict) and err.get("kind"):
             from ..._error_class import classify

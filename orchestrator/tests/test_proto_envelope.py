@@ -112,14 +112,12 @@ def test_heap_list_response_roundtrip() -> None:
         status=pb.OpStatus(ok=True),
         heaps=[
             pb.HeapEntry(handle=0x140000, base=0x140000, flags=2,
-                         committed=0x20000, reserved=0x10000,
-                         blocks=[pb.HeapBlock(address=0x140100, size=0x30, flags=1)]),
+                         committed=0x20000, allocated=0x10000),
         ],
     )
     rows = [proto_to_dict(h) for h in resp.heaps]
     assert len(rows) == 1
-    assert len(rows[0]["blocks"]) == 1
-    assert rows[0]["blocks"][0]["size"] in (0x30, "48", 48)
+    assert int(rows[0]["allocated"]) == 0x10000
 
 
 # ---------------------------------------------------------------------------

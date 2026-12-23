@@ -115,6 +115,14 @@ artifacts:
   # land on the same DB regardless of launch cwd.
   findings_db: "artifacts/findings.db"
 
+# pry's own temporary files: scripts sent with run_script, logs of the IDA and
+# Ghidra helpers. Cleaned up automatically, so not a place for scripts you want
+# to keep (those belong in scripts/ or plugins/).
+scratchpad:
+  dir: "scratchpad"
+  keep_hours: 48               # delete what was not used for this long (0 = never)
+  max_mb: 1024                 # then the longest unused until it fits (0 = no limit)
+
 ida:
   enabled: true
   ida_path: "D:\\Apps\\IDA"   # local IDA install (idalib must be activated)

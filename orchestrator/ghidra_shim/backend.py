@@ -11,10 +11,9 @@ import json
 import os
 import socket
 import sys
-import tempfile
 from pathlib import Path
 
-from .logging import _env_dump_lines, _log, _prune_old_dumps
+from .logging import _env_dump_lines, _log, _prune_old_dumps, scratch_dir
 
 
 # Startup readiness knobs — JVM boot + project open is slower than an
@@ -129,7 +128,7 @@ def _backend_names() -> list[str]:
 def _dump_startup_env() -> None:
     """Dump env/cwd/exe/sys.path for diffing shell vs orchestrator
     ancestry (the idalib shim learned this the hard way)."""
-    dump = Path(tempfile.gettempdir()) / f"pry_ghidra_shim_env_{os.getpid()}.txt"
+    dump = scratch_dir() / f"pry_ghidra_shim_env_{os.getpid()}.txt"
     try:
         with open(dump, "w", encoding="utf-8") as fh:
             fh.write(f"pid={os.getpid()}\n")

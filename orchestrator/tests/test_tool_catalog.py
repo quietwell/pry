@@ -8,9 +8,8 @@ On failure regenerate and commit:
 
 from __future__ import annotations
 
-import pytest
-
 import _catalog
+import pytest
 
 KNOWN_TOOLS = {
     "target_manage", "memory_manage", "debug_manage", "bp_manage", "exec_manage",

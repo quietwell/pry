@@ -10,7 +10,6 @@ auto-arm hook (``_auto_arm_after_load``) fires once; the
 from __future__ import annotations
 
 from ..common import *  # noqa: F401,F403 — closure helpers (_j, _guard, ...)
-
 from ._plumbing import _dedupe_watchdog_unconfigured
 from ._runtime import _auto_arm_after_load, _auto_arm_cfg_status
 

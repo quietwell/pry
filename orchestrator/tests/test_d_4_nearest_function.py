@@ -23,7 +23,6 @@ if str(_ORCH_DIR) not in sys.path:
 
 from ida_shim_ergo import compute_nearest_function  # noqa: E402
 
-
 # --------------------------------------------------------------------------- #
 # compute_nearest_function — happy path.
 # --------------------------------------------------------------------------- #

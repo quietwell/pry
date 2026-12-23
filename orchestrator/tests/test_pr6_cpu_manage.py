@@ -32,7 +32,6 @@ from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 _STATUS_SUCCESS = 0
 _STATUS_UNSUCCESSFUL = 0xC0000001
 

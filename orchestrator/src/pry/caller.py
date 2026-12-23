@@ -35,28 +35,26 @@ Public surface
 * ``spawn_background(coro, ...)`` — start an orchestrator background task
   in a FRESH contextvars context (never as the chat that triggered it).
 
-Identity without ``Mcp-Session-Id`` (trade-off)
---------------------------------------------------------
-Spec-compliant clients echo the ``Mcp-Session-Id`` the server issued at
-``initialize``; that id is per chat and always wins. A client that sends
-none can only be identified by its TCP connection. The remote ``(host,
-port)`` alone is NOT a safe key: uvicorn closes an idle keep-alive socket
-after ``KEEPALIVE_S`` and the client OS may later reuse the same ephemeral
-port for a *different* chat, which would then silently inherit the first
-chat's focus machine and debug leases.
+Identity without ``Mcp-Session-Id``
+-----------------------------------
+A client on the older MCP protocol echoes the ``Mcp-Session-Id`` the server
+issued at ``initialize``; that id is per chat and always wins. MCP 2026-07-28
+has no sessions, and Claude Code speaks it: its requests carry nothing that
+differs between two chats. What does differ is the process, so a client on
+this PC is ``<app>@<pid>.<start>``: Windows says which process owns the client
+end of the connection (:mod:`pry.local_process`). The start stamp keeps a
+reused pid from inheriting the old chat's focus, leases and breakpoints, and
+lets :func:`chat_ended` notice that a chat is over; ``Context.watch_chats``
+then releases what it held.
 
-The fallback id is therefore ``anon-<host>:<port>`` for the first
-connection seen on that endpoint and ``anon-<host>:<port>#<n>`` for each
-later one: when a request arrives on an endpoint that has been idle (no
-request in flight, last one finished) for longer than the server's
-keep-alive window, the old socket is provably closed, so this is a new
-connection and gets a new generation. Trade-off chosen: a session-less
-client's focus/leases live exactly as long as one keep-alive connection
-(a chat pausing > ``KEEPALIVE_S`` between calls becomes a new anonymous
-peer and, with several machines connected, must pass ``name=`` again or
-re-``use``) — fail-closed (``ambiguous_target``) instead of handing it
-another chat's machine. Clients that want focus to persist must echo
-``Mcp-Session-Id``.
+Where the process is unknown (a client on another machine, IPv6, not Windows)
+the id is ``anon-<host>-<app>/<version>``, shared by every chat of that app.
+Its TCP connection cannot stand in for the chat: Claude Code opens several and
+recycles them every few minutes, which made a chat's own breakpoints foreign
+to its next call. ``MCP_ANON_IDENTITY=client`` turns the process lookup off;
+``connection`` selects ``anon-<host>:<port>`` with a generation suffix, where
+an endpoint idle for longer than uvicorn's ``KEEPALIVE_S`` counts as a new
+connection.
 """
 
 from __future__ import annotations
@@ -72,14 +70,20 @@ from typing import Any, Coroutine, Protocol
 from fastmcp.server.dependencies import get_http_request
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
+from . import local_process
+
 __all__ = [
     "CLIENT_ID",
     "CallerAttributionMiddleware",
     "ConnectionTracker",
     "KEEPALIVE_S",
+    "chat_ended",
     "current_client_id",
+    "ended_chats",
+    "first_call_at",
     "install_caller_middleware",
     "is_anonymous_id",
+    "is_foreign_owner",
     "register_client_id",
     "spawn_background",
 ]
@@ -111,10 +115,83 @@ def current_client_id() -> str:
 
 
 def is_anonymous_id(client_id: str | None) -> bool:
-    """True for ids that do not come from an ``Mcp-Session-Id`` header
-    (connection-scoped ``anon-…`` ids and the ``anonymous`` default)."""
+    """True for ids that do not identify one chat (the ``anon-…`` ids and
+    the ``anonymous`` default)."""
     cid = str(client_id or "")
     return cid == "anonymous" or cid.startswith("anon-")
+
+
+# --- One chat = one local process -------------------------------------------
+
+_CHAT_ID = re.compile(r"[A-Za-z0-9_./-]+@(\d+)\.([0-9a-z]{5})")
+#: Process-based ids that called a tool and were not yet reported as ended.
+_CHATS: set[str] = set()
+#: Id -> ``time.monotonic()`` of its first tool call, longest idle first.
+_FIRST_CALL: dict[str, float] = {}
+#: Most ids are never reported as ended, so the oldest make room.
+_FIRST_CALL_MAX = 4096
+
+
+def _note_call(client_id: str) -> None:
+    _FIRST_CALL[client_id] = _FIRST_CALL.pop(client_id, time.monotonic())
+    while len(_FIRST_CALL) > _FIRST_CALL_MAX:
+        del _FIRST_CALL[next(iter(_FIRST_CALL))]
+
+
+def first_call_at(client_id: str) -> float | None:
+    """When this id first called a tool; None when it never did."""
+    return _FIRST_CALL.get(client_id)
+
+
+def _start_stamp(started: int) -> str:
+    """Five base-36 digits of a process start time: enough to notice that
+    Windows gave the pid to another process."""
+    n = started // 10_000 % 36 ** 5
+    out = ""
+    for _ in range(5):
+        n, d = divmod(n, 36)
+        out = "0123456789abcdefghijklmnopqrstuvwxyz"[d] + out
+    return out
+
+
+def _chat_id(request: _RequestLike | None,
+             endpoint: tuple[str, int]) -> str | None:
+    """``<app>@<pid>.<start>`` for a client process on this PC, else None."""
+    scope = getattr(request, "scope", None)
+    server = scope.get("server") if isinstance(scope, dict) else None
+    if request is None or not server or not server[1]:
+        return None
+    pid = local_process.connection_owner(endpoint, (server[0], server[1]))
+    started = local_process.process_start(pid) if pid else None
+    if not started:
+        return None
+    app = str(request.headers.get("user-agent") or "client")
+    app = re.sub(r"[^A-Za-z0-9._-]+", "_", app.split("/")[0].strip())[:32]
+    return f"{app or 'client'}@{pid}.{_start_stamp(started)}"
+
+
+def chat_ended(client_id: str | None) -> bool:
+    """True when *client_id* names a local chat whose process is gone."""
+    m = _CHAT_ID.fullmatch(str(client_id or ""))
+    if m is None:
+        return False
+    started = local_process.process_start(int(m[1]))
+    return started is not None and (
+        started == 0 or _start_stamp(started) != m[2])
+
+
+def ended_chats() -> list[str]:
+    """The chats that called a tool and have ended since; each once."""
+    ended = [cid for cid in list(_CHATS) if chat_ended(cid)]
+    _CHATS.difference_update(ended)
+    for cid in ended:
+        _FIRST_CALL.pop(cid, None)
+    return ended
+
+
+def is_foreign_owner(owner: str | None, current: str) -> bool:
+    """Does another, still running, chat own this?"""
+    return owner != current and not chat_ended(owner)
 
 
 def spawn_background(coro: Coroutine[Any, Any, Any], *, name: str,
@@ -275,15 +352,9 @@ class CallerAttributionMiddleware(Middleware):
     ContextVar in ``finally`` so an exception in the tool body cannot leak
     the id into the next pipelined call on the same connection.
 
-    When the client does not send an ``Mcp-Session-Id`` header
-    (e.g. the Claude Code binding, pre-standardization MCP clients), we
-    now reach into FastMCP's own connection-stable session id instead of
-    synthesising a fresh ``anon-<host>-<hex>-<ns>`` per call. Without
-    this, every tool call looked like a NEW peer, so the per-pid debug
-    leases ``debug_manage(attach)`` takes were owned by an id that would
-    never show up again — ``release_peer`` self-match never matched,
-    the lease reaper's 10-minute idle TTL was the only cleanup path,
-    and the user had to pass ``force=true`` to clean up their own leak.
+    The id must be the same on every call of a chat: whatever a call
+    takes (debug leases, breakpoints, scans) is refused to any other id.
+    See the module docstring for how it is chosen.
     """
 
     async def on_call_tool(
@@ -297,6 +368,7 @@ class CallerAttributionMiddleware(Middleware):
         # this branch only ever fires from in-process tests and dashboard
         # SDK calls that want to attribute themselves explicitly.
         if CLIENT_ID.get() != "anonymous":
+            _note_call(CLIENT_ID.get())
             return await call_next(context)
         try:
             request = get_http_request()
@@ -314,11 +386,19 @@ class CallerAttributionMiddleware(Middleware):
                 _endpoint_begin(*ep)
                 tracked = ep
         client_id = _resolve_client_id(request, context)
+        _note_call(client_id)
+        chat = _CHAT_ID.fullmatch(client_id) is not None
+        if chat:
+            _CHATS.add(client_id)
         token: Token[str] = CLIENT_ID.set(client_id)
         try:
             return await call_next(context)
         finally:
             CLIENT_ID.reset(token)
+            if chat:
+                # Again: a chat that ended during the call may have been
+                # swept already, and the call left something behind since.
+                _CHATS.add(client_id)
             if tracked is not None:
                 _endpoint_end(*tracked)
 
@@ -327,20 +407,12 @@ def _resolve_client_id(request: _RequestLike | None, context: Any) -> str:
     """Pick the caller id in preference order.
 
     Preference order:
-      1. The ``Mcp-Session-Id`` request header, when the client sent one
-         (every spec-compliant MCP client should echo the handshake id).
-      2. ``anon-<host>:<port>`` — the client's remote TCP endpoint.
-         For a keep-alive HTTP connection the ``(host, port)`` tuple is
-         stable for the lifetime of the socket, so every tool call made
-         on it shares one identity. This is the path Claude Code's MCP
-         binding takes: it sets ``Connection: keep-alive`` but neither
-         sends nor echoes ``Mcp-Session-Id``, so without this fallback
-         every tool call looked like a NEW peer and the per-pid debug
-         leases ``debug_manage(attach)`` takes were owned by an id that
-         would never show up again.
-      3. A synthesised ``anon-<host>-<hex>-<ns>`` id — fresh per call;
-         last-resort when none of the above apply (STDIO / in-memory /
-         exotic transports with no remote endpoint).
+      1. The ``Mcp-Session-Id`` request header, when the client sent one.
+      2. ``<app>@<pid>.<start>``: the client process, when it runs here.
+      3. ``anon-<host>-<app>/<version>``, or ``anon-<host>:<port>`` when
+         there is no ``User-Agent`` (or ``MCP_ANON_IDENTITY=connection``).
+      4. A synthesised ``anon-<host>-<hex>-<ns>`` id, fresh per call
+         (STDIO / in-memory / exotic transports with no remote endpoint).
 
     ``context`` is kept in the signature for forward-compat (a future
     FastMCP release may expose a connection id we can reach here) but
@@ -356,17 +428,14 @@ def _resolve_client_id(request: _RequestLike | None, context: Any) -> str:
             header_id = headers.get("mcp-session-id")
             if header_id:
                 return str(header_id)
-    # Step 2 — client app identity: remote host + User-Agent product token.
-    # Claude Code sends no Mcp-Session-Id and recycles its keep-alive
-    # connections every few minutes, so a per-connection id turned every
-    # breakpoint / detached job / lease it created "foreign" to its own
-    # next call (seen live 2026-11-24). Keying on (host, user agent) keeps
-    # one client app stable while still separating different apps; two
-    # chats of the same session-less app share an identity, which is the
-    # lesser evil. MCP_ANON_IDENTITY=connection restores the old scheme.
+    # Step 2 — the client's process, step 3 — its app (module docstring).
     endpoint = _client_endpoint(request)
-    if endpoint is not None and os.environ.get(
-            "MCP_ANON_IDENTITY", "client").strip().lower() != "connection":
+    scheme = os.environ.get("MCP_ANON_IDENTITY", "process").strip().lower()
+    if endpoint is not None and scheme not in ("client", "connection"):
+        chat = _chat_id(request, endpoint)
+        if chat is not None:
+            return chat
+    if endpoint is not None and scheme != "connection":
         ua = ""
         headers = getattr(request, "headers", None)
         if headers is not None:
@@ -374,7 +443,7 @@ def _resolve_client_id(request: _RequestLike | None, context: Any) -> str:
         if ua:
             slug = re.sub(r"[^A-Za-z0-9._/-]+", "_", ua.split()[0])[:48]
             return f"anon-{endpoint[0]}-{slug}"
-    # Step 2b — TCP endpoint + connection generation. Stable per
+    # Step 3b — TCP endpoint + connection generation. Stable per
     # keep-alive connection; a later connection that reuses the same
     # ephemeral port gets a new generation, so it can never inherit the
     # previous connection's focus / leases.
@@ -385,7 +454,7 @@ def _resolve_client_id(request: _RequestLike | None, context: Any) -> str:
                if isinstance(scope, dict) else None) or _endpoint_gen(host, port)
         return f"anon-{host}:{port}" if int(gen) <= 1 \
             else f"anon-{host}:{port}#{int(gen)}"
-    # Step 3 — last-resort per-call synthesis.
+    # Step 4 — last-resort per-call synthesis.
     return _synthesise_client_id(request)
 
 

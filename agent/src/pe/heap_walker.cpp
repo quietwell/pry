@@ -1,38 +1,25 @@
 // Cross-process heap enumeration (see heap_walker.hpp).
 //
-// Primary path: ntdll!RtlQueryProcessDebugInformation with PDI_HEAPS
-// (+ PDI_HEAP_BLOCKS when the caller wants block detail). This is the
-// mechanism `!heap` and Process Explorer use — undocumented, but stable
+// Primary path: ntdll!RtlQueryProcessDebugInformation with PDI_HEAPS. This
+// is the mechanism `!heap` and Process Explorer use — undocumented, but stable
 // since XP. It works cross-process by injecting a short-lived thread into
 // the target to walk its RTL_HEAP structures at their native pointers.
 //
 // Fallback: read the target's PEB and enumerate ProcessHeaps directly
-// (heap-level info only, no block chain). This lets us return SOMETHING
-// for pids where the debug-info API is refused (some protected/system pids).
+// (addresses and flags only). This lets us return SOMETHING for
+// pids where the debug-info API is refused (some protected/system pids).
 
 #include "heap_walker.hpp"
 
 #include <windows.h>
 #include <winternl.h>
 
-#include <algorithm>
-#include <chrono>
-
 namespace pry::pe {
 
 namespace {
 
-constexpr uint32_t kDefaultMaxBlocks = 4096;
-constexpr uint32_t kHardMaxBlocks = 65535;
-
 // Debug-info flag bits (ntdll)
 constexpr ULONG kPdiHeaps = 0x04;
-constexpr ULONG kPdiHeapBlocks = 0x10;
-
-// RTL_HEAP_ENTRY.Flags
-constexpr USHORT kHeapBusy = 0x01;
-constexpr USHORT kHeapSegment = 0x02;
-constexpr USHORT kHeapUncommitted = 0x100;
 
 #pragma pack(push, 8)
 struct RTL_HEAP_ENTRY {
@@ -74,6 +61,7 @@ struct RTL_HEAP_INFORMATION {
     ULONG Reserved[5];
     RTL_HEAP_TAG* Tags;
     RTL_HEAP_ENTRY* Entries;
+    ULONG64 HeapTag;  // since Windows 10 1607; the rows of the table are this long
 };
 
 struct RTL_PROCESS_HEAPS {
@@ -194,41 +182,13 @@ bool ReadPebProcessHeaps(uint32_t pid, UserReadFn& user_read, std::vector<HeapRo
     return true;
 }
 
-void EmitBlocks(const RTL_HEAP_INFORMATION& hi, uint32_t max_blocks, HeapRow& row)
-{
-    if (!hi.Entries || hi.NumberOfEntries == 0) return;
-    uint64_t running_addr = (uint64_t)(uintptr_t)hi.BaseAddress;
-    uint32_t emitted = 0;
-    for (ULONG i = 0; i < hi.NumberOfEntries && emitted < max_blocks; ++i) {
-        const RTL_HEAP_ENTRY& e = hi.Entries[i];
-        if (e.Flags & kHeapSegment) {
-            running_addr = (uint64_t)(uintptr_t)e.u.s2.FirstBlock;
-            continue;
-        }
-        if (e.Flags & kHeapUncommitted) {
-            // uncommitted range: advance but don't emit
-            running_addr += (uint64_t)e.Size;
-            continue;
-        }
-        HeapBlockRow b{};
-        b.address = running_addr;
-        b.size = (uint64_t)e.Size;
-        b.flags = e.Flags;
-        row.blocks.push_back(b);
-        running_addr += (uint64_t)e.Size;
-        ++emitted;
-    }
-}
-
 } // namespace
 
-bool WalkHeaps(uint32_t pid, bool want_blocks, uint32_t max_blocks,
-               UserReadFn user_read, std::vector<HeapRow>& out, std::string& err)
+bool WalkHeaps(uint32_t pid, UserReadFn user_read, std::vector<HeapRow>& out,
+               std::string& err)
 {
     err.clear();
     out.clear();
-    if (max_blocks == 0) max_blocks = kDefaultMaxBlocks;
-    if (max_blocks > kHardMaxBlocks) max_blocks = kHardMaxBlocks;
 
     NtdllHooks hooks = GetHooks();
     if (!hooks.ok()) {
@@ -241,14 +201,13 @@ bool WalkHeaps(uint32_t pid, bool want_blocks, uint32_t max_blocks,
         err = "RtlCreateQueryDebugBuffer failed";
         return ReadPebProcessHeaps(pid, user_read, out, err);
     }
-    ULONG mask = kPdiHeaps | (want_blocks ? kPdiHeapBlocks : 0);
-    NTSTATUS s = hooks.Query((HANDLE)(ULONG_PTR)pid, mask, buf);
+    NTSTATUS s = hooks.Query((HANDLE)(ULONG_PTR)pid, kPdiHeaps, buf);
     if (s < 0 || !buf->Heaps) {
         char tmp[64];
         _snprintf_s(tmp, _TRUNCATE, "RtlQueryProcessDebugInformation NTSTATUS=%08lx", (long)s);
         err = tmp;
         hooks.Destroy(buf);
-        // fall back if we can — heap-level only
+        // fall back if we can
         std::vector<HeapRow> peb_out;
         std::string peb_err;
         if (ReadPebProcessHeaps(pid, user_read, peb_out, peb_err)) {
@@ -266,97 +225,11 @@ bool WalkHeaps(uint32_t pid, bool want_blocks, uint32_t max_blocks,
         row.base = (uint64_t)(uintptr_t)hi.BaseAddress;
         row.flags = hi.Flags;
         row.committed = (uint64_t)hi.BytesCommitted;
-        row.reserved = (uint64_t)hi.BytesAllocated;
-        if (want_blocks) {
-            EmitBlocks(hi, max_blocks, row);
-        }
+        row.allocated = (uint64_t)hi.BytesAllocated;
         out.push_back(std::move(row));
     }
     hooks.Destroy(buf);
     return true;
-}
-
-// ---- HeapAttrib reverse index ----
-
-namespace {
-
-uint64_t MonoMs()
-{
-    using namespace std::chrono;
-    return (uint64_t)duration_cast<milliseconds>(
-               steady_clock::now().time_since_epoch()).count();
-}
-
-uint64_t ComputedCommittedSum(const std::vector<HeapRow>& rows)
-{
-    uint64_t s = 0;
-    for (const auto& r : rows) s += r.committed;
-    return s;
-}
-
-} // namespace
-
-bool BuildHeapIndex(uint32_t pid, UserReadFn user_read,
-                    HeapIndex& out, std::string& err)
-{
-    err.clear();
-    out = HeapIndex{};
-    out.pid = pid;
-    // want_blocks=true so the interval tree has coverage. If the
-    // debug-info API refuses, WalkHeaps still returns heap-level rows
-    // via the PEB fallback — those rows have empty blocks[], so the
-    // index will have no intervals and every lookup returns not-found
-    // with the caller responsible for mapping that to the
-    // ``heap_blocks_unavailable`` surface slug.
-    if (!WalkHeaps(pid, /*want_blocks=*/true, /*max_blocks=*/0,
-                   user_read, out.rows, err)) {
-        return false;
-    }
-    out.built_ms = MonoMs();
-    out.committed_sum = ComputedCommittedSum(out.rows);
-    // Build intervals.
-    size_t total = 0;
-    for (const auto& r : out.rows) total += r.blocks.size();
-    out.ivals.reserve(total);
-    for (uint32_t ri = 0; ri < (uint32_t)out.rows.size(); ++ri) {
-        const auto& r = out.rows[ri];
-        for (uint32_t bi = 0; bi < (uint32_t)r.blocks.size(); ++bi) {
-            const auto& b = r.blocks[bi];
-            if (b.size == 0) continue;
-            BlockIval iv{};
-            iv.lo = b.address;
-            iv.hi = b.address + b.size;
-            iv.row_idx = ri;
-            iv.block_idx = bi;
-            out.ivals.push_back(iv);
-        }
-    }
-    std::sort(out.ivals.begin(), out.ivals.end(),
-              [](const BlockIval& a, const BlockIval& b) {
-                  return a.lo < b.lo;
-              });
-    return true;
-}
-
-const HeapBlockRow* LookupByVA(const HeapIndex& idx, uint64_t va,
-                               uint64_t* seg_out, uint64_t* heap_out,
-                               uint32_t* flags_out)
-{
-    if (idx.ivals.empty()) return nullptr;
-    // upper_bound returns the first iv with iv.lo > va; the candidate
-    // covering `va` is the one immediately before it.
-    auto it = std::upper_bound(
-        idx.ivals.begin(), idx.ivals.end(), va,
-        [](uint64_t v, const BlockIval& iv) { return v < iv.lo; });
-    if (it == idx.ivals.begin()) return nullptr;
-    --it;
-    if (va >= it->hi) return nullptr;
-    const HeapRow& row = idx.rows[it->row_idx];
-    const HeapBlockRow& blk = row.blocks[it->block_idx];
-    if (seg_out)   *seg_out   = row.base;       // best-effort: segment == heap base
-    if (heap_out)  *heap_out  = row.handle;
-    if (flags_out) *flags_out = blk.flags;
-    return &blk;
 }
 
 } // namespace pry::pe

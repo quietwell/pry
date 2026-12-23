@@ -13,7 +13,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from contextlib import AsyncExitStack
@@ -29,7 +28,7 @@ from .backend import (
     _free_port,
     _prevalidate_pe,
 )
-from .logging import _log, _open_bounded_log, _tail_log
+from .logging import _log, _open_bounded_log, _tail_log, scratch_dir
 
 
 # session_id -> state dict; path key -> session_id; alias name -> session_id
@@ -203,7 +202,7 @@ async def _open_locked(resolved: str, key: str, run_auto_analysis: bool,
 
     port = _free_port()
     cmd = _backend_cmd(resolved, port)
-    log_path = Path(tempfile.gettempdir()) / f"pry_idalib_{sid}.log"
+    log_path = scratch_dir() / f"pry_idalib_{sid}.log"
     log_fh = _open_bounded_log(log_path)
     # `run_auto_analysis=False` -> env gate honored by our extension entry.
     # The vanilla idalib_server hardcodes autoanalysis on; on a 100 MB

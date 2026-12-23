@@ -24,6 +24,7 @@ import pytest
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
+import pry.mcp.tools.symbols as _ts
 from pry import symbols as _sym
 from pry.caller import CLIENT_ID
 from pry.clients import ClientRegistry
@@ -34,8 +35,6 @@ from pry.leases import LeaseManager
 from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
-
-import pry.mcp.tools.symbols as _ts
 
 _COMBINED_ERROR = (
     "lookup_batch needs vas=[…] and either view=<view> (each VA mapped "

@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +34,16 @@ def transfer_deadline_s(nbytes: int) -> float:
 class TransferIntegrityError(RuntimeError):
     """A transfer completed at the transport level but the byte count or
     the sha256 does not match — the destination is NOT the source."""
+
+
+class RemoteFileError(RuntimeError):
+    """The agent could not open or read a file. ``win32`` is the error code
+    its message carries, 0 when it has none."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        found = re.search(r"\((\d+)\)|gle=(\d+)", message)
+        self.win32 = int(found.group(1) or found.group(2)) if found else 0
 
 
 def _read_and_hash(path: str) -> tuple[bytes, str]:
@@ -110,61 +122,63 @@ class FilesMixin:
 
     async def _download_to(self, call_fn, request, local_path: str, *,
                            expect_from_header) -> dict[str, Any]:
-        """Drain a DownloadChunk stream into ``<local_path>.partial`` and
-        rename it into place only after the byte count (and, for a
+        """Drain a DownloadChunk stream into ``<local_path>.<id>.partial``
+        and rename it into place only after the byte count (and, for a
         whole-file read, the sha256) matches the header. A truncated or
         corrupted stream raises :class:`TransferIntegrityError` and leaves
-        no file at *local_path*."""
+        no file at *local_path*.
+
+        The partial name is unique per call: two downloads onto one
+        destination used to write through the same file and could mix
+        their bytes while both reported ``verified``."""
         sha = hashlib.sha256()
         total = 0
         header = None
         dest = Path(local_path)
         await asyncio.to_thread(dest.parent.mkdir, parents=True, exist_ok=True)
-        part = dest.with_name(dest.name + ".partial")
-        fh = await asyncio.to_thread(open, part, "wb")
+        part = dest.with_name(f"{dest.name}.{uuid.uuid4().hex[:8]}.partial")
+        # open / close / unlink do not await, so a cancellation cannot slip
+        # in between creating the partial and the handlers that remove it.
         try:
-            deadline = time.monotonic() + _DOWNLOAD_HARD_CAP_S
-            async for chunk in self._stream(call_fn, request,
-                                            timeout=_DOWNLOAD_HARD_CAP_S,
-                                            idle_s=_TRANSFER_IDLE_S):
-                which = chunk.WhichOneof("payload")
-                if which == "header":
-                    header = chunk.header
-                    want = expect_from_header(header)
-                    if want is not None:
-                        deadline = time.monotonic() + transfer_deadline_s(want)
-                elif which == "data":
-                    await asyncio.to_thread(fh.write, chunk.data)
-                    sha.update(chunk.data)
-                    total += len(chunk.data)
-                if time.monotonic() > deadline:
-                    raise TransferIntegrityError(
-                        f"download of {getattr(request, 'path', '?')} exceeded "
-                        f"its size-scaled deadline after {total} bytes")
-        except BaseException:
-            await asyncio.to_thread(fh.close)
-            await asyncio.to_thread(_unlink_quiet, part)
-            raise
-        await asyncio.to_thread(fh.close)
-        digest = sha.hexdigest()
-        want = expect_from_header(header) if header is not None else None
-        problem = ""
-        if header is None:
-            problem = "stream carried no header"
-        elif want is not None and total != want:
-            problem = f"received {total} of {want} bytes (stream truncated)"
-        elif want is not None and getattr(request, "offset", 0) == 0 \
-                and total == int(getattr(header, "size", 0) or 0) \
-                and getattr(header, "sha256", "") \
-                and str(header.sha256).lower() != digest:
-            problem = (f"sha256 {digest[:16]} != agent's "
-                       f"{str(header.sha256)[:16]}")
-        if problem:
-            await asyncio.to_thread(_unlink_quiet, part)
-            raise TransferIntegrityError(
-                f"download of {getattr(request, 'path', '?')} failed "
-                f"integrity: {problem}")
-        await asyncio.to_thread(os.replace, part, dest)
+            with open(part, "wb") as fh:
+                deadline = time.monotonic() + _DOWNLOAD_HARD_CAP_S
+                async for chunk in self._stream(call_fn, request,
+                                                timeout=_DOWNLOAD_HARD_CAP_S,
+                                                idle_s=_TRANSFER_IDLE_S):
+                    which = chunk.WhichOneof("payload")
+                    if which == "header":
+                        header = chunk.header
+                        want = expect_from_header(header)
+                        if want is not None:
+                            deadline = time.monotonic() + transfer_deadline_s(want)
+                    elif which == "data":
+                        await asyncio.to_thread(fh.write, chunk.data)
+                        sha.update(chunk.data)
+                        total += len(chunk.data)
+                    if time.monotonic() > deadline:
+                        raise TransferIntegrityError(
+                            f"download of {getattr(request, 'path', '?')} exceeded "
+                            f"its size-scaled deadline after {total} bytes")
+            digest = sha.hexdigest()
+            want = expect_from_header(header) if header is not None else None
+            problem = ""
+            if header is None:
+                problem = "stream carried no header"
+            elif want is not None and total != want:
+                problem = f"received {total} of {want} bytes (stream truncated)"
+            elif want is not None and getattr(request, "offset", 0) == 0 \
+                    and total == int(getattr(header, "size", 0) or 0) \
+                    and getattr(header, "sha256", "") \
+                    and str(header.sha256).lower() != digest:
+                problem = (f"sha256 {digest[:16]} != agent's "
+                           f"{str(header.sha256)[:16]}")
+            if problem:
+                raise TransferIntegrityError(
+                    f"download of {getattr(request, 'path', '?')} failed "
+                    f"integrity: {problem}")
+            await _replace_retrying(part, dest)
+        finally:
+            _unlink_quiet(part)        # already gone after a good rename
         return {"header": header, "bytes": total, "sha256": digest}
 
     async def file_download(self, remote_path: str, local_path: str, offset: int = 0,
@@ -314,6 +328,43 @@ class FilesMixin:
                 "truncated": offset > 0, "backend": "download_range",
                 "via_snapshot": via_snapshot or bool(meta.get("via_snapshot"))}
 
+    async def file_read_tail(self, remote_path: str,
+                             nbytes: int) -> dict[str, Any]:
+        """The last ``nbytes`` of a file as raw bytes (the agent caps it at
+        4 MiB), with its size at that moment. Nothing else is read, so it is
+        cheap enough to poll, and other processes may keep writing."""
+        # A file locked against readers is copied through VSS first, which
+        # takes longer than the default deadline.
+        msg = await self._call(
+            self.files.LogTail,
+            pb.LogTailRequest(path=remote_path, bytes=max(1, nbytes),
+                              line_align=False, include_rotated=False),
+            timeout=40)
+        if not msg.status.ok:
+            raise RemoteFileError(msg.status.error)
+        return {"data": bytes(msg.data), "size": int(msg.total_size),
+                "offset": int(msg.tail_offset),
+                "via_snapshot": bool(msg.via_snapshot)}
+
+    async def file_read_range(self, remote_path: str, offset: int,
+                              length: int, local_path: str) -> int:
+        """Stream ``length`` bytes from ``offset`` (0 = to the end) into
+        ``local_path``; returns the count. Unlike :meth:`file_download` no
+        checksum is compared: the agent's covers the whole file, which for a
+        log still being written is longer than what it sends."""
+        total = 0
+        with open(local_path, "wb") as fh:
+            async for chunk in self._stream(
+                    self.files.Download,
+                    pb.DownloadRequest(path=remote_path, offset=offset,
+                                       length=length),
+                    timeout=transfer_deadline_s(length or _CHUNK),
+                    idle_s=_TRANSFER_IDLE_S):
+                if chunk.WhichOneof("payload") == "data":
+                    await asyncio.to_thread(fh.write, chunk.data)
+                    total += len(chunk.data)
+        return total
+
     async def file_list_dir(self, path: str, recursive: bool = False, max_entries: int = 2000) -> list[dict[str, Any]]:
         msg = await self._call(
             self.files.ListDir, pb.ListDirRequest(path=path, recursive=recursive, max_entries=max_entries)
@@ -365,6 +416,18 @@ class FilesMixin:
         async for chunk in self._stream(self.files.LogFollow, req,
                                         timeout=deadline):
             yield chunk
+
+
+async def _replace_retrying(src: Path, dst: Path) -> None:
+    """``os.replace``, retried briefly: Windows refuses it while another
+    call is reading or replacing *dst*."""
+    for attempt in range(1, 10):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            await asyncio.sleep(0.02 * attempt)
+    os.replace(src, dst)
 
 
 def _unlink_quiet(path: Path) -> None:

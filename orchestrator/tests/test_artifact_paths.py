@@ -13,21 +13,19 @@ from __future__ import annotations
 import asyncio
 import hashlib
 
+import _pefixture as fx
 import pytest
 
-import _pefixture as fx
 from pry.caller import CLIENT_ID
 from pry.clients import ClientRegistry
 from pry.config import PryConfig, TargetConfig, _project_root
 from pry.findings import FindingsLedger
 from pry.ida_bridge import IdaBridge, IdaConfigLite
 from pry.leases import LeaseManager
-from pry.mcp._artifacts import (artifact_roots, find_artifact_by_sha,
-                                   resolve_artifact_path)
+from pry.mcp._artifacts import artifact_roots, find_artifact_by_sha, resolve_artifact_path
 from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
-
 
 # --- config anchoring ----------------------------------------------------
 

@@ -17,7 +17,6 @@ from typing import Any
 
 from .._runtime.response import _j
 
-
 _PRY_STACKWALK_MAX_FRAMES = 128
 _PRY_STACKWALK_DEFAULT_TIMEOUT_MS = 500
 

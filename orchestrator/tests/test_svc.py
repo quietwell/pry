@@ -20,10 +20,8 @@ from pry.findings import FindingsLedger
 from pry.ida_bridge import IdaBridge, IdaConfigLite
 from pry.mcp.tools import Context
 from pry.mcp.tools import svc as svc_tool
-from pry.mcp.tools.svc import (_enrich_svc_signatures, _empty_sig_cols,
-                                    _row_kind)
+from pry.mcp.tools.svc import _empty_sig_cols, _enrich_svc_signatures, _row_kind
 from pry.session import Session
-
 
 # ---------------------------------------------------------------------------
 # Fakes

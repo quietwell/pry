@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import json
 
+import _catalog
 import pytest
 
-import _catalog
 from pry.mcp.tools import build_server
 from pry.mcp.tools._runtime import surface
 
@@ -47,7 +47,7 @@ async def test_actions_verb_narrows_to_one_verb(server) -> None:
     assert body["ok"] is True
     acts = body["data"]["actions"]
     assert list(acts) == ["walk_list"]
-    assert "next_offset" in acts["walk_list"]["key_args"]
+    assert "next pointer" in acts["walk_list"]["options"]["next_offset"]
 
 
 async def test_actions_unknown_verb_suggests(server) -> None:
@@ -266,7 +266,7 @@ def test_missing_driver_is_not_file_not_found() -> None:
 async def test_schema_descriptions_and_types(server) -> None:
     mem = (await _schema(server, "memory_manage"))["properties"]
     assert "view" in mem["name"]["description"]
-    assert "next pointer" in mem["next_offset"]["description"]
+    assert "walk_list: max_hops, next_offset" in mem["options"]["description"]
     assert mem["filter"].get("anyOf")              # typed, not {}
     scr = (await _schema(server, "script_manage"))["properties"]
     assert "plugin" in scr["name"]["description"]
@@ -308,7 +308,7 @@ async def test_machines_list_needs_no_machine(server) -> None:
     the legacy handler treats as a per-alias call demanding machine=."""
     body = await _call(server, "machines_manage", {"action": "list"})
     assert body["ok"] is True, body
-    assert "machines" in body["data"]
+    assert "items" in body["data"]
 
 
 def test_unimplemented_rpc_is_unavailable_with_view_hint() -> None:

@@ -18,24 +18,21 @@ explicit kwargs — zero behaviour change against the pre-R4 bodies.
 
 from __future__ import annotations
 
+import array
+import asyncio
 import logging
 from typing import Any
 
-from ....caller import current_client_id
+from ....caller import current_client_id, is_foreign_owner
 
 
 def _owner_bucket(cid: str) -> str:
-    """Collapse rotating per-connection anon ids into one stable bucket.
+    """Collapse ids that do not identify one chat into one stable bucket.
 
-    Claude Desktop (and other streamable-HTTP clients that skip the
-    ``Mcp-Session-Id`` handshake) land a fresh ``anon-<host>:<port>`` id
-    on every tool call because each dispatch rides a new TCP endpoint.
-    A scan created on one call would then look ``foreign_owned`` to its
-    own follow-up next_scan / scan_list on the very next call.
-
-    Mirrors ``mcp/tools/target/_plumbing.py``: any ``anon-*`` id becomes
-    ``"anonymous"``. Authenticated callers (real ``Mcp-Session-Id``)
-    keep their stable id and still get owner isolation.
+    An ``anon-*`` id can change between two calls of the same chat, and its
+    scan would then be ``foreign_owned`` to its own next_scan. Callers known
+    by session id or by process (see :mod:`pry.caller`) keep their own id.
+    Mirrors ``mcp/tools/target/_plumbing.py``.
     """
     if not cid or str(cid).startswith("anon-"):
         return "anonymous"
@@ -44,14 +41,110 @@ def _owner_bucket(cid: str) -> str:
 # ``mem.py`` star-imports ``.common`` to pull every ``_runtime/*`` helper
 # into its closure. From inside the ``mem`` package we go through
 # ``.._runtime`` directly — the symbols are the same objects either way.
+from ..._coverage import coverage as _coverage
 from .._runtime.breadcrumbs import _pattern_scan_breadcrumb
 from .._runtime.envelope import _list_envelope
 from .._runtime.response import _hexify_dict, _j
 from ._envelope import _scan_window_cov
-from .region_filter import _any_region_flag_set, resolve_spans as _resolve_spans
-
+from .region_filter import (
+    GUARDED_TEXT,
+    _any_region_flag_set,
+)
+from .region_filter import (
+    resolve_spans as _resolve_spans,
+)
 
 log = logging.getLogger("pry.mcp.tools.mem")
+
+
+_WIDEN_HINT = (
+    "next_scan only refines the captured hits; to widen, run value_scan "
+    "again with a larger max_results=, or narrow it (address+size, "
+    "sections=, scope=, module=) until it finishes below the cap.")
+
+
+def _set_note(entry: dict[str, Any], key: str, count: int) -> None:
+    """Keep exactly one ``key:N`` note."""
+    notes = entry.setdefault("notes", [])
+    notes[:] = [x for x in notes if not str(x).startswith(key + ":")]
+    notes.append(f"{key}:{count}")
+
+
+def _mark_capped(entry: dict[str, Any], limit: str) -> None:
+    """Flag a value scan whose hit set was cut short by ``limit``, or with
+    ``may_be_capped`` one that may have been."""
+    entry["capped"] = limit
+    if limit != "may_be_capped":
+        entry["status"] = "capped"
+    entry["coverage_status"] = "partial"
+    notes = entry.setdefault("notes", [])
+    if limit not in notes:
+        notes.append(limit)
+
+
+def _note_agent_reply(entry: dict[str, Any], reply: dict[str, Any]) -> None:
+    """Fold an on-target scan reply into the local coverage flags."""
+    progress = entry["progress"]
+    for k, v in (reply.get("progress") or {}).items():
+        if k in progress or k == "reads_failed":
+            progress[k] = int(v or 0)
+    status = reply.get("status")
+    hits = reply.get("hit_count")
+    if hits is None:
+        hits = progress.get("hits_so_far")
+    cap = int((entry.get("args") or {}).get("max_results") or 0)
+    if status == "capped":
+        _mark_capped(entry, "max_results_reached")
+    elif status == "done":
+        if entry.get("capped") == "max_results_reached":
+            entry["status"] = "capped"      # a refine never un-caps
+        elif cap and int(hits or 0) >= cap:
+            # An older agent says "done" when it stopped at the cap, a
+            # newer one when the hits fit exactly. They look the same.
+            _mark_capped(entry, "may_be_capped")
+    skipped = int(progress.get("chunks_skipped") or 0)
+    if skipped:     # on-target: the number of unreadable pages
+        entry["coverage_status"] = "partial"
+        _set_note(entry, "unreadable_pages", skipped)
+
+
+def _scan_disclosure(entry: dict[str, Any], *,
+                     holes: bool = True) -> dict[str, Any]:
+    """``coverage`` + ``warnings`` for a response built on an incomplete
+    value scan: the hit cap and, with ``holes``, unreadable pages. Empty
+    for a complete one."""
+    limits: list[str] = []
+    warnings: list[str] = []
+    out: dict[str, Any] = {}
+    capped = entry.get("capped")
+    if capped:
+        limits.append(capped)
+        cap = (entry.get("args") or {}).get("max_results")
+        if capped == "may_be_capped":
+            warnings.append(
+                f"value_scan may be capped: the agent reported done with "
+                f"hits at max_results={cap}, which an older agent also does "
+                f"when it stops early. {_WIDEN_HINT}")
+        else:
+            what = (f"max_results={cap}" if capped == "max_results_reached"
+                    else "the snapshot byte cap")
+            warnings.append(f"value_scan stopped at {what}, so the hit set "
+                            f"is incomplete. {_WIDEN_HINT}")
+    if entry.get("status") == "cancelled":
+        limits.append("cancelled")
+        warnings.append("value_scan was cancelled, so the hit set is partial.")
+    skipped = (int((entry.get("progress") or {}).get("chunks_skipped") or 0)
+               if holes else 0)
+    if skipped:
+        limits.append("unreadable_pages")
+        out["unreadable_pages"] = skipped
+        warnings.append(f"value_scan skipped {skipped} unreadable page(s); "
+                        "values there were not examined.")
+    if not limits:
+        return {}
+    out["coverage"] = _coverage("scan-window", "partial", *limits)
+    out["warnings"] = warnings
+    return out
 
 
 # orchestrator-side registry of active scan jobs. Each entry is
@@ -61,6 +154,147 @@ log = logging.getLogger("pry.mcp.tools.mem")
 #    finished_ts?, cancel: asyncio.Event}
 _SCANS: dict[str, dict[str, Any]] = {}
 _SCAN_SEQ = [0]
+
+
+# ------------------------------------------------- a scan's view ---------
+
+# verbs that act on an existing scan_id
+SCAN_ID_VERBS = ("next_scan", "scan_undo", "scan_status", "scan_result",
+                 "scan_cancel", "scan_destroy")
+
+
+def resolve_view(ctx, name: str) -> str:
+    """The view key a call with ``name=`` goes to."""
+    try:
+        return ctx.session.resolve_view_name(name)
+    except Exception:  # noqa: BLE001 - require_client reports it
+        return name or ""
+
+
+def bind_scan_view(ctx, action: str, scan_id: str,
+                   name: str) -> tuple[str, dict[str, Any] | None]:
+    """A value scan belongs to the view it was made on, whatever this
+    chat's focus is now. Returns ``(name= to use, refusal or None)``."""
+    view = (_SCANS.get(scan_id) or {}).get("view")
+    if not view:
+        return name, None       # unknown or pattern scan: the handler answers
+    if name and name != view:
+        asked = resolve_view(ctx, name)
+        if asked != view:
+            return name, {
+                "ok": False, "kind": "bad_arg",
+                "error": (f"{action}: scan {scan_id!r} was made on view "
+                          f"{view!r}, not {asked!r}"),
+                "hint": f"drop name= or pass name={view!r}"}
+    if view not in ctx.session.clients:
+        return view, {
+            "ok": False, "kind": "not_connected",
+            "error": (f"{action}: scan {scan_id!r} was made on view "
+                      f"{view!r}, which is not connected"),
+            "hint": ("reconnect that view with target_manage("
+                     "action='connect') and retry; the stored snapshot is "
+                     "unchanged")}
+    return view, None
+
+
+# ------------------------------------------------- on-target scans -------
+
+# one fetch of a hit set; value_scan's wait plus this stays under the MCP
+# host's ~60 s call deadline
+AGENT_FETCH_TIMEOUT_S = 35.0
+
+
+def _agent_lost(reply: dict[str, Any]) -> bool:
+    """True when the agent answered that it has no such scan (agent
+    restart, reboot or expiry)."""
+    if reply.get("ok") is not False or reply.get("kind") == "needs_v16":
+        return False
+    # a Status reply overwrites the OpStatus text with the (empty) scan error
+    return str(reply.get("error") or "unknown_scan") == "unknown_scan"
+
+
+def _lost_error(action: str, entry: dict[str, Any]) -> dict[str, Any]:
+    entry["status"] = "lost"
+    sid = entry["scan_id"]
+    return {"ok": False, "kind": "not_found", "scan_id": sid,
+            "error": (f"{action}: the agent on {entry.get('view')!r} no "
+                      f"longer has scan {sid!r} (agent restart, reboot or "
+                      "expiry)"),
+            "hint": "run value_scan again"}
+
+
+def _apply_agent_status(entry: dict[str, Any],
+                        reply: dict[str, Any]) -> None:
+    """Fold a successful Status reply into the local entry."""
+    entry["status"] = reply.get("status") or entry.get("status")
+    if reply.get("generation") is not None:
+        entry["generation"] = int(reply["generation"])
+    if reply.get("hit_count") is not None:
+        entry["_agent_hit_count"] = int(reply["hit_count"])
+    if entry["status"] == "error":
+        entry["error"] = reply.get("error") or "on-target scan failed"
+    _note_agent_reply(entry, reply)
+
+
+async def _read_agent_rows(entry: dict[str, Any], c, head: int = 0
+                           ) -> tuple[str, "array.array", bytearray]:
+    """The current generation's rows off the agent (``head`` > 0: only the
+    first ones). Returns (why it failed or "", vas, raw)."""
+    vas = array.array("Q")
+    raw = bytearray()
+    width = int(entry.get("width") or 0) or 4
+    try:
+        async with asyncio.timeout(AGENT_FETCH_TIMEOUT_S):
+            # limit= is the chunk size; the stream runs to the last row
+            async for chunk in c.scan_fetch(
+                    scan_id=entry["scan_id"],
+                    generation=int(entry.get("generation", 0)),
+                    limit=head, offset=0):
+                if not chunk.get("ok", False):
+                    return str(chunk.get("error") or "fetch failed"), vas, raw
+                for row in chunk.get("rows", []):
+                    vas.append(int(row["va"]))
+                    rb = bytes(row["raw"])
+                    if len(rb) < width:
+                        rb = rb + b"\x00" * (width - len(rb))
+                    raw += rb[:width]
+                if chunk.get("eof") or (head and len(vas) >= head):
+                    break
+    except TimeoutError:
+        return (f"fetch took longer than {AGENT_FETCH_TIMEOUT_S:g} s",
+                vas, raw)
+    except Exception as exc:  # noqa: BLE001
+        return str(exc) or type(exc).__name__, vas, raw
+    want = entry.get("_agent_hit_count")
+    if want is not None:
+        want = min(want, head) if head else want
+        if len(vas) < want:
+            return f"got {len(vas)} of {want} hits", vas, raw
+    return "", vas, raw
+
+
+async def _fetch_agent_rows(entry: dict[str, Any], c) -> str:
+    """Copy the current generation of an on-target scan into the local
+    snapshot arrays. Returns "" or why it could not."""
+    cur_gen = int(entry.get("generation", 0))
+    if entry.get("_fetch_cached_generation", -1) == cur_gen:
+        return ""
+    failure, vas, raw = await _read_agent_rows(entry, c)
+    if not failure:
+        entry["snapshot_vas"] = vas
+        entry["snapshot_raw"] = raw
+        entry["_fetch_cached_generation"] = cur_gen
+    return failure
+
+
+def _hits_so_far(entry: dict[str, Any]) -> int:
+    """Hit count of a registry entry, whichever scan kind holds it."""
+    if entry.get("scan_kind") != "value":
+        return len(entry.get("hits") or ())
+    if entry.get("agent_abi") == "v16":     # the snapshot is on the agent
+        return int(entry.get("_agent_hit_count")
+                   or entry["progress"].get("hits_so_far") or 0)
+    return len(entry.get("snapshot_vas") or ())
 
 
 # ------------------------------------------------- section-scoped scans ---
@@ -79,6 +313,7 @@ async def _section_spans(c, pid: int, space: str, sections: str,
     error dict on failure, else ``None``.
     """
     from fnmatch import fnmatch
+
     from ....analysis import pe as _pe
     from .._runtime.addrs import _addr_resolve
 
@@ -102,8 +337,8 @@ async def _section_spans(c, pid: int, space: str, sections: str,
             "ok": False, "kind": "bad_arg",
             "error": "sections= needs module=<image name> or a "
                      "base=/address= pointing at the image start",
-            "hint": "memory_manage(action='modules', filter='ntoskrnl') "
-                    "to find the base"}
+            "hint": "module_manage(action='list', kernel=true, "
+                    "filter='ntoskrnl') to find the base"}
     try:
         hdr = await c.mem_read(pid, img_base, 0x1000, space)
         if isinstance(hdr, tuple):
@@ -241,6 +476,7 @@ async def _scan_start(ctx, c, *, pid: int, addr: int,
     entry: dict[str, Any] = {
         "scan_id": scan_id, "owner": owner,
         "task": None,
+        "guarded_skipped": bool(span_info.get("guarded_skipped")),
         "hits": [], "progress": {
             "bytes_scanned": 0, "bytes_total": int(size),
             "chunks_read": 0, "chunks_skipped": 0,
@@ -262,7 +498,8 @@ async def _scan_start(ctx, c, *, pid: int, addr: int,
     _SCANS[scan_id] = entry
 
     async def _runner() -> None:
-        from ....sdk import _scan_range_impl, pattern_scan as _match
+        from ....sdk import _scan_range_impl
+        from ....sdk import pattern_scan as _match
 
         class _AdapterView:
             async def read(self, pid, ea, n, sp):
@@ -316,7 +553,7 @@ async def _scan_start(ctx, c, *, pid: int, addr: int,
                         if prefix:
                             data = bytes(prefix)
                         else:
-                            adv = 0x1000
+                            adv = 0x1000 - (cursor & 0xFFF)
                             entry["progress"]["chunks_skipped"] += 1
                             _cov_skipped.append(
                                 (cursor, min(cursor + adv, end)))
@@ -352,8 +589,7 @@ async def _scan_start(ctx, c, *, pid: int, addr: int,
             # span, unscanned is the complement inside [start, end);
             # multi-span (sections=) merges without it.
             try:
-                from ....sdk.scan import (_coverage_map, _coalesce,
-                                          _COVERAGE_CAP)
+                from ....sdk.scan import _COVERAGE_CAP, _coalesce, _coverage_map
                 if len(spans_end) == 1:
                     s0, e0 = spans_end[0]
                     entry["coverage"] = _coverage_map(
@@ -382,7 +618,9 @@ async def _scan_start(ctx, c, *, pid: int, addr: int,
             entry["finished_ts"] = _t.time()
 
     entry["task"] = _asyncio.create_task(_runner(), name=f"pry-scan-{scan_id}")
+    notes = span_info.get("notes")
     return {"ok": True, "scan_id": scan_id, "status": "running",
+            **({"region_notes": notes} if notes else {}),
             "owner": owner, "hint": "poll memory_manage(action='scan_status', "
                                    f"scan_id={scan_id!r})"}
 
@@ -398,8 +636,7 @@ def _scan_status(scan_id: str) -> dict[str, Any]:
     # legacy pattern path reads entry["hits"] directly; here we pick
     # the right source based on scan_kind.
     is_value = entry.get("scan_kind") == "value"
-    hits_so_far = (len(entry.get("snapshot_vas") or ())
-                   if is_value else len(entry.get("hits") or ()))
+    hits_so_far = _hits_so_far(entry)
     out: dict[str, Any] = {"ok": True,
             "scan_id": scan_id,
             "scan_kind": entry.get("scan_kind", "pattern"),
@@ -409,13 +646,22 @@ def _scan_status(scan_id: str) -> dict[str, Any]:
             "started_ts": entry["started_ts"],
             "finished_ts": entry.get("finished_ts"),
             "owner": entry["owner"],
-            "foreign": entry["owner"] != _owner_bucket(current),
+            "foreign": is_foreign_owner(entry["owner"],
+                                        _owner_bucket(current)),
             "error": entry.get("error")}
     if is_value:
         out["value_type"] = entry.get("value_type")
         out["generation"] = int(entry.get("generation", 0))
         out["agent_abi"] = entry.get("agent_abi", "v15")
+        out.update(_scan_disclosure(entry))
     return out
+
+
+def _guard_note(hits: list[int], guarded: bool) -> list[str]:
+    """No hits, and the region filter had left PAGE_GUARD pages out."""
+    if hits or not guarded:
+        return []
+    return [f"0 hits; {GUARDED_TEXT}"]
 
 
 def _scan_result(scan_id: str, *, limit: int, offset: int,
@@ -439,6 +685,8 @@ def _scan_result(scan_id: str, *, limit: int, offset: int,
     # M2 + L5).
     if entry.get("scan_kind") == "value":
         from . import value_scan as _mem_vscan
+        if entry["status"] == "error":
+            return _mem_vscan._scan_failed("scan_result", entry)
         return _mem_vscan._value_scan_response(
             entry, limit=limit, offset=offset, global_cap=global_cap)
 
@@ -450,6 +698,8 @@ def _scan_result(scan_id: str, *, limit: int, offset: int,
         filter="",
         summary=False,
         global_cap=global_cap,
+        warnings=(_guard_note(entry["hits"], entry.get("guarded_skipped", False))
+                  if entry["status"] == "done" else []),
         extras={"scan_id": scan_id,
                 "scan_kind": entry.get("scan_kind", "pattern"),
                 "status": entry["status"],
@@ -468,7 +718,7 @@ async def _scan_cancel(scan_id: str, c=None) -> dict[str, Any]:
         return {"ok": False, "kind": "unknown_scan",
                 "error": f"scan_id {scan_id!r} not found"}
     current = _owner_bucket(current_client_id())
-    if entry["owner"] != current:
+    if is_foreign_owner(entry["owner"], current):
         return {"ok": False, "kind": "foreign_owned",
                 "error": f"scan {scan_id!r} owned by {entry['owner']!r}",
                 "hint": "pass force=true to override (not implemented "
@@ -482,7 +732,9 @@ async def _scan_cancel(scan_id: str, c=None) -> dict[str, Any]:
     if entry.get("agent_abi") == "v16" and c is not None \
             and getattr(c, "scan_service", None) is not None:
         try:
-            await c.scan_cancel(scan_id)
+            r = await c.scan_cancel(scan_id)
+            if _agent_lost(r):
+                return _lost_error("scan_cancel", entry)
         except Exception as exc:  # noqa: BLE001
             entry.setdefault("notes", []).append(
                 f"agent_cancel_failed:{type(exc).__name__}")
@@ -498,8 +750,7 @@ def _scan_list(current: str) -> dict[str, Any]:
         # entry["hits"]. Reading the wrong one gives a misleading
         # zero (review L5).
         is_value = entry.get("scan_kind") == "value"
-        hits_so_far = (len(entry.get("snapshot_vas") or ())
-                       if is_value else len(entry.get("hits") or ()))
+        hits_so_far = _hits_so_far(entry)
         row: dict[str, Any] = {
             "scan_id": sid,
             "scan_kind": entry.get("scan_kind", "pattern"),
@@ -508,7 +759,8 @@ def _scan_list(current: str) -> dict[str, Any]:
             "progress": dict(entry["progress"]),
             "started_ts": entry["started_ts"],
             "owner": entry["owner"],
-            "foreign": entry["owner"] != _owner_bucket(current),
+            "foreign": is_foreign_owner(entry["owner"],
+                                        _owner_bucket(current)),
             "args": entry["args"],
         }
         if is_value:
@@ -626,6 +878,7 @@ async def handle_pattern_scan(ctx, c, *, pid: int, addr: int, base_i: int,
         extras = {"space": space_r}
         extras.update(telem)
         extras.update(sinfo)
+        guarded = extras.pop("guarded_skipped", False)
         try:
             _pattern_scan_breadcrumb(
                 ctx, pattern=pattern or pattern_hex,
@@ -644,6 +897,7 @@ async def handle_pattern_scan(ctx, c, *, pid: int, addr: int, base_i: int,
             summary=summary,
             global_cap=ctx.cfg.mcp_max_items(),
             extras=extras,
+            warnings=_guard_note(hits, guarded),
         )
         env["coverage"] = _scan_window_cov(telem, ranged=True)
         return _hexify_dict(env, add_int_mirror=True)
@@ -743,26 +997,27 @@ async def handle_scan_status(scan_id: str, c=None) -> str:
     hit_count from the agent (review H5). v15 scans and pattern scans
     just render the local entry."""
     entry = _SCANS.get(scan_id)
+    unreachable = ""
     if (entry is not None
             and entry.get("agent_abi") == "v16"
             and c is not None
             and getattr(c, "scan_service", None) is not None):
         try:
             agent = await c.scan_status(scan_id)
+            if _agent_lost(agent):
+                return _j(_lost_error("scan_status", entry))
             if agent.get("ok"):
-                # Merge agent-side fields into the local view.
-                entry["status"] = agent.get("status") or entry.get("status")
-                ap = agent.get("progress") or {}
-                for k in ("bytes_scanned", "bytes_total", "chunks_read",
-                          "chunks_skipped", "hits_so_far", "reads_failed"):
-                    if k in ap:
-                        entry["progress"][k] = int(ap[k] or 0)
-                if agent.get("generation") is not None:
-                    entry["generation"] = int(agent["generation"])
+                _apply_agent_status(entry, agent)
         except Exception as exc:  # noqa: BLE001 — surface as a note
             entry.setdefault("notes", []).append(
                 f"agent_status_failed:{type(exc).__name__}")
-    return _j(_scan_status(scan_id))
+            unreachable = str(exc) or type(exc).__name__
+    out = _scan_status(scan_id)
+    if unreachable:
+        out.setdefault("warnings", []).append(
+            f"the agent did not answer ({unreachable}); this is the last "
+            "known state")
+    return _j(out)
 
 
 async def handle_scan_result(ctx, scan_id: str, *, limit: int,
@@ -780,59 +1035,33 @@ async def handle_scan_result(ctx, scan_id: str, *, limit: int,
     the local ``snapshot_vas`` / ``snapshot_raw`` arrays keyed by
     generation. Subsequent calls at the same generation serve from
     the local cache. Pattern scans never took the v16 path."""
-    import array as _array
     entry = _SCANS.get(scan_id)
     if (entry is not None
             and entry.get("agent_abi") == "v16"
             and entry.get("scan_kind") == "value"
             and c is not None
             and getattr(c, "scan_service", None) is not None):
-        # Refresh status so a done-on-agent scan doesn't stay stuck
-        # as ``running`` locally (the Create reply returned immediately
-        # with status="running" and the orchestrator never polled).
+        failure = ""
         try:
             agent = await c.scan_status(scan_id)
+            if _agent_lost(agent):
+                return _j(_lost_error("scan_result", entry))
             if agent.get("ok"):
-                entry["status"] = agent.get("status") or entry.get("status")
-                ap = agent.get("progress") or {}
-                for k in ("bytes_scanned", "bytes_total", "chunks_read",
-                          "chunks_skipped", "hits_so_far", "reads_failed"):
-                    if k in ap:
-                        entry["progress"][k] = int(ap[k] or 0)
-                if agent.get("generation") is not None:
-                    entry["generation"] = int(agent["generation"])
+                _apply_agent_status(entry, agent)
         except Exception as exc:  # noqa: BLE001
             entry.setdefault("notes", []).append(
                 f"agent_status_failed:{type(exc).__name__}")
-        cached_gen = entry.get("_fetch_cached_generation", -1)
-        cur_gen = int(entry.get("generation", 0))
-        if cached_gen != cur_gen:
-            vas: _array.array = _array.array("Q")
-            raw = bytearray()
-            width = int(entry.get("width") or 0) or 4
-            try:
-                async for chunk in c.scan_fetch(
-                        scan_id=scan_id, generation=cur_gen,
-                        limit=0, offset=0):
-                    if not chunk.get("ok", False):
-                        entry.setdefault("notes", []).append(
-                            f"agent_fetch_failed:{chunk.get('error','')}")
-                        break
-                    for row in chunk.get("rows", []):
-                        vas.append(int(row["va"]))
-                        rb = bytes(row["raw"])
-                        if len(rb) < width:
-                            rb = rb + b"\x00" * (width - len(rb))
-                        raw += rb[:width]
-                    if chunk.get("eof"):
-                        break
-            except Exception as exc:  # noqa: BLE001
-                entry.setdefault("notes", []).append(
-                    f"agent_fetch_failed:{type(exc).__name__}")
-            else:
-                entry["snapshot_vas"] = vas
-                entry["snapshot_raw"] = raw
-                entry["_fetch_cached_generation"] = cur_gen
+            if entry["status"] == "running":
+                failure = str(exc) or type(exc).__name__
+        if not failure and entry["status"] not in ("running", "error"):
+            failure = await _fetch_agent_rows(entry, c)
+            if failure == "unknown_scan":
+                return _j(_lost_error("scan_result", entry))
+        if failure:
+            return _j({"ok": False, "kind": "agent_rpc_failed",
+                       "scan_id": scan_id,
+                       "error": f"scan_result: {failure}",
+                       "hint": "the scan is still on the agent; retry"})
     out = _scan_result(scan_id, limit=limit, offset=offset,
                        global_cap=ctx.cfg.mcp_max_items())
     return out if isinstance(out, str) else _j(out)

@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import pytest
 
-from pry.mcp.tools.selfprot import SELFPROT_ACTIONS, _SELFPROT_ACTION_HELP
-from pry.mcp._provenance import provenance_for, UNTRUSTED_TARGET
+from pry.mcp._provenance import UNTRUSTED_TARGET, provenance_for
+from pry.mcp.tools.selfprot import _SELFPROT_ACTION_HELP, SELFPROT_ACTIONS
 
 
 def test_selfprot_actions_registered() -> None:

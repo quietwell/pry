@@ -555,25 +555,28 @@ class LedgerCore:
                    filter_module: str | None = None,
                    filter_target: str | None = None,
                    reason: str = "") -> int:
-        """Mark one finding (by id) OR every finding matching module/target
-        as stale. Returns the number of rows updated."""
-        clauses, vals = ["stale=0"], []
+        """Mark as stale every finding that matches ALL of the given
+        selectors (id, module, target). Returns the number of rows updated."""
+        clauses, vals = [], []
         if finding_id:
             clauses.append("id=?"); vals.append(finding_id)
-        elif filter_module:
+        if filter_module:
             clauses.append("module=?"); vals.append(filter_module)
-        elif filter_target:
+        if filter_target:
             clauses.append("session_id IN (SELECT id FROM sessions WHERE target=?)")
             vals.append(filter_target)
-        else:
+        if not clauses:
             return 0
-        where = " AND ".join(clauses)
+        match = " AND ".join(clauses)
+        where = f"stale=0 AND {match}"
         cur = self._conn.execute(
             f"UPDATE findings SET stale=1, updated=? WHERE {where}",
             [_now(), *vals],
         )
-        # attach a reason as evidence when a specific id was named
-        if finding_id and reason:
+        # attach a reason as evidence when a specific id was named (and
+        # that finding matches the other selectors, stale already or not)
+        if finding_id and reason and self._conn.execute(
+                f"SELECT 1 FROM findings WHERE {match}", vals).fetchone():
             self.add_evidence(finding_id, "stale_reason", reason)
         self._conn.commit()
         return cur.rowcount
@@ -590,8 +593,10 @@ class LedgerCore:
                       agent_id: str | None = None,
                       severity: str | None = None,
                       stale: int | None = None,
-                      target: str | None = None) -> list[Finding]:
-        """Findings, narrowed by every selector given (AND, not OR).
+                      target: str | None = None,
+                      newest_first: bool = False) -> list[Finding]:
+        """Findings, narrowed by every selector given (AND, not OR),
+        oldest first unless ``newest_first``.
 
         Only ``session_id`` and ``status`` were filterable before, so
         ``knowledge_manage(action='list', module=…)`` returned the WHOLE
@@ -646,7 +651,9 @@ class LedgerCore:
             q += (" AND session_id IN (SELECT id FROM sessions"
                   " WHERE target=?)")
             vals.append(target)
-        q += " ORDER BY created"
+        # rowid breaks ties, so offset paging cannot skip or repeat a row
+        q += (" ORDER BY created DESC, rowid DESC" if newest_first
+              else " ORDER BY created")
         return [Finding(**dict(r)) for r in self._conn.execute(q, vals).fetchall()]
 
     def get_finding(self, finding_id: str) -> Finding | None:

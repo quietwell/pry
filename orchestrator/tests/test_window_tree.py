@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json as _json
 
+from pry.agent_client.client import AgentClient
 from pry.caller import CLIENT_ID
 from pry.clients import ClientRegistry
 from pry.config import PryConfig, TargetConfig
@@ -29,6 +30,10 @@ from pry.session import Session
 
 
 class _FakeClient:
+    # versions are asked of the machine, through the real lookup
+    fallback = None
+    feature_version = AgentClient.feature_version
+
     def __init__(self, *, list_windows=None, props=None, tree=None) -> None:
         self._list = list_windows
         self._props = props
@@ -234,3 +239,153 @@ async def test_window_tree_agent_version(tmp_path, monkeypatch):
     assert body.get("ok") is False
     assert body.get("kind") == "agent_version"
     assert "rebuild" in str(body.get("hint") or "")
+
+
+# ---- window_walk_version 2: immersive windows + coverage ----------------
+
+class _VersionedClient(_FakeClient):
+    def __init__(self, *, walk_version: int, **kw) -> None:
+        super().__init__(**kw)
+        self._walk_version = walk_version
+
+    async def status(self):
+        return {"window_walk_version": self._walk_version}
+
+
+async def _call_raw(server, args) -> dict:
+    token = CLIENT_ID.set("peer-win")
+    try:
+        result = await server.call_tool("desktop_manage", args)
+    finally:
+        CLIENT_ID.reset(token)
+    body = getattr(result, "structured_content", None)
+    if body is None:
+        text = result.content[0].text if result.content else ""
+        body = _json.loads(text) if text else {}
+    return body
+
+
+def _coverage_of(body: dict) -> dict:
+    cov = body.get("coverage")
+    if cov is None and isinstance(body.get("data"), dict):
+        cov = body["data"].get("coverage")
+    return cov or {}
+
+
+_V2_PAYLOAD = {
+    "processes": [
+        {"pid": 9220, "process_name": "GameBar.exe",
+         "windows": [{"hwnd": "0x40100", "tid": 1188, "pid": 9220,
+                      "class_name": "Windows.UI.Core.CoreWindow",
+                      "found_by": "find_window_ex"}]},
+    ],
+    "top_level_walk": {"enum_windows": 93, "find_window_ex": 97,
+                       "union": 97, "find_window_ex_incomplete": False},
+}
+
+
+async def test_windows_v2_complete_and_found_by_kept_lean(tmp_path, monkeypatch):
+    client = _VersionedClient(walk_version=2, list_windows={
+        "ok": True, "windows_json": _json.dumps(_V2_PAYLOAD)})
+    _ctx, server = await _build(tmp_path, monkeypatch, client)
+    body = await _call_raw(server, {"action": "windows", "name": "user"})
+    cov = _coverage_of(body)
+    assert cov.get("scope") == "window-walk", body
+    assert cov.get("status") == "complete", body
+    merged = await _call(server, {"action": "windows", "name": "user"})
+    [w] = merged["processes"][0]["windows"]
+    assert w["found_by"] == "find_window_ex"
+    assert merged["top_level_walk"]["union"] == 97
+    assert not merged.get("warnings")
+
+
+async def test_windows_v2_incomplete_find_walk_is_partial(tmp_path, monkeypatch):
+    payload = dict(_V2_PAYLOAD, top_level_walk=dict(
+        _V2_PAYLOAD["top_level_walk"], find_window_ex_incomplete=True))
+    client = _VersionedClient(walk_version=2, list_windows={
+        "ok": True, "windows_json": _json.dumps(payload)})
+    _ctx, server = await _build(tmp_path, monkeypatch, client)
+    body = await _call_raw(server, {"action": "windows", "name": "user"})
+    cov = _coverage_of(body)
+    assert cov.get("status") == "partial", body
+    assert "find_window_ex_incomplete" in cov.get("limits", [])
+
+
+async def test_windows_old_agent_flags_immersive_gap(tmp_path, monkeypatch):
+    client = _VersionedClient(walk_version=1, list_windows={
+        "ok": True, "windows_json": "{}"})
+    _ctx, server = await _build(tmp_path, monkeypatch, client)
+    body = await _call_raw(server, {"action": "windows", "name": "user",
+                                     "limit": 10})
+    cov = _coverage_of(body)
+    assert cov.get("status") == "partial", body
+    assert "immersive_windows_unlisted" in cov.get("limits", [])
+    assert "window_walk_version 2" in _json.dumps(body)
+
+
+async def test_window_tree_desktop_root_old_agent_partial(tmp_path, monkeypatch):
+    client = _VersionedClient(walk_version=1)
+    _ctx, server = await _build(tmp_path, monkeypatch, client)
+    body = await _call_raw(server, {"action": "window_tree", "name": "user"})
+    cov = _coverage_of(body)
+    assert cov.get("status") == "partial", body
+    assert "immersive_windows_unlisted" in cov.get("limits", [])
+
+
+async def test_window_tree_explicit_root_old_agent_flags_children_gap(
+        tmp_path, monkeypatch):
+    client = _VersionedClient(walk_version=2)
+    _ctx, server = await _build(tmp_path, monkeypatch, client)
+    body = await _call_raw(server, {"action": "window_tree", "hwnd": "0x1000",
+                                     "name": "user"})
+    cov = _coverage_of(body)
+    assert cov.get("status") == "partial", body
+    assert cov.get("limits") == ["cross_process_children_unlisted"], body
+    assert "window_walk_version 3" in _json.dumps(body)
+
+
+async def test_window_tree_v3_complete_and_child_found_by_kept(
+        tmp_path, monkeypatch):
+    child = {"hwnd": 0x2011C, "class_name": "Windows.UI.Core.CoreWindow",
+             "found_by": "find_window_ex", "children": []}
+    client = _VersionedClient(walk_version=3, tree={
+        "ok": True, "root": {"hwnd": 0x20238, "children": [child]}})
+    _ctx, server = await _build(tmp_path, monkeypatch, client)
+    body = await _call_raw(server, {"action": "window_tree",
+                                     "hwnd": "0x20238", "name": "user"})
+    cov = _coverage_of(body)
+    assert cov.get("status") == "complete", body
+    assert not cov.get("limits"), body
+    assert "found_by" in _json.dumps(body)
+    assert "find_window_ex" in _json.dumps(body)
+
+
+async def test_windows_include_children_old_agent_partial(tmp_path, monkeypatch):
+    client = _VersionedClient(walk_version=2, list_windows={
+        "ok": True, "windows_json": _json.dumps(_V2_PAYLOAD)})
+    _ctx, server = await _build(tmp_path, monkeypatch, client)
+    body = await _call_raw(server, {"action": "windows", "name": "user",
+                                     "include_children": True})
+    cov = _coverage_of(body)
+    assert cov.get("status") == "partial", body
+    assert "cross_process_children_unlisted" in cov.get("limits", [])
+
+
+async def test_windows_include_children_v3_complete(tmp_path, monkeypatch):
+    client = _VersionedClient(walk_version=3, list_windows={
+        "ok": True, "windows_json": _json.dumps(_V2_PAYLOAD)})
+    _ctx, server = await _build(tmp_path, monkeypatch, client)
+    body = await _call_raw(server, {"action": "windows", "name": "user",
+                                     "include_children": True})
+    assert _coverage_of(body).get("status") == "complete", body
+
+
+async def test_window_tree_truncated_is_partial(tmp_path, monkeypatch):
+    client = _VersionedClient(walk_version=2, tree={
+        "ok": True, "truncated": True,
+        "root": {"hwnd": 0, "children": []}})
+    _ctx, server = await _build(tmp_path, monkeypatch, client)
+    body = await _call_raw(server, {"action": "window_tree", "name": "user"})
+    cov = _coverage_of(body)
+    assert cov.get("status") == "partial", body
+    assert "truncated" in cov.get("limits", [])

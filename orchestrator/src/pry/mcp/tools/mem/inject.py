@@ -326,9 +326,10 @@ async def handle_inject(ctx, c, *, pid: int, data_hex: str = "",
     wow64, wow_how = await _is_wow64(c, pid)
     _step("wow64", True, t0, wow64=wow64, detail=wow_how)
     wow64_hint = (
-        "a 32-bit target runs only on the direct_entry path: pass "
-        "direct_entry=true with at most one arg (arg= becomes the "
-        "thread parameter, the 32-bit LPTHREAD_START_ROUTINE contract) "
+        "a 32-bit target runs only on the direct_entry path: "
+        "options={'direct_entry': true} (the default) with at most one "
+        "argument (the arg option becomes the thread parameter, the 32-bit "
+        "LPTHREAD_START_ROUTINE contract) "
         "and give it 32-bit shellcode. No return value is captured "
         "there — exit_code is the result")
     if wow64 and not eff_direct:
@@ -484,8 +485,9 @@ async def handle_inject(ctx, c, *, pid: int, data_hex: str = "",
                 "pass protect=0x20/0x40 (this verb already does) and "
                 "check the protect step above")
         elif "direct_entry takes at most 1 arg" in low:
-            kind, hint = "bad_arg", ("drop direct_entry for a call that "
-                                     "needs more than one argument")
+            kind, hint = "bad_arg", ("pass options={'direct_entry': false} "
+                                     "for a call that needs more than one "
+                                     "argument")
         else:
             kind, hint = "call_failed", ""
         freed = await _cleanup("call_refused")
@@ -570,7 +572,7 @@ async def handle_inject(ctx, c, *, pid: int, data_hex: str = "",
             f"tid={r.get('thread_tid')}), then "
             f"memory_manage(action='free', pid={pid}, "
             f"address='{hex(address)}') once it exits; or retry with "
-            "kill_on_timeout=true")
+            "options={'kill_on_timeout': true}")
     elif exception:
         out["hint"] = (
             "the injected code faulted. The call stub installs no SEH, so "

@@ -27,9 +27,8 @@ import logging
 import struct
 from typing import Any, Awaitable, Callable
 
-from .._runtime.response import _j, _j_hex
 from .... import symbols as _sym
-
+from .._runtime.response import _j, _j_hex
 from . import _invariants
 
 log = logging.getLogger("pry.mcp.tools.kernel")

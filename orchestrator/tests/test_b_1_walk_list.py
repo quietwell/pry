@@ -139,8 +139,8 @@ async def test_b_1c_walk_list_null_terminated(tmp_path, monkeypatch) -> None:
     fake = ctx.session.require_client()
     _seed_linked_list(fake, base=0x1000, nexts=[0x2000, 0x3000, 0], next_off=0)
     body = await _call(server, "memory_manage", {
-        "action": "walk_list", "space": "kernel",
-        "address": "0x1000", "value": "0",  # next_offset=0
+        "action": "walk_list", "space": "kernel", "address": "0x1000",
+        "options": {"next_offset": "0"},
     })
     assert body["ok"] is not False
     assert body["stopped_at"] == "null"
@@ -156,8 +156,8 @@ async def test_b_1c_walk_list_self_loop(tmp_path, monkeypatch) -> None:
     # 0x1000 -> 0x2000 -> 0x1000 (loop)
     _seed_linked_list(fake, base=0x1000, nexts=[0x2000, 0x1000], next_off=0)
     body = await _call(server, "memory_manage", {
-        "action": "walk_list", "space": "kernel",
-        "address": "0x1000", "value": "0",
+        "action": "walk_list", "space": "kernel", "address": "0x1000",
+        "options": {"next_offset": "0"},
     })
     assert body["ok"] is not False
     assert body["stopped_at"] == "self"
@@ -174,9 +174,8 @@ async def test_b_1c_walk_list_max_hops(tmp_path, monkeypatch) -> None:
     _seed_linked_list(fake, base=0x1000,
                       nexts=[0x2000, 0x3000, 0x4000, 0x5000, 0], next_off=0)
     body = await _call(server, "memory_manage", {
-        "action": "walk_list", "space": "kernel",
-        "address": "0x1000", "value": "0",
-        "count": 3,
+        "action": "walk_list", "space": "kernel", "address": "0x1000",
+        "options": {"next_offset": "0", "max_hops": 3},
     })
     assert body["ok"] is not False
     assert body["stopped_at"] == "max_hops"
@@ -192,9 +191,8 @@ async def test_b_1c_walk_list_with_decode(tmp_path, monkeypatch) -> None:
     _seed_linked_list(fake, base=0x1000,
                       nexts=[0x2000, 0], next_off=0x8)  # 8-byte header, 8-byte Flink
     body = await _call(server, "memory_manage", {
-        "action": "walk_list", "space": "kernel",
-        "address": "0x1000", "value": "0x8",
-        "size": 8, "decode": "u64",
+        "action": "walk_list", "space": "kernel", "address": "0x1000",
+        "size": 8, "decode": "u64", "options": {"next_offset": "0x8"},
     })
     assert body["ok"] is not False
     # Each node's decode.values[0] equals its own base VA per the fixture.

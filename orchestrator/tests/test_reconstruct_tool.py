@@ -16,9 +16,9 @@ import json
 import re
 from pathlib import Path
 
+import _pebuild as pb
 import pytest
 
-import _pebuild as pb
 from pry.caller import CLIENT_ID
 from pry.clients import ClientRegistry
 from pry.config import PryConfig, TargetConfig

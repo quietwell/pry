@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..agent_client import AgentClient
 
+
 def _utc_iso(ts: float) -> str:
     """UTC ISO-8601 with a trailing ``Z`` (naive form, as before)."""
     return _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).replace(tzinfo=None).isoformat() + "Z"

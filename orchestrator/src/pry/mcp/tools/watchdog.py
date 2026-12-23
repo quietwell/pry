@@ -24,7 +24,6 @@ from .follow import (  # noqa: F401 — file_manage closure calls these directly
     _follow_stop,
 )
 
-
 # module-level so the lazy action-enum annotation resolves.
 WDG_ACTIONS = ["arm", "kick", "disarm", "list",
                "auto_kick", "auto_stop", "auto_status", "actions"]
@@ -63,8 +62,8 @@ def register(mcp, ctx: Context) -> None:
                                    "armed)",
                       "key_args": "id",
                       "example": "watchdog_manage(action='auto_stop', id=1)"},
-        "auto_status": {"one_liner": "show an auto-kicker's kick history + "
-                                     "last result",
+        "auto_status": {"one_liner": "show the auto-kickers' kick history + "
+                                     "last result (id=0: all)",
                         "key_args": "id",
                         "example": "watchdog_manage(action='auto_status', id=1)"},
     }
@@ -164,6 +163,19 @@ def register(mcp, ctx: Context) -> None:
                 id = nonlocal_id
                 cat = f"watchdog:{name}"
                 key = str(id)
+                # A dead or stopped kicker protects nothing.
+                st = ctx._auto_kicks.get(_auto_key(name, id))
+                kicked = bool(st and not st.get("stopped") and st.get("task")
+                              and not st["task"].done())
+                # How to take over a slot: replace=true alone is refused
+                # below unless something is kicking it.
+                takeover = (
+                    "replace=true resets the deadline"
+                    if kicked else
+                    f"watchdog_manage(action='auto_kick', id={id}, "
+                    "replace=true, deadline_ms=..., interval_ms=...) takes "
+                    "the slot over with a kicker (arm needs replace=true "
+                    "and unsafe_without_kicker=true)")
                 # ownership guard. A peer that armed id=N owns
                 # it; another peer trying a bare arm of the same id would
                 # otherwise silently steal it (or race on driver-side
@@ -180,8 +192,8 @@ def register(mcp, ctx: Context) -> None:
                                              f"{name!r} is owned by peer "
                                              f"{existing_owner!r}"),
                                    "owner": existing_owner,
-                                   "hint": ("pass replace=true to steal, "
-                                            "or pick a different id — "
+                                   "hint": (f"to steal it: {takeover}; or "
+                                            "pick a different id — "
                                             "watchdog_manage(action='list') "
                                             "enumerates armed slots")})
                 # bare-arm collision. A caller re-arming an
@@ -203,18 +215,38 @@ def register(mcp, ctx: Context) -> None:
                         return _j({"ok": False,
                                    "kind": "watchdog_collision",
                                    "error": (f"watchdog id={id} already "
-                                             f"armed on view {name!r}; "
-                                             "pass replace=true to reset "
-                                             "the deadline, or use "
-                                             "auto_kick for hands-off "
-                                             "protection"),
-                                   "hint": ("watchdog_manage("
-                                            "action='auto_kick', "
-                                            f"id={id}, ...) arms + "
-                                            "orchestrator kicks every "
-                                            "interval_ms so the target "
-                                            "survives as long as the "
-                                            "orchestrator is running")})
+                                             f"armed on view {name!r}"),
+                                   "hint": (
+                                       takeover + "; its kicker keeps the "
+                                       "old deadline_ms — to change it, "
+                                       "action='auto_stop' (disarms) then "
+                                       "action='auto_kick'"
+                                       if kicked else
+                                       takeover + "; or pick another id")})
+                # bare arm without a kicker REFUSES by default. An armed
+                # deadline with nothing kicking it eventually bugchecks the
+                # target; a scripted workflow that genuinely wants the
+                # fire-and-forget behavior passes unsafe_without_kicker=true.
+                # Refused BEFORE the driver is touched: arming and then
+                # disarming would remove a watchdog that was already there.
+                if not kicked and not unsafe_without_kicker:
+                    over = ", replace=true" if replace else ""
+                    return _j({
+                        "ok": False,
+                        "kind": "watchdog_no_kicker",
+                        "id": id,
+                        "error": (f"watchdog id={id} without a kicker was "
+                                  "refused — the deadline would fire "
+                                  "(bugcheck the target) if nothing kicks "
+                                  f"within deadline_ms={deadline_ms}"),
+                        "hint": (f"use watchdog_manage(action='auto_kick', "
+                                 f"id={id}{over}, "
+                                 f"deadline_ms={deadline_ms}, "
+                                 "interval_ms=...) for hands-off "
+                                 "protection, or pass "
+                                 "unsafe_without_kicker=true to arm "
+                                 "unprotected (fire-and-forget)"),
+                    })
                 flags = 1 if replace else 0
                 result = await c.watchdog_arm(id, deadline_ms,
                                                 bugcheck_code=bugcheck_code,
@@ -225,40 +257,6 @@ def register(mcp, ctx: Context) -> None:
                 if (ctx.ownership is not None
                         and isinstance(result, dict) and result.get("ok")):
                     await ctx.ownership.claim(cat, key, cid)
-                # bare arm without a kicker now REFUSES
-                # by default.
-                # An armed deadline with nothing kicking it
-                # eventually bugchecks the target; a scripted workflow
-                # that genuinely wants the fire-and-forget behavior
-                # passes unsafe_without_kicker=true. This runs AFTER the
-                # arm succeeds, so the slot is held — disarm it before
-                # returning the refusal so the caller isn't surprised by
-                # a lingering watchdog they didn't commit to.
-                if (isinstance(result, dict) and result.get("ok")
-                        and _auto_key(name, id) not in ctx._auto_kicks
-                        and not unsafe_without_kicker):
-                    try:
-                        await c.watchdog_disarm(id)
-                    except Exception:  # noqa: BLE001 — best-effort cleanup
-                        pass
-                    if ctx.ownership is not None:
-                        await ctx.ownership.release(
-                            f"watchdog:{name}", str(id))
-                    return _j({
-                        "ok": False,
-                        "kind": "watchdog_no_kicker",
-                        "id": id,
-                        "error": (f"watchdog id={id} without a kicker was "
-                                  "refused — the deadline would fire "
-                                  "(bugcheck the target) if nothing kicks "
-                                  f"within deadline_ms={deadline_ms}"),
-                        "hint": (f"use watchdog_manage(action='auto_kick', "
-                                 f"id={id}, deadline_ms={deadline_ms}, "
-                                 "interval_ms=...) for hands-off "
-                                 "protection, or pass "
-                                 "unsafe_without_kicker=true to arm "
-                                 "unprotected (fire-and-forget)"),
-                    })
                 return _j(result)
             if action == "kick":
                 if not id:
@@ -321,7 +319,7 @@ def register(mcp, ctx: Context) -> None:
                     return _j({"ok": False, "error": "watchdog auto_stop: id != 0 required"})
                 return _j(await _auto_kick_stop(ctx, c, name, id))
             if action == "auto_status":
-                return _j(_auto_kick_status(ctx))
+                return _j(_auto_kick_status(ctx, wid=id))
             return _unknown_action("watchdog_manage", action, WDG_ACTIONS, _WDG_ACTION_HELP)
 
         return await _guard(ctx, "watchdog_manage", action, args, run)

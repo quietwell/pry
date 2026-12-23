@@ -24,10 +24,9 @@ import re as _re
 import time as _t
 from typing import Any
 
-from ....caller import current_client_id
+from ....caller import current_client_id, is_foreign_owner
 from .._runtime.envelope import _list_envelope
 from .._runtime.response import _hexify_dict, _j
-
 
 log = logging.getLogger("pry.mcp.tools.mem.global_find")
 
@@ -240,8 +239,8 @@ async def _global_find_start(ctx, c, *, pattern: str,
         _runner_wrap(), name=f"pry-global-find-{find_id}")
     return {"ok": True, "find_id": find_id, "scan_id": find_id,
             "status": "running", "owner": owner,
-            "hint": "poll memory_manage(action='global_find', "
-                    f"scan_id={find_id!r}) for progress and results"}
+            "hint": "poll object_manage(action='find_status', "
+                    f"scan_id={find_id!r}), then find_result"}
 
 
 def _global_find_status(find_id: str) -> dict[str, Any]:
@@ -249,8 +248,8 @@ def _global_find_status(find_id: str) -> dict[str, Any]:
     if entry is None:
         return {"ok": False, "kind": "unknown_find",
                 "error": f"find_id {find_id!r} not found",
-                "hint": "memory_manage(action='global_find') with no scan_id "
-                        "starts a new job"}
+                "hint": "object_manage(action='find', pattern=...) starts "
+                        "a new job"}
     current = current_client_id()
     return {"ok": True,
             "find_id": find_id, "scan_id": find_id,
@@ -261,7 +260,7 @@ def _global_find_status(find_id: str) -> dict[str, Any]:
             "started_ts": entry["started_ts"],
             "finished_ts": entry.get("finished_ts"),
             "owner": entry["owner"],
-            "foreign": entry["owner"] != current,
+            "foreign": is_foreign_owner(entry["owner"], current),
             "error": entry.get("error")}
 
 
@@ -304,7 +303,7 @@ async def _global_find_cancel(find_id: str) -> dict[str, Any]:
         return {"ok": False, "kind": "unknown_find",
                 "error": f"find_id {find_id!r} not found"}
     current = current_client_id()
-    if entry["owner"] != current:
+    if is_foreign_owner(entry["owner"], current):
         return {"ok": False, "kind": "foreign_owned",
                 "error": f"find {find_id!r} owned by {entry['owner']!r}",
                 "hint": "ask the peer to cancel"}
@@ -324,7 +323,7 @@ def _global_find_list(current: str) -> dict[str, Any]:
             "progress": dict(entry["progress"]),
             "started_ts": entry["started_ts"],
             "owner": entry["owner"],
-            "foreign": entry["owner"] != current,
+            "foreign": is_foreign_owner(entry["owner"], current),
             "args": entry["args"],
         })
     rows.sort(key=lambda r: -r["started_ts"])

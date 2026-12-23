@@ -26,7 +26,6 @@ from pry.mcp.tools.debug._x64_memop import (  # noqa: E402
     effective_address,
 )
 
-
 # Each row: (name, hex-encoded instruction bytes, expected mnemonic,
 #           expected Memop fields as a dict overlaying the defaults below).
 #

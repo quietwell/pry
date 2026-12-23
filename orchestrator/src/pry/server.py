@@ -18,9 +18,10 @@ from .caller import KEEPALIVE_S, ConnectionTracker, install_caller_middleware
 from .clients import ClientRegistry
 from .config import load_config
 from .findings import FindingsLedger
-from .ida_bridge import IdaBridge, IdaConfigLite
 from .ghidra_bridge import GhidraBridge, GhidraConfigLite
+from .ida_bridge import IdaBridge, IdaConfigLite
 from .leases import LeaseManager
+from .mcp import _scratchpad
 from .mcp.tools import Context, build_server
 from .ownership import OwnershipRegistry
 from .session import Session
@@ -121,7 +122,7 @@ def build_app(config_path: str | None):
     # the ghidra_manage tool registered; calls return a typed "disabled"
     # envelope until config flips.
     gbridge = (
-        GhidraBridge(GhidraConfigLite.from_config(cfg.ghidra),
+        GhidraBridge(GhidraConfigLite.from_config(cfg.ghidra, cfg),
                      cfg.artifacts_dir())
         if getattr(cfg, "ghidra", None) is not None and cfg.ghidra.enabled
         else None
@@ -174,6 +175,9 @@ def build_app(config_path: str | None):
         idle_reap_s = getattr(
             getattr(cfg, "clients", None), "idle_reap_s", 300.0)
         await clients_reg.start(idle_reap_s=idle_reap_s)
+        await asyncio.to_thread(
+            _scratchpad.prune, cfg.scratchpad_dir(),
+            keep_hours=cfg.scratchpad.keep_hours, max_mb=cfg.scratchpad.max_mb)
         # Eager registry load. It is lazy by design (tests build Contexts
         # without touching the registry file), but in a running server a
         # connect right after a restart must already see registry-owned
@@ -220,6 +224,11 @@ def build_app(config_path: str | None):
             )
         except Exception:  # noqa: BLE001 - never block boot on a reap glitch
             pass
+        # Chats are told apart by their process (see caller.py); this
+        # releases what a chat held once its process is gone.
+        from .caller import spawn_background
+        chat_watch = spawn_background(ctx.watch_chats(),
+                                      name="pry-chat-watch")
         # periodic pre-crash snapshot pump. Self-supervising —
         # each tick re-reads session.clients[view], so it idles while
         # the primary view is disconnected and resumes on reconnect
@@ -247,6 +256,7 @@ def build_app(config_path: str | None):
             # then drop live target views. Both are best-effort — a
             # raising shutdown would mask the underlying reason uvicorn
             # is exiting.
+            chat_watch.cancel()
             if snap_pump is not None:
                 try:
                     await snap_pump.stop()
@@ -439,7 +449,7 @@ def main() -> None:
             logging.getLogger(__name__).warning("%s", exc)
     if getattr(cfg, "ghidra", None) is not None and cfg.ghidra.enabled:
         try:
-            GhidraBridge(GhidraConfigLite.from_config(cfg.ghidra),
+            GhidraBridge(GhidraConfigLite.from_config(cfg.ghidra, cfg),
                          cfg.artifacts_dir()).precheck()
         except Exception as exc:
             logging.getLogger(__name__).warning("%s", exc)

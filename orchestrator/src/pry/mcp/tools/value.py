@@ -10,6 +10,8 @@ Every symbol the closure closes over is re-exported by ``.common`` —
 
 from __future__ import annotations
 
+from .. import value_ops as _value_ops  # noqa: E402 — after star-import shim
+from ._runtime.surface import CALL_INFO  # noqa: E402
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 from .follow import (  # noqa: F401 — file_manage closure calls these directly
@@ -23,8 +25,6 @@ from .follow import (  # noqa: F401 — file_manage closure calls these directly
     _follow_start,
     _follow_stop,
 )
-
-from .. import value_ops as _value_ops  # noqa: E402 — after star-import shim
 
 # module-level so the lazy action-enum annotation resolves.
 VALUE_MANAGE_ACTIONS = list(_value_ops.VALUE_MANAGE_ACTIONS) + ["actions"]
@@ -89,7 +89,7 @@ def register(mcp, ctx: Context) -> None:
                  "example": "value_manage(action='time', value=133000000000000000, "
                             "from_type='filetime', to_type='iso8601')"},
         "guid": {"one_liner": "GUID string <-> bytes_le <-> bytes_windows",
-                 "key_args": "value, from_type, to_type",
+                 "key_args": "value|data_hex, form",
                  "example": "value_manage(action='guid', "
                             "value='{00000000-0000-0000-0000-000000000000}')"},
         "encode": {"one_liner": "bytes -> text encoding (base64, hex, "
@@ -109,6 +109,8 @@ def register(mcp, ctx: Context) -> None:
                                    "data_hex='41004200', "
                                    "from_type='utf-16-le', to_type='str')"},
         "hash": {"one_liner": "md5/sha*/sha3/blake2/crc32/adler32 digest "
+                              "of data_hex bytes or value text (UTF-8); "
+                              "preset= names the algorithm, default sha256 "
                               "(hmac_key_hex for HMAC)",
                  "key_args": "data_hex|value, preset",
                  "example": "value_manage(action='hash', data_hex='90', "
@@ -210,6 +212,7 @@ def register(mcp, ctx: Context) -> None:
                 env_map = parsed
 
             from .. import conversions as _cv
+            sent = frozenset((CALL_INFO.get() or {}).get("args") or ())
             approx = _value_ops.estimate_bytes(value, data_hex)
             heavy = (action in _value_ops.HEAVY_ACTIONS
                      and approx >= _cv.THREAD_OFFLOAD_BYTES)
@@ -227,7 +230,7 @@ def register(mcp, ctx: Context) -> None:
                     expr=expr, env=env_map, signed=signed, as_hex=as_hex,
                     mod_wrap=mod_wrap, category=category,
                     device_type=device_type, function=function,
-                    method=method, access=access,
+                    method=method, access=access, sent=sent,
                 )
 
             if heavy:

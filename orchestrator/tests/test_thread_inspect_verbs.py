@@ -34,7 +34,6 @@ from pry.mcp.tools.thread import _INSPECT_VERBS, _THREAD_ACTION_HELP
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 # verb -> (client wrapper, ok answer, predicate over the merged body)
 _VERBS = {
     "wait": (

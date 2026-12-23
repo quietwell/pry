@@ -26,7 +26,6 @@ import pytest
 from pry.config import MachineConfig, PryConfig, load_config
 from pry.session import AmbiguousTargetError, Session
 
-
 # --------------------------------------------------------------------------- #
 # Fake AgentClient stand-in — connect/status/host_info/close surface.
 # --------------------------------------------------------------------------- #

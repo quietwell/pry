@@ -30,7 +30,6 @@ from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 # --- harness (same shape as test_handles_chunked) -------------------------
 
 class _FakeAgentClient:
@@ -284,7 +283,8 @@ async def test_symbols_resolve_and_lookup_stubbed(
                        {"action": "resolve", "path": str(pe),
                         "symbol": "fake.sys!FakeFunc"})
     assert body["ok"] is True
-    assert "FakeFunc" in body["symbols"]
+    # keyed by the caller's spelling
+    assert "fake.sys!FakeFunc" in body["symbols"]
 
     body = await _call(server, "symbols_manage",
                        {"action": "lookup", "path": str(pe),

@@ -35,14 +35,13 @@ named for the image's own GUID.
 
 from __future__ import annotations
 
-from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
-from .context import Context
-
 from ... import pdb_layout_cache as _plc
 from ... import symbols as _sym
 from .. import _coverage
+from .._artifacts import dump_candidates
 from ._runtime.envelope import _list_envelope
-
+from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
+from .context import Context
 
 SYMBOL_ACTIONS = ["info", "ensure", "resolve", "search", "lookup", "lookup_batch",
                   "layout",
@@ -66,8 +65,9 @@ _SYMBOL_ACTION_HELP = {
                           "module='ntoskrnl.exe')"},
     "resolve": {"one_liner": "symbol names -> RVA (and VA when base= or a "
                              "connected view supplies the module base)",
-                "key_args": "path | module, names | name | "
-                            "symbol='mod!Name', base | view",
+                "key_args": "path | module, names | name | symbol (each "
+                            "may be 'mod!Name', all from one module), "
+                            "base | view",
                 "example": "symbols_manage(action='resolve', "
                            "module='ntoskrnl.exe', "
                             "names=['PsLoadedModuleList','PiDDBCacheTable'])"},
@@ -213,7 +213,12 @@ def _resolve_image(ctx: Context, module: str, path: str) -> tuple[str, str]:
         raise _sym.SymbolError(f"image path not found: {module}")
     base = ctx.cfg.artifacts_dir()
     mod_low = module.lower()
-    for sub in ("dumps", "ingested", ""):
+    # dumps/ may hold several builds of one module (see dump_names): the
+    # most recently dumped one, so a stale build is never picked silently.
+    dumped = dump_candidates(base / "dumps", module)
+    if dumped:
+        return str(dumped[0][0]), dumped[0][1]
+    for sub in ("ingested", ""):
         cand_dir = base / sub if sub else base
         if not cand_dir.is_dir():
             continue
@@ -234,6 +239,62 @@ def _need_image(ctx: Context, module: str, path: str) -> tuple[str, str]:
             "symbols_manage needs path=<local PE> or module=<dumped "
             "module name>; nothing was supplied")
     return img, img_name
+
+
+def _several_dumps_note(ctx: Context, module: str, img: str) -> str:
+    """Say which image a bare module name picked when more than one dump of
+    it exists; "" otherwise."""
+    hits = dump_candidates(ctx.cfg.artifacts_dir() / "dumps",
+                           module) if module else []
+    if len(hits) < 2 or str(hits[0][0]) != img:
+        return ""
+    return (f"{len(hits)} dumps of {module!r} exist; used the most recently "
+            f"dumped, {img} — pass path=<image> to pick another")
+
+
+def _same_module(a: str, b: str) -> bool:
+    """Case-insensitive; an extension-less ``ntdll`` names ``ntdll.dll``."""
+    short, full = sorted((a.lower(), b.lower()), key=len)
+    return short == full or ("." not in short
+                             and os.path.splitext(full)[0] == short)
+
+
+def _split_module_names(specs: list[str]) -> tuple[dict[str, str], str, str]:
+    """Split ``module!Name`` spellings for ``resolve``.
+
+    Returns ``({caller's spelling: bare name}, module or "", error)``. A C++
+    ``operator!`` is a name, not a module separator."""
+    want: dict[str, str] = {}
+    module = ""
+    for spec in specs:
+        if not spec:
+            continue
+        mod, bang, bare = spec.partition("!")
+        if not bang or "::" in mod or "<" in mod or mod.endswith("operator"):
+            want[spec] = spec
+            continue
+        mod, bare = mod.strip(), bare.strip()
+        if not mod or not bare:
+            return {}, "", f"{spec!r} is not a name or module!name"
+        if module and not _same_module(module, mod):
+            return {}, "", ("one resolve call takes names from one module, "
+                            f"got {module!r} and {mod!r}")
+        module = max(module, mod, key=len)
+        want[spec] = bare
+    return want, module, ""
+
+
+def _bang_image_module(ctx: Context, module: str) -> str:
+    """``ntdll!X`` means ``ntdll.dll``: the first usual extension that has a
+    local image, else *module* as spelled."""
+    if "." not in module:
+        for ext in (".dll", ".exe", ".sys"):
+            try:
+                _resolve_image(ctx, module + ext, "")
+            except _sym.SymbolError:
+                continue
+            return module + ext
+    return module
 
 
 async def _resolve_type_layout(ctx: Context, spec: dict,
@@ -425,7 +486,7 @@ async def _lookup_batch_core(ctx: Context, *, view: str, pid: int,
         return out
 
     # Bulk VA -> module bucketing.
-    from .mem._common import _mod_ranges, _lookup_mod
+    from .mem._common import _lookup_mod, _mod_ranges
     ranges = _mod_ranges(mods or [])
     pdb_dir = str(ctx.cfg.pdb_cache_dir())
     allow_dl = ctx.cfg.symbols.allow_download
@@ -664,6 +725,7 @@ def register(mcp, ctx: Context) -> None:
                         "ok": True,
                         "mode": "single_image",
                         "image": img_name,
+                        "image_path": img,
                         "count": len(results_si),
                         "requested": len(vas_norm),
                         "max_disp": disp_limit,
@@ -671,6 +733,10 @@ def register(mcp, ctx: Context) -> None:
                     }
                     if unresolved_si:
                         payload_si["unresolved"] = unresolved_si
+                    note = _several_dumps_note(
+                        ctx, "" if path else module, img)
+                    if note:
+                        payload_si["warnings"] = [note]
                     return _j_hex(payload_si)
 
                 # ---- view mode: each VA mapped to its live module ----
@@ -702,14 +768,58 @@ def register(mcp, ctx: Context) -> None:
                 }
                 if unresolved:
                     payload["unresolved"] = unresolved
+                images: dict[str, str] = {}
+                for rec in results.values():
+                    try:
+                        hit_img, _ = _resolve_image(
+                            ctx, str(rec["module"] or ""), "")
+                    except _sym.SymbolError:
+                        continue
+                    if hit_img:
+                        images[rec["module"]] = hit_img
+                if images:
+                    payload["images"] = images
                 return _j_hex(payload)
+
+            # 'module!Name' in name= / symbol= / names=[...]: the module part
+            # picks the image when module= / path= do not.
+            image_module = module
+            want: dict[str, str] = {}       # caller's spelling -> bare name
+            notes: list[str] = []
+            if action == "resolve":
+                want, bang_mod, bad = _split_module_names(
+                    [*(names or []), name, symbol])
+                if not bad and bang_mod and module and not _same_module(
+                        bang_mod, module.replace("\\", "/").split("/")[-1]):
+                    bad = (f"the names say module {bang_mod!r} but "
+                           f"module={module!r} disagrees")
+                if bad:
+                    return _j({"ok": False, "kind": "bad_arg", "error": bad})
+                if bang_mod and not (module or path):
+                    image_module = _bang_image_module(ctx, bang_mod)
+                elif bang_mod and path and not Path(path).name.lower() \
+                        .startswith(os.path.splitext(bang_mod)[0].lower()):
+                    notes.append(f"resolved in path={path!r}, not in the "
+                                 f"module the names say ({bang_mod!r})")
 
             # ---- image-bound family ----
             try:
-                img, img_name = _need_image(ctx, module, path)
+                img, img_name = _need_image(ctx, image_module, path)
             except _sym.SymbolError as exc:
                 return _j({"ok": False, "kind": "module_not_found",
                            "error": str(exc)})
+
+            note = _several_dumps_note(
+                ctx, "" if path else image_module, img)
+            if note:
+                notes.append(note)
+
+            def _used(payload: dict) -> dict:
+                """Name the image these symbols came from."""
+                payload["image_path"] = img
+                if notes:
+                    payload.setdefault("warnings", []).extend(notes)
+                return payload
 
             if action == "search":
                 kinds = tuple(k.strip().lower() for k in sym_kind.split(",")
@@ -738,7 +848,8 @@ def register(mcp, ctx: Context) -> None:
                     rows = [{**row, "va": base_i + row["rva"]}
                             for row in rows]
                 src = result.get("symbol_source", "none")
-                extras = {"image": img_name, "symbol_source": src,
+                extras = {"image": img_name, "image_path": img,
+                          "symbol_source": src,
                           "mask": mask, "regex": regex,
                           "total_in_pdb": len(result["symbols"])}
                 if base_i is not None:
@@ -757,6 +868,8 @@ def register(mcp, ctx: Context) -> None:
                     env.setdefault("warnings", []).append(_EXPORT_ONLY_WARNING)
                 if not rows and src == "pdb":
                     env["data"]["hint"] = "try regex= or a broader mask="
+                if notes:
+                    env.setdefault("warnings", []).extend(notes)
                 return _j(_hexify_dict(env))
 
             if action == "info":
@@ -776,12 +889,11 @@ def register(mcp, ctx: Context) -> None:
                 except Exception:  # noqa: BLE001 - info must stay total
                     state = {"symbol_source": "none", "pdb_path": "",
                              "type_info": False, "num_syms": 0}
-                return _j({"ok": True, "image": img_name,
-                           "image_path": img,
-                           "pdb_name": info.name,
-                           "guid": info.guid, "age": info.age,
-                           "store_rel": info.store_rel,
-                           **state})
+                return _j(_used({"ok": True, "image": img_name,
+                                 "pdb_name": info.name,
+                                 "guid": info.guid, "age": info.age,
+                                 "store_rel": info.store_rel,
+                                 **state}))
 
             if action == "ensure":
                 override: _sym.PdbInfo | None = None
@@ -819,38 +931,20 @@ def register(mcp, ctx: Context) -> None:
                         allow_dl, servers, info)
                 except _sym.SymbolError as exc:
                     return _j(_err_sym(exc))
-                return _j({"ok": True, "image": img_name,
-                           "pdb": str(pdb), "cached": cached,
-                           "pdb_name": info.name,
-                           "guid": info.guid, "age": info.age})
+                return _j(_used({"ok": True, "image": img_name,
+                                 "pdb": str(pdb), "cached": cached,
+                                 "pdb_name": info.name,
+                                 "guid": info.guid, "age": info.age}))
 
             if action == "resolve":
-                want = list(names or [])
-                if name:
-                    want.append(name)
-                if symbol:
-                    # 'mod!Name' — mod must agree with module= when both
-                    # are given; bare 'Name' is a plain symbol.
-                    smod, _, sname = symbol.partition("!")
-                    if sname:
-                        want.append(sname)
-                        if module and module.lower() != smod.lower():
-                            return _j({"ok": False,
-                                       "kind": "invalid_parameter",
-                                       "error": f"symbol {symbol!r} names "
-                                                f"module {smod!r} but "
-                                                f"module={module!r} "
-                                                "disagrees"})
-                    else:
-                        want.append(smod)
-                want = [w for w in dict.fromkeys(want) if w]
                 if not want:
                     return _j({"ok": False, "kind": "invalid_parameter",
                                "error": "resolve needs names=[...], "
                                         "name=..., or symbol='mod!Name'"})
                 try:
                     rvas = await asyncio.to_thread(
-                        _sym.resolve_rvas, img, want, pdb_dir,
+                        _sym.resolve_rvas, img,
+                        list(dict.fromkeys(want.values())), pdb_dir,
                         allow_dl, servers)
                 except _sym.SymbolError as exc:
                     return _j(_err_sym(exc))
@@ -861,15 +955,15 @@ def register(mcp, ctx: Context) -> None:
                                                      img_name, pid)
                 out_syms: dict[str, Any] = {}
                 missing: list[str] = []
-                for nm in want:
+                for spec, nm in want.items():
                     r = rvas.get(nm)
                     if r is None:
-                        missing.append(nm)
+                        missing.append(spec)
                         continue
                     entry: dict[str, Any] = {"rva": r}
                     if base_i:
                         entry["va"] = base_i + r
-                    out_syms[nm] = entry
+                    out_syms[spec] = entry
                 if not out_syms and fallback == "pattern":
                     # curated-pattern fallback for sealed
                     # kernels. Reads a short window of the live module and
@@ -903,7 +997,7 @@ def register(mcp, ctx: Context) -> None:
                             except Exception:  # noqa: BLE001
                                 buf = b""
                             if buf and base_live:
-                                for nm in want:
+                                for spec, nm in want.items():
                                     entries = _sp.pack_entries(
                                         module=img_name, name=nm)
                                     best_va: int | None = None
@@ -941,7 +1035,7 @@ def register(mcp, ctx: Context) -> None:
                                                 best_va = None
                                                 break
                                     if best_va is not None:
-                                        out_syms[nm] = {
+                                        out_syms[spec] = {
                                             "rva": best_va -
                                                    int(base_live),
                                             "va": best_va,
@@ -953,12 +1047,13 @@ def register(mcp, ctx: Context) -> None:
                                         }
                 if not out_syms:
                     return _j({"ok": False, "kind": "symbol_not_found",
-                               "error": f"none of {want!r} resolved in "
+                               "error": f"none of {list(want)!r} resolved in "
                                         f"{img_name!r}"
                                         + (" (pattern fallback also "
                                            "failed)" if fallback == "pattern"
                                            else ""),
                                "image": img_name,
+                               "image_path": img,
                                "symbol_source": src,
                                "hint": ("try fallback='pattern' with "
                                         "view='kernel' when PDBs are "
@@ -977,7 +1072,7 @@ def register(mcp, ctx: Context) -> None:
                     payload["hint"] = ("pass base=<module base> or "
                                        "view='kernel'|'user' to get VA too")
                 _note_symbol_source(payload, src)
-                return _j_hex(payload)
+                return _j_hex(_used(payload))
 
             if action == "lookup":
                 rva_i = _addr(rva, name="rva") if rva else None
@@ -1013,7 +1108,8 @@ def register(mcp, ctx: Context) -> None:
                         "ok": False, "kind": "symbol_not_found",
                         "error": f"no symbol covers rva "
                                  f"0x{rva_i:X} in {img_name!r}",
-                        "rva": rva_i, "image": img_name}
+                        "rva": rva_i, "image": img_name,
+                        "image_path": img}
                     if src:
                         out_nf["symbol_source"] = src
                     return _j_hex(out_nf)
@@ -1051,7 +1147,7 @@ def register(mcp, ctx: Context) -> None:
                     out["va"] = base_i + rva_i
                     out["symbol_va"] = base_i + hit["rva"]
                 _note_symbol_source(out, src)
-                return _j_hex(out)
+                return _j_hex(_used(out))
 
             if action == "layout":
                 tname = type_name or name
@@ -1068,7 +1164,7 @@ def register(mcp, ctx: Context) -> None:
                 if not res.get("ok"):
                     return _j(res)
                 _note_symbol_source(res, res.get("symbol_source", "") or "")
-                return _j({"ok": True, "image": img_name, **res})
+                return _j(_used({"ok": True, "image": img_name, **res}))
 
             return _unknown_action("symbols_manage", action, SYMBOL_ACTIONS, _SYMBOL_ACTION_HELP)
 

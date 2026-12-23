@@ -240,8 +240,11 @@ async def test_boot_monitor_parks_notice_and_status_drains(
     assert bc["kind"] == "new_boot"
     assert bc["prev_boot_epoch_ms"] == 1111
     assert bc["boot_epoch_ms"] == 99999
-    # drained — the next status doesn't repeat the notice.
-    assert ctx.session.pending_boot_notices == {}
+    # told — the next status doesn't repeat it to this chat; the notice
+    # stays parked for the others.
+    body = await _call(server, "target_manage", {"action": "status"})
+    assert "boot_change" not in body, body
+    assert "kernel" in ctx.session.pending_boot_notices
 
 
 async def test_monitor_interval_zero_disables(tmp_path, monkeypatch):

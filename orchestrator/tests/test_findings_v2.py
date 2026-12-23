@@ -10,8 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from pry.findings import FindingsLedger, _FINDINGS_V2_COLUMNS
-
+from pry.findings import _FINDINGS_V2_COLUMNS, FindingsLedger
 
 # ------------------------------------------------------------ schema migration ----
 

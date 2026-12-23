@@ -26,11 +26,10 @@ from pry.mcp.tools import tls as tls_tool
 from pry.mcp.tools.tls import (
     TLS_ACTIONS,
     _tls_http_reassemble,
-    _tls_parse_va,
     _tls_pair_http,
+    _tls_parse_va,
     _tls_to_har,
 )
-
 
 # ---------------------------------------------------------------------------
 # Fakes

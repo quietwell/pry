@@ -14,7 +14,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from ....session.boot_monitor import claim_boot_notice, public_notice
+from .._runtime.guard import _dump_summary
 from ..common import *  # noqa: F401,F403 — closure helpers (_j, _guard, ...)
+from .caps import _driver_is_loaded
 
 
 # Imported late so this module stays importable even when `TARGET_ACTIONS`
@@ -199,6 +202,7 @@ async def do_status(ctx, *, name: str, fast_fail: bool,
     # dashboard can distinguish "box gone" from "box slow".
     if fast_fail:
         import time as _time
+
         from ....session import _probe_tcp as _probe
         _t0 = _time.monotonic()
         _endpoint = getattr(client, "endpoint", "") or ""
@@ -244,43 +248,47 @@ async def do_status(ctx, *, name: str, fast_fail: bool,
     # resources.
     view_name = view
     change = ctx.session.note_boot_identity(view_name, s)
-    # T1.3 (PR#2): first_connect is informational — attach to
-    # the status reply but never sweep or warn.
-    if change and change.get("kind") in ("new_boot",
-                                          "agent_restart"):
+    # T1.3 (PR#2): first_connect is informational — never sweep or warn.
+    if change and change.get("kind") not in ("new_boot", "agent_restart"):
+        change = None
+    if change:
         s["swept"] = await ctx.sweep_view_state(view_name)
         s["boot_change"] = change
+        ctx.session.boot_change_told(view_name)
         kind = change["kind"]
         s["warnings"] = [
             f"view {view_name!r}: {kind.replace('_', ' ')} "
             "detected — every shell, follow, watchdog arm and "
             "detached handle from the previous lifetime is dead; "
             "spilled resX artifacts predate this boot. "
-            + ("Reload the driver before kernel ops."
-               if kind == "new_boot" else
-               "Reconnect debug sessions; driver state survived.")
+            + ("Reconnect debug sessions; driver state survived."
+               if kind != "new_boot" else
+               "" if _driver_is_loaded(s) else
+               "Reload the driver before kernel ops.")
         ]
-    # drain notices parked by the boot monitor — a
+    # notices parked by the boot monitor, told to each chat once — a
     # reboot the monitor saw first surfaces here exactly as if
     # the lazy detector above had caught it (sweep already ran
-    # inside the monitor); a standalone minidump notice attaches
-    # its parsed dump under `minidump`.
-    pending = ctx.session.pending_boot_notices.pop(view_name, None)
+    # inside the monitor); a standalone minidump notice only adds
+    # its dump under `minidump`.
+    pending = ctx.session.pending_boot_notices.get(view_name)
     if pending is not None:
-        if change is None and pending.get("kind") in (
-                "new_boot", "agent_restart"):
-            s["boot_change"] = pending
+        if pending.get("kind") in ("new_boot", "agent_restart") \
+                and claim_boot_notice(pending, "boot"):
+            s["boot_change"] = public_notice(pending)
             s["warnings"] = [
                 f"view {view_name!r}: "
                 f"{pending['kind'].replace('_', ' ')} detected "
-                "by the boot monitor — stale shells/follows/"
+                f"at {pending.get('at')} — stale shells/follows/"
                 "watchdog arms/detached handles were swept at "
                 "detection time; resX artifacts predate this "
                 "boot."
                 + (" Reload the driver before kernel ops."
-                   if pending["kind"] == "new_boot" else "")]
-        if pending.get("minidump") is not None:
-            s["minidump"] = pending["minidump"]
+                   if pending["kind"] == "new_boot"
+                   and not _driver_is_loaded(s) else "")]
+        md = pending.get("minidump")
+        if md is not None and claim_boot_notice(pending, "dump"):
+            s["minidump"] = md if verbose else _dump_summary(md)
     # DHCP self-heal: the link watcher re-pointed this view to the
     # machine's new address while nobody was looking — say so once.
     moved = ctx.session.pending_endpoint_notices.pop(view_name, None)

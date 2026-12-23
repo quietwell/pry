@@ -12,6 +12,24 @@
 
 namespace pry {
 
+namespace session {
+struct Token;
+}
+
+// Who a child runs as. `run_as` is "" (the agent's own account; `token` stays
+// empty), "user" (the person logged on at the target) or "user_elevated" (the
+// same, with their administrator token). Returns "" or why that cannot be
+// served: the caller must then start and open nothing.
+std::string ResolveRunAs(const std::string& run_as, session::Token* token);
+
+// The one place a child is created. `as` null or empty = the agent's own
+// account; otherwise that user, on their desktop, receiving only the std
+// handles named in `si`. A missing stdin becomes NUL, so a child that reads it
+// sees end of file instead of waiting. Returns "" or the reason.
+std::string LaunchChild(const session::Token* as, std::wstring cmdLine, const std::wstring& workDir,
+                        const std::map<std::wstring, std::wstring>& extraEnv, DWORD flags,
+                        STARTUPINFOW si, PROCESS_INFORMATION* pi);
+
 struct RunResult {
     std::string error;
     DWORD exitCode = 0;
@@ -33,9 +51,11 @@ class ExecMgr;
 // Runs a full command line (already quoted), capturing stdout/stderr
 // concurrently (16 MiB cap per stream), killing the whole process tree via
 // a job object on timeout (0 = 30 s) or when `cancelled` reports true.
-// Shared by ExecMgr::RunExe/RunShell and DriverMgr::ManualMap.
+// Shared by ExecMgr::RunExe/RunShell and DriverMgr::ManualMap. `as`: see
+// LaunchChild; an empty workDir is then that user's profile directory.
 RunResult RunCommandLine(const std::wstring& cmdLine, const std::wstring& workDir,
-                         DWORD timeoutMs, const std::function<bool()>& cancelled = {});
+                         DWORD timeoutMs, const std::function<bool()>& cancelled = {},
+                         const session::Token* as = nullptr);
 
 class ExecMgr {
 public:
@@ -46,10 +66,10 @@ public:
     using CancelledFn = std::function<bool()>;
     RunResult RunExe(const std::wstring& exe, const std::vector<std::wstring>& args,
                      const std::wstring& workDir, DWORD timeoutMs,
-                     const CancelledFn& cancelled = {});
+                     const CancelledFn& cancelled = {}, const session::Token* as = nullptr);
     RunResult RunShell(bool powershell, const std::string& command,
                        const std::wstring& workDir, DWORD timeoutMs,
-                       const CancelledFn& cancelled = {});
+                       const CancelledFn& cancelled = {}, const session::Token* as = nullptr);
     // quoting-proof PowerShell spawn. `encoded_b64` is a
     // base64-encoded UTF-16LE command string that goes straight to
     // ``powershell -EncodedCommand <b64>`` — immune to the double-parse
@@ -57,7 +77,8 @@ public:
     // backticks, newlines, and non-ASCII. Only valid for PowerShell.
     RunResult RunShellEncoded(const std::string& encoded_b64,
                               const std::wstring& workDir, DWORD timeoutMs,
-                              const CancelledFn& cancelled = {});
+                              const CancelledFn& cancelled = {},
+                              const session::Token* as = nullptr);
 
     // persistent shell sessions; shared_ptr-owned so a reader thread and an
     // RPC handler can hold one safely while StopShell unmaps the id
@@ -80,7 +101,8 @@ public:
         }
     };
 
-    uint32_t StartShell(bool powershell, const std::wstring& workDir, std::string* err);
+    uint32_t StartShell(bool powershell, const std::wstring& workDir, std::string* err,
+                        const session::Token* as = nullptr);
     bool WriteShell(uint32_t id, const std::string& data, std::string* err);
     bool StopShell(uint32_t id, std::string* err);
     std::shared_ptr<Shell> GetShell(uint32_t id);

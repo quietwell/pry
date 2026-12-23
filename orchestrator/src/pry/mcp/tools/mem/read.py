@@ -94,7 +94,8 @@ async def _user_partial_copy_err(ctx, c, *, pid: int, addr: int, size: int,
                  "not readable right now — guard/noaccess protection, a "
                  "decommit, or a page in transition. Check `region` below; "
                  "memory_manage(action='vad', pid=…) shows the map. "
-                 "partial=true does not help on a 0-byte copy."),
+                 "options={'partial': true} does not help on a 0-byte "
+                 "copy."),
     }
     try:
         rows = await c.vad_list(pid)
@@ -140,7 +141,8 @@ def _apply_hash(payload: dict, data: bytes, algo: str, compare: str) -> None:
     if not algo:
         raise ValueError(
             f"compare_hash length {len(compare)} matches no digest "
-            "algorithm (use 64/40/32 hex chars, or pass hash=)")
+            "algorithm (use 64/40/32 hex chars, or pass "
+            "options={'hash': ...})")
     payload[algo] = hashlib.new(algo, data).hexdigest()
     if compare:
         payload["hash_match"] = payload[algo] == compare.lower()
@@ -183,23 +185,24 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
             return _j({"ok": False, "kind": "invalid_parameter",
                        "error": ("read: hash must be one of "
                                  "'sha256', 'sha1', 'md5' (or empty)"),
-                       "hint": "hash='sha256' to get just a digest"})
+                       "hint": "options={'hash': 'sha256'} returns just a "
+                               "digest"})
     if compare_hash and not hash and \
             len(compare_hash) not in _HASH_BY_DIGEST_LEN:
         return _j({"ok": False, "kind": "invalid_parameter",
                    "error": (f"read: compare_hash has length "
                              f"{len(compare_hash)}, which matches no "
-                             "digest algorithm; pass hash=<algo> or a "
-                             "64/40/32-hex-char digest"),
-                   "hint": "compare_hash='<64 hex chars>' implies "
-                           "hash='sha256'"})
+                             "digest algorithm; pass the hash option or "
+                             "a 64/40/32-hex-char digest"),
+                   "hint": "options={'compare_hash': '<64 hex chars>'} "
+                           "implies sha256"})
     # batch mode — a list of {va, size, decode?} dicts.
     # Every row runs independently; a single failed row appears as
     # {address, error, size:0} and the rest of the batch still
     # returns. `_addr_resolve` is used for module+offset support.
     if reads:
-        from ...conversions import decode_buffer as _decode_buf
         from ...conversions import ConversionError as _ConvErr
+        from ...conversions import decode_buffer as _decode_buf
         results: list[dict] = []
         for spec in reads:
             if not isinstance(spec, dict):
@@ -273,9 +276,9 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
     # non-zero `address` is a collision.
     if resolve_physical and space != "physical":
         return _j({"ok": False, "kind": "invalid_parameter",
-                   "error": ("resolve_physical=true only makes "
-                             "sense with space='physical'; drop "
-                             "either the flag or set space='physical'"),
+                   "error": ("options={'resolve_physical': true} only "
+                             "makes sense with space='physical'; drop "
+                             "either the option or set space='physical'"),
                    "hint": "use plain memory_manage read for kernel or "
                            "user VAs"})
     if from_va and address:
@@ -333,8 +336,8 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
             "page_size_shift": int(tr.get("page_size_shift", 0)),
         }
         if decode:
-            from ...conversions import decode_buffer as _decode_buf
             from ...conversions import ConversionError as _ConvErr
+            from ...conversions import decode_buffer as _decode_buf
             try:
                 decoded = _decode_buf(data, decode)
             except _ConvErr as exc:
@@ -480,8 +483,8 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
             "falling through to pre-guard behavior — upgrade "
             "agent for MMIO default-deny")
     if decode:
-        from ...conversions import decode_buffer as _decode_buf
         from ...conversions import ConversionError as _ConvErr
+        from ...conversions import decode_buffer as _decode_buf
         # named-type decode — decode={'type':
         # '_EPROCESS', 'module': 'ntoskrnl.exe'} (build_id /
         # path / source optional; module=/path= fall back to
@@ -489,9 +492,8 @@ async def handle_read(ctx, c, *, pid: int, addr: int, size: int,
         # layout cache or straight from the PDB with dbghelp.
         if isinstance(decode, dict) and \
                 (decode.get("type") or decode.get("type_name")):
+            from ...conversions import decode_typed_buffer as _decode_typed
             from ..symbols import _resolve_type_layout
-            from ...conversions import (
-                decode_typed_buffer as _decode_typed)
             lay, lerr = await _resolve_type_layout(
                 ctx, decode, module=module, path=path)
             if lerr is not None:

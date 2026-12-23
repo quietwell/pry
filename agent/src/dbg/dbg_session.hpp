@@ -182,6 +182,9 @@ public:
                        bool monitor, UINT32* pid, UINT32* tid);
     std::string Attach(UINT32 pid, bool monitor = false);
     std::string Detach(bool kill);
+    // Detach(false) for when whoever was waiting on the session is gone: a
+    // call in flight is cut short so the detach does not queue behind it.
+    std::string Release();
 
     // state-loop verbs. Every waiting call clamps timeoutMs to
     // [0, 30000]; 0 means "default" (20000 for run/wait, 5000 for pause).
@@ -323,6 +326,7 @@ private:
     std::atomic<bool> engineReady_{false};
     std::atomic<bool> active_{false};
     std::atomic<bool> stopped_{false};
+    std::atomic<bool> releaseWaits_{false}; // Release(): waits give up
     // monitor mode (Attach monitor=true): bp_hw/bp_sw/single-step hits
     // auto-resume so observation doesn't freeze the target — the
     // passive fallback for kernel-side bp trapping, which a hypervisor

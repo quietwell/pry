@@ -194,7 +194,6 @@ async def test_coherency_underlying_error_passthrough() -> None:
 async def test_coherency_dispatcher_registers_action() -> None:
     """memory_manage action='coherency' is on _MEMORY_ACTIONS_MASTER + driver_free."""
     from pry.mcp.tools.mem import _MEMORY_ACTIONS_MASTER
-    from pry.mcp.tools.mem._action_help import _MEMORY_ACTION_HELP
+    from pry.mcp.tools.module import _MODULE_ACTION_HELP
     assert "coherency" in _MEMORY_ACTIONS_MASTER
-    assert "coherency" in _MEMORY_ACTION_HELP
-    assert "SI #1" in _MEMORY_ACTION_HELP["coherency"]["one_liner"]
+    assert "coherency" in _MODULE_ACTION_HELP["coherency"]["one_liner"]

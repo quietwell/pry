@@ -17,7 +17,6 @@ from typing import Any
 from ..generated import pry_pb2 as pb
 from .wire import proto_to_dict, status_dict
 
-
 _MEMSPACE = {"user": pb.USER, "kernel": pb.KERNEL, "physical": pb.PHYSICAL}
 _DISK_SPILL_MODE = {
     "auto": pb.SCAN_SPILL_AUTO,

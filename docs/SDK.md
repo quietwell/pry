@@ -28,7 +28,7 @@ sdk = PrySDK(clients={"kernel": kernel_client, "user": user_client},
 | `sdk.dbg` | `launch/attach/detach/cont/step/regs/set_regs/threads/stack/read/write` (primary view) |
 | `sdk.yara` | `scan_bytes(data, rule)`, `scan_module(pid, module, rule)` — requires the `yara` extra (`pip install pry[yara]`) |
 | `sdk.codegen` | `disasm(data, arch, syntax, address, count, detail)` (capstone), `assemble(code, arch, address) → (bytes, count, labels)` (keystone). Pure-compute — no target contact. Requires the `codegen` extra (`pip install 'pry[codegen]'`); a missing extra raises `codegen.CodegenUnavailable`. |
-| `sdk.emu` | `create(arch, mode, engine, flavor) → EmuSession`, `get(session_id)`, `close(session_id)`, `list()`. Session objects expose `engine.load_shellcode/run/step/regs/set_regs/mem_read/mem_write/map/unmap/add_hook/snapshot/restore`. Two engines: `speakeasy` (default, Windows veneer + hooked APIs) and `unicorn` (bare CPU, snapshots supported — use when the speakeasy install chain misbehaves). |
+| `sdk.emu` | `create(arch, engine) → EmuSession`, `get(session_id)`, `close(session_id)`, `list()`. `session.engine` has `load_shellcode`, `load_pe`, `run`, `step`, `read_regs`, `write_regs`, `mem_read`, `mem_write`, `mem_map`, `mem_unmap`, `add_hook`, `remove_hook`; `snapshot` / `restore` on `unicorn` only. Two engines: `speakeasy` (default, an emulated Windows) and `unicorn` (bare CPU). Answers: [CODEGEN.md](CODEGEN.md#phase-2--emulator-sessions). |
 | `sdk.findings` | `record(severity, title, desc, refs)`, `evidence(finding_id, kind, content)` |
 | `sdk.parity` | `parity(pid, samples, read_bytes, seed)` — kernel-vs-usermode harness (needs both views; transient mismatches on live memory are re-checked before reporting) |
 | `sdk.trace` | proc_trace sessions on the kernel view: `start(image=, pids=, classes=, lease_ms=, label=)` returns the manager's answer (`ok` with `session`, or a refusal with `kind`); `query(session_id, filter=, profile=, limit=, cursor=)` returns one page; `events(session_id, filter=, profile=, limit=, reveal=)` is an async iterator over every matching row, redacted; `stop(session_id, keep=True)`. It uses the same manager and gates as `trace_manage` (`security.allow_trace`, `security.allow_event_stream`, machine trust `lab`, no force), and an SDK built without the manager refuses every call. The syscall tier (`syscall=`) is not on `sdk.trace`; use `trace_manage`. See [TRACE.md](TRACE.md). |
@@ -237,10 +237,8 @@ To land a pattern recipe for a build where PDB resolution is unavailable:
 These are the traps a long research engagement flagged; keep the list in
 mind when writing plugins or driving the MCP surface directly.
 
-- **`space=` is canonical for `pattern_scan`; `kernel=true` is a legacy
-  alias.** `space=user|kernel|physical` selects the memory space. If both
-  disagree the code path currently believes `space=` — a mismatch is a
-  silent bug source, not an error.
+- **`space=user|kernel|physical` selects the memory space** on every
+  `memory_manage` verb. `kernel=true` is refused there.
 - **`address` and `base` are interchangeable on `pattern_scan`; ranges need
   `size`.** A whole-space scan is `address=0, base=0, size=0`; anything
   else needs the range explicitly and returns `bytes_scanned` /

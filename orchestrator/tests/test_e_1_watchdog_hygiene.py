@@ -32,7 +32,6 @@ from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 # ---------------------------------------------------------------------------
 # _auto_kick_status reaper + pump-state fields (E-1a)
 # ---------------------------------------------------------------------------
@@ -284,7 +283,7 @@ def test_e_1b_list_annotates_owner_and_kicker(tmp_path):
             env = await _call(server, "watchdog_manage",
                               {"action": "list", "name": "kernel"})
             data = env.get("data") or {}
-            rows = {r["id"]: r for r in data.get("watchdogs", [])}
+            rows = {r["id"]: r for r in data.get("items", [])}
             assert rows[7]["owner"] == "peer-E"
             assert rows[7]["foreign"] is False
             assert rows[7]["kicker"] == "attached"

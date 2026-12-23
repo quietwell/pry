@@ -28,9 +28,9 @@ if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
 from pry.ida_bridge import (  # noqa: E402
+    _NON_SESSION_ACTIONS,
     IdaBridge,
     IdaConfigLite,
-    _NON_SESSION_ACTIONS,
 )
 
 

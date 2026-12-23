@@ -27,9 +27,9 @@ from .pe import PeInfo, parse_pe, rva_to_offset
 from .reader import (
     PAGE_READWRITE,
     PRIMARY_VIEW,
-    ReadFn,
-    Reader,
     PryError,
+    Reader,
+    ReadFn,
     buffer_reader,
 )
 from .scan import (

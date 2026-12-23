@@ -31,7 +31,6 @@ from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 _SEED_MODS = [
     {"name": "ntoskrnl.exe", "base": 0xFFFFF80000000000,
      "size": 0xA00000, "path": r"C:\Windows\System32\ntoskrnl.exe"},

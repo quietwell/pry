@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from pry.caller import CLIENT_ID
 from pry.clients import ClientRegistry
 from pry.config import PryConfig, TargetConfig
 from pry.findings import FindingsLedger
@@ -22,8 +23,6 @@ from pry.leases import LeaseManager
 from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
-from pry.caller import CLIENT_ID
-
 
 # -----------------------------------------------------------------------------
 # caller.py fakes

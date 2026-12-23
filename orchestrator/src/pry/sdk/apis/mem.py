@@ -50,9 +50,8 @@ class MemApi:
     async def regions(self, pid: int, view: str = "") -> list[dict[str, Any]]:
         return await self.view(view).regions(pid)
 
-    async def heaps(self, pid: int, want_blocks: bool = False, max_blocks: int = 0,
-                    view: str = "") -> list[dict[str, Any]]:
-        return await self.view(view).heaps(pid, want_blocks, max_blocks)
+    async def heaps(self, pid: int, view: str = "") -> list[dict[str, Any]]:
+        return await self.view(view).heaps(pid)
 
     # ------------------------------------------------- snapshot / diff ----
 

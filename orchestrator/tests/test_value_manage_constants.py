@@ -11,7 +11,6 @@ import re
 
 from pry.mcp.value_consts import CATEGORIES, CONST_ENTRIES, CONSTANTS
 
-
 ALLOWED_CATEGORIES: frozenset[str] = frozenset({
     "memory", "kernel_va", "user_va", "masks", "errno", "units", "nt_status",
 })

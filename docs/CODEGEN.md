@@ -7,11 +7,10 @@ just to ask "what do these bytes do":
 1. **Disassemble / assemble on demand** — read bytes at a target VA and
    decode them; hand-write a snippet and get bytes back. All local; no
    round trip to IDA for `what does this shellcode do?`.
-2. **Emulate off-target** — take assembled bytes (or bytes read from a
-   live target), run them in a Windows-veneered Speakeasy VM (or bare
-   Unicorn), watch the API-call log + final registers, single-step.
-   Answers "will this decoder produce the right plaintext?" without
-   ever touching the target.
+2. **Emulate off-target** — take assembled bytes, a program or a driver,
+   run them in Speakeasy's emulated Windows (or on a bare Unicorn CPU),
+   watch the API calls and registers, single-step. Answers "will this
+   decoder produce the right plaintext?" without ever touching the target.
 3. **Seed the emulator from live target state** — pull registers and
    memory regions off the target, hydrate the emulator with them, and
    step from exactly the CPU state the real thread saw. "Why is this
@@ -80,6 +79,8 @@ Disassemble the target's memory at a live VA:
 }
 ```
 
+One region can be given as `address` + `size` instead of `regions_json`.
+
 Uses the v6 partial-read path — an unmapped page produces a `truncated:
 true` + `first_bad_offset` response, not a full failure.
 
@@ -143,40 +144,88 @@ Load bytes (or assemble on the way in), then run:
   "max_ins": 1000}}
 ```
 
-`run` returns `halt_reason`, `duration_s`, an `api_calls` log
-(Speakeasy engine), the event ring, and the final regs snapshot.
+`run` says in `halt_reason` why the CPU stopped, the same on both engines:
+
+| `halt_reason` | Meaning |
+|---|---|
+| `ok` | the code ran to its end: it returned or exited |
+| `until_reached` | execution arrived at `until` |
+| `stepped` | `step` executed its `n` instructions |
+| `instruction_limit`, `time_limit` | `max_ins` / `timeout_s` was used up |
+| `invalid_read`, `invalid_instruction`, … | the code failed; `errors` says where and on which address |
+| `halted` | the bare CPU met a `hlt` |
+
+`run` and `step` go on from where the CPU stopped, also after a failure: map
+the missing memory or fix a register and call `run` again. Once the code has
+ended, the next `run` starts at the entry. Memory stays as it is, so load
+again for a fresh start.
+
+### Programs, DLLs and drivers
+
+```json
+{"tool": "emulate_manage", "arguments": {
+  "action": "load_pe", "session_id": "e0001", "path": "dumps/foo.sys"}}
+
+{"tool": "emulate_manage", "arguments": {
+  "action": "run", "session_id": "e0001", "all_entries": true}}
+```
+
+`path` is a name under `artifacts/` or a full path on the orchestrator's side;
+32- and 64-bit files both load, whatever the session was created with. The
+answer has
+
+- `exit_code` (program) or `return_value` (DLL, driver, shellcode);
+- `api_calls`, one line per call with its arguments and result. Long runs show
+  the first and last ones; `api_calls` as a verb pages and filters all of them;
+- `faked_apis`: APIs Speakeasy knows by name only. They answer with a made-up
+  success, so what the code did after them may differ from real Windows;
+- `driver`: the devices a driver created and the handler of each IRP;
+- `dynamic_code`: memory the code allocated and then ran, such as an unpacked
+  payload. Read it with `mem_read`;
+- `files_written`: files the code wrote in the emulated file system.
+
+`all_entries` also calls the exports of a DLL, or the IRP handlers and the
+unload routine of a driver. Each gets a fifth of `timeout_s`; `entries` says
+how each one ended.
+
+A guest gets at most 512 MB of memory and sees no file of the host.
 
 ### The bridge action — `seed_from_target`
 
 Pull the live target's regs + selected memory regions into the emulator
-so the LLM can single-step from the exact CPU state a real thread saw:
+so the LLM can single-step from the exact CPU state a real thread saw. The
+session must be created with `engine="unicorn"`: Speakeasy has a Windows of
+its own, not the target's.
 
 ```json
 {"tool": "emulate_manage", "arguments": {
   "action": "seed_from_target",
   "session_id": "e0001",
-  "view": "user", "pid": 1234, "tid": 5678,
+  "view": "user", "pid": 1234,
   "regions_json": "[{\"address\":\"0x7ff600000000\",\"size\":\"0x50000\",\"label\":\"image\"},{\"address\":\"0x1234abcd\",\"size\":\"0x1000\",\"label\":\"heap\"}]"}}
 ```
 
+One region can be given as `address` + `size` instead of `regions_json`.
+
 Uses the v6 partial-read path (kernel view) so unmapped pages produce
 holes (reported in the response) rather than aborting the whole seed —
-user-view seeding uses the plain read path. Register hydration is
-best-effort and only lands when a `debug_manage` session is attached on
-the target (the agent's GetRegs RPC has no thread selector).
+user-view seeding uses the plain read path. Registers come from the
+`debug_manage` session on the same pid, which must be stopped; the thread's
+TEB comes with them, so code that reads `gs:[…]` works. Add the page under
+`rsp` as a region for code that uses its stack.
 
 ### Engine choice
 
-`create(engine="speakeasy")` (default) uses Mandiant's Speakeasy —
-Windows-focused, fake ntdll/kernel32/user32 veneer with hookable API
-stubs. Best for Windows shellcode + PE analysis.
+`create(engine="speakeasy")` (default) uses Mandiant's Speakeasy: an
+emulated Windows with loader, processes, files, registry and handlers for
+some 1700 APIs. For shellcode, programs, DLLs and drivers.
 
-`create(engine="unicorn")` is the escape hatch — bare Unicorn Engine,
-no OS surface, no hooked APIs. Use when the Speakeasy install chain
-misbehaves on your Python version or when you want pure-CPU emulation
-with true single-stepping and snapshot/restore.
+`create(engine="unicorn")` is the bare CPU: no OS, no APIs, and a `syscall`
+stops the run (`unhandled_interrupt`). For code that calls nothing, for a
+thread's state from the target (`seed_from_target`, kernel addresses
+included), and for snapshot / restore of the whole machine.
 
-### API hooks (Speakeasy)
+### Hooks
 
 ```json
 {"tool": "emulate_manage", "arguments": {
@@ -188,9 +237,16 @@ with true single-stepping and snapshot/restore.
   "return_value": "0x1000000"}}
 ```
 
-Every hook fire pushes an entry into the per-session event ring. `run`
-returns the events alongside the halt reason, so a single call sees
-"shellcode did GetProcAddress → VirtualAlloc(size=0x1000, protect=PAGE_EXECUTE_READWRITE)".
+`hook_action: "log"` only observes: the API still runs. `"return"` answers
+`return_value` in its place, `"skip"` answers 0. The name takes wildcards
+(`kernel32!Create*`), and a hook on `kernel32` also matches a program that
+imports the API from `kernelbase` or an `api-ms-win-*` name.
+
+`kind: "addr"` hooks an address, on both engines: `"skip"` leaves out that
+instruction, `"return"` returns from the function that starts there.
+
+Hooks stay installed when another image is loaded. `events` in a `run`
+answer lists what they saw during that run.
 
 ## Phase 4 — putting it together
 
@@ -221,31 +277,35 @@ lightweight assemble → verify → emulate loop your analysis needs.
 | Hand-craft a payload | `memory_manage assemble(code=…, dry_run=true)` |
 | Round-trip verify assembly is correct | assemble → disasm on the returned `bytes_hex` |
 | Test a decoder / stub off-target | `emulate_manage create/load_shellcode/run` |
-| See which APIs an obfuscated shellcode resolves | Speakeasy engine + `hook_add(kind="api")` |
+| See which APIs an obfuscated shellcode calls | Speakeasy engine, `api_calls` in the `run` answer |
+| See which IRPs a driver handles, without loading it | `emulate_manage load_pe` + `run(all_entries=true)` |
 | Replay a live thread's state | `emulate_manage seed_from_target` |
 | Write a plugin that chains all of the above | copy `plugins/craft_test/` |
 | Test under a real Windows kernel | disposable VM with snapshot rollback (external to this stack) |
 
 ## Known limitations
 
-- **Speakeasy install fragility.** The `speakeasy-emulator` PyPI wheel
-  (2.0.0b6 at time of writing) has API churn — the wrapper passes shellcode
-  via `data=` and reads registers through `get_all_registers()` (values are
-  hex strings). When Speakeasy fails to initialize, fall back to
-  `engine="unicorn"` — you lose the Windows API veneer but keep the bare
-  CPU + snapshots.
-- **Snapshot on Speakeasy.** Not wired yet. Use the Unicorn engine
-  when you need snapshot / restore.
-- **Stepping on Speakeasy.** 2.x `run_shellcode` takes no instruction
-  cap, so `step` runs to the natural halt (the response carries a `note`).
-  Use the Unicorn engine for true single-stepping.
-- **PE loader on Unicorn.** Not wired — the plan defers this pending
-  concrete demand. `emulate_manage load_pe` on the Unicorn engine
-  raises `codegen_extra_missing`.
+- **One Speakeasy version.** The engine reaches into Speakeasy's internals,
+  so `pyproject.toml` pins 2.2.0 and `create` refuses any other version.
+- **An emulated Windows is not Windows.** In a sample of Windows'
+  own files (24H2), 39 of 60 64-bit programs, 41 of 50 32-bit ones and the
+  DriverEntry of 92 of 110 drivers ran to their end. The rest mostly fail on
+  COM and C++ objects of a library Speakeasy only knows by name; `faked_apis`
+  and `errors` show it. Framework drivers (KMDF) register their handlers
+  where the emulator does not call them.
+- **.NET assemblies** do not load.
+- **Snapshots and `seed_from_target`** need `engine="unicorn"`, `load_pe` and
+  API hooks need `engine="speakeasy"`.
 - **Seed registers without a debug session.** `seed_from_target` always
-  hydrates memory; the regs pull only lands when a `debug_manage` session
-  is attached on the kernel view (the agent's GetRegs RPC has no thread
-  selector). Without one the response carries a `regs_error` hole.
+  copies memory; registers need a `debug_manage` session that is stopped in
+  `pid`. Without one the response carries a `regs_error` hole.
+- **A seeded thread ends at its first system call.** There is no Windows
+  behind the bare CPU. Memory that was not copied stops the run with
+  `invalid_read`: `map` it, `mem_write` the bytes and `run` again.
+- **Sessions share the orchestrator's process.** They run in parallel, but
+  Unicorn itself is not made for several threads; `_share_unicorn_safely` in
+  `codegen.py` holds that together. Create CPUs through `_load_unicorn()`,
+  never by importing `unicorn` first.
 - **`Windows fatal exception: access violation` under faulthandler.**
   Unicorn's Windows port dispatches hooks via vectored exception
   handlers, so every hardware AV it handles internally is also

@@ -1878,7 +1878,7 @@ yara = [
 [package.metadata]
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20" },
-    { name = "capstone", specifier = ">=5.0" },
+    { name = "capstone", specifier = ">=5.0,<6" },
     { name = "cryptography", marker = "extra == 'mitm'", specifier = ">=42" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "fastmcp", specifier = "==4.0.1" },
@@ -1897,8 +1897,8 @@ requires-dist = [
     { name = "questionary", specifier = ">=2.0" },
     { name = "rich", specifier = ">=13" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
-    { name = "speakeasy-emulator", marker = "extra == 'codegen'", specifier = ">=1.5.9" },
-    { name = "unicorn", marker = "extra == 'codegen'", specifier = ">=2.0" },
+    { name = "speakeasy-emulator", marker = "extra == 'codegen'", specifier = "==2.2.0" },
+    { name = "unicorn", marker = "extra == 'codegen'", specifier = ">=2.1.4" },
     { name = "uvicorn", specifier = ">=0.32" },
     { name = "websockets", specifier = ">=13.0" },
     { name = "yara-python", marker = "extra == 'yara'", specifier = ">=4.3" },
@@ -2540,7 +2540,7 @@ wheels = [
 
 [[package]]
 name = "speakeasy-emulator"
-version = "2.0.0b6"
+version = "2.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "capstone" },
@@ -2551,9 +2551,9 @@ dependencies = [
     { name = "rich" },
     { name = "unicorn" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/86/3a/28e1e067de250488f40d719aa7cee61a3b0c61d024db37c0302b9e2bead3/speakeasy_emulator-2.0.0b6.tar.gz", hash = "sha256:cb268f0f41e7344863e7f2d9233eca29c17d6e2125e31254f4b1c0439d272d36", size = 306302, upload-time = "2026-08-13T16:00:43.751Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f9/ef/93e87cae4ace6fd13b974f48b14921f771f203ad71355198a7fd614a5de3/speakeasy_emulator-2.2.0.tar.gz", hash = "sha256:3740c4a614da0b93dfeeaa6e1efc2649079bdd181a18267304b1cca7f10ab638", size = 1965458, upload-time = "2026-12-10T22:06:55.202Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/17/0a/e239ca6d227795c96e59a42ed8ebdeaa021365e3d26469f01eb54ee24ea3/speakeasy_emulator-2.0.0b6-py3-none-any.whl", hash = "sha256:a33a0e456726070e2e4a4e62fa8a9a1cd388b2b074e31800b463555102e368ab", size = 369927, upload-time = "2026-08-13T16:00:42.193Z" },
+    { url = "https://files.pythonhosted.org/packages/27/c3/fdac43ad9d00da0c1fa8342b6744a5775908215071c434a477a0d274b2f8/speakeasy_emulator-2.2.0-py3-none-any.whl", hash = "sha256:e5a4338d4ff960bde8abbf97745e947671ec30a2f412369d24daf06dbdf0bf60", size = 2142219, upload-time = "2026-12-10T22:06:53.512Z" },
 ]
 
 [[package]]

@@ -16,9 +16,6 @@ from .bugcheck import dump_type_name
 from .context import _decode_context64
 from .header import _u32, _u64
 from .offsets import (
-    HEADER_SIZE_64,
-    PAGE_SIG,
-    VALID_64,
     _KD_DEBUGGER_KERNBASE,
     _MAX_DRV_NAME_CHARS,
     _OFF_CONTEXT,
@@ -38,6 +35,9 @@ from .offsets import (
     _TRI_DRV_SIZE,
     _TRI_DRV_TIMESTAMP,
     _TRI_TOP_OF_STACK,
+    HEADER_SIZE_64,
+    PAGE_SIG,
+    VALID_64,
 )
 from .phys import _phys_reader_from_header, _vtop
 

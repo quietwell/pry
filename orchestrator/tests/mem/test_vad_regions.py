@@ -19,14 +19,20 @@ if str(_ORCH_DIR) not in sys.path:
     sys.path.insert(0, str(_ORCH_DIR))
 
 from src.pry.mcp._decode_enums import (  # noqa: E402
-    attach_decoded_list, decode_protect, vad_mem_type,
+    attach_decoded_list,
+    decode_protect,
+    vad_mem_type,
 )
 from src.pry.mcp._envelope.paging import _filter_rows  # noqa: E402
 from src.pry.mcp._envelope.render import (  # noqa: E402
-    _text_line_regions, _text_line_vad,
+    _text_line_regions,
+    _text_line_vad,
 )
 from src.pry.mcp.tools._runtime.row_filters import (  # noqa: E402
-    FilterError, _apply_region_filter, _apply_vad_filter, _vad_summary,
+    FilterError,
+    _apply_region_filter,
+    _apply_vad_filter,
+    _vad_summary,
 )
 from src.pry.mcp.tools.mem import regions as _regions  # noqa: E402
 from src.pry.mcp.tools.mem import vad as _vad  # noqa: E402
@@ -55,7 +61,7 @@ class _Ctx:
 NEW_VADS = [  # a driver with ext_valid (wire shape, uint64 as strings)
     {"start": "140695000000000", "end": "140695000040960", "protect": PAGE_EXECUTE_READ,
      "vad_type": 2, "commit_charge": "10", "ext_valid": True,
-     "private_memory": False, "raw_protection": 3, "mem_commit": True},
+     "private_memory": False, "raw_protection": 3, "mem_commit": False},
     {"start": 0x10000, "end": 0x20000, "protect": PAGE_READWRITE, "vad_type": 0,
      "commit_charge": 16, "ext_valid": True, "private_memory": True,
      "raw_protection": 4, "mem_commit": True},
@@ -111,6 +117,7 @@ def test_normalize_vad_row_new_driver():
     assert r["alloc_protect"] == PAGE_READWRITE
     assert r["mem_type"] == "private" and r["private"] is True
     assert r["size"] == 0x10000 and r["raw_protection"] == 4
+    assert r["mem_commit"] is True
     assert "protect" not in r
     # uint64 strings from proto_to_dict
     r0 = _vad.normalize_vad_row(NEW_VADS[0])

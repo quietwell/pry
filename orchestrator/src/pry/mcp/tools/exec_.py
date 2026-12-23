@@ -10,8 +10,13 @@ Every symbol the closure closes over is re-exported by ``.common`` —
 
 from __future__ import annotations
 
+import base64 as _b64
+import re as _re
+import subprocess as _subprocess
 import time as _time
 
+from ... import powershell as _powershell
+from ._runtime.surface import CALL_INFO
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 from .follow import (  # noqa: F401 — file_manage closure calls these directly
@@ -25,6 +30,296 @@ from .follow import (  # noqa: F401 — file_manage closure calls these directly
     _follow_start,
     _follow_stop,
 )
+
+#: CreateProcessW takes at most 32767 characters; past this a detached
+#: PowerShell command goes through the script upload instead.
+_CMDLINE_MAX = 30000
+_UTF8_BOM = b"\xef\xbb\xbf"
+_CHCP_UTF8 = "@chcp 65001>nul"
+_CHCP_RE = _re.compile(r"(?im)^\s*@?\s*chcp\b")
+
+
+#: exec_manage verbs that start a process, so take run_as.
+_RUN_AS_VERBS = ("run_exe", "run_powershell", "run_cmd", "run_script",
+                 "run_detached", "start_shell")
+#: Script uploads. The logged-in user (run_as) cannot read C:\Windows\Temp.
+_SCRIPT_DIR = "C:\\Windows\\Temp"
+_RUN_AS_SCRIPT_DIR = "C:\\ProgramData\\pry\\scripts"
+_RUN_AS_GUI_HINT = ("a GUI program blocks a synchronous run until it is "
+                    "closed: start it with exec_manage(action='run_detached', "
+                    "run_as=...)")
+#: what the agent says when it cannot run as the user -> (kind, hint)
+_RUN_AS_FAILURES = (
+    ("nobody is logged on", "no_session",
+     "log a user on at the target (console or RDP) and retry, or drop run_as"),
+    ("not an administrator", "privilege_absent",
+     "use run_as='user', or log an administrator on at the target"),
+    ("does not run as SYSTEM", "privilege_absent",
+     "run_as needs the pry agent running as the SYSTEM service"),
+)
+_RUN_AS_STEPS = _re.compile(
+    r"(?:WTSQueryUserToken|OpenProcessToken|DuplicateTokenEx|"
+    r"GetTokenInformation\([^)]*\)|SetTokenInformation\([^)]*\)|"
+    r"CreateProcessAsUser) failed \(")
+_SPAWN_CODE = _re.compile(r"CreateProcess(AsUser|W)?(?: failed)?"
+                          r"(?: \(| gle=)(\d+)")
+
+#: An unquoted path of a program or script, with no arguments after it.
+_BARE_PROGRAM = _re.compile(
+    r'(?i)(?=[^"]*\s)'
+    r'(?![^"]*(?:\.(?:exe|com|bat|cmd)\s|\s(?:[-/]|[a-z]:|\\\\)))'
+    r'(?:[a-z]:\\|\\\\)[^"&|<>]+\.(?:exe|com|bat|cmd)')
+
+_PS_STRING = _re.compile(r'(?s)\s*(?:"(?:`.|""|[^"`])*"|\'(?:\'\'|[^\'])*\')'
+                         r'\s*;?\s*')
+_PS_UNWRAPPED_NOTE = ("powershell -Command: removed the outer double quotes, "
+                      "which make PowerShell print the text instead of "
+                      "running it")
+_PS_QUOTED_NOTE = ("the command is one quoted string, which PowerShell prints;"
+                   " to run it, drop the outer quotes")
+
+#: shell habits pry has a verb for, and the one-line tip for each
+_IDIOM_TIPS = {
+    "sleep": "exec_manage(action='sleep', timeout_s=N) pauses without "
+             "running anything on the target",
+    "kill": "process_manage(action='kill', image='name.exe') kills by name "
+            "and waits until it is gone",
+    "list": "process_manage(action='list', filter='name') returns the "
+            "processes as rows, no shell needed",
+    "search": "file_manage(action='search', remote_path=..., pattern=...) "
+              "greps a file on the target",
+    "tail": "file_manage(action='tail', remote_path=...) returns the end of "
+            "a file, no shell needed",
+}
+_SHELL_PREFIX = _re.compile(
+    r"(?i)^(?:powershell|pwsh)(?:\.exe)?"
+    r"(?:\s+-(?:nop\w*|noni\w*|nol\w*|(?:ep|ex\w*)\s+\w+))*"
+    r"\s+(?:-c\w*\s+)?")
+_REDIRECT = _re.compile(r"(?i)\s+\d?>\s*(?:&\d|nul\b|\$null\b)")
+#: pipeline stages that only shape or filter what the first one produced
+_SHAPING = frozenset({
+    "where-object", "where", "?", "select-object", "select", "sort-object",
+    "sort", "format-table", "ft", "format-list", "fl", "measure-object",
+    "measure", "findstr", "find", "select-string", "more", "out-string",
+    "out-null"})
+
+
+def _pipeline(line: str) -> list[list[str]] | None:
+    """The words of each ``|`` stage of a one-statement line; None when it
+    does more (``&``, ``;``, ``||``)."""
+    stages: list[list[str]] = []
+    cur, quote = "", ""
+    for ch in line:
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "&;":
+            return None
+        elif ch == "|":
+            stages.append(cur.split())
+            cur = ""
+            continue
+        cur += ch
+    stages.append(cur.split())
+    return stages if all(stages) else None
+
+
+def _idiom(command: str) -> str:
+    """The :data:`_IDIOM_TIPS` key for a command that is, as a whole, one of
+    those shell habits; "" for anything that does other work too."""
+    line = command.strip()
+    if "\n" in line:
+        return ""
+    prefix = _SHELL_PREFIX.match(line)
+    if prefix:
+        line = line[prefix.end():].strip()
+        if len(line) > 1 and line[0] == line[-1] and line[0] in "\"'":
+            line = line[1:-1]
+    stages = _pipeline(_REDIRECT.sub("", line).rstrip("; "))
+    if not stages:
+        return ""
+    words = [w.lower() for w in stages[0]]
+    head = words[0].removesuffix(".exe")
+    rest = {s[0].lower().removesuffix(".exe") for s in stages[1:]}
+    alone = rest <= {"out-null"}
+    if head in ("start-sleep", "sleep") or (head == "timeout"
+                                            and "/t" in words):
+        return "sleep" if alone else ""
+    if (head == "taskkill" and "/im" in words) or (
+            head == "stop-process"
+            and {"-name", "-n", "-processname"} & set(words)):
+        return "kill" if alone else ""
+    if head in ("tasklist", "get-process", "gps"):
+        if {"-module", "-fileversioninfo"} & set(words):
+            return ""
+        return "list" if rest <= _SHAPING else ""
+    if head in ("select-string", "findstr"):
+        return "search" if rest <= _SHAPING else ""
+    if head in ("get-content", "gc", "cat", "type"):
+        if rest and rest <= {"select-string", "findstr"}:
+            return "search"
+        if alone and "-tail" in words:
+            return "tail"
+    return ""
+
+
+def _exe_name(exe: str) -> str:
+    """``'powershell'`` for ``C:\\...\\PowerShell.EXE``."""
+    base = exe.strip().strip('"').replace("/", "\\").rsplit("\\", 1)[-1]
+    return base.lower().removesuffix(".exe")
+
+
+def _holds_args(program: str) -> bool:
+    """``cmd /c echo hi``, rather than a path that merely has spaces."""
+    s = program.strip()
+    m = _re.match(r'(?i)"[^"]*"|.*?\.(?:exe|com|bat|cmd)(?=[\s"]|$)', s)
+    if m:
+        return bool(s[m.end():].strip())
+    head, _, rest = s.partition(" ")
+    return bool(rest) and "\\" not in head and "/" not in head
+
+
+def _spawn_fix(msg: str, *, run_as: str = "",
+               program: str = "") -> dict[str, str]:
+    """A better ``kind`` and ``hint`` for a spawn the agent refused, or {}.
+    ``program`` is the exe of a run_exe that came without args_list."""
+    m = _SPAWN_CODE.search(msg)
+    code = int(m.group(2)) if m else 0
+    if code in (2, 3) and _holds_args(program):
+        return {"kind": "file_not_found",
+                "hint": "exe is a program path only: put the arguments in "
+                        "args_list, or pass the whole line as command= to "
+                        "action='run_cmd'"}
+    if not run_as:
+        return {}
+    for needle, kind, hint in _RUN_AS_FAILURES:
+        if needle in msg:
+            return {"kind": kind, "hint": hint}
+    if code == 740:
+        return {"kind": "privilege_absent",
+                "hint": "the program requires elevation: use "
+                        "run_as='user_elevated'"}
+    if m and m.group(1) == "AsUser" and code in (2, 3):
+        return {"kind": "file_not_found",
+                "hint": "not found as that user: check the path (run_as uses "
+                        "the user's own PATH and drive letters)"}
+    if _RUN_AS_STEPS.search(msg):
+        return {"kind": "run_failed",
+                "hint": "the agent could not start a process as the logged-in"
+                        " user: check that one is logged on, or drop run_as"}
+    return {}
+
+
+def _argv_cmdline(exe: str, args: list[str]) -> str:
+    """``"exe" args...`` quoted by the MSVC argv rules, so each argument
+    reaches the detached child as the one string the caller passed."""
+    tail = _subprocess.list2cmdline(args)
+    return f'"{exe}" {tail}' if tail else f'"{exe}"'
+
+
+def _cmd_tail(command: str) -> str:
+    """What follows ``cmd.exe /d /s /c``: the command as typed inside one
+    pair of quotes, which /s strips again. A bare program path with spaces
+    gets a second pair so that it still runs; the agent checks that the file
+    exists (CmdCommandTail), here its shape has to do."""
+    if _BARE_PROGRAM.fullmatch(command):
+        return f'""{command}""'
+    return f'"{command}"'
+
+
+def _cmd_word(arg: str) -> str:
+    """One word of a cmd.exe line, wrapped only when cmd would otherwise
+    split or interpret it (the agent's QuoteCmdWord)."""
+    if arg and not any(ch in " \t&|<>^()@,;=%!'`\"" for ch in arg):
+        return arg
+    if len(arg) >= 2 and arg[0] == arg[-1] == '"':
+        return arg
+    return f'"{arg}"'
+
+
+def _exe_cmdline(exe: str, args: list[str]) -> str:
+    """The detached form of ``exe args...``, built as the agent builds the
+    foreground one (BuildExeCommandLine in cmdline_quote.hpp): cmd.exe /c
+    re-parses the raw line, so argv quoting would corrupt it."""
+    if _exe_name(exe) == "cmd":
+        for i, arg in enumerate(args):
+            if arg.lower() in ("/c", "/k"):
+                switches, tail = args[:i], args[i + 1:]
+                line = [f'"{exe}"', *switches]
+                if tail:
+                    given = {s.lower() for s in switches}
+                    line += [s for s in ("/d", "/s") if s not in given]
+                line.append(arg)
+                if len(tail) == 1:
+                    line.append(_cmd_tail(tail[0]))
+                elif tail:
+                    line.append('"%s"' % " ".join(map(_cmd_word, tail)))
+                return " ".join(line)
+            if not arg.startswith("/"):
+                break
+    return _argv_cmdline(exe, args)
+
+
+def _unwrap_ps_command(exe: str, args: list[str]) -> tuple[list[str], str]:
+    """``powershell -Command '"Copy-Item a b"'`` only prints the text: the
+    argument carries its own quotes. ``(args to send, warning or '')``."""
+    if _exe_name(exe) not in ("powershell", "pwsh"):
+        return args, ""
+    for i, arg in enumerate(args[:-1]):
+        flag = arg.lower()
+        if flag[:1] in ("-", "/") and flag[1:] \
+                and "command".startswith(flag[1:]):
+            if i + 2 != len(args):
+                break
+            body = args[-1].strip()
+            if len(body) > 1 and body[0] == body[-1] == '"' \
+                    and '"' not in body[1:-1]:
+                return [*args[:-1], body[1:-1]], _PS_UNWRAPPED_NOTE
+            return args, (_PS_QUOTED_NOTE
+                          if _PS_STRING.fullmatch(body) else "")
+    return args, ""
+
+
+def _raw_args() -> dict:
+    """What the caller actually sent: ``timeout_ms`` has a default, so only
+    this says whether it was passed."""
+    return (CALL_INFO.get() or {}).get("args") or {}
+
+
+def _encoded_powershell(command: str, preserve_clixml: bool) -> str:
+    """The detached form of a PowerShell one-liner: ``-EncodedCommand``, as
+    the agent does for foreground runs, so nothing needs quoting."""
+    body = command if preserve_clixml else _powershell.with_preamble(command)
+    b64 = _b64.b64encode(body.encode("utf-16-le")).decode()
+    return ('"powershell.exe" -NoProfile -NonInteractive -OutputFormat Text '
+            f"-EncodedCommand {b64}")
+
+
+def _utf8_script_fix(data: bytes, shell: str) -> tuple[bytes, str]:
+    """What to upload for a script whose UTF-8 text the target would read
+    in a legacy code page: ``(bytes, warning)``. ``(data, "")`` when it is
+    fine as it is: ASCII, already marked, or not UTF-8 in the first place."""
+    if data.isascii():
+        return data, ""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data, ""
+    if shell == "powershell" and not data.startswith(_UTF8_BOM):
+        return _UTF8_BOM + data, (
+            "non-ASCII UTF-8 script without a BOM: uploaded a copy with one, "
+            "because Windows PowerShell 5.1 would read it as ANSI")
+    if shell == "cmd" and not _CHCP_RE.search(text):
+        # CRLF too: in code page 65001 cmd.exe mis-parses LF-only files.
+        body = data.removeprefix(_UTF8_BOM) \
+            .replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        return (_CHCP_UTF8.encode() + b"\r\n" + body,
+                f"non-ASCII batch script: added '{_CHCP_UTF8}' as the first "
+                "line of the uploaded copy (CRLF line ends) so cmd.exe reads "
+                "it as UTF-8")
+    return data, ""
 
 
 def _call_status(r: dict[str, Any]) -> str:
@@ -138,19 +433,27 @@ _SIDE_EFFECTS_NOTE = ("unknown — the child was killed mid-action; inspect "
                       "job (COM/AppX activation, services) are not killed "
                       "and not listed in survivors")
 
+#: sleep cap — below the MCP host deadline.
+_SLEEP_MAX_S = 50.0
+
 #: detached_wait budget cap — below the MCP host deadline, same rule as
 #: target_manage(action='wait_connectable').
 _DETACHED_WAIT_MAX_S = 50.0
 _DETACHED_WAIT_POLL_S = 0.5
 
 
-def _deadline_err(action: str, timeout_s: float, hint: str) -> str:
+def _deadline_err(action: str, timeout_s: float, hint: str, *,
+                  run_as: str = "") -> str:
+    detached = hint == _DETACHED_DEADLINE_HINT
+    if run_as and not detached:
+        hint = f"{_RUN_AS_GUI_HINT}. {hint}"
     out: dict[str, Any] = {
         "ok": False, "kind": "deadline_exceeded",
         "error": (f"{action}: no response within "
                   f"timeout_s={timeout_s}"),
         "hint": hint}
-    if action in ("run_exe", "run_powershell", "run_cmd", "run_script"):
+    if not detached and action in ("run_exe", "run_powershell", "run_cmd",
+                                   "run_script"):
         # the orchestrator's deadline cancels the gRPC call, and the
         # agent's drain loop kills the child's job on cancel.
         out["child_killed"] = "likely"
@@ -179,7 +482,7 @@ async def _detached_wait(ctx, c, view: str, handle_id: str, *,
     budget = min(float(timeout_s or 30.0), _DETACHED_WAIT_MAX_S)
     t0 = _time.monotonic()
     polls = 0
-    match = None
+    match = line = None
     st: dict[str, Any] = {}
     while True:
         st = await c.detached_status(handle_id)
@@ -191,6 +494,8 @@ async def _detached_wait(ctx, c, view: str, handle_id: str, *,
             m = rx.search(text)
             if m:
                 match = m.group(0)
+                line = (text[text.rfind("\n", 0, m.start()) + 1:m.end()]
+                        + text[m.end():].split("\n", 1)[0]).strip("\r")
         if match is not None or not st.get("running"):
             break
         if _time.monotonic() - t0 + _DETACHED_WAIT_POLL_S > budget:
@@ -209,6 +514,8 @@ async def _detached_wait(ctx, c, view: str, handle_id: str, *,
     }
     if match is not None:
         out["match"] = match
+        if line != match:
+            out["line"] = line[:500]
     if rx is not None and not met and not st.get("running"):
         out["note"] = "the job exited before the pattern appeared"
     return out
@@ -415,7 +722,8 @@ def apply_output_filter(r: Any, *, grep: str = "", grep_context: int = 0,
 def _sync_run_result(action: str, r: Any, eff_ms: int,
                      elapsed_s: float, *,
                      grep: str = "", grep_context: int = 0,
-                     tail_lines: int = 0, spill_dir: Any = None) -> Any:
+                     tail_lines: int = 0, spill_dir: Any = None,
+                     run_as: str = "") -> Any:
     """fix14 response shaping for a foreground run_* result.
 
     A run the agent had to kill on timeout is an ERROR
@@ -444,12 +752,15 @@ def _sync_run_result(action: str, r: Any, eff_ms: int,
         survivors = r.pop("survivor_pids", None) or []
         out.update({k: v for k, v in r.items() if v is not None})
         out["side_effects"] = _SIDE_EFFECTS_NOTE
+        hints = [_RUN_AS_GUI_HINT] if run_as else []
         if survivors:
             out["survivors"] = list(survivors)
-            out["hint"] = ("processes outlived the kill (blocked in the "
-                           "kernel or protected): inspect with "
-                           "process_manage(get, pid=…)/thread_manage("
-                           "list, pid=…)")
+            hints.append("processes outlived the kill (blocked in the "
+                         "kernel or protected): inspect with "
+                         "process_manage(get, pid=…)/thread_manage("
+                         "list, pid=…)")
+        if hints:
+            out["hint"] = "; ".join(hints)
         return apply_output_filter(out, grep=grep,
                                    grep_context=grep_context,
                                    tail_lines=tail_lines,
@@ -482,6 +793,7 @@ EXEC_ACTIONS = ["run_exe", "run_powershell", "run_cmd", "start_shell",
                 "detached_wait",
                 "detached_kill", "detached_follow",
                 "run_script",
+                "sleep",
                 # discoverability:
                 "actions"]
 
@@ -524,17 +836,32 @@ def register(mcp, ctx: Context) -> None:
     """Register the ``exec_manage`` tool on *mcp*, using *ctx* for state."""
     # ------------------------------------------------------------- exec_manage --
 
+    #: (chat, idiom) pairs already told about the pry verb for a shell habit
+    _tips_shown: set[tuple[str, str]] = set()
+
     _EXEC_ACTION_HELP = {
         "actions": {"one_liner": "this list — per-verb help",
                     "key_args": "none",
                     "example": "exec_manage(action='actions')"},
+        "sleep": {"one_liner": "pause for timeout_s (or timeout_ms), cap "
+                               f"{int(_SLEEP_MAX_S)} s: runs nothing and "
+                               "needs no target. To wait FOR something use "
+                               "file_manage(action='wait'), "
+                               "desktop_manage(action='wait_window'), "
+                               "process_manage(action='wait') or "
+                               "detached_wait",
+                  "key_args": "timeout_s | timeout_ms",
+                  "example": "exec_manage(action='sleep', timeout_s=5)"},
         "run_exe": {"one_liner": "spawn an exe on the target, capture "
                                  "stdout/stderr (timeout_ms bounded, 60s "
                                  "default; auto_retry_on_timeout re-runs "
-                                 "once at 2x; background=true detaches)",
+                                 "once at 2x; background=true detaches). "
+                                 "run_as='user'|'user_elevated' = as the "
+                                 "logged-in user on their desktop (default "
+                                 "SYSTEM)",
                     "key_args": "exe, args_list, workdir, timeout_ms, "
                                 "background, timeout_s, "
-                                "auto_retry_on_timeout",
+                                "auto_retry_on_timeout, run_as",
                     "example": "exec_manage(action='run_exe', exe='whoami.exe', "
                                "timeout_ms=10000)"},
         "run_powershell": {"one_liner": "run a PowerShell command "
@@ -546,20 +873,19 @@ def register(mcp, ctx: Context) -> None:
                            "key_args": "command | script_b64, timeout_ms, "
                                        "background, timeout_s, "
                                        "preserve_clixml, "
-                                       "auto_retry_on_timeout",
+                                       "auto_retry_on_timeout, run_as",
                            "example": "exec_manage(action='run_powershell', "
                                       "command='Get-Process -Name lsass')"},
-        "run_cmd": {"one_liner": "run a cmd.exe command (double quotes "
-                                 "and & get mangled through the double "
-                                 "parse — non-trivial commands belong "
-                                 "on run_script, which uploads the "
-                                 "script verbatim; background=true "
-                                 "detaches)",
-                    "key_args": "command, timeout_ms, background, timeout_s, grep, grep_context, tail_lines",
+        "run_cmd": {"one_liner": "run a cmd.exe command. One line reaches "
+                                 "cmd unchanged (quotes, &, | work as "
+                                 "typed); several lines run as a batch "
+                                 "file. background=true detaches",
+                    "key_args": "command, timeout_ms, background, timeout_s, "
+                                "grep, grep_context, tail_lines, run_as",
                     "example": "exec_manage(action='run_cmd', command='dir C:\\\\')"},
         "start_shell": {"one_liner": "open a persistent interactive shell "
                                      "session on the target",
-                        "key_args": "shell ('cmd'|'powershell')",
+                        "key_args": "shell ('cmd'|'powershell'), run_as",
                         "example": "exec_manage(action='start_shell', "
                                    "shell='powershell')"},
         "write_console": {"one_liner": "send input to a shell session",
@@ -591,10 +917,12 @@ def register(mcp, ctx: Context) -> None:
                                       "files — survives MCP timeouts. "
                                       "log_path= is sugar for both "
                                       "stdout_path+stderr_path AND a "
-                                      "per-runtime unbuffer env.",
+                                      "per-runtime unbuffer env. With "
+                                      "run_as= a GUI program opens on the "
+                                      "user's desktop.",
                          "key_args": "command (cmdline), workdir, "
                                      "stdout_path, stderr_path, "
-                                     "log_path, timeout_s",
+                                     "log_path, timeout_s, run_as",
                          "example": "exec_manage(action='run_detached', "
                                     "command='python work.py', "
                                     "log_path='C:\\\\tmp\\\\work.log')"},
@@ -618,11 +946,15 @@ def register(mcp, ctx: Context) -> None:
                             "key_args": "handle_id",
                             "example": "exec_manage(action='detached_follow', "
                                        "handle_id='h1')"},
-        "run_script": {"one_liner": "run an orchestrator-side script file "
-                                    "against the target (powershell: "
+        "run_script": {"one_liner": "run a script on the target: text, or a "
+                                    "file on the orchestrator. Text is kept "
+                                    "for a while: run it again with "
+                                    "local_path=<the returned script_file> "
+                                    "(powershell: "
                                     "CLIXML <Objs> stripped by default, "
                                     "preserve_clixml=true keeps it)",
-                       "key_args": "local_path | script, preserve_clixml",
+                       "key_args": "local_path | script, preserve_clixml, "
+                                   "run_as",
                        "example": "exec_manage(action='run_script', "
                                   "local_path='scripts/x.ps1')"},
         "detached_wait": {"one_liner": "block server-side until a detached "
@@ -682,18 +1014,19 @@ def register(mcp, ctx: Context) -> None:
                           # never the only copy.
                           grep: str = "",
                           grep_context: int = 0,
-                          tail_lines: int = 0) -> str:
+                          tail_lines: int = 0,
+                          run_as: str = "") -> str:
         """Process execution: run_exe/run_cmd/run_powershell (sync),
-        run_script (upload+run), run_detached + detached_* handles,
-        start_shell/write_console/read_console persistent shells,
-        call (in-context function call — gated by
+        run_script (upload+run), run_detached (starts programs) +
+        detached_* handles, start_shell/write_console/read_console
+        shells, sleep, call (in-context function call — gated by
         security.allow_function_call). Process kill/suspend/resume live
         on process_manage.
 
-        Anything that CAN hang belongs on run_detached or background=true
-        — the sync verbs lose stdout to DEADLINE_EXCEEDED. Anything beyond
-        a trivial one-liner belongs on run_script (the cmd/powershell
-        double parse mangles quoting).
+        Runs as SYSTEM; run_as='user' = as the logged-in user, on their
+        desktop. Anything that CAN hang belongs on run_detached or
+        background=true — the sync verbs lose stdout to
+        DEADLINE_EXCEEDED.
 
         Big output: pass grep='regex' (with grep_context=N) and/or
         tail_lines=N to filter orchestrator-side before the response is
@@ -703,14 +1036,17 @@ def register(mcp, ctx: Context) -> None:
         file_manage(action='read_artifact'|'grep_artifact'). Per-verb
         help: exec_manage(action='actions', verb='<verb>')."""
         args_list = args_list or []
-        args = {"action": action, "exe": exe, "command": command, "pid": pid}
+        verb = action                   # run() may reroute action
+        args = {"action": action, "exe": exe, "command": command, "pid": pid,
+                "run_as": run_as}
         # Inline output filter, threaded into the sync-run shaping helper.
         _filt = {"grep": grep, "grep_context": grep_context,
                  "tail_lines": tail_lines,
                  "spill_dir": ctx.cfg.spill_dir()}
+        notes: list[str] = []           # warnings for whatever run() answers
 
         async def run() -> str:
-            nonlocal action, script, shell
+            nonlocal action, script, shell, args_list, local_path, script_b64
             # discovery verb — pure compute, before require_client.
             if action == "actions":
                 return _actions_help("exec_manage", _EXEC_ACTION_HELP)
@@ -738,6 +1074,43 @@ def register(mcp, ctx: Context) -> None:
                 action = "run_script"
                 script = decoded
                 shell = shell or "powershell"
+            if action == "sleep":
+                # orchestrator-side only: no target, no lock, cancellable
+                want = timeout_s or (timeout_ms / 1000.0
+                                     if "timeout_ms" in _raw_args() else 0.0)
+                if not want > 0:
+                    return _j({"ok": False, "kind": "bad_arg",
+                               "error": "sleep: pass how long, timeout_s=1.5 "
+                                        "or timeout_ms=1500"})
+                slept = min(want, _SLEEP_MAX_S)
+                await asyncio.sleep(slept)
+                out = {"ok": True, "slept_s": round(slept, 3)}
+                if want > slept:
+                    out["warnings"] = [
+                        f"capped at {_SLEEP_MAX_S:g} s (asked {want:g}): call "
+                        "sleep again for the rest"]
+                return _j(out)
+            if action in _RUN_AS_VERBS and run_as not in ("", "user",
+                                                          "user_elevated"):
+                return _j({"ok": False, "kind": "bad_arg",
+                           "error": f"{action}: run_as={run_as!r} is not one "
+                                    "of '' (SYSTEM), 'user', 'user_elevated'"})
+            if action == "run_cmd" and ("\n" in command.strip()
+                                        or "\r" in command.strip()):
+                # cmd.exe /c runs only the first line
+                action, shell = "run_script", "cmd"
+                script = "@echo off\n" + command.replace("\r\n", "\n") \
+                    .replace("\r", "\n")
+                args_list, local_path, script_b64 = [], "", ""
+                notes.append("multi-line command: ran as a batch file (write "
+                             "%%i for for-loop variables)")
+                return await run()
+            if action in ("run_exe", "run_detached") and args_list:
+                args_list, note = _unwrap_ps_command(exe or command, args_list)
+                if note:
+                    notes.append(note)
+            if action == "run_powershell" and _PS_STRING.fullmatch(command):
+                notes.append(_PS_QUOTED_NOTE)
             # name= resolves machine.view; the canonical key also
             # namespaces the exec_shell/exec_detached ownership tags below.
             try:
@@ -763,6 +1136,21 @@ def register(mcp, ctx: Context) -> None:
                 c = ctx.session.clients.get(view)
             else:
                 c = ctx.session.require_client(view)
+            as_user: dict[str, Any] = {}
+            if action in _RUN_AS_VERBS and run_as:
+                # an older agent ignores the field and runs as SYSTEM
+                if await c.feature_version("run_as_version") < 1:
+                    return _j({
+                        "ok": False, "kind": "agent_version",
+                        "error": f"{action}: the agent on this target does not"
+                                 " support run_as; nothing was run",
+                        "hint": "redeploy it with scripts/update_target.py, or"
+                                " drop run_as to run as SYSTEM"})
+                as_user = {"run_as": run_as}
+            # run_detached hides its window by default; as the user it is
+            # there to be seen
+            detached_as = {**as_user, "hidden_window": False} \
+                if as_user else {}
             # background=true detaches the shell/run verbs through
             # run_detached — same cmdline assembly as run_script's. The
             # child survives the MCP call returning; stdout/stderr land in
@@ -776,25 +1164,29 @@ def register(mcp, ctx: Context) -> None:
                                "hint": ("drop background=true, or rebuild "
                                         "the agent — fallback: start_shell "
                                         "+ write_console + read_console")})
-                if action == "run_exe":
-                    spawn_exe = exe or command
-                    spawn_args = list(args_list)
-                elif action == "run_powershell":
-                    spawn_exe = "powershell.exe"
-                    spawn_args = ["-NoProfile", "-Command", command]
-                else:
-                    spawn_exe = "cmd.exe"
-                    spawn_args = ["/c", command]
-                if not spawn_exe or (action != "run_exe" and not command):
+                if not ((exe or command) if action == "run_exe" else command):
                     return _j({"ok": False, "kind": "bad_arg",
                                "error": f"{action} background=true: "
                                         "command/exe is empty"})
-                cmdline = f'"{spawn_exe}"' + "".join(
-                    f' "{a}"' if " " in a else f" {a}" for a in spawn_args)
+                if action == "run_exe":
+                    cmdline = _exe_cmdline(exe or command, args_list or [])
+                elif action == "run_powershell":
+                    cmdline = _encoded_powershell(command, preserve_clixml)
+                    if len(cmdline) > _CMDLINE_MAX:
+                        action, script, shell = \
+                            "run_script", command, "powershell"
+                        local_path = ""
+                        return await run()
+                else:
+                    # The agent's foreground form: cmd.exe parses the raw
+                    # line by its own rules, so no escaping.
+                    cmdline = f'"cmd.exe" /d /s /c {_cmd_tail(command)}'
                 try:
                     r = await _exec_deadline(
                         c.run_detached(cmdline, workdir,
-                                       stdout_path, stderr_path),
+                                       stdout_path or log_path,
+                                       stderr_path or log_path,
+                                       log_path=log_path, **detached_as),
                         timeout_s)
                 except asyncio.TimeoutError:
                     return _deadline_err(action, timeout_s,
@@ -824,11 +1216,11 @@ def register(mcp, ctx: Context) -> None:
                 _t0 = _time.monotonic()
                 try:
                     r = await _exec_deadline(
-                        c.run_exe(exe, args_list, workdir, _eff_ms),
+                        c.run_exe(exe, args_list, workdir, _eff_ms, **as_user),
                         _run_outer_deadline(timeout_s, _eff_ms))
                 except asyncio.TimeoutError:
                     return _deadline_err(action, timeout_s,
-                                         _RUN_DEADLINE_HINT)
+                                         _RUN_DEADLINE_HINT, run_as=run_as)
                 except Exception as exc:
                     e = _enrich_error("exec_manage", "run_exe", str(exc))
                     if e.get("kind") == "deadline_exceeded":
@@ -843,13 +1235,15 @@ def register(mcp, ctx: Context) -> None:
                     retry_ms = min(_eff_ms * 2, _EXEC_TIMEOUT_MS_CEILING_MS)
                     try:
                         r = await _exec_deadline(
-                            c.run_exe(exe, args_list, workdir, retry_ms),
+                            c.run_exe(exe, args_list, workdir, retry_ms,
+                                      **as_user),
                             _run_outer_deadline(timeout_s, retry_ms))
                         r["auto_retried"] = {"first_timeout_ms": _eff_ms,
                                              "retry_timeout_ms": retry_ms}
                     except asyncio.TimeoutError:
                         return _deadline_err(action, timeout_s,
-                                             _RUN_DEADLINE_HINT)
+                                             _RUN_DEADLINE_HINT,
+                                             run_as=run_as)
                     except Exception as exc:
                         return _j({"ok": False, **_enrich_error(
                             "exec_manage", "run_exe", str(exc))})
@@ -859,15 +1253,17 @@ def register(mcp, ctx: Context) -> None:
                 # with a hint bolted on.
                 return _j(_sync_run_result("run_exe", r, _eff_ms,
                                            _time.monotonic() - _t0,
-                                           **_filt))
+                                           run_as=run_as, **_filt))
             if action == "run_script":
                 # first-class upload-and-run. Blessed path
                 # for anything non-trivial (nested-cmd quoting breaks on
                 # $/`/quotes; script_b64 is decoded into this path above).
-                import os as _os
                 import secrets as _secrets
                 import tempfile as _tempfile
                 from pathlib import Path as _P
+
+                from .. import _artifacts as _art_index
+                from .. import _scratchpad
                 src = local_path
                 if not src and not script:
                     return _j({"ok": False,
@@ -876,6 +1272,9 @@ def register(mcp, ctx: Context) -> None:
                 # 'cmd' and a .ps1 got run as a batch file — PowerShell
                 # bodies had to pass shell='powershell' explicitly.
                 eff_shell = shell or _sniff_script_shell(script, src) or "cmd"
+                if eff_shell == "powershell":
+                    # encoded as utf-8-sig below, which adds the one BOM
+                    script = script.removeprefix("\ufeff")
                 # T2.2 (PR#1): prepend the SilentlyContinue preamble to
                 # inline PowerShell scripts so run_script and the
                 # run_powershell upload-fallback path both silence the
@@ -885,25 +1284,46 @@ def register(mcp, ctx: Context) -> None:
                 # intentionally set their own preferences.
                 if (eff_shell == "powershell" and script
                         and not preserve_clixml):
-                    _preamble = ("$ProgressPreference='SilentlyContinue'; "
-                                  "$ErrorActionPreference='Continue'\n")
-                    if not script.startswith(_preamble):
-                        script = _preamble + script
-                if not src:
-                    scratch = _os.environ.get("CLAUDE_SCRATCHPAD") or _tempfile.gettempdir()
-                    ext = ".ps1" if eff_shell == "powershell" \
-                        else (".cmd" if eff_shell == "cmd" else ".py")
-                    src = str(_P(scratch) / f"pry_{_secrets.token_hex(6)}{ext}")
-                    _P(src).write_text(script, encoding="utf-8")
+                    script = _powershell.with_preamble(script, "\n")
+                encoding_note, temp_copy = "", ""
+                if src:
+                    src = _art_index.local_source(ctx.cfg, _scratchpad.reuse(
+                        src, ctx.cfg.scratchpad_dir()))
+                    if _P(src).is_file():       # else the upload reports it
+                        fixed, encoding_note = _utf8_script_fix(
+                            _P(src).read_bytes(), eff_shell)
+                        if encoding_note:       # never rewrite their file
+                            temp_copy = str(
+                                _P(_tempfile.gettempdir())
+                                / f"pry_{_secrets.token_hex(6)}{_P(src).suffix}")
+                            _P(temp_copy).write_bytes(fixed)
+                            src = temp_copy
+                else:
+                    text = script.replace("\r\n", "\n").replace("\n", "\r\n")
+                    # PowerShell 5.1 reads a .ps1 without a BOM as ANSI.
+                    data, encoding_note = _utf8_script_fix(
+                        text.encode("utf-8-sig" if eff_shell == "powershell"
+                                    else "utf-8"), eff_shell)
+                    limits = ctx.cfg.scratchpad
+                    src = str(_scratchpad.keep(
+                        ctx.cfg.scratchpad_dir(), data,
+                        {"powershell": ".ps1", "cmd": ".cmd"}.get(eff_shell, ".py"),
+                        keep_hours=limits.keep_hours, max_mb=limits.max_mb))
                 ext = _P(src).suffix or \
                     (".ps1" if eff_shell == "powershell" else ".cmd")
                 remote_name = f"pry_{_secrets.token_hex(6)}{ext}"
-                remote_full = f"C:\\Windows\\Temp\\{remote_name}"
+                script_dir = _RUN_AS_SCRIPT_DIR if as_user else _SCRIPT_DIR
+                remote_full = f"{script_dir}\\{remote_name}"
                 try:
-                    await c.file_upload(src, remote_full)
+                    up = await c.file_upload(src, remote_full)
+                    if isinstance(up, dict) and up.get("ok") is False:
+                        raise RuntimeError(up.get("error") or "no reason given")
                 except Exception as exc:
                     return _j({"ok": False, **_enrich_error(
                         "exec_manage", "run_script", f"upload failed: {exc}")})
+                finally:
+                    if temp_copy:
+                        _P(temp_copy).unlink(missing_ok=True)
                 exe_map = {"powershell": "powershell.exe", "cmd": "cmd.exe",
                             "python": "python.exe"}
                 shell_exe = exe_map.get(eff_shell, eff_shell + ".exe")
@@ -919,15 +1339,18 @@ def register(mcp, ctx: Context) -> None:
                 _t0 = _time.monotonic()
                 try:
                     if background:
-                        cmdline = f'"{shell_exe}"' + "".join(
-                            f' "{a}"' if " " in a else f" {a}" for a in spawn_args)
+                        cmdline = _exe_cmdline(shell_exe, spawn_args)
                         result = await _exec_deadline(
-                            c.run_detached(cmdline, workdir=workdir),
+                            c.run_detached(cmdline, workdir,
+                                           stdout_path or log_path,
+                                           stderr_path or log_path,
+                                           log_path=log_path, **detached_as),
                             timeout_s)
                     else:
                         _eff_ms = _effective_timeout_ms(timeout_ms, timeout_s)
                         result = await _exec_deadline(
-                            c.run_exe(shell_exe, spawn_args, workdir, _eff_ms),
+                            c.run_exe(shell_exe, spawn_args, workdir, _eff_ms,
+                                      **as_user),
                             _run_outer_deadline(timeout_s, _eff_ms))
                 except Exception as exc:
                     if background:
@@ -937,6 +1360,11 @@ def register(mcp, ctx: Context) -> None:
                         ctx._script_cleanup[(view, "")] = remote_full
                     else:
                         await _cleanup_script(c, remote_full)
+                    if isinstance(exc, asyncio.TimeoutError):
+                        return _deadline_err(
+                            "run_script", timeout_s,
+                            _DETACHED_DEADLINE_HINT if background
+                            else _RUN_DEADLINE_HINT, run_as=run_as)
                     return _j({"ok": False, **_enrich_error(
                         "exec_manage", "run_script", str(exc))})
                 if background:
@@ -949,24 +1377,37 @@ def register(mcp, ctx: Context) -> None:
                     hid = result.get("handle_id") \
                         if isinstance(result, dict) else None
                     ctx._script_cleanup[(view, str(hid or ""))] = remote_full
+                    if hid and ctx.ownership is not None:
+                        await ctx.ownership.claim(
+                            f"exec_detached:{view}", hid, current_client_id())
                 else:
                     # Best-effort cleanup of the remote script file.
                     await _cleanup_script(c, remote_full)
+                    if verb != "run_script" and isinstance(result, dict) \
+                            and "stdout" in result:
+                        # run_powershell / run_cmd answer the same whether
+                        # or not the command had to go through a file
+                        result = {**result, "output": result["stdout"]
+                                  + (result.get("stderr") or "")}
+                        del result["stdout"]
+                        result.pop("stderr", None)
                     # fix14: foreground runs report agent-side kills as
                     # kind="timed_out" (run_script runs through run_exe).
                     result = _sync_run_result(
                         "run_script", result, _eff_ms,
-                        _time.monotonic() - _t0, **_filt)
+                        _time.monotonic() - _t0, run_as=run_as, **_filt)
                 out = dict(result) if isinstance(result, dict) else {"result": result}
                 out["ok"] = out.get("ok", True)
-                out.setdefault("uploaded", remote_full)
-                out["shell"] = eff_shell
+                if verb == "run_script":
+                    out["shell"] = eff_shell
+                    if not local_path:
+                        out["script_file"] = _P(src).name
+                if encoding_note:
+                    out.setdefault("warnings", []).append(encoding_note)
                 if background:
+                    out["background"] = True
+                    out["uploaded"] = remote_full
                     out["script_kept_until_exit"] = True
-                out.setdefault("hint", ("run_script is the blessed path for "
-                                        "non-trivial scripts. For anything "
-                                        "that can hang, pass background=true "
-                                        "and poll detached_status."))
                 return _j(out)
             if action == "run_powershell":
                 # script_b64 was decoded into the run_script path above —
@@ -998,13 +1439,14 @@ def register(mcp, ctx: Context) -> None:
                     action = "run_script"
                     script = command
                     shell = shell or "powershell"
+                    local_path = ""         # the command is what runs
                     # Reuse the fast path's recursion by re-entering run().
                     return await run()
                 _eff_ms = _effective_timeout_ms(timeout_ms, timeout_s)
                 # T2.2 (PR#1): forward preserve_clixml so the agent-side
                 # client's run_shell can skip the ProgressPreference
                 # prefix when the caller wants raw CLIXML.
-                _run_shell_kwargs = {}
+                _run_shell_kwargs = dict(as_user)
                 try:
                     import inspect as _inspect
                     if "preserve_clixml" in _inspect.signature(
@@ -1021,7 +1463,7 @@ def register(mcp, ctx: Context) -> None:
                         _run_outer_deadline(timeout_s, _eff_ms))
                     return _j(_sync_run_result("run_powershell", r, _eff_ms,
                                                _time.monotonic() - _t0,
-                                               **_filt))
+                                               run_as=run_as, **_filt))
                 except asyncio.TimeoutError:
                     # T2.6 (PR#1): auto-retry only fires on the outer
                     # orchestrator deadline — run_exe surfaces timed_out
@@ -1043,21 +1485,23 @@ def register(mcp, ctx: Context) -> None:
                                     "first_timeout_s": timeout_s}
                             return _j(_sync_run_result(
                                 "run_powershell", r, _retry_ms,
-                                _time.monotonic() - _t0, **_filt))
+                                _time.monotonic() - _t0, run_as=run_as,
+                                **_filt))
                         except asyncio.TimeoutError:
                             pass
                     return _deadline_err(action, timeout_s,
-                                         _RUN_DEADLINE_HINT)
+                                         _RUN_DEADLINE_HINT, run_as=run_as)
             if action == "run_cmd":
                 _eff_ms = _effective_timeout_ms(timeout_ms, timeout_s)
                 _t0 = _time.monotonic()
                 try:
                     r = await _exec_deadline(
-                        c.run_shell(command, "cmd", workdir, _eff_ms),
+                        c.run_shell(command, "cmd", workdir, _eff_ms,
+                                    **as_user),
                         _run_outer_deadline(timeout_s, _eff_ms))
                     return _j(_sync_run_result("run_cmd", r, _eff_ms,
                                                _time.monotonic() - _t0,
-                                               **_filt))
+                                               run_as=run_as, **_filt))
                 except asyncio.TimeoutError:
                     if auto_retry_on_timeout and timeout_s and timeout_s > 0:
                         _retry_ms = min(_eff_ms * 2,
@@ -1065,7 +1509,7 @@ def register(mcp, ctx: Context) -> None:
                         try:
                             r = await _exec_deadline(
                                 c.run_shell(command, "cmd", workdir,
-                                            _retry_ms),
+                                            _retry_ms, **as_user),
                                 _run_outer_deadline(timeout_s * 2,
                                                     _retry_ms))
                             if isinstance(r, dict):
@@ -1073,13 +1517,14 @@ def register(mcp, ctx: Context) -> None:
                                     "first_timeout_s": timeout_s}
                             return _j(_sync_run_result(
                                 "run_cmd", r, _retry_ms,
-                                _time.monotonic() - _t0, **_filt))
+                                _time.monotonic() - _t0, run_as=run_as,
+                                **_filt))
                         except asyncio.TimeoutError:
                             pass
                     return _deadline_err(action, timeout_s,
-                                         _RUN_DEADLINE_HINT)
+                                         _RUN_DEADLINE_HINT, run_as=run_as)
             if action == "start_shell":
-                r = await c.start_shell(shell or "cmd", workdir)
+                r = await c.start_shell(shell or "cmd", workdir, **as_user)
                 sid = r.get("session_id") if isinstance(r, dict) else None
                 if sid is not None and ctx.ownership is not None:
                     await ctx.ownership.claim(
@@ -1113,6 +1558,8 @@ def register(mcp, ctx: Context) -> None:
                             f"exec_shell:{view}", str(session_id))
                         return _j({
                             "ok": False, "kind": "foreign_owned",
+                            "error": f"{action}: shell {session_id} "
+                                     f"belongs to {owner!r}",
                             "resource": "exec_shell",
                             "view": view,
                             "session_id": session_id,
@@ -1219,9 +1666,10 @@ def register(mcp, ctx: Context) -> None:
                                "error": "run_detached needs agent >= v7 (Exec.RunDetached).",
                                "hint": "fallback: start_shell + write_console(cmd) + read_console"})
                 cmdline = exe or command
-                if args_list:
-                    cmdline = cmdline + " " + " ".join(
-                        (f'"{a}"' if " " in a else a) for a in args_list)
+                if args_list and _exe_name(cmdline) == "cmd":
+                    cmdline = _exe_cmdline(cmdline, args_list)
+                elif args_list:
+                    cmdline += " " + _subprocess.list2cmdline(args_list)
                 # log_path sugar. Explicit stdout_path /
                 # stderr_path override; otherwise both go to log_path
                 # and the agent_client wrapper layers an unbuffer env
@@ -1231,7 +1679,8 @@ def register(mcp, ctx: Context) -> None:
                 try:
                     r = await _exec_deadline(
                         c.run_detached(cmdline, workdir, eff_stdout,
-                                       eff_stderr, log_path=log_path), timeout_s)
+                                       eff_stderr, log_path=log_path,
+                                       **detached_as), timeout_s)
                 except asyncio.TimeoutError:
                     return _deadline_err(action, timeout_s,
                                          _DETACHED_DEADLINE_HINT)
@@ -1265,6 +1714,8 @@ def register(mcp, ctx: Context) -> None:
                             f"exec_detached:{view}", handle_id)
                         return _j({
                             "ok": False, "kind": "foreign_owned",
+                            "error": f"{action}: handle {handle_id!r} "
+                                     f"belongs to {owner!r}",
                             "resource": "exec_detached",
                             "view": view,
                             "handle_id": handle_id,
@@ -1315,6 +1766,8 @@ def register(mcp, ctx: Context) -> None:
                             f"exec_detached:{view}", handle_id)
                         return _j({
                             "ok": False, "kind": "foreign_owned",
+                            "error": f"{action}: handle {handle_id!r} "
+                                     f"belongs to {owner!r}",
                             "resource": "exec_detached",
                             "view": view,
                             "handle_id": handle_id,
@@ -1376,4 +1829,38 @@ def register(mcp, ctx: Context) -> None:
                 return _j(r)
             return _unknown_action("exec_manage", action, EXEC_ACTIONS, _EXEC_ACTION_HELP)
 
-        return await _guard(ctx, "exec_manage", action, args, run)
+        def _fix(msg: str) -> dict[str, str]:
+            return _spawn_fix(
+                msg,
+                run_as=run_as if verb in _RUN_AS_VERBS else "",
+                program=(exe or command)
+                if verb == "run_exe" and not args_list else "")
+
+        async def shaped() -> Any:
+            """run(), plus what holds for its answer whichever route made
+            it."""
+            try:
+                reply = await run()
+            except Exception as exc:  # noqa: BLE001
+                if not _fix(str(exc)):
+                    raise
+                reply = _j({"ok": False, **_enrich_error(
+                    "exec_manage", verb, str(exc))})
+            body = json.loads(reply) if isinstance(reply, str) else None
+            if not isinstance(body, dict):
+                return reply
+            if body.get("ok") is False:
+                body.update(_fix(str(body.get("error") or "")))
+            elif (verb in ("run_cmd", "run_powershell")
+                    and body.get("exit_code") in (0, None)
+                    and not body.get("timed_out")):
+                idiom = _idiom(command)
+                shown = (current_client_id(), idiom)
+                if idiom and shown not in _tips_shown:
+                    _tips_shown.add(shown)
+                    body["tip"] = _IDIOM_TIPS[idiom]
+            if notes:
+                body["warnings"] = [*notes, *body.get("warnings", [])]
+            return _j(body)
+
+        return await _guard(ctx, "exec_manage", action, args, shaped)

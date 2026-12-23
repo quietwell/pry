@@ -13,6 +13,7 @@
 #include "../files.hpp"
 #include "../log_ring.hpp"
 #include "../exec/detached.hpp"
+#include "../trace/path_norm.hpp"
 
 #include <filesystem>
 
@@ -192,7 +193,7 @@ public:
         if (!auth.ok()) {
             return auth;
         }
-        std::wstring path = Utf8ToWide(req->path());
+        std::wstring path = ReadablePath(req->path());
         DWORD open_gle = 0;
         HANDLE h = OpenForReadEx(path, &open_gle);
         // v14: share-mode-0 lock → VSS shadow copy. The streamed bytes are a
@@ -245,10 +246,14 @@ public:
 
         DownloadChunk hdr;
         hdr.mutable_header()->set_size(size);
-        // Hash the same bytes we stream — the shadow file when locked, not
-        // a second snapshot.
-        hdr.mutable_header()->set_sha256(
-            Sha256HexFile(via_snapshot ? shadow : path));
+        // Hash the same bytes we stream: the shadow file when locked, not a
+        // second snapshot, and only up to the size read above, since a log
+        // still being written has grown by now. A part of the file has no
+        // hash to compare, and hashing gigabytes for it would stall the call.
+        if (len == size) {
+            hdr.mutable_header()->set_sha256(
+                Sha256HexFile(via_snapshot ? shadow : path, nullptr, nullptr, size));
+        }
         hdr.mutable_header()->set_via_snapshot(via_snapshot);
         if (!writer->Write(hdr)) {
             return grpc::Status(grpc::StatusCode::CANCELLED, "client went away");
@@ -379,11 +384,11 @@ public:
         if (!auth.ok()) {
             return auth;
         }
-        std::wstring path = Utf8ToWide(req->path());
+        std::wstring path = ReadablePath(req->path());
         std::error_code ec;
         auto sz = std::filesystem::file_size(path, ec);
         if (ec) {
-            FillStatus(resp, "cannot stat file: " + ec.message());
+            FillStatus(resp, "cannot stat file (" + std::to_string(ec.value()) + ") " + ec.message());
             return grpc::Status::OK;
         }
         // v14: gle-typed hash. The old "hash failed" ate the Win32 error,
@@ -419,7 +424,7 @@ public:
         // ListDirTree now fails on an unreadable / missing / non-directory
         // ROOT (it used to answer ok with 0 entries); unreadable
         // subdirectories of a recursive walk are still skipped.
-        if (!ListDirTree(Utf8ToWide(req->path()), req->recursive(),
+        if (!ListDirTree(ReadablePath(req->path()), req->recursive(),
                          req->max_entries() ? req->max_entries() : 2000, &entries, &err)) {
             FillStatus(resp, err);
             return grpc::Status::OK;
@@ -465,7 +470,7 @@ public:
     {
         auto auth = CheckAuth(ctx, cfg_.token);
         if (!auth.ok()) return auth;
-        auto r = LogRing::Tail(Utf8ToWide(req->path()),
+        auto r = LogRing::Tail(ReadablePath(req->path()),
                                 req->bytes(),
                                 req->from_end() || req->bytes() == 0 || true,
                                 req->line_align(),
@@ -529,7 +534,7 @@ public:
         auto cancelled = [ctx]() -> bool { return ctx->IsCancelled(); };
 
         std::string reason = LogRing::Follow(
-            Utf8ToWide(req->path()),
+            ReadablePath(req->path()),
             req->from_offset(),
             req->initial_tail_bytes(),
             req->poll_interval_ms(),
@@ -554,6 +559,13 @@ public:
     }
 
 private:
+    // The path of a verb that only reads. Module and process lists show kernel
+    // paths (\SystemRoot\..., \Device\HarddiskVolume3\...), which can be passed
+    // back as they are. Upload and delete take a path literally.
+    static std::wstring ReadablePath(const std::string& s)
+    {
+        return trace::NormalizeNtPath(Utf8ToWide(s));
+    }
     static std::wstring Utf8ToWide(const std::string& s)
     {
         int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);

@@ -38,7 +38,6 @@ from pry.mcp.tools.exec_ import _EXEC_TIMEOUT_MS_DEFAULT
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 # --------------------------------------------------------------------------- #
 # shared fake AgentClient
 # --------------------------------------------------------------------------- #

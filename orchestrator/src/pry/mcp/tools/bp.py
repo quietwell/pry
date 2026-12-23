@@ -24,7 +24,6 @@ from .follow import (  # noqa: F401 — file_manage closure calls these directly
     _follow_stop,
 )
 
-
 # module-level so the lazy action-enum annotation resolves
 # (from __future__ import annotations defers eval to module globals).
 BP_ACTIONS = ["add", "remove", "list", "enable", "disable", "events",
@@ -55,7 +54,8 @@ _BP_BRIDGE = {"pid": 0, "attached": False, "armed": {}}
 _USER_VA_MAX = 0x0000800000000000
 
 
-async def _bp_events_debug_port(c, ctx, *, since_seq: int, limit: int) -> dict:
+async def _bp_events_debug_port(c, ctx, *, view: str, since_seq: int,
+                                limit: int) -> dict:
     """Observe armed user-space pry HW bps through the agent's dbgeng
     debug port instead of the (hypervisor-blocked) kernel int1 hook.
 
@@ -135,6 +135,10 @@ async def _bp_events_debug_port(c, ctx, *, since_seq: int, limit: int) -> dict:
                         "hint": ("debug_manage(action='detach') the current "
                                  "session first, then retry")}
         _BP_BRIDGE.update(pid=pid, attached=True)
+        # keeps the agent's lease renewed, and ends the session with the chat
+        from .debug.keepalive import sessions_of
+        sessions_of(ctx).started(ctx.debug_host_view(view), pid,
+                                 current_client_id())
 
     # mirror-arm each driver bp as a dbgeng data bp — dbgeng writes the
     # DRs through the debug port, so hits arrive as bp_hw events. Routed
@@ -436,7 +440,8 @@ def register(mcp, ctx: Context) -> None:
                     # Explicit skip-the-driver path — go straight to
                     # the user-mode dbgeng mirror.
                     fb = await _bp_events_debug_port(
-                        c, ctx, since_seq=int(since_seq), limit=int(limit))
+                        c, ctx, view=view, since_seq=int(since_seq),
+                        limit=int(limit))
                     if fb.get("ok") is not False:
                         fb.setdefault("coverage", _event_window_cov(
                             fb.get("hits") or [], 0, int(limit)))
@@ -465,7 +470,8 @@ def register(mcp, ctx: Context) -> None:
                     # give them the hits via the surface that works.
                     if (unsupported or refused) and mode == "auto":
                         fb = await _bp_events_debug_port(
-                            c, ctx, since_seq=int(since_seq), limit=int(limit))
+                            c, ctx, view=view, since_seq=int(since_seq),
+                            limit=int(limit))
                         if fb.get("ok") is not False:
                             fb.setdefault("coverage", _event_window_cov(
                                 fb.get("hits") or [], 0, int(limit)))
@@ -531,6 +537,8 @@ def register(mcp, ctx: Context) -> None:
                         owner = await ctx.ownership.owner_of(cat, str(bp_id))
                         return _j({"ok": False,
                                    "kind": "foreign_owned",
+                                   "error": f"{action}: breakpoint {bp_id} "
+                                            f"belongs to {owner!r}",
                                    "owner": owner,
                                    "hint": "pass force=true to override"})
                 if action == "remove":

@@ -15,10 +15,9 @@ import asyncio
 from typing import Any
 
 from ..._coverage import coverage as _coverage
+from ..._decode_enums import name_thread_row as _name_thread_row
 from .._runtime.envelope import _list_envelope
 from .._runtime.response import _j, _j_hex
-from ..._decode_enums import name_thread_row as _name_thread_row
-
 
 # --------------------------------------------------------------------------
 # Opt-in column fan-out

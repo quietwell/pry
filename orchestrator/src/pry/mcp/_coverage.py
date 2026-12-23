@@ -42,7 +42,7 @@ APPROVED_SCOPES: frozenset[str] = frozenset({
     "pointer-chain",   # memory_manage follow_chain pointer walks
     "leak-kernel_pool",  # memory_manage leak_scan kernel pool coverage
     "leak-module_data",  # memory_manage leak_scan module .data/.rdata coverage
-    "leak-per_process",  # memory_manage leak_scan per-process heap coverage
+    "leak-per_process",  # memory_manage leak_scan per-process private memory
     # SI feature #1 (image coherency scoring): quick/normal cap the
     # bytes-compared window, so coverage is "partial" + sampling_cap
     # unless the caller asked for mode="full".
@@ -138,21 +138,33 @@ def attach(target: Any, block: dict) -> Any:
 
     Accepts a dict (legacy tool-body result) or a JSON string (what most
     ``_j``-style call sites hold); returns the same type it was given.
-    Already-envelope and already-covered payloads pass through
-    untouched, and error envelopes (``ok: false``) never carry coverage —
-    only provenance rides on errors.
+    Already-covered payloads pass through untouched, and error envelopes
+    (``ok: false``) never carry coverage — only provenance rides on errors.
+    A payload whose own ``truncated`` flag is set (a scan or decode budget
+    ran out; ``summary.truncated`` is paging and does not count) is never
+    stamped ``complete``.
     """
     if isinstance(target, str):
         try:
             parsed = json.loads(target)
         except (TypeError, ValueError):
             return target
-        patched = attach(parsed, block)
-        if patched is parsed:
+        if not _wants_coverage(parsed):
             return target
-        return json.dumps(patched, indent=2, default=str)
-    if not isinstance(target, dict) or target.get("ok") is False:
+        return json.dumps(attach(parsed, block), indent=2, default=str)
+    if not _wants_coverage(target):
         return target
-    if "coverage" not in target:
-        target["coverage"] = block
+    data = target.get("data")
+    if target.get("truncated") is True or (
+            isinstance(data, dict) and data.get("truncated") is True):
+        block = {**block,
+                 "status": ("partial" if block["status"] == "complete"
+                            else block["status"]),
+                 "limits": [*block["limits"], "truncated"]}
+    target["coverage"] = block
     return target
+
+
+def _wants_coverage(payload: Any) -> bool:
+    return (isinstance(payload, dict) and payload.get("ok") is not False
+            and "coverage" not in payload)

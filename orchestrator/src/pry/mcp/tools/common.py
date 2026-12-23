@@ -31,20 +31,19 @@ from ...allowlist import TargetNotAllowed as TargetNotAllowedError
 from ...caller import current_client_id
 from ...config import PRIMARY_TARGET
 from ...findings import FindingsLedger
-from ...ida_bridge import IdaBridge, IdaBridgeError
 from ...ghidra_bridge import GhidraBridge, GhidraBridgeError
+from ...ida_bridge import IdaBridge, IdaBridgeError
 from ...leases import BusyInfo, LeaseHandle, LeaseManager
 from ...ownership import OwnershipRegistry
 from ...parity import format_report, run_parity, verdict
 from ...plugins import PluginError, discover, file_result, meta_dict, run_plugin
 from ...session import AmbiguousTargetError, Session
 
-from .context import Context
-
 # Pull every ``_runtime/*`` helper into this module so ``from .common
 # import *`` and ``from .common import _foo`` keep working unchanged.
 from ._runtime import *  # noqa: F401,F403
 from ._runtime import __all__ as _RUNTIME_ALL
+from .context import Context
 
 log = logging.getLogger(__name__)
 

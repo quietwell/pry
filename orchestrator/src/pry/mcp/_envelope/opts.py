@@ -10,7 +10,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-
 # ---------------------------------------------------------------------------
 # `kind` — the shape discriminator. Default is the action name (so
 # `memory_manage(action="modules")` -> kind="modules"). Where multiple actions
@@ -127,7 +126,6 @@ DEFAULT_LIMITS: dict[tuple[str, str], int] = {
     ("debug_manage", "threads"): 32,
     ("debug_manage", "stacktrace"): 32,
     ("debug_manage", "regions"): 64,
-    ("emulate_manage", "events"): 128,
     ("file_manage", "grep_artifact"): 100,
     ("knowledge_manage", "list"): 64,
     ("knowledge_manage", "search"): 64,

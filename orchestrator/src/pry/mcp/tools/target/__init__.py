@@ -18,8 +18,8 @@ import ``_resolve_port``/``_expand_cidr``/``_compact_connect_status``/
 
 from __future__ import annotations
 
-from ..common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from ....session import VIEW_KINDS
+from ..common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from ..context import Context
 from ..follow import (  # noqa: F401 — file_manage closure calls these directly
     _auto_key,
@@ -32,7 +32,16 @@ from ..follow import (  # noqa: F401 — file_manage closure calls these directl
     _follow_start,
     _follow_stop,
 )
-
+from . import connect as _connect
+from . import driver as _driver
+from . import health as _health
+from . import machines as _machines
+from . import peers as _peers
+from . import power as _power
+from . import reboot as _reboot
+from . import recover as _recover
+from . import status as _status
+from . import timeline as _timeline
 from ._plumbing import (  # noqa: F401 — re-exported for tests
     _attach_machine_info,
     _auto_prepare,
@@ -50,17 +59,6 @@ from ._runtime import (  # noqa: F401 — re-exported for compatibility
     _monitor_scan_idle_s,
     _park_minidump_notice,
 )
-
-from . import connect as _connect
-from . import driver as _driver
-from . import health as _health
-from . import machines as _machines
-from . import peers as _peers
-from . import power as _power
-from . import reboot as _reboot
-from . import recover as _recover
-from . import status as _status
-from . import timeline as _timeline
 
 
 # Late-bound AgentClient factory: tests monkey-patch
@@ -350,6 +348,40 @@ _TARGET_ACTION_HELP = {
 }
 
 
+#: Verbs with their own meaning for ``machine=``.
+_MACHINE_VERBS = frozenset({"use", "connect", "rediscover", "wait_agent"})
+
+
+def _select_view(ctx: Context, action: str, name: str,
+                 machine: str) -> tuple[str, dict | None]:
+    """``(name, refusal)`` with ``machine=`` folded into ``name=`` for the
+    verbs that only know ``name=``. Dropping it ran them, reboot included,
+    on the focus machine instead of the one the caller named."""
+    machine = (machine or "").strip()
+    if not machine or action in _MACHINE_VERBS:
+        return name, None
+    if not name:
+        return machine, None
+    base, dot, kind = machine.rpartition(".")
+    if not (dot and kind.lower() in VIEW_KINDS):
+        base = machine
+    if name.strip().lower() in VIEW_KINDS:
+        return f"{base}.{name.strip().lower()}", None
+    try:
+        same = (ctx.session.machine_of(ctx.session.resolve_view_name(name))
+                == ctx.session.machine_of(
+                    ctx.session.resolve_view_name(machine)))
+    except Exception:  # noqa: BLE001 — not connected: compare the spelling
+        owner, _, _kind = name.rpartition(".")
+        same = base.lower() in (owner.lower(), name.lower())
+    if same:
+        return name, None
+    return name, {"ok": False, "kind": "bad_arg",
+                  "error": (f"target_manage.{action}: name={name!r} and "
+                            f"machine={machine!r} are different machines — "
+                            "pass one")}
+
+
 def register(mcp, ctx: Context) -> None:
     """Register the ``target_manage`` tool on *mcp*, using *ctx* for state."""
     # ------------------------------------------------------------ target_manage --
@@ -451,6 +483,7 @@ def register(mcp, ctx: Context) -> None:
         call. First use: target_manage(action='tool_index') maps every
         tool; wait_connectable keeps timeout_s <= 60 (MCP host deadline
         kills longer calls — loop instead)."""
+        name, refusal = _select_view(ctx, action, name, machine)
         args = {"action": action, "name": name, "machine": machine,
                 "host": host, "port": port, "method": method,
                 # target_manage.reboot — forward to the actuator-
@@ -464,6 +497,8 @@ def register(mcp, ctx: Context) -> None:
                 "force": bool(force)}
 
         async def run() -> str:
+            if refusal is not None:
+                return _j(refusal)
             # pure-compute discovery verbs — before any session or
             # client work so they answer even with nothing connected.
             if action == "actions":

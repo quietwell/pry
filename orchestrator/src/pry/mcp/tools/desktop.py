@@ -2,7 +2,7 @@
 
 Taxonomy brief §5.7. Public surface: ``capture``, ``windows``,
 ``displays``, ``window_props``, ``window_tree``, ``window_by_thread``,
-``actions``.
+``wait_window``, ``click``, ``type``, ``key``, ``scroll``, ``actions``.
 
 Verb bodies forward through the internal ``desktop_manage`` dispatcher
 (``tools/screen.py``) via the module-level ``_DESKTOP_MANAGE_FN`` handle;
@@ -18,7 +18,6 @@ import json as _json
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 from .screen import _DESKTOP_ACTIONS_MASTER
-
 
 DESKTOP_ACTIONS = list(_DESKTOP_ACTIONS_MASTER)
 
@@ -54,7 +53,7 @@ def register(mcp, ctx: Context) -> None:
     shared ``_DESKTOP_MANAGE_FN`` handle.
     """
 
-    # click / type / key are actuator-trust gated mutators.
+    # click / type / key / scroll are actuator-trust gated mutators.
     # READONLY_TRUE still describes the majority of the surface
     # (capture/windows/displays/window_*); the per-action guard in
     # the dispatcher is what actually blocks a trust-undercut call,
@@ -99,15 +98,19 @@ def register(mcp, ctx: Context) -> None:
         limit: int = 0,
         offset: int = 0,
         fields: list[str] | None = None,
+        # wait_window / scroll.
+        gone: bool = False,
+        timeout_s: float = 30.0,
+        dy: int = 0,
+        dx: int = 0,
     ) -> str:
-        """Desktop/window inspection: capture screenshots (desktop via
-        DXGI, window via WGC), enumerate windows grouped by process
-        with full metadata, inspect display topology. Session-0 service
-        can't see the user desktop so everything funnels through the
-        session-1 worker on the target; window_props / window_tree /
-        window_by_thread walk window properties and hierarchy, and
-        click / type / key inject input (actuator-trust gated). Per-verb
-        help: desktop_manage(action='actions', verb='<verb>')."""
+        """Desktop/window inspection: capture screenshots (desktop or one
+        window), list windows by process, wait_window until one appears or
+        closes, list displays; window_props / window_tree /
+        window_by_thread walk properties and hierarchy. click / type / key
+        / scroll inject input (actuator-trust gated). Acts in the target's
+        logged-on session. Per-verb help:
+        desktop_manage(action='actions', verb='<verb>')."""
 
         from .screen import _DESKTOP_MANAGE_FN
         if _DESKTOP_MANAGE_FN is None:
@@ -140,5 +143,7 @@ def register(mcp, ctx: Context) -> None:
             limit=int(limit or 0),
             offset=int(offset or 0),
             fields=list(fields or []),
+            gone=bool(gone), timeout_s=float(timeout_s or 0),
+            dy=int(dy or 0), dx=int(dx or 0),
         )
         return _rewrite_response(res, action)

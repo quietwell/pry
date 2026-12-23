@@ -6,8 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .reader import ReadFn, Reader, PryError
-
+from .reader import PryError, Reader, ReadFn
 
 # ------------------------------------------------------------------ PE ----
 

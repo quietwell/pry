@@ -25,19 +25,21 @@ from ..follow import (  # noqa: F401 — file_manage closure calls these directl
     _follow_start,
     _follow_stop,
 )
+
 # Memory scanner wave 3 P4 (AccessTrace). Four new access_trace_* verbs
 # dispatch into this subpackage; each verb body lives alongside the
 # Capstone-based x64 memop decoder (`_x64_memop.py`) and the two
 # drivers (`_watchhw_driver.py`, `_dbgeng_driver.py`).
 from .access_trace import (  # noqa: F401
+    ACCESS_TRACE_HELP,
+    ACCESS_TRACE_VERBS,
     at_cancel,
     at_jobs,
     at_start,
     at_status,
-    ACCESS_TRACE_HELP,
-    ACCESS_TRACE_VERBS,
+    running_dbgeng_pid,
 )
-
+from .keepalive import lease_version, sessions_of
 
 # module-level so the lazy action-enum annotation resolves.
 # The order below is the one documented in docs/DEBUG_MCP.md; actions
@@ -75,6 +77,45 @@ def _dbg_extension_hint(name: str) -> str:
             "and restart the agent; debug_manage(action='status') reports "
             "dbgeng.path / extensions_found. Built-in commands (r, k, u, dd, "
             "lm, bp, .reload ...) always work")
+
+
+# What set_regs can write: the x64-shaped bank the agent applies (on x86 /
+# WOW64 targets rax writes eax, and so on).
+_SETTABLE_REGS = (
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    "rip", "rflags", "dr0", "dr1", "dr2", "dr3", "dr6", "dr7")
+
+
+def _parse_regs(regs_json: str) -> tuple[dict[str, int], str]:
+    """``(values, "")`` for a set_regs map, or ``({}, why not)``. All or
+    nothing: the client would silently skip a name it does not know."""
+    try:
+        raw = json.loads(regs_json or "{}")
+    except ValueError as exc:
+        return {}, f"regs_json is not valid JSON: {exc}"
+    if not isinstance(raw, dict) or not raw:
+        return {}, "regs_json must be a non-empty {register: value} object"
+    unknown = [k for k in raw if k.lower() not in _SETTABLE_REGS]
+    if unknown:
+        return {}, (f"cannot write register(s) {', '.join(unknown)}; "
+                    f"writable: {', '.join(_SETTABLE_REGS)}")
+    values: dict[str, int] = {}
+    for key, v in raw.items():
+        name = key.lower()
+        if name in values:
+            return {}, f"{name} is given more than once"
+        if isinstance(v, str):
+            try:
+                v = int(v.strip(), 0)
+            except ValueError:
+                v = None
+        bits = 32 if name == "rflags" else 64
+        if type(v) is not int or not 0 <= v < (1 << bits):
+            return {}, (f"{name}: expected an unsigned {bits}-bit integer or "
+                        f"'0x...' string, got {raw[key]!r}")
+        values[name] = v
+    return values, ""
 
 
 DEBUG_ACTIONS = [
@@ -145,12 +186,14 @@ def register(mcp, ctx: Context) -> None:
         "actions": {"one_liner": "this list — per-verb help",
                     "key_args": "none",
                     "example": "debug_manage(action='actions')"},
-        "launch": {"one_liner": "spawn a process under dbgeng",
+        "launch": {"one_liner": "spawn a process under dbgeng; detached "
+                                "(left running) when your chat ends",
                    "key_args": "cmdline, workdir",
                    "example": "debug_manage(action='launch', "
                               "cmdline='C:\\\\lab\\\\target.exe')"},
         "attach": {"one_liner": "attach dbgeng to pid (or image=); "
-                                "per-pid lease, busy envelope if held",
+                                "per-pid lease, busy envelope if held; "
+                                "detached (left running) when your chat ends",
                    "key_args": "pid, image, wait_s",
                    "example": "debug_manage(action='attach', pid=1234)"},
         "detach": {"one_liner": "release the debug session (leases freed)",
@@ -222,10 +265,10 @@ def register(mcp, ctx: Context) -> None:
                                  "exception_code=0xC0000005, "
                                  "exception_action='break')"},
         "regs": {"one_liner": "read the register bank",
-                 "key_args": "none",
+                 "key_args": "tid",
                  "example": "debug_manage(action='regs')"},
         "set_regs": {"one_liner": "write registers from a JSON map",
-                     "key_args": "regs_json",
+                     "key_args": "regs_json, tid",
                      "example": "debug_manage(action='set_regs', "
                                 "regs_json='{\"rip\":\"0x140001000\"}')"},
         "threads": {"one_liner": "list debugee threads",
@@ -343,10 +386,17 @@ def register(mcp, ctx: Context) -> None:
             # attached process's module list.
             addr = await _addr_resolve(address, c, kernel=False,
                                        pid=pid, name="address")
-            # helpers for the per-pid ownership gate. The lease resource
-            # name is namespaced by view so a peer holding kernel-view pid=1234
-            # doesn't spuriously block a user-view attach with the same pid.
+            # The view that hosts the debug session. The usermode agent has
+            # no debugger: its debug calls run on the machine's kernel
+            # agent, so '.user' and '.kernel' callers share ONE session and
+            # must share its leases, trace jobs and events.
             view = ctx.session.resolve_view_name(name)
+            host = ctx.debug_host_view(view)
+            if host != view:
+                view = args["name"] = host      # stamp the view that answers
+                c = ctx.session.require_client(host)
+            # helpers for the per-pid ownership gate. The lease resource
+            # name is namespaced by that view.
             owner = current_client_id()
 
             def _lease_key(target_pid: int) -> str:
@@ -368,8 +418,7 @@ def register(mcp, ctx: Context) -> None:
             def _own_attached_pid() -> int:
                 # Any (view, pid) in _attach_leases whose handle we hold is our
                 # "currently attached" pid on this view. Zero means no lease —
-                # the mutating gate then falls through if the caller passed pid
-                # explicitly, or proceeds unguarded (no pid means no key to check).
+                # the gate then looks for anybody else's lease on the view.
                 if ctx.leases is None:
                     return 0
                 for (v, p), h in ctx._attach_leases.items():
@@ -378,20 +427,60 @@ def register(mcp, ctx: Context) -> None:
                 return 0
 
             async def _gate_mutation(target_pid: int) -> str | None:
-                """Return a JSON error string when the caller does not own the
-                debug lease on ``target_pid``. Returns ``None`` to proceed.
-                No-op when leases are disabled, when force=True, or when the
-                target pid is unknown (0) — in that last case we simply have no
-                key to check ownership against."""
-                if ctx.leases is None or force or target_pid <= 0:
+                """Return a JSON error string when the caller may not drive
+                this view's debug session. Returns ``None`` to proceed. No-op
+                when leases are disabled or force=True.
+
+                The lease on ``target_pid`` decides when somebody holds it.
+                Otherwise (no pid, or a pid nobody leased) a caller with no
+                lease on this view is refused if somebody else has one: the
+                verbs behind this gate act on the view's single debug session,
+                whatever pid= says."""
+                if ctx.leases is None or force:
                     return None
-                holder = ctx.leases.who_holds(_lease_key(target_pid))
-                if holder is None or holder == owner:
+                holder = (ctx.leases.who_holds(_lease_key(target_pid))
+                          if target_pid > 0 else None)
+                if holder is None:
+                    prefix = f"debug:{view}:pid="
+                    held = [(info["owner"], int(res[len(prefix):]))
+                            for res, info in ctx.leases.snapshot().items()
+                            if res.startswith(prefix)]
+                    if not held or any(o == owner for o, _ in held):
+                        return None
+                    holder, target_pid = held[0]
+                if holder == owner:
                     return None
                 return _j({"ok": False, "kind": "foreign_owned",
+                           "error": f"{holder!r} is debugging pid "
+                                    f"{target_pid} on this view",
                            "owner": holder, "pid": target_pid,
                            "resource": _lease_key(target_pid),
                            "hint": "pass force=true to override"})
+
+            async def _session_started(target_pid: int) -> None:
+                from ....caller import chat_ended
+                sessions_of(ctx).started(view, target_pid, owner)
+                if chat_ended(owner):   # it closed while the call ran
+                    await ctx.drop_debug_state(owner=owner,
+                                               reason="chat ended")
+
+            async def _unowned_note(state: dict | None) -> str:
+                """What to say about a debugger session that no chat here
+                holds (one an earlier orchestrator left, say), else ""."""
+                state = state or {}
+                if not state.get("active") or view in sessions_of(ctx).sessions:
+                    return ""
+                if ctx.leases is not None and any(
+                        r.startswith(f"debug:{view}:pid=")
+                        for r in ctx.leases.snapshot()):
+                    return ""
+                note = (f"no chat here holds the debugger session on pid "
+                        f"{state.get('pid')}: debug_manage(action='detach') "
+                        "ends it, action='attach' with that pid takes it over")
+                if await lease_version(c):
+                    note += ("; if an earlier orchestrator left it, the agent "
+                             "ends it within 45 s")
+                return note
 
             if action == "launch":
                 # `monitor` is Agent 5's new kwarg. Pass it
@@ -423,6 +512,8 @@ def register(mcp, ctx: Context) -> None:
                         if ctx.clients is not None:
                             await ctx.clients.held_attach_add(
                                 owner, view, launched_pid)
+                if isinstance(launched_pid, int) and launched_pid > 0:
+                    await _session_started(launched_pid)
                 return _j(result)
             if action == "attach":
                 target_pid = pid
@@ -441,6 +532,7 @@ def register(mcp, ctx: Context) -> None:
                 if not target_pid:
                     return _j({"ok": False,
                                "error": "attach requires pid or image"})
+                attach_kwargs = {"monitor": True} if monitor else {}
                 if ctx.leases is not None:
                     eff_wait = (wait_s if wait_s > 0
                                 else ctx.cfg.leases.attach_timeout_s)
@@ -463,7 +555,8 @@ def register(mcp, ctx: Context) -> None:
                     # transient client-side timeout into a long busy
                     # window on every follow-up attach.
                     try:
-                        result = await c.debug_attach(target_pid)
+                        result = await c.debug_attach(target_pid,
+                                                      **attach_kwargs)
                     except BaseException:
                         await ctx.leases.release(acq)
                         raise
@@ -474,6 +567,9 @@ def register(mcp, ctx: Context) -> None:
                         # so we don't leak it against a pid we never actually
                         # attached to.
                         await ctx.leases.release(acq)
+                        note = await _unowned_note(result.get("state"))
+                        if note:
+                            result["hint"] = note
                         return _j(result)
                     ctx._attach_leases[(view, target_pid)] = acq
                     if ctx.clients is not None:
@@ -481,15 +577,27 @@ def register(mcp, ctx: Context) -> None:
                             owner, view, target_pid)
                     if isinstance(result, dict):
                         result["lease_owner"] = owner
+                    await _session_started(target_pid)
                     return _j(result)
-                r2 = await c.debug_attach(target_pid)
+                r2 = await c.debug_attach(target_pid, **attach_kwargs)
                 if isinstance(r2, dict):
                     _attach_state(r2, r2)
+                    if r2.get("ok", True):
+                        await _session_started(target_pid)
+                    else:
+                        note = await _unowned_note(r2.get("state"))
+                        if note:
+                            r2["hint"] = note
                 return _j(r2)
             if action == "detach":
+                gate = await _gate_mutation(pid or _own_attached_pid())
+                if gate is not None:
+                    return gate
                 result = await c.debug_detach(kill)
                 if isinstance(result, dict):
                     _attach_state(result, result)
+                    if result.get("ok", True):
+                        sessions_of(ctx).ended(view)
                 if ctx.leases is not None:
                     released: list[int] = []
                     for (v, p), h in list(ctx._attach_leases.items()):
@@ -597,9 +705,12 @@ def register(mcp, ctx: Context) -> None:
                     include_context=bool(include_context))
                 if isinstance(result, dict):
                     _attach_state(result, result)
+                    note = await _unowned_note(result.get("state"))
+                    if note:
+                        result["note"] = note
                 return _j(result)
             if action == "regs":
-                regs = await c.debug_regs()
+                regs = await c.debug_regs(tid=tid)
                 regs = {k: (hex(v) if isinstance(v, int) else v) for k, v in regs.items()}
                 return _hexify_dict(_envelope_ok(
                     regs, kind="regs",
@@ -609,7 +720,11 @@ def register(mcp, ctx: Context) -> None:
                 gate = await _gate_mutation(pid or _own_attached_pid())
                 if gate is not None:
                     return gate
-                result = await c.debug_set_regs(**json.loads(regs_json or "{}"))
+                values, why_not = _parse_regs(regs_json)
+                if why_not:
+                    return _j({"ok": False, "kind": "bad_arg",
+                               "error": f"set_regs: {why_not}"})
+                result = await c.debug_set_regs(tid=tid, **values)
                 if isinstance(result, dict):
                     _attach_state(result, result)
                 return _j(result)
@@ -633,7 +748,8 @@ def register(mcp, ctx: Context) -> None:
                         result.get("current_tid", 0) or 0)},
                 )
             if action == "stacktrace":
-                frames = await c.debug_stacktrace(max_frames)
+                frames = await c.debug_stacktrace(
+                    max_frames, **({"tid": tid} if tid else {}))
                 # Layer 3: unified list envelope. `max_frames` still
                 # accepted as an alias for `limit` for one release.
                 eff_limit = limit or max_frames
@@ -843,13 +959,20 @@ def register(mcp, ctx: Context) -> None:
                     tid=tid, driver=driver, max_hits=max_hits,
                     symbolize=symbolize, disasm=disasm,
                     stackwalk=stackwalk, timeout_s=timeout_s,
-                    redact_regs=redact_regs,
+                    redact_regs=redact_regs, wait_s=wait_s,
                 ))
             if action == "access_trace_status":
                 return _j(at_status(job_id=job_id, limit=limit,
                                      offset=offset, verbosity=verbosity,
                                      redact_regs=redact_regs))
             if action == "access_trace_stop":
+                # A running dbgeng trace holds a debug lease and stopping it
+                # ends that session: same rule as detach.
+                held_pid = running_dbgeng_pid(job_id)
+                if held_pid:
+                    gate = await _gate_mutation(held_pid)
+                    if gate is not None:
+                        return gate
                 return _j(await at_cancel(ctx, c=c, job_id=job_id))
             if action == "access_trace_list":
                 return _j(at_jobs())

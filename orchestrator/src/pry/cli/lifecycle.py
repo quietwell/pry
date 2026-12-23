@@ -12,8 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import _project_root
-from . import Ctx
-from . import proc
+from . import Ctx, proc
 from .endpoints import Endpoints, FetchError, get_json
 
 EXIT_NOT_RUNNING = 3       # like `systemctl status`

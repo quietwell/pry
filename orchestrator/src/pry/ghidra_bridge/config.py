@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-
 # Manifest bookkeeping — a caller-restart survives if
 # ``~/.pry/ghidra_sessions.json`` remembers which input paths were
 # open. Same contract as the IDA manifest; separate file so the two
@@ -42,9 +41,10 @@ class GhidraConfigLite:
     # keeps running and the caller polls open_status(name).
     open_soft_deadline_s: float = 10.0
     command: list[str] = field(default_factory=list)
+    scratchpad_dir: str = ""     # the shim's logs; empty = the temp folder
 
     @classmethod
-    def from_config(cls, cfg: Any) -> "GhidraConfigLite":
+    def from_config(cls, cfg: Any, root_cfg: Any = None) -> "GhidraConfigLite":
         defaults = cls()
         return cls(
             enabled=getattr(cfg, "enabled", False),
@@ -60,4 +60,5 @@ class GhidraConfigLite:
                 getattr(cfg, "open_soft_deadline_s",
                         defaults.open_soft_deadline_s)),
             command=list(getattr(cfg, "command", []) or []),
+            scratchpad_dir=str(root_cfg.scratchpad_dir()) if root_cfg else "",
         )

@@ -24,7 +24,6 @@ from .follow import (  # noqa: F401 — file_manage closure calls these directly
     _follow_stop,
 )
 
-
 # module-level so the lazy action-enum annotation resolves.
 REG_ACTIONS = ["get", "set", "enum", "delete", "actions"]
 

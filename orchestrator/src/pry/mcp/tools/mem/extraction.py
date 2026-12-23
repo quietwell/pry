@@ -23,8 +23,8 @@ async def handle_strings_iocs(ctx, c, *, action: str, pid: int, addr: int,
     if not addr or not size:
         return _j({"ok": False, "kind": "bad_arg",
                    "error": f"{action} needs address= and size=",
-                   "hint": "memory_manage strings address=0x... size=0x10000 "
-                           "min_len=6"})
+                   "hint": "memory_manage(action='strings', "
+                           "address='0x...', size=0x10000)"})
     n = min(size, 4 * 1024 * 1024 - 0x1000)
     data = await c.mem_read(pid, addr, n, space,
                             allow_fault=allow_fault,
@@ -35,10 +35,17 @@ async def handle_strings_iocs(ctx, c, *, action: str, pid: int, addr: int,
     from ....analysis.extract import find_iocs, find_strings
     # Up to 4 MiB of TARGET-controlled bytes through the string/IOC
     # scanners: run them in a worker thread, never on the event loop.
+    notes: list[str] = []
     if action == "strings":
         rows = await asyncio.to_thread(find_strings, data,
                                        min_len=max(3, min_len),
                                        utf16=True, base_va=addr)
+        if not rows and min_len == 5:     # the default
+            short = await asyncio.to_thread(find_strings, data, min_len=3,
+                                            utf16=True, base_va=addr)
+            if short:
+                notes.append(f"no strings of 5+ characters; {len(short)} "
+                             "shorter: options={'min_len': 3}")
     else:
         rows = await asyncio.to_thread(find_iocs, data, base_va=addr)
     if size > n:
@@ -57,6 +64,7 @@ async def handle_strings_iocs(ctx, c, *, action: str, pid: int, addr: int,
         global_cap=ctx.cfg.mcp_max_items(),
         extras={"source_va": addr, "bytes": len(data),
                 "truncated": len(data) < size},
+        warnings=notes,
     )
     env["coverage"] = cov
     return _hexify_dict(env, add_int_mirror=True)

@@ -13,6 +13,8 @@ flag + named error on first use).
 
 from __future__ import annotations
 
+import collections
+import threading
 from typing import Any
 
 # --- Soft-import bookkeeping ----------------------------------------------
@@ -20,6 +22,7 @@ _CAPSTONE: Any = None
 _KEYSTONE: Any = None
 _UNICORN: Any = None
 _SPEAKEASY: Any = None
+_LOAD_LOCK = threading.Lock()
 
 # Cached engine handles keyed by ``(arch, syntax|mode)``. Building a
 # capstone/keystone engine is not free — a couple of ms per call adds up
@@ -69,6 +72,62 @@ def _load_keystone() -> Any:
     return _KEYSTONE
 
 
+def _share_unicorn_safely() -> None:
+    """Let several threads own an emulated CPU each.
+
+    Unicorn 2.1.4 on Windows keeps process-wide state behind its CPUs: two
+    threads that create one or map memory at the same moment, or one that
+    frees a CPU while another one runs, take the process down without a
+    word. Python frees them whenever it collects garbage, in any thread. So
+    every short native call takes one lock, emulation itself runs without
+    it, and an unused CPU is freed once no other one runs.
+    """
+    from unicorn.unicorn_py3 import unicorn as binding  # type: ignore
+    uclib: Any = binding.uclib
+    lock = threading.RLock()
+    unused: collections.deque[Any] = collections.deque()
+    running = 0
+    close, start = uclib.uc_close, uclib.uc_emu_start
+
+    def free_unused() -> None:
+        while unused and not running:
+            close(unused.popleft())
+
+    def uc_close(handle: Any) -> int:
+        unused.append(handle)
+        # Never wait in here: the garbage collector may have interrupted
+        # anything.
+        if lock.acquire(blocking=False):
+            try:
+                free_unused()
+            finally:
+                lock.release()
+        return 0
+
+    def uc_emu_start(*args: Any) -> int:
+        nonlocal running
+        with lock:
+            running += 1
+        try:
+            return start(*args)
+        finally:
+            with lock:
+                running -= 1
+                free_unused()
+
+    def one_at_a_time(function: Any) -> Any:
+        def call(*args: Any) -> Any:
+            with lock:
+                return function(*args)
+        return call
+
+    for name, function in list(vars(uclib).items()):
+        # uc_emu_stop only sets a flag, and must get through at any time
+        if name.startswith("uc_") and name != "uc_emu_stop":
+            setattr(uclib, name, one_at_a_time(function))
+    uclib.uc_close, uclib.uc_emu_start = uc_close, uc_emu_start
+
+
 def _load_unicorn() -> Any:
     global _UNICORN
     if _UNICORN is None:
@@ -76,13 +135,17 @@ def _load_unicorn() -> Any:
             import unicorn  # type: ignore
         except Exception as exc:  # pragma: no cover
             raise CodegenUnavailable("unicorn", exc)
-        _UNICORN = unicorn
+        with _LOAD_LOCK:
+            if _UNICORN is None:
+                _share_unicorn_safely()
+                _UNICORN = unicorn
     return _UNICORN
 
 
 def _load_speakeasy() -> Any:
     global _SPEAKEASY
     if _SPEAKEASY is None:
+        _load_unicorn()     # it runs on the same CPUs
         try:
             import speakeasy  # type: ignore
         except Exception as exc:  # pragma: no cover

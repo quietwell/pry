@@ -27,16 +27,14 @@ from typing import Any
 
 import grpc
 import pytest
-
-from pry.caller import CLIENT_ID
-
 from test_debug_state_loop import (
-    _FakeAgentClient,
     _call,
     _connect,
+    _FakeAgentClient,
     _server,
 )
 
+from pry.caller import CLIENT_ID
 
 # --------------------------------------------------------------------------- #
 # Patch 1 — lease release on debug_attach raise

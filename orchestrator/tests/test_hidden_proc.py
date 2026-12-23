@@ -16,9 +16,12 @@ import json
 
 import pytest
 
-from pry.mcp.tools.mem.hidden_proc import (handle_hidden_proc,
-                                              _confidence, _normalize_modes,
-                                              _verdict)
+from pry.mcp.tools.mem.hidden_proc import (
+    _confidence,
+    _normalize_modes,
+    _verdict,
+    handle_hidden_proc,
+)
 
 
 def _parse(result) -> dict:
@@ -272,7 +275,6 @@ async def test_hidden_proc_scan_error_passthrough() -> None:
 
 async def test_hidden_proc_registered_in_mem_actions() -> None:
     from pry.mcp.tools.mem import _MEMORY_ACTIONS_MASTER
-    from pry.mcp.tools.mem._action_help import _MEMORY_ACTION_HELP
+    from pry.mcp.tools.process import _PROCESS_ACTION_HELP
     assert "hidden_proc" in _MEMORY_ACTIONS_MASTER
-    assert "hidden_proc" in _MEMORY_ACTION_HELP
-    assert "SI #2" in _MEMORY_ACTION_HELP["hidden_proc"]["one_liner"]
+    assert "hidden-process" in _PROCESS_ACTION_HELP["hidden"]["one_liner"]

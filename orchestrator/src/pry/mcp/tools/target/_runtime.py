@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ....session.boot_monitor import attach_dump, park_boot_notice
+
 
 def _monitor_poll_s(ctx) -> float:
     """Boot-monitor poll interval.
@@ -100,8 +102,10 @@ async def _monitor_pull_minidump(ctx, view: str, *,
     """Best-effort pull+parse of the newest target minidump — shared by
     the boot monitor's on_change/on_scan hooks and the connect path.
 
-    Returns the parse dict (with ``source``), or None when no dump exists
-    or the pull failed. Also re-seeds the dir-watch's seen-set from the
+    Returns the parse dict (with ``source``), or None when no dump exists,
+    the pull failed, or the dump is older than the boot ``boot_epoch_ms``
+    names: Windows writes a crash's dump while booting, so an older one
+    does not explain this reboot. Also re-seeds the dir-watch's seen-set from the
     ListDir result so a just-pulled dump doesn't re-notify on the next
     idle scan.
     """
@@ -116,6 +120,8 @@ async def _monitor_pull_minidump(ctx, view: str, *,
         entries = got.pop("entries", None) or []
         ctx.session._dump_seen.setdefault(view, set()).update(
             str(e.get("name") or "") for e in entries)
+        if got["mtime_unix"] * 1000 < int(boot_epoch_ms or 0):
+            return None
         res = await _dump._parse_artifact(
             ctx, client, got["local_path"],
             boot_epoch_ms=int(boot_epoch_ms or 0))
@@ -128,17 +134,13 @@ async def _monitor_pull_minidump(ctx, view: str, *,
 
 
 def _park_minidump_notice(ctx, view: str, res: dict, *, source: str) -> None:
-    """Attach a parsed-dump result to the view's parked boot notice, or
-    park a standalone ``kind:"minidump"`` notice when none exists — the
-    next status()/wait_boot_change call drains it."""
-    pending = ctx.session.pending_boot_notices.get(view)
-    if pending is not None:
-        pending["minidump"] = res
-    else:
+    """Add a parsed dump to the view's boot notice, or park it alone."""
+    notices = ctx.session.pending_boot_notices
+    if view not in notices:
         # No ``kind`` field on purpose: boot-change notices discriminate
         # on it; the ``minidump`` key alone marks this as a dump notice.
-        ctx.session.pending_boot_notices[view] = {
-            "view": view, "source": source, "minidump": res}
+        park_boot_notice(notices, view, {"view": view, "source": source})
+    attach_dump(notices[view], res)
 
 
 def _maybe_start_boot_monitor(ctx, view: str) -> None:
@@ -160,7 +162,7 @@ def _maybe_start_boot_monitor(ctx, view: str) -> None:
             ctx, name,
             boot_epoch_ms=int(change.get("boot_epoch_ms") or 0))
         if res is not None:
-            change["minidump"] = res
+            attach_dump(change, res)
 
     async def _on_scan(name: str, boot_epoch_ms: int) -> None:
         client = ctx.session.clients.get(name)

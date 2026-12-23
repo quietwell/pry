@@ -22,12 +22,12 @@ async def handle_obj_enum(ctx, c, *, path: str, depth: int,
         return _j({"ok": False, "kind": "bad_arg",
                    "error": ("obj_enum: path= is required "
                              "(e.g. path='\\\\Device')"),
-                   "hint": ("memory_manage(action='obj_enum', "
+                   "hint": ("object_manage(action='enum', "
                             "path='\\\\Device', depth=1) — "
                             "feeds device_manage ioctl sends")})
     try:
-        res = await c.obj_enum(path, depth=depth,
-                               max_entries=max_results or 4096)
+        # All of them: max_results only limits what is shown, after filter=.
+        res = await c.obj_enum(path, depth=depth)
     except Exception as exc:
         msg = str(exc)
         if "UNIMPLEMENTED" in msg:

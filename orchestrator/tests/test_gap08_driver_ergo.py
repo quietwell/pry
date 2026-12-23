@@ -25,7 +25,6 @@ import pytest
 from pry.mcp.tools._runtime import capabilities as C
 from pry.mcp.tools._runtime import driver_gate as D
 
-
 # ------------------------------------------------ registry-driven ----
 
 def test_needs_driver_reads_the_registry():

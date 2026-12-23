@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-
 # allowed charset for a caller-supplied session `name`.
 # Kept narrow enough that the resulting artifacts-subdir is a safe
 # filesystem path on every host (Windows path separators, control chars,
@@ -94,4 +93,11 @@ def _classify_pdb(status: dict[str, Any]) -> str:
 # passthrough shim tool) is session-scoped and eligible for autofill.
 _NON_SESSION_ACTIONS = frozenset({
     "open", "open_async", "open_status", "list", "schemas",
+    # the shim probe, and the job verbs, which address a job by id
+    "health", "job_status", "job_list", "job_cancel", "result",
+    "ida_job_status", "ida_job_list", "ida_job_cancel",
+    "ida_result",
 })
+
+# Routed by MRU when a session exists and passed through without one.
+_SESSION_OPTIONAL_ACTIONS = frozenset({"log", "ida_log"})

@@ -10,10 +10,9 @@ import os
 import socket
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
-from .logging import _env_dump_lines, _log, _prune_old_dumps
+from .logging import _env_dump_lines, _log, _prune_old_dumps, scratch_dir
 
 
 # Startup readiness knobs — how long the shim will wait for the backend
@@ -132,7 +131,7 @@ def _dump_startup_env() -> None:
     though the same command works from a plain shell; this file lets us
     diff the environments after a stall.
     """
-    dump = Path(tempfile.gettempdir()) / f"pry_idalib_shim_env_{os.getpid()}.txt"
+    dump = scratch_dir() / f"pry_idalib_shim_env_{os.getpid()}.txt"
     try:
         with open(dump, "w", encoding="utf-8") as fh:
             fh.write(f"pid={os.getpid()}\n")

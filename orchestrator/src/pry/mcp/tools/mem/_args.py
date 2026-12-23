@@ -94,10 +94,8 @@ class MemArgs(BaseModel):
     dry_run: bool = Field(default=True,
                           description="assemble: refuse write unless "
                                       "false")
-    want_blocks: bool = Field(default=False,
-                              description="heaps: per-block detail")
-    max_blocks: int = Field(default=0, description="heaps: per-heap block "
-                                                   "cap")
+    level: str = Field(default="",
+                       description="heap_info: heaps|segments|sizes|blocks")
     allow_fault: bool = Field(default=False,
                               description="kernel read: permit driver "
                                           "soft-fault of non-resident "

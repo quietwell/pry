@@ -2,8 +2,8 @@
 
 The session-1 ``umagent`` service already hosts window enumeration and
 usermode memory reads behind the common :class:`AgentClient`. This module adds
-a third umagent-only surface: :class:`InputMixin` wraps the three
-SendInput-backed RPCs (``Input.Click`` / ``Input.Type`` / ``Input.Key``).
+a third umagent-only surface: :class:`InputMixin` wraps the four
+SendInput-backed RPCs (``Input.Click`` / ``Type`` / ``Key`` / ``Scroll``).
 A session-0 agent view carries no Input stub; the MCP ``desktop_manage``
 dispatcher routes these verbs to the ``name='user'`` view so this mixin
 is reached only through the umagent connection.
@@ -19,7 +19,6 @@ from typing import Any
 
 from ..generated import pry_pb2 as pb
 from .wire import status_dict
-
 
 # ---- string → enum mapping tables ----------------------------------------
 
@@ -108,7 +107,11 @@ class InputMixin:
             delay_ms=int(delay_ms or 0),
             force=bool(force),
         )
-        msg = await self._call(self.input.Type, req)
+        # the umagent stops typing when the call is cancelled, so a delayed
+        # text needs its own duration on top of the usual deadline
+        timeout = (self._timeout + len(req.text) * req.delay_ms / 1000
+                   if req.delay_ms else None)
+        msg = await self._call(self.input.Type, req, timeout=timeout)
         return status_dict(msg.status)
 
     async def input_key(self, key: str, action: str = "click",
@@ -127,6 +130,21 @@ class InputMixin:
             force=bool(force),
         )
         msg = await self._call(self.input.Key, req)
+        return status_dict(msg.status)
+
+    async def input_scroll(self, x: int = -1, y: int = -1, dy: int = 0,
+                           dx: int = 0, modifiers: int = 0,
+                           force: bool = False) -> dict[str, Any]:
+        """Turn the mouse wheel at ``(x, y)`` (-1, -1: the current cursor).
+        ``dy > 0`` scrolls down, ``dx > 0`` right, in wheel notches."""
+        req_cls = getattr(pb, "InputScrollRequest", None)
+        if self.input is None or req_cls is None:
+            raise RuntimeError(
+                "input_scroll: older umagent — Input service missing; "
+                "rebuild and redeploy the umagent")
+        req = req_cls(x=int(x), y=int(y), dy=int(dy), dx=int(dx),
+                      modifiers=int(modifiers or 0), force=bool(force))
+        msg = await self._call(self.input.Scroll, req)
         return status_dict(msg.status)
 
 

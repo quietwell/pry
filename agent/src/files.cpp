@@ -1,6 +1,7 @@
 #include "files.hpp"
 #include "common.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <shlwapi.h>
@@ -221,7 +222,8 @@ bool LockedCopyViaVss(const std::wstring& src, std::wstring* out_path, std::stri
     return true;
 }
 
-std::string Sha256HexFile(const std::wstring& path, DWORD* gle_out, bool* via_snapshot)
+std::string Sha256HexFile(const std::wstring& path, DWORD* gle_out, bool* via_snapshot,
+                          UINT64 limit)
 {
     DWORD gle = 0;
     HANDLE h = OpenForReadEx(path, &gle);
@@ -255,8 +257,10 @@ std::string Sha256HexFile(const std::wstring& path, DWORD* gle_out, bool* via_sn
     }
     BYTE buf[64 * 1024];
     DWORD n = 0;
-    while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n) {
+    while (limit &&
+           ReadFile(h, buf, (DWORD)(std::min<UINT64>)(sizeof(buf), limit), &n, nullptr) && n) {
         sha.Update(buf, n);
+        limit -= n;
     }
     CloseHandle(h);
     if (!shadow.empty()) {

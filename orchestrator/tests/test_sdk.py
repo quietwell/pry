@@ -5,9 +5,16 @@ from __future__ import annotations
 import pytest
 
 from pry.findings import FindingsLedger
-from pry.sdk import (Reader, PryError, PrySDK, buffer_reader, parse_mask,
-                        pattern_scan, rva_to_offset)
-from pry.sdk import parse_pe
+from pry.sdk import (
+    PryError,
+    PrySDK,
+    Reader,
+    buffer_reader,
+    parse_mask,
+    parse_pe,
+    pattern_scan,
+    rva_to_offset,
+)
 
 MODULES = [
     {"name": "ntoskrnl.exe", "base": "2752491520", "size": "8388608", "kernel": True},
@@ -25,7 +32,6 @@ class FakeClient:
         # capture the args we're called with so tests can assert dispatch
         self.last_imports_call: tuple | None = None
         self.last_exports_call: tuple | None = None
-        self.last_heaps_call: tuple | None = None
 
     async def mem_read(self, pid: int, address: int, size: int, space: str = "user",
                        allow_fault: bool = False) -> bytes:
@@ -47,9 +53,7 @@ class FakeClient:
         self.last_exports_call = (pid, module, kernel)
         return self.exports.get((pid, module), [])
 
-    async def mem_heaps(self, pid: int, want_blocks: bool = False,
-                        max_blocks: int = 0) -> list[dict]:
-        self.last_heaps_call = (pid, want_blocks, max_blocks)
+    async def mem_heaps(self, pid: int) -> list[dict]:
         return self.heaps.get(pid, [])
 
 
@@ -253,8 +257,7 @@ async def test_mem_heaps_dispatch() -> None:
          "committed": 0x10000, "reserved": 0x8000, "blocks": []},
     ]
     sdk = PrySDK(clients={"kernel": client})
-    rows = await sdk.mem.heaps(999, want_blocks=True, max_blocks=32)
-    assert client.last_heaps_call == (999, True, 32)
+    rows = await sdk.mem.heaps(999)
     assert rows[0]["base"] == 0x140000
 
 

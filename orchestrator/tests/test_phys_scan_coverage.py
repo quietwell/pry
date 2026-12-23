@@ -18,9 +18,6 @@ from typing import Any
 
 import pytest
 
-from pry.sdk.scan import (_coverage_map, _scan_range_impl,
-                             merge_coverage)
-
 from pry.caller import CLIENT_ID
 from pry.clients import ClientRegistry
 from pry.config import PryConfig, TargetConfig
@@ -29,6 +26,7 @@ from pry.ida_bridge import IdaBridge, IdaConfigLite
 from pry.leases import LeaseManager
 from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
+from pry.sdk.scan import _coverage_map, _scan_range_impl, merge_coverage
 from pry.session import Session
 
 

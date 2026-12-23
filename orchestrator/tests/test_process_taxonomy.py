@@ -11,11 +11,10 @@ import json as _json
 from typing import Any
 
 import pytest
-
 from test_debug_state_loop import (
-    _FakeAgentClient,
     _call,
     _connect,
+    _FakeAgentClient,
     _server,
 )
 

@@ -25,7 +25,6 @@ from typing import Any, AsyncIterator
 from ..generated import pry_pb2 as pb
 from .wire import proto_to_dict, status_dict
 
-
 _MEMSPACE = {"user": pb.USER, "kernel": pb.KERNEL, "physical": pb.PHYSICAL}
 _DISK_SPILL_MODE = {
     "auto": pb.SCAN_SPILL_AUTO,
@@ -163,13 +162,16 @@ class ScanMixin:
         msg = await self._call(
             self.scan_service.Status,
             pb.ScanStatusRequest(scan_id=scan_id))
-        return {**status_dict(msg.status),
-                "scan_id": msg.scan_id,
-                "status": msg.status_s,
-                "generation": int(msg.generation),
-                "hit_count": int(msg.hit_count),
-                "progress": proto_to_dict(msg.progress),
-                "error": msg.error}
+        out = {**status_dict(msg.status),
+               "scan_id": msg.scan_id,
+               "status": msg.status_s,
+               "generation": int(msg.generation),
+               "hit_count": int(msg.hit_count),
+               "progress": proto_to_dict(msg.progress)}
+        # The scan's own error, or why the call was refused (an unknown
+        # scan_id carries only the latter).
+        out["error"] = msg.error or str(out.get("error") or "")
+        return out
 
     async def scan_fetch(
         self, *, scan_id: str, generation: int,

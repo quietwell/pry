@@ -22,10 +22,8 @@ import json
 
 import pytest
 
-from pry.mcp._spill import (_replay_hint, maybe_spill, read_slice,
-                            store_text)
+from pry.mcp._spill import _replay_hint, maybe_spill, read_slice, store_text
 from pry.mcp.tools.exec_ import _filter_text, apply_output_filter
-
 
 # ----------------------------------------------------------- 7a ----
 

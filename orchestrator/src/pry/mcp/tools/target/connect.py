@@ -17,10 +17,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..common import *  # noqa: F401,F403 — closure helpers (_j, _guard, ...)
 from ....session import VIEW_KINDS
-
 from .._runtime.driver_gate import machine_opted_in as _machine_opted_in
+from ..common import *  # noqa: F401,F403 — closure helpers (_j, _guard, ...)
 from ._plumbing import (
     _attach_machine_info,
     _auto_prepare,
@@ -137,7 +136,7 @@ async def do_connect(ctx, *, machine: str, name: str, views: str,
             # monitor (just started) won't re-fire for an
             # identity it already recorded, so kick the
             # best-effort minidump pull here; the parse parks
-            # as a pending notice and the next status() drains it.
+            # as a pending notice for status().
             async def _pull() -> None:
                 res = await _monitor_pull_minidump(
                     ctx, view,

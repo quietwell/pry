@@ -37,7 +37,6 @@ from pry.mcp.tools.net import _kernel_pin_can_route
 from pry.mcp.tools.target.connect import do_connect
 from pry.session import Session
 
-
 # --------------------------------------------------------------------------- #
 # fakes
 # --------------------------------------------------------------------------- #
@@ -571,7 +570,10 @@ class _ToolSession:
         self.primary = next(iter(clients), "")
 
     def resolve_view_name(self, name: str = "", client_id: str = "") -> str:
-        return (name or "").strip() or self.primary
+        n = (name or "").strip()
+        if n == "user":        # a view kind: that view on the one machine
+            return "lab.user"
+        return n or self.primary
 
     def require_client(self, name: str = ""):
         key = self.resolve_view_name(name)
@@ -740,31 +742,39 @@ async def test_net_kernel_pin_refused_when_auto_fallback_off(tmp_path):
     assert dispatched == []
 
 
-async def test_net_bare_name_keeps_no_target_refusal(tmp_path):
-    """A bare name that resolves to the .kernel view behaves as today —
-    the fix-05 escape is scoped to explicit .kernel pins."""
+@pytest.mark.parametrize("both", [True, False])
+async def test_net_omitted_name_means_the_user_view(tmp_path, both):
+    """With no name= the .user view is called directly (the fix-05 escape
+    stays scoped to explicit .kernel pins); without one, no_target."""
     kern = AgentClient("127.0.0.1", 1, "t")
     user = AgentClient("127.0.0.1", 1, "t")
     kern.view_name, user.view_name = "lab.kernel", "lab.user"
-    kern.fallback, user.fallback = user, kern
+    kern.fallback, user.fallback = (user, kern) if both else (None, None)
     dispatched: list = []
 
-    async def kernel_list(request, metadata=None, timeout=None):  # noqa: ARG001
-        dispatched.append(1)
-        return _net_resp([])
+    for who, client in (("kernel", kern), ("user", user)):
+        async def lister(request, metadata=None, timeout=None,  # noqa: ARG001
+                         _who=who):
+            dispatched.append(_who)
+            return _net_resp([])
 
-    kernel_list._method = "/pry.Network/List"
-    kern.network = _Stub(List=kernel_list)
-    kern._stub_by_service = {"Network": _Stub(List=kernel_list)}
+        lister._method = "/pry.Network/List"
+        client.network = _Stub(List=lister)
+        client._stub_by_service = {"Network": _Stub(List=lister)}
 
-    ctx = _tool_ctx(tmp_path, _ToolSession(
-        {"lab.kernel": kern, "lab.user": user}))
+    views = {"lab.kernel": kern}
+    if both:
+        views["lab.user"] = user
+    ctx = _tool_ctx(tmp_path, _ToolSession(views))
     mcp = FastMCP("pry-fix05-net")
     net_tool.register(mcp, ctx)
     body = await _call_tool(mcp, "net_manage", {"action": "list"})
-    assert body.get("ok") is False
-    assert (body.get("error") or {}).get("kind") == "no_target"
-    assert dispatched == []
+    if both:
+        assert body.get("ok") is True, body
+        assert dispatched == ["user"]
+    else:
+        assert (body.get("error") or {}).get("kind") == "no_target", body
+        assert dispatched == []
 
 
 def test_kernel_pin_can_route_matrix():
@@ -849,3 +859,33 @@ async def test_svc_kernel_pin_guard_matrix(tmp_path):
                             {"action": "list", "name": "lab.kernel"})
     assert (body.get("error") or {}).get("kind") == "bad_arg"
     assert kern.calls == []
+
+
+async def test_rerouted_debug_events_reach_both_views():
+    """The agent hands each event to one reader. A '.user' reader that was
+    rerouted to the kernel agent took a third of a trace's hits with it."""
+    from pry.generated import pry_pb2 as pb
+    user, kern = _linked_clients()
+    pending = [pb.DebugEvent(seq=i, kind=pb.DebugEvent.BREAKPOINT_HW)
+               for i in range(1, 7)]
+
+    def absent(request, metadata=None, timeout=None):  # noqa: ARG001
+        return _StreamCall([], err=_FakeRpcError(
+            grpc.StatusCode.UNIMPLEMENTED, "no debugger"))
+
+    def take_two(request, metadata=None, timeout=None):  # noqa: ARG001
+        got, pending[:] = pending[:2], pending[2:]
+        return _StreamCall(got)
+
+    absent._method = take_two._method = "/pry.Debug/StreamEvents"
+    user.debug = _Stub(StreamEvents=absent)
+    kern.debug = _Stub(StreamEvents=take_two)
+    kern._stub_by_service = {"Debug": kern.debug}
+    _sub, queue = kern.bus.subscribe()
+    for reader in (kern, user, kern):
+        async for _ev in reader.debug_events():
+            pass
+    seen = [queue.get_nowait().data["seq"] for _ in range(queue.qsize())]
+    assert seen == [1, 2, 3, 4, 5, 6]
+    assert [e.data["seq"] for e in user.bus.recent] == [3, 4]
+    assert user.routed_services == {"Debug"} and not kern.routed_services

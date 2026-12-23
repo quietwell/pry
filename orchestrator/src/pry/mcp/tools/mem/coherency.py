@@ -31,7 +31,6 @@ from ..._coverage import coverage as _coverage
 from .._runtime.envelope import _list_envelope
 from .._runtime.response import _hexify_dict, _j
 
-
 _VALID_MODES = {"quick", "normal", "full"}
 
 
@@ -61,7 +60,7 @@ async def handle_coherency(ctx, c, *, pid: int, module: str,
         return _j({"ok": False, "kind": "bad_arg",
                    "error": "coherency: module= or module_base= is "
                             "required",
-                   "hint": "memory_manage(action='coherency', pid=1234, "
+                   "hint": "module_manage(action='coherency', pid=1234, "
                            "module='ntdll.dll')"})
     max_r = int(max_mismatch_ranges or 128)
     if max_r < 0:

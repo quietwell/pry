@@ -2,9 +2,9 @@
 
 Cases exercised:
 
-- run_powershell background=true routes through run_detached with the
-  same quoted-cmdline assembly as run_script and returns handle_id +
-  the detached_status/detached_tail hint
+- run_powershell background=true routes through run_detached as
+  -EncodedCommand and returns handle_id + the
+  detached_status/detached_tail hint
 - run_cmd / run_exe background=true take the same path
 - timeout_s wraps run_shell/run_detached in an orchestrator-side
   deadline — a slow call lands kind=deadline_exceeded with the
@@ -13,6 +13,7 @@ Cases exercised:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json as _json
 from typing import Any
 
@@ -193,11 +194,12 @@ async def test_run_powershell_background_detaches(
     assert body["background"] is True
     assert "detached_status" in body["hint"]
 
-    # Quoted-cmdline assembly: powershell.exe -NoProfile -Command <cmd>
+    # -EncodedCommand, not -Command: the quoted -Command form lost embedded
+    # quotes and runs of spaces.
     cmdline = fake.detached_calls[-1][0]
     assert cmdline.startswith('"powershell.exe"')
-    assert "-Command" in cmdline
-    assert "Get-Date" in cmdline
+    encoded = cmdline.split("-EncodedCommand ", 1)[1]
+    assert base64.b64decode(encoded).decode("utf-16-le").endswith("Get-Date")
 
 
 async def test_run_cmd_and_exe_background(tmp_path,

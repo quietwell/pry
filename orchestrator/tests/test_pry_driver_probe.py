@@ -20,7 +20,6 @@ from pry.mcp._pry_driver_probe import (
     probe_pry_driver,
 )
 
-
 # ---------------------------------------------------------------- Fake client --
 
 class _FakeClient:

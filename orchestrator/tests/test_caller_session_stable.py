@@ -25,6 +25,7 @@ import asyncio
 from typing import Any
 
 import pytest
+from _multi_fakes import _FakeRequest
 
 from pry.caller import (
     CLIENT_ID,
@@ -32,9 +33,6 @@ from pry.caller import (
     _client_endpoint,
     _resolve_client_id,
 )
-
-from _multi_fakes import _FakeRequest
-
 
 # --------------------------------------------------------------------------- #
 # _resolve_client_id — unit-level

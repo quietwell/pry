@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from test_thread_columns import _FakeClient, _build, _call
+from test_thread_columns import _build, _call, _FakeClient
 
 _NTDLL = 0x7FFE00000000
 _THREADS = [

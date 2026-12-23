@@ -425,6 +425,18 @@ class GhidraOpenCloseMixin:
                 return token
         return None
 
+    def forget_owner(self, owner: str) -> None:
+        """*owner*'s chat is over: hand its sessions to a co-owner, or leave
+        them open for whoever asks for the name next."""
+        for co in self._co_owners.values():
+            co.discard(owner)
+        for name, primary in self._sessions_owner.items():
+            if primary == owner:
+                co = self._co_owners.get(name) or set()
+                heir = min(co, default=None)
+                co.discard(heir)
+                self._sessions_owner[name] = heir
+
     async def close_database(
         self, name: str, save: bool = True,
         owner: str | None = None, force: bool = False,
@@ -520,7 +532,7 @@ class GhidraOpenCloseMixin:
     }
 
     # actions that don't map to a shim tool — handled entirely bridge-side
-    BRIDGE_ACTIONS = ("open_async", "open_status")
+    BRIDGE_ACTIONS = ("open_async", "open_status", "health")
 
     async def ghidra_manage(self, action: str, name: str | None = None,
                             args: dict[str, Any] | None = None,
@@ -538,6 +550,15 @@ class GhidraOpenCloseMixin:
                 raise GhidraBridgeError("ghidra_manage open_status requires 'name'")
             await self.ensure_started()
             return json.dumps(await self.open_status(name))
+        if action == "health":
+            # no backend tool for it: ask the shim for its tool list
+            alive = await self.refresh_tools()
+            out: dict[str, Any] = {
+                "ok": alive, "shim_alive": alive, "tools": len(self._tools),
+                "sessions": sorted(self._sessions)}
+            if not alive:
+                out["error"] = "the shim did not answer tools/list"
+            return json.dumps(out)
         await self.ensure_started()
         if action == "open_async":
             path = call_args_early.pop("path", None)

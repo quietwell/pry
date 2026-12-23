@@ -171,6 +171,8 @@ class IdaLifecycleMixin:
                 shim_env["PRY_MCP_SPILL_DIR"] = str(
                     (self.artifacts_dir / "spill").resolve()
                 )
+                if self.cfg.scratchpad_dir:
+                    shim_env["PRY_SCRATCHPAD_DIR"] = self.cfg.scratchpad_dir
                 self._proc = await asyncio.create_subprocess_exec(
                     *self.cfg.command,
                     stdin=asyncio.subprocess.PIPE,

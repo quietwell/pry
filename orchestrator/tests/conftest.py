@@ -12,6 +12,8 @@ them on explicitly (and patch the resolver).
 """
 from __future__ import annotations
 
+import tempfile
+
 import pytest
 
 
@@ -20,6 +22,16 @@ def _endpoint_heal_off_by_default(monkeypatch):
     monkeypatch.setenv("PRY_NAME_RESOLVE", "0")
     monkeypatch.setenv("PRY_LINK_HEAL", "0")
     yield
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _temp_files_in_tmp(tmp_path_factory):
+    """What the code under test leaves in the temp folder goes away with
+    pytest's own files instead of piling up in the real one."""
+    previous = tempfile.tempdir
+    tempfile.tempdir = str(tmp_path_factory.mktemp("temp"))
+    yield
+    tempfile.tempdir = previous
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -33,6 +45,7 @@ def _audit_log_in_tmp(tmp_path_factory):
     base = tmp_path_factory.mktemp("audit")
     prev = os.environ.get("PRY_AUDIT_BASE_DIR")
     os.environ["PRY_AUDIT_BASE_DIR"] = str(base)
+    os.environ["PRY_SCRATCHPAD_DIR"] = str(tmp_path_factory.mktemp("scratchpad"))
     yield
     if prev is None:
         os.environ.pop("PRY_AUDIT_BASE_DIR", None)

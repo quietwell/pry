@@ -22,11 +22,12 @@ from __future__ import annotations
 
 import json as _json
 
+from .._envelope import envelope_err as _envelope_err
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
-from .mem import _MEMORY_ACTIONS_MASTER  # action enum shared with the internal memory_manage dispatcher
-from .._envelope import envelope_err as _envelope_err
-
+from .mem import (
+    _MEMORY_ACTIONS_MASTER,  # action enum shared with the internal memory_manage dispatcher
+)
 
 # ``_MOVED_VERBS`` lists the verbs that used to be reachable through
 # ``memory_manage`` but have a canonical home elsewhere. Calls with one
@@ -102,17 +103,14 @@ def register(mcp, ctx: Context) -> None:
         action: Annotated[str, Field(json_schema_extra={"enum": MEMORY_ACTIONS})],
         pid: int = 0, address: int | str = 0, size: int = 0,
         data_hex: str = "", space: str = "user", protect: int = 0,
-        kernel: bool = False, pattern_hex: str = "", mask: str = "",
+        pattern_hex: str = "", mask: str = "",
         pattern: str = "", base: int | str = 0, max_results: int = 64,
         want_names: bool = False, module: str = "",
         filter: Any = "",
-        name_regex: str = "",
-        name_glob: str = "",
-        path_contains: str = "",
         compact: bool = False,
         summary: bool = False,
         fields: list[str] | None = None,
-        want_blocks: bool = False, max_blocks: int = 0,
+        level: str = "",
         allow_fault: bool = False, allow_map_write: bool = False,
         allow_mmio: bool = False,
         partial: bool = False,
@@ -146,13 +144,8 @@ def register(mcp, ctx: Context) -> None:
         resolve_physical: bool = False,
         min_len: int = 5,
         buckets: int = 64,
-        entropy: bool = False,
         path: str = "",
-        depth: int = 1,
-        all_cpus: bool = False,
         sections: str = "",
-        with_cmdline: bool = False,
-        with_context: bool = False,
         offsets: list[int] | None = None,
         terminal_size: int = 0,
         expect_ascii: bool = False,
@@ -160,18 +153,11 @@ def register(mcp, ctx: Context) -> None:
         expect_module: str = "",
         needles: list[str] | None = None,
         scopes: list[str] | None = None,
-        enrich_tags: bool = True,
-        kinds: list[str] | None = None,
-        regex: bool = False,
-        want_object_names: bool = True,
-        concurrency: int = 8,
         mode: str = "poll",
         access: str = "write",
         tid: int = 0,
         slot: int = 0xFF,
         preempt_ok: bool = False,
-        verify_signatures: bool = False,
-        force_recheck: bool = False,
         # --- Wave 1 Phase A: region filter for pattern_scan / scan_start ---
         writable: bool = False,
         executable: bool = False,
@@ -212,10 +198,8 @@ def register(mcp, ctx: Context) -> None:
         window_size: int = 0,
         shared_ptr_min_vote: int = 0,
         min_instances_for_class: int = 0,
-        # --- HeapAttrib (batched VA -> heap alloc) ---
-        vas: list[int] | None = None,
-        refresh: bool = False,
-        va: int | str = 0,
+        # --- heap_attrib: the addresses to attribute ---
+        vas: list[int | str] | None = None,
         # --- action='inject' ---
         # The blob comes from data_hex= (inline) or sha256= (a stored
         # artifact); it must be POSITION-INDEPENDENT. entry_offset is
@@ -232,11 +216,9 @@ def register(mcp, ctx: Context) -> None:
         force: bool = False,
         name: str = "",
     ) -> str:
-        """Canonical memory R/W, allocator, scan + forensics surface.
-        ``name='user'`` routes through the usermode umagent view (no
-        driver); ``kernel=True`` is a legacy alias for ``space='kernel'``.
-        Addresses accept int, '0x…' or 'module+offset'. Per-verb
-        help: ``memory_manage(action='actions', verb='<verb>')``."""
+        """Memory R/W, allocator, scans + forensics. name='user' = the
+        driver-free view. Optional settings go in options={...}; per-verb
+        help with their meaning: action='actions', verb='<verb>'."""
         # Hard-cut on the moved forwarders: verbs that have a canonical
         # home elsewhere no longer reach the internal dispatcher via
         # ``memory_manage``. Return a ``kind='moved'`` envelope naming
@@ -247,9 +229,6 @@ def register(mcp, ctx: Context) -> None:
                                replacement["tool"], replacement["action"],
                                replacement.get("note", ""), emit=True)
 
-        # heap_info is wired via the dispatcher below; keep the user-space
-        # narrowing check here since the segment-heap decoder is user-mode
-        # only.
         def _space_err(verb: str, msg: str) -> str:
             env = _envelope_err(msg, tool="memory_manage", action=verb)
             # envelope_err lets the classifier guess ``kind`` from the
@@ -257,15 +236,8 @@ def register(mcp, ctx: Context) -> None:
             env["error"]["kind"] = "bad_arg"
             return _j(env)
 
-        if action == "heap_info" and space not in ("", "user"):
-            return _space_err(
-                action,
-                "memory_manage.heap_info: space must be 'user' "
-                "(segment heap is user-mode) — drop space= or pass "
-                "space='user'")
-
         # Space narrowing: brief §5.3 restricts vad / heaps to user.
-        if action in ("vad", "regions", "heaps") and space not in ("", "user"):
+        if action in ("vad", "regions", "heaps", "heap_info") and space not in ("", "user"):
             return _space_err(
                 action,
                 f"memory_manage.{action}: space must be 'user' (VAD / region / "
@@ -282,12 +254,11 @@ def register(mcp, ctx: Context) -> None:
         res = await _MEMORY_MANAGE_FN(
             action=action, pid=pid, address=address, size=size,
             data_hex=data_hex, space=space, protect=protect,
-            kernel=kernel, pattern_hex=pattern_hex, mask=mask,
+            pattern_hex=pattern_hex, mask=mask,
             pattern=pattern, base=base, max_results=max_results,
             want_names=want_names, module=module, filter=filter,
-            name_regex=name_regex, name_glob=name_glob,
-            path_contains=path_contains, compact=compact, summary=summary,
-            fields=fields, want_blocks=want_blocks, max_blocks=max_blocks,
+            compact=compact, summary=summary,
+            fields=fields, level=level,
             allow_fault=allow_fault, allow_map_write=allow_map_write,
             allow_mmio=allow_mmio, partial=partial, timeout_s=timeout_s,
             value=value, bytes_hex=bytes_hex, arch=arch, syntax=syntax,
@@ -298,17 +269,12 @@ def register(mcp, ctx: Context) -> None:
             include_ascii=include_ascii, hash=hash,
             compare_hash=compare_hash, from_va=from_va,
             resolve_physical=resolve_physical, min_len=min_len,
-            buckets=buckets, entropy=entropy, path=path, depth=depth,
-            all_cpus=all_cpus, sections=sections,
-            with_cmdline=with_cmdline, with_context=with_context,
+            buckets=buckets, path=path, sections=sections,
             offsets=offsets, terminal_size=terminal_size,
             expect_ascii=expect_ascii, expect_nonzero=expect_nonzero,
             expect_module=expect_module, needles=needles, scopes=scopes,
-            enrich_tags=enrich_tags, kinds=kinds, regex=regex,
-            want_object_names=want_object_names, concurrency=concurrency,
             mode=mode, access=access, tid=tid, slot=slot,
-            preempt_ok=preempt_ok, verify_signatures=verify_signatures,
-            force_recheck=force_recheck,
+            preempt_ok=preempt_ok,
             writable=writable, executable=executable, cow=cow,
             include_guarded=include_guarded, mem_types=mem_types,
             scope=scope,
@@ -332,8 +298,7 @@ def register(mcp, ctx: Context) -> None:
             window_size=window_size,
             shared_ptr_min_vote=shared_ptr_min_vote,
             min_instances_for_class=min_instances_for_class,
-            # Wave 3 P2: HeapAttrib kwargs forwarded through.
-            vas=vas, refresh=refresh, va=va,
+            vas=vas,
             # action='inject' kwargs forwarded through.
             sha256=sha256, entry_offset=entry_offset, arg=arg,
             timeout_ms=timeout_ms, kill_on_timeout=kill_on_timeout,

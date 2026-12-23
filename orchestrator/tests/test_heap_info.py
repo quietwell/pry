@@ -1,170 +1,223 @@
-"""memory_manage(action='heap_info') segment-heap.
+"""``memory_manage(action='heap_info')`` over synthetic target memory: what each
+level answers, and what it says when a heap cannot be read whole.
 
-Covers:
-
-* ``space='kernel'`` refused with ``kind='bad_arg'`` (segment heaps are
-  user-space-only — slice doc §Feature 7);
-* ``pid=0`` refused with ``kind='bad_arg'``;
-* happy path returns a scaffolded row set with ``coverage='partial'`` +
-  hint='dyn_data_wave_3_pending' (Wave 3 dyn-data not yet shipped);
-* PPL asymmetry: umagent-view ``access_denied`` surfaces the operator
-  hint about using the agent/driver view;
-* agent_version fallthrough on older bindings.
+The memory is that of ``mem/test_heap_attrib.py``: one hand-built NT heap.
+``mem/test_heap_info_real.py`` lists real heaps.
 """
 from __future__ import annotations
 
 import asyncio
-import json as _json
+import json
 
-from pry.caller import CLIENT_ID
-from pry.clients import ClientRegistry
-from pry.config import PryConfig, TargetConfig
-from pry.findings import FindingsLedger
-from pry.ida_bridge import IdaBridge, IdaConfigLite
-from pry.leases import LeaseManager
-from pry.mcp.tools import Context, build_server
-from pry.ownership import OwnershipRegistry
-from pry.session import Session
+import pytest
 
+from mem.test_heap_attrib import (
+    A,
+    B,
+    BUSY,
+    D,
+    E,
+    HEAP,
+    PAGE,
+    UNCOMMITTED,
+    VIRTUAL,
+    Client,
+    Ctx,
+    entry,
+    heap_list,
+    mem,  # noqa: F401  (fixture)
+    refusal,
+    rows,
+)
+from mem.test_review_memory import env  # noqa: F401  (fixture: a real dispatcher)
+from pry.mcp.tools.mem import heap_info, heap_open
 
-class _FakeClient:
-    def __init__(self, response) -> None:
-        self._response = response
-        self.calls: list[dict] = []
-        self.last_op_ts = 0.0
-        self.last_seen_ts = 0.0
-        self.connected_ts = 0.0
-        self.endpoint = "lab:50051"
-
-    async def mem_heap_info(self, pid: int, *,
-                            heap_filter: int = 0,
-                            include_segments: bool = False,
-                            include_lfh_buckets: bool = False) -> dict:
-        self.calls.append({"pid": pid, "heap_filter": heap_filter,
-                           "include_segments": include_segments,
-                           "include_lfh_buckets": include_lfh_buckets})
-        if isinstance(self._response, Exception):
-            raise self._response
-        return dict(self._response)
-
-    async def mem_modules(self, pid: int, kernel: bool):
-        return []
-
-    def recent_ops(self, n: int) -> list[dict]:
-        return []
+TEB, PEB = 0x50000000, 0x50010000
+OTHER = 0x60000000          # listed as a heap, but nothing a heap starts with
 
 
-async def _build(tmp_path, monkeypatch, *, client: _FakeClient | None = None,
-                 view: str = "user"):
-    async def _noop(host, p, timeout_s: float = 3.0):
-        return None
+class Process(Client):
+    """A view that also lists threads, the way to the PEB."""
 
-    monkeypatch.setattr("pry.session._probe_tcp", _noop)
-    cfg = PryConfig()
-    cfg.security.authorized_targets = ["127.0.0.0/8"]
-    cfg.target = TargetConfig(host="127.0.0.1", port=50051)
-    cfg.artifacts.dir = str(tmp_path / "artifacts")
-    (tmp_path / "artifacts").mkdir(parents=True, exist_ok=True)
-    session = Session(cfg)
-    if client is not None:
-        session.require_client = lambda _name="", _c=client: _c  # type: ignore[assignment]
-        session.view_kind_of = lambda _name="", _k=view: view  # type: ignore[assignment]
-    ledger = FindingsLedger(tmp_path / "artifacts" / "findings.db")
-    bridge = IdaBridge(IdaConfigLite.from_config(cfg.ida),
-                       tmp_path / "artifacts")
-    clients_reg = ClientRegistry()
-    ctx = Context(cfg=cfg, session=session, ledger=ledger, bridge=bridge,
-                  clients=clients_reg,
-                  leases=LeaseManager(
-                      publish_event=lambda ev: asyncio.create_task(
-                          clients_reg.publish(ev))),
-                  ownership=OwnershipRegistry())
-    return ctx, build_server(ctx)
+    def __init__(self, mem, teb: int = 0, **kw) -> None:  # noqa: F811
+        super().__init__(mem, **kw)
+        self.teb = teb
+
+    async def thread_list(self, pid=0, **_kw):
+        return {"threads": [{"tid": 1, "teb": self.teb}] if self.teb else []}
 
 
-async def _call(server, args) -> dict:
-    token = CLIENT_ID.set("peer-heap")
-    try:
-        result = await server.call_tool("memory_manage", args)
-    finally:
-        CLIENT_ID.reset(token)
-    body = getattr(result, "structured_content", None)
-    if body is None:
-        text = result.content[0].text if result.content else ""
-        body = _json.loads(text) if text else {}
-    if not isinstance(body, dict):
-        return body
-    merged: dict = {}
-    if isinstance(body.get("data"), dict):
-        merged.update(body["data"])
-    if isinstance(body.get("error"), dict):
-        for k, v in body["error"].items():
-            merged.setdefault(k, v)
-    merged.setdefault("ok", body.get("ok"))
-    err = body.get("error")
-    if isinstance(err, dict) and "kind" in err:
-        merged["kind"] = err["kind"]
-    else:
-        merged.setdefault("kind", body.get("kind"))
-    if isinstance(body.get("coverage"), dict):
-        merged.setdefault("coverage", body["coverage"])
-    if body.get("hint"):
-        merged.setdefault("hint", body["hint"])
-    return merged
+def ask(client, ctx=None, **kw) -> dict:
+    return json.loads(asyncio.run(heap_info.handle_heap_info(
+        ctx or Ctx(), client, pid=kw.pop("pid", 4321), **kw)))
 
 
-async def test_heap_info_rejects_kernel_space(tmp_path, monkeypatch):
-    client = _FakeClient({})
-    _ctx, server = await _build(tmp_path, monkeypatch, client=client)
-    body = await _call(server, {"action": "heap_info", "pid": 1234,
-                                 "space": "kernel", "name": "user"})
-    assert body.get("ok") is False
-    assert body.get("kind") == "bad_arg"
-    assert "user" in str(body.get("error") or "")
+def test_a_row_per_heap(mem) -> None:  # noqa: F811
+    mem.put(HEAP + 0x50, "I", 1)                       # one uncommitted page
+    mem.put(HEAP + 0x238 + 0x68, "Q", 0x800)           # given back inside a free block
+    mem.write(TEB, bytes(PAGE))
+    mem.put(TEB + 0x60, "Q", PEB)
+    mem.write(PEB, bytes(PAGE))
+    mem.put(PEB + 0x30, "Q", HEAP)
+    body = ask(Process(mem, teb=TEB))
+    assert rows(body) == [{
+        "heap": hex(HEAP), "heap_type": "nt", "default": True, "executable": False,
+        "segments": 1, "large_blocks": 1,
+        "committed": 3 * PAGE + 0x1000 - 0x800, "reserved": 4 * PAGE + 0x2000}]
+    assert body["coverage"]["status"] == "complete"
+    (row,) = rows(ask(Process(mem)))
+    assert "default" not in row                        # not known is not False
 
 
-async def test_heap_info_rejects_pid_zero(tmp_path, monkeypatch):
-    client = _FakeClient({})
-    _ctx, server = await _build(tmp_path, monkeypatch, client=client)
-    body = await _call(server, {"action": "heap_info", "pid": 0,
-                                 "name": "user"})
-    assert body.get("ok") is False
-    assert body.get("kind") == "bad_arg"
+def test_the_memory_of_each_heap(mem) -> None:  # noqa: F811
+    assert rows(ask(Process(mem), level="segments")) == [
+        {"heap": hex(HEAP), "heap_type": "nt", "kind": "segment", "base": hex(HEAP),
+         "size": 4 * PAGE},
+        {"heap": hex(HEAP), "heap_type": "nt", "kind": "virtual", "base": hex(VIRTUAL),
+         "size": 0x2000}]
 
 
-async def test_heap_info_happy_scaffold(tmp_path, monkeypatch):
-    client = _FakeClient({
-        "ok": True, "heaps": [],
-        "coverage": "partial", "hint": "dyn_data_wave_3_pending",
-    })
-    _ctx, server = await _build(tmp_path, monkeypatch, client=client)
-    body = await _call(server, {"action": "heap_info", "pid": 1234,
-                                 "name": "user"})
-    assert body.get("ok") is True, body
+def test_every_block_is_listed_once(mem) -> None:  # noqa: F811
+    body = ask(Process(mem), level="blocks")
+    got = [(r["state"], r["via"], int(r["block"], 0), r["block_size"],
+            int(r.get("user_base", "0"), 0), r.get("user_size")) for r in rows(body)]
+    assert got == [                     # and not C, the heap manager's own block
+        ("busy", "backend", A, 0x40, A + 16, 0x30),
+        ("free", "backend", B, 0x40, 0, None),
+        ("busy", "backend", D, UNCOMMITTED - D, D + 16, UNCOMMITTED - D - 0x10),
+        ("busy", "backend", E, 0x100, E + 16, 0xE0),
+        ("busy", "virtual", VIRTUAL, 0x1000, VIRTUAL + 0x40, 0xF00)]
+    assert body["data"]["totals"] == {
+        "busy": 4, "busy_bytes": 0x30 + UNCOMMITTED - D - 0x10 + 0xE0 + 0xF00,
+        "free": 1, "free_bytes": 0x40}
+
+
+def test_blocks_counted_by_size(mem) -> None:  # noqa: F811
+    entry(mem, B, 0x40, BUSY, unused=0x10)              # a second one like A
+    body = ask(Process(mem), level="sizes")
+    counted = [(r["state"], r["size"], r["count"], r["bytes"]) for r in rows(body)]
+    assert ("busy", 0x30, 2, 0x60) in counted
+    assert [r[3] for r in counted] == sorted((r[3] for r in counted), reverse=True)
+
+
+def test_the_mark_at_the_end_of_committed_memory_is_no_block(mem) -> None:  # noqa: F811
+    """Windows closes each committed run with a busy entry of 0x40 bytes, 3 of
+    them unused. A program's block always has its header, 8 bytes, unused."""
+    entry(mem, D, UNCOMMITTED - D - 0x40, BUSY, unused=0x10)
+    entry(mem, UNCOMMITTED - 0x40, 0x40, BUSY, unused=3)
+    blocks = {int(r["block"], 0) for r in rows(ask(Process(mem), level="blocks"))}
+    assert blocks == {A, B, D, E, VIRTUAL}
+
+
+def test_one_heap(mem) -> None:  # noqa: F811
+    mem.write(OTHER, bytes(PAGE))
+    heap_list(mem, [HEAP, OTHER])
+    body = ask(Process(mem), base=HEAP)
+    assert [r["heap"] for r in rows(body)] == [hex(HEAP)]
+    assert body["coverage"]["status"] == "complete"     # the other was not asked about
+    body = refusal(ask(Process(mem), base=HEAP + 0x40), "heap_not_found")
+    assert hex(HEAP) in body["hint"] and "heap_attrib" in body["hint"]
+
+
+def test_a_heap_that_cannot_be_read(mem) -> None:  # noqa: F811
+    mem.write(OTHER, bytes(PAGE))
+    heap_list(mem, [HEAP, OTHER])
+    body = ask(Process(mem))
+    good, bad = rows(body)
+    assert "problem" not in good
+    assert (bad["heap_type"], bad["problem"]) == ("unknown", "unknown_heap_type")
+    assert body["coverage"] == {"scope": "heap-info", "status": "partial",
+                                "limits": ["unknown_heap_type"]}
+
+
+def test_a_walk_that_breaks_off_keeps_what_it_reached(mem) -> None:  # noqa: F811
+    mem.put(D + 8, "Q", 0x1234567890ABCDEF)             # no header of this heap
+    body = ask(Process(mem), level="blocks")
+    assert [int(r["block"], 0) for r in rows(body)] == [A, B, VIRTUAL]
     assert body["coverage"]["status"] == "partial"
-    assert "dyn_data_wave_3_pending" in body["coverage"]["limits"]
-    assert client.calls == [{"pid": 1234, "heap_filter": 0,
-                             "include_segments": False,
-                             "include_lfh_buckets": False}]
+    assert body["coverage"]["limits"] == ["heap_changing"]
+    assert "call again" in body["data"]["hint"]
 
 
-async def test_heap_info_ppl_access_denied_hint(tmp_path, monkeypatch):
-    client = _FakeClient(RuntimeError("ACCESS_DENIED on OpenProcess"))
-    _ctx, server = await _build(tmp_path, monkeypatch, client=client,
-                                 view="user")
-    body = await _call(server, {"action": "heap_info", "pid": 4,
-                                 "name": "user"})
-    assert body.get("ok") is False
-    assert body.get("kind") == "access_denied"
-    assert "agent/driver view" in str(body.get("hint") or "")
+def test_blocks_that_change_during_the_walk_are_read_again(mem) -> None:  # noqa: F811
+    """The header of D is caught half-written once: only that stretch is read
+    again, and nothing is listed twice."""
+
+    class Torn(Process):
+        seen = 0
+
+        async def mem_read(self, pid, address, size, space="user", timeout=None):
+            data = await super().mem_read(pid, address, size, space, timeout)
+            at = D + 8 - address
+            if 0 <= at < size:
+                self.seen += 1
+                if self.seen == 2:      # the first look finds the heap, this one walks it
+                    data = data[:at] + bytes(8) + data[at + 8:]
+            return data
+
+    client = Torn(mem)
+    body = ask(client, level="blocks")
+    assert client.seen == 3 and body["coverage"]["status"] == "complete"
+    assert [int(r["block"], 0) for r in rows(body)] == [A, B, D, E, VIRTUAL]
 
 
-async def test_heap_info_agent_version(tmp_path, monkeypatch):
-    client = _FakeClient({"ok": False, "kind": "agent_version",
-                           "error": "heap_info: older agent"})
-    _ctx, server = await _build(tmp_path, monkeypatch, client=client)
-    body = await _call(server, {"action": "heap_info", "pid": 1234,
-                                 "name": "user"})
-    assert body.get("ok") is False
-    assert body.get("kind") == "agent_version"
-    assert "rebuild" in str(body.get("hint") or "")
+def test_a_block_that_moved_between_two_reads(mem, monkeypatch) -> None:  # noqa: F811
+    """The stretch before the bad header is the one that is out of date: a
+    block there grew over the place where the walk looks for the next one."""
+    from pry.heap import inventory, nt
+    monkeypatch.setattr(nt, "_AHEAD", 0x800)               # a new stretch at the page end
+    monkeypatch.setattr(inventory, "_TRIES", 1)            # no second walk of it all
+    first = HEAP + 0x800
+    entry(mem, first, 0x800, BUSY, unused=0x10)            # up to the page's end
+    mem.write(HEAP + PAGE, bytes(PAGE))                    # no header there any more
+
+    class Moved(Process):
+        reads = 0
+
+        async def mem_read(self, pid, address, size, space="user", timeout=None):
+            data = await super().mem_read(pid, address, size, space, timeout)
+            if address <= first < address + size:
+                self.looks = getattr(self, "looks", 0) + 1
+                if self.looks == 2:       # after this read the block has grown
+                    entry(mem, first, 0x1800, BUSY, unused=0x10)
+            return data
+
+    body = ask(Moved(mem), level="blocks")
+    assert body["coverage"]["status"] == "complete", body["coverage"]
+    assert [(int(r["block"], 0), r["block_size"]) for r in rows(body)] == [
+        (first, 0x1800), (E, 0x100), (VIRTUAL, 0x1000)]
+
+
+def test_out_of_reading(mem, monkeypatch) -> None:  # noqa: F811
+    monkeypatch.setattr(heap_open, "MAX_BYTES", 3 * PAGE)
+    body = ask(Process(mem), level="blocks")
+    assert body["ok"] is True and body["coverage"]["status"] != "complete"
+    assert "read_budget" in body["coverage"]["limits"]
+    assert "base=" in body["data"]["hint"]
+
+
+@pytest.mark.parametrize("kw", [{"pid": 0}, {"level": "everything"}])
+def test_calls_that_make_no_sense(mem, kw) -> None:  # noqa: F811
+    client = Process(mem)
+    refusal(ask(client, **kw), "bad_arg")
+    assert client.reads == 0
+
+
+def test_a_32_bit_process(mem) -> None:  # noqa: F811
+    client = Process(mem)
+    client.modules = [*client.modules, {"name": "wow64.dll", "path": "", "base": 1}]
+    refusal(ask(client), "wow64_unsupported")
+
+
+async def test_the_call_as_a_client_makes_it(env, mem) -> None:  # noqa: F811
+    fake = Process(mem)
+    env.c.mem_modules, env.c.mem_read = fake.mem_modules, fake.mem_read
+    env.c.thread_list = fake.thread_list
+    body = await env.mem("heap_info", pid=4, base=hex(HEAP), options={"level": "blocks"},
+                         filter={"user_size": 0x30}, fields=["block", "user_size"])
+    assert rows(body) == [{"block": hex(A), "user_size": 0x30}]
+    assert not body.get("warnings"), body
+    (line,) = rows(await env.mem("heap_info", pid=4))
+    assert f"heap={HEAP:#x} heap_type=nt" in line
+    body = await env.mem("heap_info", pid=4, space="kernel")
+    assert body["error"]["kind"] == "bad_arg", body

@@ -21,7 +21,6 @@ if str(_ORCH_DIR) not in sys.path:
 
 from ida_shim_ergo import group_xrefs  # noqa: E402
 
-
 # --------------------------------------------------------------------------- #
 # Fixtures — synthetic raw xref rows.
 # --------------------------------------------------------------------------- #

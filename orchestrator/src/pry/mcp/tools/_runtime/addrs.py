@@ -32,7 +32,7 @@ def _enrich_win32(msg: str) -> str:
 def _addr(value: Any, name: str = "address") -> int:
     """Coerce an address from int OR hex/decimal string. Callers accept
     both because LLMs mistype 20-digit decimals — hex strings survive the
-    round-trip losslessly. Empty/zero -> 0.
+    round-trip losslessly. ``0x7ff60000+0x1c`` is added up. Empty/zero -> 0.
 
     Does NOT resolve `module+offset` notation — that needs a live client
     to look up module bases. Use `_addr_resolve` for the async version."""
@@ -50,6 +50,11 @@ def _addr(value: Any, name: str = "address") -> int:
                 "use _addr_resolve() (call site must go through memory_manage / "
                 "debug_manage / bp_manage which pass the client for lookup)")
         try:
+            if "+" in s:
+                parts = [p.strip() for p in s.split("+")]
+                if any(p[:1] in ("", "-") for p in parts):
+                    raise ValueError(s)
+                return sum(int(p, 0) for p in parts)
             return int(s, 16) if s.lower().startswith("0x") else int(s, 0)
         except ValueError as exc:
             raise ValueError(f"{name}: not a valid int or 0x-hex string: {value!r}") from exc
@@ -117,7 +122,7 @@ async def _addr_resolve(value: Any, client, *, kernel: bool = True,
                     f"{name}: resolving {value!r}: {last_err}") from last_err
             raise ValueError(
                 f"{name}: no exports found for {mod!r} "
-                f"(tried {candidates!r}; memory_manage(action='modules', "
+                f"(tried {candidates!r}; module_manage(action='list', "
                 f"filter=…) to browse)")
         want = exp.lower()
         for e in exports:
@@ -127,7 +132,7 @@ async def _addr_resolve(value: Any, client, *, kernel: bool = True,
         listed = ", ".join(str(e.get("name", "?")) for e in exports[:5])
         raise ValueError(
             f"{name}: export {exp!r} not found in {mod!r} "
-            f"(sample: {listed or 'none'}; memory_manage(action='exports', "
+            f"(sample: {listed or 'none'}; module_manage(action='exports', "
             f"module={mod!r}) to browse)")
     if "+" not in s:
         # Bare module name without `+offset` or `!export` — easy to send
@@ -160,7 +165,7 @@ async def _addr_resolve(value: Any, client, *, kernel: bool = True,
     raise ValueError(
         f"{name}: module {mod!r} not found in "
         f"{'kernel' if kernel else 'pid=' + str(pid) + ' user'} module list "
-        "(memory_manage(action='modules', filter=…) to browse; case-insensitive)")
+        "(module_manage(action='list', filter=…) to browse; case-insensitive)")
 
 
 __all__ = [

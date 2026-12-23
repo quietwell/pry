@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from pry.mcp.tools import token as _token_tool
-from pry.mcp.tools.token import TOKEN_ACTIONS, _TOKEN_ACTION_HELP
+from pry.mcp.tools.token import _TOKEN_ACTION_HELP, TOKEN_ACTIONS
 
 
 def _run(coro):

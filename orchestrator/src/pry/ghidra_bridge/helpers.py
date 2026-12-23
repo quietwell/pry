@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-
 # Allowed charset for a caller-supplied session `name` — same rule as the
 # IDA bridge (the program name lands inside the Ghidra project tree and
 # the backend's _safe_program_name uses the same charset).
@@ -65,4 +64,11 @@ def _classify_pdb(status: dict[str, Any]) -> str:
 # Actions that never route by MRU — identical semantics to the IDA bridge.
 _NON_SESSION_ACTIONS = frozenset({
     "open", "open_async", "open_status", "list", "schemas",
+    # the shim probe, and the job verbs, which address a job by id
+    "health", "job_status", "job_list", "job_cancel", "result",
+    "ghidra_job_status", "ghidra_job_list", "ghidra_job_cancel",
+    "ghidra_result",
 })
+
+# Routed by MRU when a session exists and passed through without one.
+_SESSION_OPTIONAL_ACTIONS = frozenset({"log", "ghidra_log"})

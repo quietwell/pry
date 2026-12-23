@@ -13,7 +13,6 @@ import pytest
 from pry import codegen as cg
 from pry.mcp import tools as mtools
 
-
 pytestmark = pytest.mark.skipif(
     not (cg.capstone_available() and cg.keystone_available()),
     reason="codegen extra not installed (pip install pry[codegen])",

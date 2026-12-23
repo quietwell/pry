@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import re
 import threading
 import weakref
@@ -46,8 +47,8 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
 # Files under artifacts/ that are never content-addressed artifacts and
 # change constantly (the ledger itself, write temps) — skip in the walk.
-_WALK_SKIP_SUFFIXES = (".tmp", ".db", ".db-wal", ".db-shm", ".db-journal",
-                       ".idx")
+_WALK_SKIP_SUFFIXES = (".tmp", ".partial", ".db", ".db-wal", ".db-shm",
+                       ".db-journal", ".idx")
 
 # path(str) -> (sha256, size, mtime). Written from worker threads too —
 # single dict ops are atomic under the GIL; compound updates hold _LOCK.
@@ -92,6 +93,81 @@ def listing_leaf(name: str) -> str:
     name), so a listing name joined onto the directory again repeats the directory. This is the
     last segment under Windows rules and nothing else is changed."""
     return PureWindowsPath(str(name or "").replace("/", "\\")).name
+
+
+def _move_no_clobber(src: Path, dst: Path) -> bool:
+    """Atomically rename *src* to *dst* unless *dst* exists (False)."""
+    try:
+        if os.name == "nt":
+            os.rename(src, dst)        # Windows rename never replaces
+        else:
+            os.link(src, dst)
+            os.unlink(src)
+    except FileExistsError:
+        return False
+    return True
+
+
+def publish_no_clobber(tmp: Path, names: list[str],
+                       digest: str) -> tuple[Path, bool]:
+    """Land the finished temp file *tmp* under the first of *names* (same
+    directory) that is free or already holds *digest*, never replacing
+    different bytes. Safe against concurrent writers. Returns
+    ``(final, reused)``; *reused* means the existing file was kept and
+    *tmp* discarded. Blocking."""
+    for name in names:
+        final = tmp.with_name(name)
+        if _move_no_clobber(tmp, final):
+            return final, False
+        if artifact_sha256(final) == digest:
+            tmp.unlink()
+            return final, True
+    raise FileExistsError(
+        f"every candidate name for {names[0]!r} holds different bytes")
+
+
+def dump_names(base: str, machine: str, pid: int, kernel: bool,
+               digest: str) -> list[str]:
+    """Names to try, in order, for a module dump that would land on
+    ``dumps/<base>``: the plain name, then
+    ``<stem>_<machine>_<pid<N>|kernel>_<sha8><ext>``. ``_`` never appears
+    in the machine part, so :func:`dump_candidates` cannot mistake a dump
+    of ``foo_bar.dll`` for one of ``foo.dll``."""
+    stem, ext = os.path.splitext(base)
+    box = re.sub(r"[^A-Za-z0-9.-]+", "-", machine or "").strip("-.") \
+        or "target"
+    who = "kernel" if kernel else f"pid{int(pid)}"
+    return [base] + [f"{stem}_{box}_{who}_{sha}{ext}"
+                     for sha in (digest[:8], digest)]
+
+
+def dump_candidates(dumps_dir: Path, module: str) -> list[tuple[Path, str]]:
+    """Every dump of *module* in *dumps_dir* (the plain name and the
+    :func:`dump_names` variants), newest first, as ``(path, plain_name)``.
+    Blocking."""
+    want = module.lower()
+    stem, ext = os.path.splitext(want)
+    variant = re.compile(
+        re.escape(stem) + r"_[a-z0-9.-]+_(?:pid\d+|kernel)_"
+        r"(?:[0-9a-f]{8}|[0-9a-f]{64})" + re.escape(ext))
+    found: list[tuple[float, bool, str, Path]] = []
+    try:
+        for f in dumps_dir.iterdir():
+            low = f.name.lower()
+            plain = low == want
+            if not plain and not variant.fullmatch(low):
+                continue
+            try:
+                if f.is_file():
+                    found.append((-f.stat().st_mtime, not plain, f.name, f))
+            except OSError:
+                continue
+    except OSError:
+        return []
+    out: list[tuple[Path, str]] = []
+    for _mtime, is_variant, name, f in sorted(found):
+        out.append((f, name[:len(stem)] + f.suffix if is_variant else name))
+    return out
 
 
 def note_artifact(path: str | Path, sha256: str, size: int = -1,
@@ -235,6 +311,33 @@ def resolve_artifact_path(cfg, raw: str) -> Path | None:
         return base
     cand = (base / Path(*rest)).resolve()
     return cand if any(r == cand or r in cand.parents for r in roots) else None
+
+
+def local_target(cfg, raw: str) -> Path | None:
+    """Where a verb writes when its caller names *raw*: an absolute path as it
+    is, a relative one under ``artifacts/``, which is where every other verb
+    looks for it. None when that leads out of there."""
+    p = Path(raw).expanduser()
+    return p if p.is_absolute() else resolve_artifact_path(cfg, raw)
+
+
+def local_file_target(cfg, raw: str, name: str) -> Path | None:
+    """:func:`local_target` for one file: a folder gets it under *name*."""
+    dest = local_target(cfg, raw)
+    if dest is not None and (raw.endswith(("/", "\\")) or dest.is_dir()):
+        dest = dest / safe_basename(name, default="download.bin")
+    return dest
+
+
+def local_source(cfg, raw: str) -> str:
+    """The orchestrator-side file a caller means by *raw*: a relative path is
+    one under ``artifacts/``, or else in the working directory."""
+    if not raw or Path(raw).is_absolute():
+        return raw
+    found = resolve_artifact_path(cfg, raw)
+    if found is None or Path(raw).is_file() and not found.is_file():
+        return raw
+    return str(found)
 
 
 def _contained(p: Path, roots: list[Path]) -> bool:

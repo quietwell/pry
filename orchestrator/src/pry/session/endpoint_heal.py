@@ -89,7 +89,8 @@ class SessionEndpointHealMixin:
                                   endpoint: str = "",
                                   scan_service_version: int = 0,
                                   pointer_map_version: int = 0,
-                                  dissect_version: int = 0) -> None: ...
+                                  dissect_version: int = 0
+                                  ) -> None: ...
 
     # ------------------------------------------------------------ wiring ----
 
@@ -720,8 +721,7 @@ class SessionEndpointHealMixin:
         }
         if real is not None:
             notice["boot_change"] = real["kind"]
-            self.pending_boot_notices[name] = {**real,
-                                               "source": "link_watch"}
+            self.pending_boot_notices[name]["source"] = "link_watch"
         self.pending_endpoint_notices[name] = notice
         _log.info("link failover: view %s moved %s -> %s:%s (%s)",
                   name, old_ep, host, port, src)

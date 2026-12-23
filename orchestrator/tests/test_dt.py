@@ -27,7 +27,6 @@ from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 _MEMBERS = [
     {"name": "Foo", "offset": 0x0, "size": 0x8,
      "type": "unsigned __int64"},

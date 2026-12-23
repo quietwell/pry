@@ -21,7 +21,7 @@ from pathlib import Path
 from .agent_client import AgentClient
 from .findings import FindingsLedger
 from .plugins import PluginError, load_meta, validate_params
-from .sdk import SymbolsApi, PrySDK
+from .sdk import PrySDK, SymbolsApi
 
 
 def _load_run_fn(plugin_dir: Path):

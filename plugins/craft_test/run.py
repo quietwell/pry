@@ -59,8 +59,7 @@ async def run(sdk, params: dict[str, Any]) -> dict[str, Any]:
     emu_summary = ""
     if do_emu:
         try:
-            session = sdk.emu.create(arch=arch, mode="shellcode",
-                                      engine=engine)
+            session = sdk.emu.create(arch=arch, engine=engine)
         except Exception as exc:
             return {"ok": False, "severity": "info",
                     "summary": f"emulator create failed: {exc}",

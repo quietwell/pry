@@ -15,8 +15,14 @@ import pytest
 
 from pry.config import TraceConfig
 from pry.trace.models import ALL_CLASSES
-from pry.trace.session import (TraceSessionManager, clamp_lease, parse_classes, parse_target,
-                               resolve_capture, resolve_classes)
+from pry.trace.session import (
+    TraceSessionManager,
+    clamp_lease,
+    parse_classes,
+    parse_target,
+    resolve_capture,
+    resolve_classes,
+)
 
 from .fake_trace import TraceHarness, ev
 

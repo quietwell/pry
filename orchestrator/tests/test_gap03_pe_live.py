@@ -19,8 +19,7 @@ from __future__ import annotations
 
 import pytest
 
-from pry.analysis.caves import (DEFAULT_FILL_BYTES, SectionSpan, pdata_gaps,
-                                scan_caves)
+from pry.analysis.caves import DEFAULT_FILL_BYTES, SectionSpan, pdata_gaps, scan_caves
 from pry.analysis.coherency import rollup
 
 SEC_X = 0x20000000
@@ -370,6 +369,7 @@ def _img(**kw):
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).parent))
     from _pefixture import TEXT_RVA, build_pe
+
     from pry.analysis import pe as _pe
     blob = build_pe(**kw)
     return blob, _pe.parse(blob, layout="file"), TEXT_RVA
@@ -377,6 +377,7 @@ def _img(**kw):
 
 def _run(action, blob, img, **kw):
     import json
+
     from pry.config import PryConfig
     from pry.mcp.tools.bin import _dispatch_bin
 

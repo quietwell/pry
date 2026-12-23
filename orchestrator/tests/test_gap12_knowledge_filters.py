@@ -324,20 +324,19 @@ async def test_search_selectors_filter_and_shape(tmp_path):
                                "module": "SteamService.dll"})
     assert hit["ok"] is True, hit
     assert hit["count"] >= 1
-    # Legacy key preserved for existing callers, and it is the ONLY copy
-    # of the rows (no duplicate `items` payload).
-    assert hit["hits"]
-    assert "items" not in hit
+    # The one copy of the rows, under the name every list uses.
+    assert hit["items"]
+    assert "hits" not in hit
     miss = await _call(server, {"action": "search", "q": "SteamService",
                                 "module": "d0.sys"})
     assert miss["count"] == 0, miss
     # ...and the shaping kwargs it used to ignore now work.
     shaped = await _call(server, {"action": "search", "q": "SteamService",
                                   "fields": ["ref_id", "module"]})
-    assert shaped["hits"]
+    assert shaped["items"]
     summ = await _call(server, {"action": "search", "q": "SteamService",
                                 "summary": True})
-    assert summ["hits"] == []
+    assert summ["items"] == []
     assert summ["summary"]["item_total"] >= 1
 
 
@@ -348,7 +347,7 @@ async def test_search_hits_carry_their_scope(tmp_path):
     _seed(ctx.ledger)
     body = await _call(server, {"action": "search", "q": "unsigned",
                                 "verbosity": "full"})
-    rows = [r for r in body["hits"] if isinstance(r, dict)]
+    rows = [r for r in body["items"] if isinstance(r, dict)]
     assert rows, body
     assert rows[0]["module"] == "SteamService.dll"
     assert rows[0]["artifact_sha"] == SHA_A
@@ -362,8 +361,8 @@ async def test_artifacts_module_resolves_like_alias(tmp_path):
                                 "module": "SteamService.dll"})
     assert body["ok"] is True, body
     assert body["count"] == 1
-    assert "items" not in body, "rows must not be carried twice"
-    assert body["artifacts"][0]["sha256"] == SHA_A
+    assert "artifacts" not in body, "rows must not be carried twice"
+    assert body["items"][0]["sha256"] == SHA_A
     assert body["warnings"] == []
 
 
@@ -371,14 +370,14 @@ async def test_artifacts_honours_paging_and_summary(tmp_path):
     ctx, server = await _server(tmp_path)
     _seed(ctx.ledger)
     first = await _call(server, {"action": "artifacts", "limit": 1})
-    assert len(first["artifacts"]) == 1
+    assert len(first["items"]) == 1
     second = await _call(server, {"action": "artifacts", "limit": 1,
                                   "offset": 1})
-    assert len(second["artifacts"]) == 1
-    assert (second["artifacts"][0]["sha256"]
-            != first["artifacts"][0]["sha256"])
+    assert len(second["items"]) == 1
+    assert (second["items"][0]["sha256"]
+            != first["items"][0]["sha256"])
     summ = await _call(server, {"action": "artifacts", "summary": True})
-    assert summ["artifacts"] == []
+    assert summ["items"] == []
     assert summ["summary"]["item_total"] == 2
 
 
@@ -405,14 +404,13 @@ async def test_evidence_list_honours_fields_and_summary(tmp_path):
 
 
 async def test_list_q_route_keeps_its_shape_and_filters(tmp_path):
-    """The q= route still says routed_to=search and still answers under
-    hits/count — and now honours module= too."""
+    """The q= route still says routed_to=search, answers rows like any
+    other list, and honours module= too."""
     ctx, server = await _server(tmp_path)
     _seed(ctx.ledger)
     body = await _call(server, {"action": "list", "q": "SteamService"})
     assert body["routed_to"] == "search"
-    assert body["hits"]
-    assert "items" not in body
+    assert body["items"]
     assert body["count"] >= 1
     scoped = await _call(server, {"action": "list", "q": "SteamService",
                                   "module": "d0.sys"})

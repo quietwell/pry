@@ -17,7 +17,6 @@ from src.pry.generated import pry_pb2 as pb  # noqa: E402
 from src.pry.generated import pry_pb2_grpc as pbg  # noqa: E402
 from src.pry.mcp.tools.mem import dissect as _mem_dissect  # noqa: E402
 
-
 # --------------------------------------------- Request shape -----------------
 
 def test_compare_request_fields_present():

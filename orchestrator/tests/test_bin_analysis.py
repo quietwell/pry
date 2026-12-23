@@ -5,13 +5,13 @@ Engine tests skip when capstone is absent (codegen extra).
 """
 from __future__ import annotations
 
+import json
 import struct
 
+import _pefixture as fx
 import pytest
 
-import _pefixture as fx
 from pry.analysis import caps, entropy, extract, hardening, pe, signatures
-
 
 # ---------------------------------------------------------------- PE parse --
 
@@ -236,3 +236,38 @@ class TestEngine:
         an2 = engine.analyze_image(engine.ImageView(img))
         fn2 = next(iter(an2.functions.values()))
         assert h1 == engine.body_hash(fn2)
+
+
+def test_a_cut_off_analysis_adds_to_the_limits_of_ioctl_surface() -> None:
+    _needs_capstone()
+    from pry import analysis
+    from pry.mcp.tools import bin_engine
+
+    class _Ctx:
+        class cfg:
+            @staticmethod
+            def mcp_max_items() -> int:
+                return 0
+
+    data = fx.build_pe(code=b"\x90" * 0x1FF)      # longer than the budget
+    out = bin_engine.dispatch(
+        _Ctx(), analysis, "ioctl_surface", data, pe.parse(data, layout="file"),
+        0, target="", func="", compare_path="", reachability="",
+        max_functions=0, max_instructions=8, limit=0, offset=0, fields=None,
+        filter="", summary=False, verbosity="full")
+    body = getattr(out, "structured_content", None) or out
+    body = json.loads(body) if isinstance(body, str) else body
+    assert body["coverage"]["status"] == "partial"
+    assert body["coverage"]["limits"] == ["no_dispatch_handler",
+                                          "instruction_budget"]
+    assert len(body["warnings"]) == 2
+
+
+def test_an_unknown_answer_does_not_become_partial() -> None:
+    from pry.mcp import _coverage
+    from pry.mcp.tools import bin_engine
+
+    out = bin_engine.label_partial({"coverage": _coverage.coverage(
+        "static-analysis", "unknown", "not_a_pe")}, insns=8)
+    assert out["coverage"]["status"] == "unknown"
+    assert out["coverage"]["limits"] == ["not_a_pe", "instruction_budget"]

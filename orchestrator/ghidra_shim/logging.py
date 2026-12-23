@@ -7,11 +7,23 @@ from __future__ import annotations
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 
 def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def scratch_dir() -> Path:
+    """Where log files go: the scratchpad folder the orchestrator names and
+    keeps small, else the temp folder."""
+    named = os.environ.get("PRY_SCRATCHPAD_DIR")
+    if not named:
+        return Path(tempfile.gettempdir())
+    folder = Path(named)
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
 def _tail_log(path: Path, lines: int = 20) -> str:

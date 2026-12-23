@@ -132,8 +132,8 @@ def _kernel_triage_dump(*, code: int = 0xE2,
             struct.pack_into("<Q", e, 0x00, nameoff)
             struct.pack_into("<Q", e, 0x38, base)
             struct.pack_into("<Q", e, 0x48, size)
-            struct.pack_into("<I", e, 0x80, 0xC817D5)     # TimeDateStamp
-            struct.pack_into("<I", e, 0x88, 0xD00D1E5)    # CheckSum
+            struct.pack_into("<I", e, 0x80, 0xD00D1E5)    # CheckSum
+            struct.pack_into("<I", e, 0x88, 0xC817D5)     # TimeDateStamp
             entries += e
         struct.pack_into("<I", tri, 0x30, dl_off)         # DriverListOffset
         struct.pack_into("<I", tri, 0x34, len(drivers))   # DriverCount

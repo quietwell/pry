@@ -23,7 +23,6 @@ from typing import Any, Awaitable, Callable
 
 import grpc
 
-
 # ---------------------------------------------------------------------------
 # Mapping tables — keep in sync with the plan's §4 Agent 5 bullet (E1).
 # ---------------------------------------------------------------------------

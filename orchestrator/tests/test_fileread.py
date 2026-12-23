@@ -261,6 +261,13 @@ async def test_download_recursive(tmp_path, monkeypatch) -> None:
     rels = sorted(d["path"] for d in body["downloaded"])
     assert rels == ["a.bin", "sub/b.bin"]
 
+    body = await _call(server, "file_manage", {
+        "action": "download", "remote_path": root, "recursive": True,
+        "local_path": "mine"})
+    dest = Path(ctx.cfg.artifacts_dir()) / "mine"
+    assert Path(body["dir"]) == dest.resolve(), body
+    assert (dest / "sub" / "b.bin").read_bytes() == b"BBBB"
+
 
 async def test_download_recursive_cap(tmp_path, monkeypatch) -> None:
     """More than 512 listed files -> capped flag + remaining count."""

@@ -16,7 +16,6 @@ from __future__ import annotations
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 
-
 DEVICE_ACTIONS = ["ioctl", "actions"]
 
 # Retired duplicates: the ETW inventory lives on event_manage.

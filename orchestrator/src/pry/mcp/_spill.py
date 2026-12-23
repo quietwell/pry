@@ -12,6 +12,9 @@ The caller retrieves spilled content via a new action on `file_manage`:
     file_manage(action="read_artifact", sha256=..., offset=..., length=...)
     file_manage(action="read_artifact", sha256=..., page=..., page_size=...)
 
+Those answers are never spilled themselves: they are cut to the budget
+(:func:`read_page`, :func:`fit_rows`) and carry the call for the rest.
+
 Content types:
     hex     — the field was a hex string, written as raw bytes (.bin)
     text    — the field was arbitrary text (.txt)
@@ -26,6 +29,7 @@ so `read_rows(page, page_size)` seeks in O(1).
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -34,7 +38,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +139,26 @@ def _tail_window(path: Path, total: int, *, tail_lines: int,
     return (total - scan) if scan < total else 0
 
 
+def _span(path: Path, total: int, *, offset: int, length: int,
+          tail_lines: int, tail_bytes: int) -> tuple[int, int, bool]:
+    """``(offset, length, is_tail)`` of the byte range a read asks for."""
+    tail_lines = max(0, int(tail_lines))
+    tail_bytes = max(0, int(tail_bytes))
+    want_tail = bool(tail_lines or tail_bytes)
+    if want_tail and int(offset or 0) > 0:
+        raise ValueError(
+            "read_slice: tail_lines/tail_bytes and offset are mutually "
+            "exclusive — pass one or the other")
+    if want_tail:
+        offset = _tail_window(path, total, tail_lines=tail_lines,
+                              tail_bytes=tail_bytes)
+        return offset, min(total - offset, _MAX_READ), True
+    offset = max(0, int(offset))
+    length = min(int(length) if length > 0 else total - offset,
+                 total - offset, _MAX_READ)
+    return offset, max(0, length), False
+
+
 def read_slice(sha256: str, spill_dir: Path,
                offset: int = 0, length: int = 0,
                *, path: Path | None = None,
@@ -154,26 +178,13 @@ def read_slice(sha256: str, spill_dir: Path,
     `path=` reads a resolved artifact file directly — the
     whole-store sha index (``_artifacts.find_artifact_by_sha``) finds
     dumps/ingested payloads that never passed through spill/."""
-    tail_lines = max(0, int(tail_lines))
-    tail_bytes = max(0, int(tail_bytes))
-    want_tail = bool(tail_lines or tail_bytes)
-    if want_tail and int(offset or 0) > 0:
-        raise ValueError(
-            "read_slice: tail_lines/tail_bytes and offset are mutually "
-            "exclusive — pass one or the other")
     if path is None:
         path = _resolve_by_sha(sha256, spill_dir)
         _touch(path)  # LRU: a read keeps the payload alive in the sweep
     total = path.stat().st_size
-
-    if want_tail:
-        offset = _tail_window(path, total, tail_lines=tail_lines,
-                              tail_bytes=tail_bytes)
-        length = min(total - offset, _MAX_READ)
-    else:
-        offset = max(0, int(offset))
-        length = min(int(length) if length > 0 else total - offset,
-                     total - offset, _MAX_READ)
+    offset, length, want_tail = _span(path, total, offset=offset,
+                                      length=length, tail_lines=tail_lines,
+                                      tail_bytes=tail_bytes)
 
     with path.open("rb") as f:
         f.seek(offset)
@@ -191,7 +202,7 @@ def read_slice(sha256: str, spill_dir: Path,
     if want_tail:
         result["tail"] = True
         result["from_offset"] = offset
-    if ct in ("text", "json", "jsonl", "listing"):
+    if ct in _TEXT_TYPES:
         text = data.decode("utf-8", errors="replace")
         result["text"] = text
         if want_tail:
@@ -202,10 +213,12 @@ def read_slice(sha256: str, spill_dir: Path,
 
 
 def read_rows(sha256: str, spill_dir: Path,
-              page: int = 0, page_size: int = 64) -> dict[str, Any]:
+              page: int = 0, page_size: int = 64,
+              offset: int = 0, tail: int = 0) -> dict[str, Any]:
     """Read a page of rows from a .jsonl spill using the .idx sidecar for
-    O(1) seek. Returns a dict with `items` and next-page metadata suitable
-    for envelope data."""
+    O(1) seek. ``offset`` > 0 is a row index and wins over ``page``;
+    ``tail`` > 0 reads the last that many rows instead. Returns a dict
+    with `items` and next-page metadata suitable for envelope data."""
     path = _resolve_by_sha(sha256, spill_dir)
     if path.suffix != ".jsonl":
         raise ValueError(
@@ -223,7 +236,11 @@ def read_rows(sha256: str, spill_dir: Path,
     total = len(offsets)
     page = max(0, int(page))
     page_size = max(1, min(int(page_size), 1000))
-    start = page * page_size
+    offset = max(0, int(offset))
+    start = offset or page * page_size
+    if tail:
+        page_size = max(1, min(int(tail), 1000))
+        start = max(0, total - page_size)
     end = min(start + page_size, total)
 
     items: list[dict] = []
@@ -241,14 +258,397 @@ def read_rows(sha256: str, spill_dir: Path,
         "sha256": sha256,
         "content_type": "jsonl",
         "items": items,
-        "page": page,
-        "page_size": page_size,
-        "item_count": len(items),
-        "item_total": total,
     }
-    if end < total:
+    if tail:
+        result["tail"] = True
+    elif not offset:
+        result["page"] = page
+    result.update(page_size=page_size, item_count=len(items),
+                  item_total=total, offset=start,
+                  next_offset=end if end < total else None)
+    if "page" in result and end < total:
         result["next_page"] = page + 1
     return result
+
+
+# ---------------------------------------------------------------------------
+# Public: read-back answers, cut to the budget instead of spilled
+# ---------------------------------------------------------------------------
+
+#: serialized size of a ``read_artifact`` byte page when no ``length=`` is sent
+PAGE_BYTES = 16 * 1024
+
+#: a row or line this small is never shortened: the envelope is what is over
+_KEEP_WHOLE = 256
+
+#: key under which a read-back handler leaves its cut in ``data``; ``_emit``
+#: calls it with the finished envelope and does not spill that answer
+FIT_KEY = "_fit"
+
+
+def _over(env: dict, budget: int) -> bool:
+    return budget > 0 and len(json.dumps(env, default=str)) > budget
+
+
+def fit_units(env: dict, budget: int, units: int,
+              render: Callable[[int], None], *, floor: int = 1) -> int:
+    """``render(k)`` writes k units of a page into ``env``. Leaves it at the
+    largest k <= ``units`` whose answer fits ``budget``, never below
+    ``floor`` (a page must advance), and returns that k. ``budget`` <= 0
+    keeps all of them."""
+    render(units)
+    if units <= floor or not _over(env, budget):
+        return units
+    low, high = floor, units - 1
+    while low < high:
+        mid = (low + high + 1) // 2
+        render(mid)
+        if _over(env, budget):
+            high = mid - 1
+        else:
+            low = mid
+    render(low)
+    return low
+
+
+def _shorten(value: Any, cap: int) -> Any:
+    if isinstance(value, str) and len(value) > cap + 24:
+        return f"{value[:cap]}...[{len(value) - cap} chars cut]"
+    if isinstance(value, dict):
+        return {k: _shorten(v, cap) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_shorten(v, cap) for v in value]
+    return value
+
+
+def fit_rows(env: dict, budget: int, key: str,
+             count: Callable[[int], None]) -> None:
+    """Cut the rows (or characters) under ``data[key]`` to ``budget``;
+    ``count(k)`` writes the counters and continuation for k of them. A row
+    over the budget on its own is shortened, never dropped."""
+    data = env["data"]
+    rows = data[key]
+
+    def render(k: int) -> None:
+        data[key] = rows[:k]
+        count(k)
+
+    k = fit_units(env, budget, len(rows), render)
+    if (k != 1 or isinstance(rows, str) or not _over(env, budget)
+            or len(json.dumps(rows[0], default=str)) <= _KEEP_WHOLE):
+        return
+    row = rows[0]
+    data["note"] = ("one row is over the response budget and was shortened; "
+                    "verbosity='raw' returns it whole")
+
+    def strings(cap: int) -> None:
+        data[key] = [_shorten(row, cap)]
+
+    fit_units(env, budget, budget, strings, floor=32)
+    if _over(env, budget):      # too many fields or elements for that
+        text = json.dumps(row, default=str)
+
+        def prefix(n: int) -> None:
+            data[key] = [{"cut_row": text[:n]}]
+
+        fit_units(env, budget, min(len(text), budget), prefix, floor=64)
+
+
+def _char_end(raw: bytes, n: int) -> int:
+    """``n`` moved back so ``raw[:n]`` does not end inside a UTF-8 character;
+    where that would leave nothing, forward to the end of that character."""
+    for i in range(n - 1, max(n - 4, -1), -1):
+        lead = raw[i]
+        if lead & 0xC0 == 0x80:
+            continue
+        need = (4 if lead >= 0xF0 else 3 if lead >= 0xE0
+                else 2 if lead >= 0xC0 else 1)
+        if i + need <= n:
+            break
+        if i:
+            return i
+        end = n
+        while end < min(need, len(raw)) and raw[end] & 0xC0 == 0x80:
+            end += 1
+        return end
+    return n
+
+
+def _tail_begin(raw: bytes, begin: int, *, cut: bool) -> int:
+    """Where a tail starting at ``raw[begin]`` really starts: on the next
+    line when it was cut mid-line, and never inside a UTF-8 character (a
+    tail shorter than the last character takes all of it)."""
+    if cut and raw[begin - 1:begin] != b"\n":
+        newline = raw.find(b"\n", begin, len(raw) - 1)
+        if newline >= 0:
+            return newline + 1
+    start, end = begin, min(begin + 3, len(raw))
+    while start < end and raw[start] & 0xC0 == 0x80:
+        start += 1
+    if start < len(raw):
+        return start
+    first = max(0, len(raw) - 4)
+    while begin > first and raw[begin] & 0xC0 == 0x80:
+        begin -= 1
+    return begin
+
+
+def _offer_next(env: dict, sha256: str, again: dict,
+                where: dict | None) -> None:
+    """Set (or drop) the ready-to-run call for the rest of an artifact."""
+    if where is None:
+        env.pop("next", None)
+        return
+    args = {"action": "read_artifact", "sha256": sha256, **where, **again}
+    env["next"] = {"page": {"tool": "file_manage", "action": "read_artifact",
+                            "args": args}}
+
+
+def _bytes_answer(sha256: str, path: Path, *, budget: int, offset: int,
+                  length: int, tail_lines: int, tail_bytes: int,
+                  again: dict) -> dict[str, Any]:
+    total = path.stat().st_size
+    asked = int(length)
+    offset, want, tail = _span(path, total, offset=offset, length=length,
+                               tail_lines=tail_lines, tail_bytes=tail_bytes)
+    ct = _content_type_from_ext(path.suffix)
+    is_text = ct in _TEXT_TYPES
+    field = "text" if is_text else "hex"
+    if asked > 0:
+        again = {"length": asked, **again}
+    elif budget > 0 and not tail:
+        budget = min(budget, PAGE_BYTES)
+    # a byte serializes to at least one character: no page outgrows the budget
+    units = min(want, budget) if budget > 0 else want
+    # both read a few bytes past the range: a tail before it (line start,
+    # start of its first character), a page after it (end of its last one)
+    base = max(0, total - units - 4) if tail else offset
+    with path.open("rb") as f:
+        f.seek(base)
+        raw = f.read(total - base if tail else units + 4)
+
+    result: dict[str, Any] = {
+        "sha256": sha256, "content_type": ct, "size": total,
+        "offset": offset, "length": 0, "next_offset": None,
+    }
+    if tail:
+        result.update(tail=True, from_offset=offset)
+
+    def fit(env: dict) -> None:
+        data = env["data"]
+
+        def render(n: int) -> None:
+            cut = n < want
+            if tail:
+                begin = len(raw) - n
+                if is_text:
+                    begin = _tail_begin(raw, begin, cut=cut)
+                chunk, start = raw[begin:], base + begin
+                data["from_offset"] = start
+            else:
+                end = (_char_end(raw, n)
+                       if is_text and offset + n < total else n)
+                chunk, start = raw[:end], offset
+            after = start + len(chunk)
+            data.update(offset=start, length=len(chunk),
+                        next_offset=after if after < total else None)
+            data[field] = (chunk.decode("utf-8", errors="replace")
+                           if is_text else chunk.hex())
+            if tail and is_text:
+                data["lines_returned"] = len(data[field].splitlines())
+            data.pop("note", None)
+            if cut and len(chunk) < want and (tail or asked > 0):
+                data["note"] = (
+                    "cut to the response budget: the requested tail starts "
+                    f"at offset={offset}" if tail else
+                    "cut to the response budget; next continues")
+            _offer_next(env, sha256, again,
+                        {"offset": after} if after < total else None)
+
+        fit_units(env, budget, units, render, floor=min(units, 64))
+
+    result[FIT_KEY] = fit
+    return result
+
+
+def _rows_answer(sha256: str, spill_dir: Path, *, budget: int, offset: int,
+                 page: int, page_size: int, again: dict,
+                 tail_lines: int = 0) -> dict[str, Any]:
+    result = read_rows(sha256, spill_dir, page=page, page_size=page_size,
+                       offset=offset, tail=tail_lines)
+    paged = "page" in result        # addressed by page, not by row offset
+    start, total = result["offset"], result["item_total"]
+    fetched = result["item_count"]
+    if result["page_size"] != 64:
+        again = {"page_size": result["page_size"], **again}
+
+    def fit(env: dict) -> None:
+        data = env["data"]
+
+        def count(k: int) -> None:
+            end = start + k
+            data["item_count"] = k
+            data["next_offset"] = end if end < total else None
+            data.pop("next_page", None)
+            if paged and k == fetched and end < total:
+                data["next_page"] = data["page"] + 1
+            data.pop("note", None)
+            if k < fetched:
+                data["note"] = (f"{k} of {fetched} rows fit the response "
+                                "budget; next continues")
+            _offer_next(env, sha256, again,
+                        {"offset": end} if end < total else None)
+
+        def count_tail(k: int) -> None:
+            data["items"] = data["items"][::-1]
+            data.update(item_count=k, offset=total - k, next_offset=None)
+            data.pop("note", None)
+            if k < fetched:
+                data["note"] = (
+                    f"the last {k} of {fetched} rows fit the response budget; "
+                    f"the earlier ones start at offset={start}")
+            env.pop("next", None)
+
+        if tail_lines:
+            # newest first while cutting, so what is dropped is the oldest
+            data["items"] = data["items"][::-1]
+            fit_rows(env, budget, "items", count_tail)
+        else:
+            fit_rows(env, budget, "items", count)
+
+    result[FIT_KEY] = fit
+    return result
+
+
+def _listing_answer(sha256: str, spill_dir: Path, *, budget: int,
+                    offset: int, page: int, page_size: int,
+                    again: dict, tail_lines: int = 0) -> dict[str, Any]:
+    result, lines, more = read_listing_page(sha256, spill_dir, page=page,
+                                        page_size=page_size, offset=offset,
+                                        tail=tail_lines)
+    paged = "page" in result
+    first = result["offset"]
+    if int(page_size) >= 1024:
+        again = {"page_size": result["page_size"], **again}
+
+    def fit(env: dict) -> None:
+        data = env["data"]
+
+        def render(k: int) -> None:
+            chunk = b"".join(lines[-k:] if tail_lines else lines[:k])
+            cut = k < len(lines)
+            if tail_lines:
+                start = first + len(lines) - k
+                data.update(text=chunk.decode("utf-8", errors="replace"),
+                            item_count=len(chunk), lines_returned=k,
+                            offset=start, next_offset=None)
+                data.pop("note", None)
+                if cut:
+                    data["note"] = (
+                        f"the last {k} of {len(lines)} lines fit the response "
+                        f"budget; the earlier ones start at offset={first}")
+                env.pop("next", None)
+                return
+            rest = cut or more
+            # a byte chunk ending mid-line has no line to resume from
+            on_line = cut or chunk.endswith(b"\n")
+            data.update(text=chunk.decode("utf-8", errors="replace"),
+                        item_count=len(chunk), lines_returned=k,
+                        next_offset=first + k if rest and on_line else None)
+            data.pop("next_page", None)
+            data.pop("note", None)
+            if cut:
+                data["note"] = (f"{k} of {len(lines)} lines fit the response "
+                                "budget; next continues")
+            elif more and paged:
+                data["next_page"] = data["page"] + 1
+            where = None
+            if rest:
+                where = ({"page": data["next_page"]} if "next_page" in data
+                         else {"offset": first + k})
+            _offer_next(env, sha256, again, where)
+
+        k = fit_units(env, budget, len(lines), render)
+        if not lines:
+            return
+        line = lines[-1] if tail_lines else lines[0]
+        if k != 1 or not _over(env, budget) or len(line) <= _KEEP_WHOLE:
+            return
+        data["note"] = ("one line is over the response budget and was "
+                        "shortened; verbosity='raw' returns it whole")
+
+        def prefix(n: int) -> None:
+            end = _char_end(line, n)
+            data["item_count"] = end
+            data["text"] = (line[:end].decode("utf-8", errors="replace")
+                            + f"...[{len(line) - end} bytes cut]\n")
+
+        fit_units(env, budget, min(len(line), budget), prefix, floor=64)
+
+    result[FIT_KEY] = fit
+    return result
+
+
+def _refuse_byte_args(rows: bool, *, offset: int, page: int, length: int,
+                      tail_lines: int, tail_bytes: int) -> None:
+    """:class:`ValueError` for what a row or line artifact cannot answer:
+    silently reading the first page instead looked like the answer."""
+    if int(length) > 0:
+        what = ".jsonl artifact is read by rows" if rows \
+            else ".listing artifact is read by lines"
+        raise ValueError(
+            f"read_artifact: length= counts bytes and a {what}: use "
+            "page_size= with offset=, or tail_lines=N")
+    if rows and int(tail_bytes) > 0:
+        raise ValueError(
+            "read_artifact: tail_bytes= would cut a .jsonl row in half: use "
+            "tail_lines=N for the last N rows")
+    if (int(tail_lines) > 0 or int(tail_bytes) > 0) \
+            and (int(offset) > 0 or int(page) > 0):
+        raise ValueError(
+            "read_artifact: tail_lines/tail_bytes and offset/page are "
+            "mutually exclusive: pass one or the other")
+
+
+def read_page(sha256: str, spill_dir: Path, *, budget: int,
+              offset: int = 0, length: int = 0,
+              tail_lines: int = 0, tail_bytes: int = 0,
+              page: int = 0, page_size: int = 64,
+              path: Path | None = None,
+              max_bytes: int = 0, verbosity: str = "normal") -> Any:
+    """The ``read_artifact`` answer for any artifact: ``data`` carrying
+    under :data:`FIT_KEY` the cut to the call's budget (``max_bytes``, else
+    ``budget``; <= 0 or ``verbosity='raw'`` cuts nothing). ``path=`` is a
+    store artifact outside spill/, read as bytes."""
+    again: dict[str, Any] = {}
+    if max_bytes:
+        again["max_bytes"] = budget = int(max_bytes)
+    if verbosity == "raw":
+        again["verbosity"] = "raw"
+        budget = -1
+    if path is None:
+        stem = sha256.lower()
+        listing = (spill_dir / f"{stem}.listing").exists()
+        rows = not listing and (spill_dir / f"{stem}.jsonl").exists()
+        if listing or rows:
+            _refuse_byte_args(rows, offset=offset, page=page, length=length,
+                              tail_lines=tail_lines, tail_bytes=tail_bytes)
+        # a listing is plain text, so a byte tail reads it like any other
+        if listing and not int(tail_bytes) > 0:
+            return _listing_answer(sha256, spill_dir, budget=budget,
+                                   offset=offset, page=page,
+                                   page_size=page_size, again=again,
+                                   tail_lines=max(0, int(tail_lines)))
+        if rows:
+            return _rows_answer(sha256, spill_dir, budget=budget,
+                                offset=offset, page=page,
+                                page_size=page_size, again=again,
+                                tail_lines=max(0, int(tail_lines)))
+        path = _resolve_by_sha(sha256, spill_dir)
+        _touch(path)
+    return _bytes_answer(sha256, path, budget=budget, offset=offset,
+                         length=length, tail_lines=tail_lines,
+                         tail_bytes=tail_bytes, again=again)
 
 
 # ---------------------------------------------------------------------------
@@ -337,13 +737,16 @@ def _evidence_after_spill(env: dict, *, data: Any,
         from .evidence import store as _ev_store
     except Exception:  # pragma: no cover — import safety
         return
+    # evidence_get counts characters of a string field, rows of a list
+    limit = 4096 if isinstance(data, dict) \
+        and isinstance(data.get(field), str) else 64
     block = env.get("evidence")
     if isinstance(block, dict) and block.get("evidence_id"):
         # Heavy tool already retained the complete record; just add the
         # continuation handle (the payload was NOT fully delivered inline).
         block.setdefault(
             "continuation",
-            _ev_store.continuation(str(block["evidence_id"])))
+            _ev_store.continuation(str(block["evidence_id"]), limit=limit))
         return
     if data is None:
         return
@@ -359,7 +762,7 @@ def _evidence_after_spill(env: dict, *, data: Any,
         # The inline payload was NOT fully delivered — the continuation
         # is mandatory for spill-path evidence (Task 3.3).
         ev_block["continuation"] = _ev_store.continuation(
-            str(ev_block["evidence_id"]))
+            str(ev_block["evidence_id"]), limit=limit)
         env["evidence"] = ev_block
     except Exception as exc:  # noqa: BLE001 — retention is best-effort
         log.warning("evidence retention after spill dropped: %s", exc)
@@ -379,6 +782,9 @@ def _resolve_by_sha(sha256: str, spill_dir: Path) -> Path:
     raise FileNotFoundError(
         f"no spilled artifact with sha256 {sha256[:12]}... in {spill_dir}"
     )
+
+
+_TEXT_TYPES = ("text", "json", "jsonl", "listing")
 
 
 def _content_type_from_ext(ext: str) -> str:
@@ -690,10 +1096,22 @@ def _mark_truncated(env: dict) -> None:
     summary["spilled"] = True
 
 
-def read_listing_page(sha256: str, spill_dir: Path,
-                      page: int = 0, page_size: int = 0) -> dict[str, Any]:
-    """Read a page of a ``.listing`` spill (from the L6 IDA disasm/decompile
-    fold) as a fixed-size byte chunk.
+def _char_start(raw: bytes, pos: int) -> int:
+    """``pos`` moved back to the start of the UTF-8 character it is in."""
+    for back in range(4):
+        at = pos - back
+        if at <= 0 or at >= len(raw) or raw[at] & 0xC0 != 0x80:
+            return max(0, at)
+    return pos
+
+
+def read_listing_page(sha256: str, spill_dir: Path, *, page: int = 0,
+                      page_size: int = 0, offset: int = 0, tail: int = 0
+                      ) -> tuple[dict[str, Any], list[bytes], bool]:
+    """``(metadata, lines, more_follows)`` of one page of a ``.listing``
+    spill (the IDA disasm / decompile fold): byte chunk ``page``, with
+    ``offset`` > 0 the lines from that index on, up to a chunk, or with
+    ``tail`` > 0 the last that many lines.
 
     Chunk size defaults to ``PRY_IDA_JOB_CHUNK_BYTES`` (24 KiB), the same
     unit the fold uses to grow the listing on disk. A caller-supplied
@@ -703,7 +1121,7 @@ def read_listing_page(sha256: str, spill_dir: Path,
     path = _resolve_by_sha(sha256, spill_dir)
     if path.suffix != ".listing":
         raise ValueError(
-            f"read_listing_page: artifact {sha256[:12]}... is not a "
+            f"read_artifact: {sha256[:12]}... is not a "
             f".listing spill (got {path.suffix}); use offset/length reads"
         )
     _touch(path)
@@ -723,33 +1141,44 @@ def read_listing_page(sha256: str, spill_dir: Path,
         default_chunk = 24000
 
     page = max(0, int(page))
+    offset = max(0, int(offset))
     ps = int(page_size)
     chunk = ps if ps >= 1024 else default_chunk
 
-    total = path.stat().st_size
-    item_total = (total + chunk - 1) // chunk if chunk > 0 else 0
-    start = page * chunk
-    end = min(start + chunk, total)
-    if start >= total:
-        blob = b""
+    raw = path.read_bytes()
+    total = len(raw)
+    if tail:
+        every = io.BytesIO(raw).readlines()
+        lines = every[-tail:]
+        first, more = len(every) - len(lines), False
+    elif offset:
+        rest = io.BytesIO(raw).readlines()[offset:]
+        size = count = 0
+        for line in rest:
+            if count and size + len(line) > chunk:
+                break
+            size += len(line)
+            count += 1
+        lines, first, more = rest[:count], offset, count < len(rest)
     else:
-        with path.open("rb") as f:
-            f.seek(start)
-            blob = f.read(end - start)
+        start = _char_start(raw, min(page * chunk, total))
+        end = _char_start(raw, min((page + 1) * chunk, total))
+        lines = io.BytesIO(raw[start:end]).readlines()
+        first, more = raw.count(b"\n", 0, start), end < total
 
     result: dict[str, Any] = {
         "sha256": sha256,
         "content_type": "listing",
         "size": total,
-        "page": page,
-        "page_size": chunk,
-        "item_count": len(blob),
-        "item_total": item_total,
-        "text": blob.decode("utf-8", errors="replace"),
     }
-    if end < total:
-        result["next_page"] = page + 1
-    return result
+    if tail:
+        result["tail"] = True
+    elif not offset:
+        result["page"] = page
+    result.update(page_size=chunk, item_count=sum(map(len, lines)),
+                  item_total=(total + chunk - 1) // chunk, offset=first,
+                  lines_returned=len(lines))
+    return result, lines, more
 
 
 def store_text(text: str, spill_dir: Path) -> dict[str, Any]:
@@ -779,5 +1208,8 @@ __all__ = [
     "read_slice",
     "read_rows",
     "read_listing_page",
+    "read_page",
+    "fit_rows",
+    "fit_units",
     "store_text",
 ]

@@ -46,6 +46,7 @@ class SessionConnectMixin:
         async def check_target_async(self, host: str | None = None) -> str: ...
         def _set_focus_entry(self, client_id: str, machine: str,
                              kind: str) -> None: ...
+        def clear_focus(self, client_id: str) -> bool: ...
         def _apply_client_policy(self, client: Any) -> None: ...
         def _observed_hosts_for(self, label: str) -> list[str]: ...
         def stop_boot_monitor(self, name: str | None = None) -> None: ...
@@ -65,6 +66,7 @@ class SessionConnectMixin:
         def machine_label(self, view_name: str) -> dict[str, Any]: ...
         def _label_for_host(self, host: str) -> str: ...
         def _reg(self) -> Any: ...
+        def boot_change_told(self, name: str) -> None: ...
         def note_boot_identity(self, name: str,
                                status: dict[str, Any]) -> dict[str, Any] | None: ...
         def note_machine_identity(self, view_name: str, *,
@@ -72,7 +74,8 @@ class SessionConnectMixin:
                                   endpoint: str = "",
                                   scan_service_version: int = 0,
                                   pointer_map_version: int = 0,
-                                  dissect_version: int = 0) -> None: ...
+                                  dissect_version: int = 0
+                                  ) -> None: ...
 
     def _canonical_machine_label(self, label: str) -> str:
         """The configured key a caller's machine *label* refers to: an exact
@@ -308,6 +311,7 @@ class SessionConnectMixin:
                     change = self.note_boot_identity(planned, status)
                     if change:
                         status["boot_change"] = change
+                        self.boot_change_told(planned)
                     if focus and owner:
                         self._set_focus_entry(owner, self.machine_of(planned),
                                               self.view_kind_of(planned))
@@ -449,6 +453,7 @@ class SessionConnectMixin:
         change = self.note_boot_identity(key, status)
         if change:
             status["boot_change"] = change
+            self.boot_change_told(key)
         # Fix-05 item 2: a freshly stored view may complete a kernel/user
         # pair — link the two so the RPC wrapper can reroute UNIMPLEMENTED
         # calls between them.
@@ -573,6 +578,19 @@ class SessionConnectMixin:
                 self.primary = key
                 return
         self.primary = next(iter(sorted(self.clients)), PRIMARY_TARGET)
+
+    def forget_owner(self, owner: str) -> None:
+        """*owner*'s chat is over: drop its focus and view references. Unlike
+        :meth:`release_by_owner` the views stay connected for the next chat."""
+        self.clear_focus(owner)
+        for refs in self.refs.values():
+            refs.pop(owner, None)
+        for view in [v for v, o in self.owners.items() if o == owner]:
+            heir = next(iter(self.refs.get(view) or ()), None)
+            if heir is None:
+                self.owners.pop(view)
+            else:
+                self.owners[view] = heir
 
     async def release_by_owner(self, owner: str) -> list[str]:
         """Drop every reference held by ``owner`` and close any entry whose

@@ -21,7 +21,6 @@ from pry.mcp._envelope import finalize as _envelope_finalize
 from pry.mcp.tools._runtime.envelope import _coerce_to_envelope
 from pry.mcp.tools.target.status import do_sysinfo
 
-
 # --------------------------------------------------------------------------- #
 # fake payloads — shaped exactly like agent_client/host.py maps them
 # --------------------------------------------------------------------------- #

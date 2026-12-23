@@ -16,9 +16,9 @@ static char** g_argv = nullptr;
 static std::thread g_worker;
 static HANDLE g_worker_done = nullptr; // set when g_fn returned
 static std::mutex g_hook_m;
-static std::function<void()> g_stop_hook;
+static std::function<void(bool)> g_stop_hook;
 
-void SetServiceStopHook(std::function<void()> hook)
+void SetServiceStopHook(std::function<void(bool)> hook)
 {
     std::lock_guard<std::mutex> lk(g_hook_m);
     g_stop_hook = std::move(hook);
@@ -50,13 +50,13 @@ static DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD, LPVOID, LPVOID)
     case SERVICE_CONTROL_STOP:
     case SERVICE_CONTROL_SHUTDOWN: {
         SetState(SERVICE_STOP_PENDING, 0, 15000);
-        std::function<void()> hook;
+        std::function<void(bool)> hook;
         {
             std::lock_guard<std::mutex> lk(g_hook_m);
             hook = g_stop_hook;
         }
         if (hook) {
-            hook();
+            hook(control == SERVICE_CONTROL_SHUTDOWN);
         }
         if (g_worker_done) {
             WaitForSingleObject(g_worker_done, 12000);

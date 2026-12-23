@@ -11,10 +11,10 @@ plain-sync and importable from any thread.
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from typing import Any
 
 from . import conversions as _cv
-
 
 # ---------------------------------------------------------------------------
 # Public constants — the tools.py wrappers consult these to decide dispatch
@@ -107,6 +107,7 @@ def dispatch(
     function: Any = "",
     method: Any = "",
     access: Any = "",
+    sent: Collection[str] = (),
 ) -> dict:
     """Compute one value_manage action and return a legacy-shape dict.
 
@@ -114,6 +115,9 @@ def dispatch(
     ``{ok: False, kind, error, hint}`` shape that ``envelope_from_result``
     coerces into the unified envelope. A ``warnings: [...]`` key on
     success is lifted to the envelope top level by ``envelope_from_result``.
+
+    ``sent`` names the params the caller actually passed, which tells an
+    explicit empty input from no input at all.
     """
     if action == "cast":
         result: dict[str, Any] = {
@@ -184,8 +188,10 @@ def dispatch(
                                     errors=errors, strip_nul=strip_nul)}
     elif action == "hash":
         result = {"ok": True, "action": "hash",
-                  **_cv.hash_bytes(data_hex, to_type or "sha256",
-                                   hmac_key_hex, salt_hex)}
+                  **_dispatch_hash(value=value, data_hex=data_hex,
+                                   preset=preset, to_type=to_type,
+                                   hmac_key_hex=hmac_key_hex,
+                                   salt_hex=salt_hex, sent=sent)}
     elif action == "eval":
         result = _dispatch_eval(expr=expr, env=env or {}, width=width or 64,
                                 signed=signed, as_hex=as_hex, mod_wrap=mod_wrap)
@@ -204,6 +210,46 @@ def dispatch(
             hint="report a bug — this action is listed but not wired")
 
     return result
+
+
+def _dispatch_hash(*, value: Any, data_hex: str, preset: str, to_type: str,
+                   hmac_key_hex: str, salt_hex: str,
+                   sent: Collection[str]) -> dict:
+    """Pick the algorithm and the input, then hash. The input is either
+    ``data_hex`` (bytes) or a string ``value`` (its UTF-8 encoding)."""
+    def bad(message: str, hint: str) -> _cv.ConversionError:
+        return _cv.ConversionError("bad_arg", f"hash: {message}", hint=hint)
+
+    def norm(name: str) -> str:
+        return name.strip().lower().replace("_", "-")
+
+    if preset and to_type and norm(preset) != norm(to_type):
+        raise bad(f"preset={preset!r} and to_type={to_type!r} disagree",
+                  "pass the algorithm once, as preset=")
+    algorithm = preset or to_type or "sha256"
+
+    has_value = value not in (None, "")
+    if has_value and not isinstance(value, str):
+        raise bad(f"value= must be text, not {type(value).__name__}",
+                  "for raw bytes pass data_hex='4d5a'")
+    if has_value and data_hex:
+        raise bad("pass value= (text) or data_hex= (bytes), not both",
+                  "value_manage(action='hash', data_hex='90', preset='sha256')")
+    if not (has_value or data_hex or "data_hex" in sent or "value" in sent):
+        raise bad("no input", "pass data_hex='4d5a' for bytes or value='text'")
+
+    hashed_hex = value.encode("utf-8").hex() if has_value else data_hex
+    try:
+        out = _cv.hash_bytes(hashed_hex, algorithm, hmac_key_hex, salt_hex)
+    except _cv.ConversionError as exc:
+        # xxhash is a known name whose package may be missing; anything else
+        # hashlib refuses is a bad algorithm name.
+        if exc.kind != "hash_unavailable" or norm(algorithm).startswith("xxh"):
+            raise
+        raise bad(str(exc), exc.hint) from exc
+    if has_value or (not data_hex and "data_hex" not in sent):
+        out["input"] = "value, encoded as UTF-8"
+    return out
 
 
 # ---------------------------------------------------------------------------

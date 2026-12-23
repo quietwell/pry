@@ -17,7 +17,6 @@ from .mem import coherency as _mem_coherency
 from .mem import modules as _mem_modules
 from .mem import probes as _mem_probes
 
-
 MODULE_ACTIONS = ["list", "get", "imports", "exports", "coherency", "actions"]
 
 
@@ -30,8 +29,9 @@ _MODULE_ACTION_HELP = {
              "key_args": "pid, kernel, filter, name_regex, name_glob, "
                          "path_contains, verify_signatures, force_recheck",
              "example": "module_manage(action='list', pid=4812)"},
-    "get": {"one_liner": "single-module detail",
-            "key_args": "pid, module",
+    "get": {"one_liner": "single-module detail (exact name, any case, "
+                         "extension optional)",
+            "key_args": "pid, kernel, module",
             "example": "module_manage(action='get', pid=4812, "
                        "module='ntdll.dll')"},
     "imports": {"one_liner": "PE import table walk over the LIVE image "
@@ -121,14 +121,25 @@ def register(mcp, ctx: Context) -> None:
                                    "for a modules row filter; name='kernel'/"
                                    "'user' picks the view"})
             c = ctx.session.require_client(name)
-            # kernel-lookup follows the pre-rename contract: 'list' with
-            # kernel=True drives the system module path; the per-module
-            # verbs route by the pid supplied.
+            # kernel=true or pid=0 selects kernel modules (coherency takes
+            # its own route from the pid).
             _kernel_lookup = bool(kernel) or (not pid)
+            if action in ("list", "get") and _kernel_lookup:
+                view = ctx.session.resolve_view_name(name)
+                if ctx.session.view_kind_of(view) == "user":
+                    return _j({
+                        "ok": False, "kind": "bad_arg",
+                        "error": (f"module_manage.{action}: view {view!r} "
+                                  "is driver-free and cannot list kernel "
+                                  "modules (kernel=true or pid=0)"),
+                        "hint": ("pass pid=<process> for its modules, or "
+                                 "name='<machine>.kernel' for kernel "
+                                 "modules")})
             if action == "list":
                 return await _mem_modules.handle_modules(
-                    ctx, c, pid=pid, space=("kernel" if kernel else "user"),
-                    kernel=kernel, name=name,
+                    ctx, c, pid=pid,
+                    space=("kernel" if _kernel_lookup else "user"),
+                    kernel=_kernel_lookup, name=name,
                     name_regex=name_regex, name_glob=name_glob,
                     path_contains=path_contains, compact=compact,
                     summary=summary, filter=filter, fields=fields,
@@ -141,14 +152,15 @@ def register(mcp, ctx: Context) -> None:
                     return _j({"ok": False, "kind": "bad_arg",
                                "error": "module_manage.get: module= is required"})
                 return await _mem_modules.handle_modules(
-                    ctx, c, pid=pid, space=("kernel" if kernel else "user"),
-                    kernel=kernel, name=name,
+                    ctx, c, pid=pid,
+                    space=("kernel" if _kernel_lookup else "user"),
+                    kernel=_kernel_lookup, name=name,
                     name_regex="", name_glob="", path_contains="",
                     compact=False, summary=False,
-                    filter={"name": module}, fields=fields,
+                    filter="", fields=fields,
                     limit=0, offset=0, max_results=1,
                     verify_signatures=verify_signatures,
-                    force_recheck=force_recheck,
+                    force_recheck=force_recheck, exact_name=module,
                 )
             if action == "imports":
                 return await _mem_probes.handle_imports(

@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import Any, AsyncIterator
 
 from ..generated import pry_pb2 as pb
+from ._errors import is_unimplemented, normalize_aio_errors
 from .events import Event
 from .wire import proto_to_dict, status_dict
-
 
 # --- state-loop helpers ---------------------------------------------
 #
@@ -318,6 +318,25 @@ class DebugMixin:
         out = status_dict(msg.status)
         return _attach_state(out, msg)
 
+    @normalize_aio_errors
+    async def debug_keep_alive(self, lease_ms: int,
+                               timeout_s: float = 8.0) -> dict[str, Any] | None:
+        """``Debug.KeepAlive``; ``None`` from an agent that does not serve it.
+
+        The stub is called directly, not through ``_call``: a renewal is not
+        user activity (no ``recent_ops`` entry, no ``last_op_ts``) and must
+        not queue behind the calls that fill ``max_inflight``."""
+        try:
+            msg = await self.debug.KeepAlive(
+                pb.DebugKeepAliveRequest(lease_ms=lease_ms),
+                metadata=self._meta(), timeout=timeout_s)
+        except Exception as exc:
+            if is_unimplemented(exc):
+                return None
+            raise
+        return {**status_dict(msg.status), "attached": msg.attached,
+                "pid": msg.pid, "watchpoints": msg.watchpoints}
+
     async def debug_disasm(self, address: int, count: int = 16) -> dict[str, Any]:
         """Disassemble `count` instructions from `address`. Returns
         `{"ok": True, "lines": [{"address": …, "bytes_hex": …, "text": …}, …]}`."""
@@ -512,7 +531,14 @@ class DebugMixin:
                 self.debug.StreamEvents,
                 pb.StreamDebugEventsRequest(from_seq=from_seq)):
             d = proto_to_dict(ev)
-            self.bus.publish(Event(kind="debug", data=d))
+            event = Event(kind="debug", data=d)
+            self.bus.publish(event)
+            # The agent hands each event to ONE reader. When this stream was
+            # rerouted it takes events of the sibling view's session, whose
+            # subscribers would otherwise never see them.
+            host = self.fallback if "Debug" in self.routed_services else None
+            if host is not None:
+                host.bus.publish(event)
             yield d
 
     # ----------------------------------------------------------- Breakpoints ----

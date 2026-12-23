@@ -43,11 +43,9 @@ import time as _t
 from typing import Any
 
 from ..common import *  # noqa: F401,F403 — _j, asyncio, _enrich_error, ...
-
-from ._runtime import _auto_arm_after_load, _auto_arm_cfg_status
 from . import reboot as _reboot_waits
 from . import recover as _recover
-
+from ._runtime import _auto_arm_after_load, _auto_arm_cfg_status
 
 # Modes the handler accepts at the MCP layer. The umagent-side wrapper
 # also understands ``restart`` / ``power_off`` as aliases; the
@@ -152,8 +150,9 @@ async def do_reboot(ctx, *, action: str, name: str, mode: str,
         # identity into the wait loop — _wait_for_flip will do its own
         # client lookup each poll.
     else:
-        view = ctx.session.resolve_view_name(name) if name \
-            else ctx.session.primary
+        # Also without a name: the caller's focus, never simply the first
+        # connected machine (several and no focus -> ambiguous_target).
+        view = ctx.session.resolve_view_name(name)
         # The agent needs to be reachable to receive the Reboot RPC;
         # a wait-for-flip resume path doesn't need a live client.
         client = ctx.session.clients.get(view)
@@ -240,6 +239,10 @@ async def do_reboot(ctx, *, action: str, name: str, mode: str,
                 "message": msg,
                 "error": (f"target_manage.reboot: agent refused — {msg}"
                           if msg else "target_manage.reboot: agent refused"),
+                # ERROR_SHUTDOWN_USERS_LOGGED_ON
+                **({"hint": ("a user is logged on: pass force=true to close "
+                             "their programs without saving")}
+                   if int(rpc.get("win32_error") or 0) == 1191 else {}),
                 "pre": {"boot_epoch_ms": pre_boot,
                         "agent_instance_id": pre_inst},
             })
@@ -365,6 +368,14 @@ async def do_reboot(ctx, *, action: str, name: str, mode: str,
                     "elapsed_ms": int(
                         (_t.monotonic() - started) * 1000),
                 }
+                ctx.session.boot_change_told(view)
+                # note_boot_identity above used up the boot change, so
+                # nothing later sweeps for it. Before recover: auto_arm
+                # skips a watchdog whose old kicker still looks alive.
+                try:
+                    out["swept"] = await ctx.sweep_view_state(view)
+                except Exception as exc:  # noqa: BLE001 — sweep is best-effort
+                    out["swept_error"] = str(exc)
                 if recover:
                     try:
                         rec = await _recover.do_boot_recover(

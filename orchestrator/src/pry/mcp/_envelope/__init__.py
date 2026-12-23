@@ -96,10 +96,10 @@ from .build import (
 from .ops import (
     _HAS_FASTMCP,
     _LEGACY_DUAL_ENV,
-    _TextContent,
-    _ToolResult,
     _legacy_dual_active,
     _log,
+    _TextContent,
+    _ToolResult,
     mark_untrusted,
     summarize_ops,
     to_tool_result,
@@ -110,9 +110,9 @@ from .opts import (
     DEFAULT_LIMITS,
     KIND_OVERRIDES,
     LIMIT_ALIASES,
+    VERBOSITY_LEVELS,
     EnvelopeOpts,
     PageOpts,
-    VERBOSITY_LEVELS,
     resolve_kind,
     resolve_limit,
 )
@@ -123,8 +123,8 @@ from .paging import (
     list_envelope,
 )
 from .render import (
-    COMPACT_TRANSFORMS,
     _FLAG_WRAPPER_KEYS,
+    COMPACT_TRANSFORMS,
     _apply_compact_transform,
     _collapse_flag_wrappers,
     _fmt_hex_or_int,
@@ -136,7 +136,6 @@ from .render import (
     _text_line_imports,
     _text_line_vad,
 )
-
 
 __all__ = [
     "COMPACT_TRANSFORMS",

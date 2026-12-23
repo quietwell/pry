@@ -18,14 +18,15 @@ the ``deprecated: {replacement, remove_in}`` block to the envelope.
 from __future__ import annotations
 
 import asyncio
+import datetime as _dt
+import difflib
 from typing import Any
 
+from .._coverage import coverage as _coverage
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 from .mem import hidden_proc as _mem_hidden_proc
 from .mem import processes as _mem_processes
-from .._coverage import coverage as _coverage
-
 
 PROCESS_ACTIONS = [
     "list", "get", "mitigations", "hidden", "wait",
@@ -77,44 +78,246 @@ def _rewrite_process_get_taxonomy(result: Any) -> Any:
 _PROCESS_WAIT_MAX_S = 50.0
 _PROCESS_WAIT_POLL_S = 0.5
 
+#: how long kill waits for the process to leave the list.
+_KILL_CONFIRM_S = 2.0
+_KILL_CONFIRM_POLL_S = 0.2
 
-async def _process_wait(c, *, pid: int, image: str,
-                        timeout_s: float) -> dict[str, Any]:
+#: kill / suspend of these needs force=true: the target bugchecks or hangs.
+_CRITICAL_IMAGES = frozenset({"system", "registry", "smss", "csrss", "wininit",
+                              "winlogon", "services", "lsass"})
+#: and of these: pry's own agents are the only way to the target.
+_AGENT_IMAGES = frozenset({"pry_agent", "pry_umagent"})
+
+
+async def _process_rows(c) -> list[dict]:
+    res = await c.mem_processes(full=True)
+    rows = (res.get("processes") if isinstance(res, dict) else res) or []
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def _pid_of(row: dict) -> int:
+    return int(row.get("pid") or 0)
+
+
+def _image_name(row: dict) -> str:
+    return str(row.get("image_name") or row.get("name") or "")
+
+
+def _image_key(name: str) -> str:
+    """What two image names are compared by: any case, ``.exe`` optional."""
+    return str(name or "").strip().lower().removesuffix(".exe")
+
+
+def _born(row: dict) -> int:
+    """Create time (FILETIME): with the pid it names one process, a reused
+    pid gets a new one. 0 = not reported."""
+    return int(row.get("create_time_100ns") or 0)
+
+
+def _bad_image(verb: str, image: str) -> dict[str, Any] | None:
+    if _image_key(image) and not any(ch in image for ch in "\\/:*?"):
+        return None
+    return {"ok": False, "kind": "bad_arg",
+            "error": f"{verb}: image= is an exact image name ('game.exe'), "
+                     f"not a path or wildcard (got {image!r})",
+            "hint": "process_manage(action='list', filter=...) matches "
+                    "substrings"}
+
+
+def _candidate(row: dict) -> dict[str, Any]:
+    ticks = _born(row)
+    started = None
+    if ticks:
+        unix = ticks / 10_000_000 - 11_644_473_600     # FILETIME -> Unix
+        started = _dt.datetime.fromtimestamp(unix, _dt.timezone.utc) \
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"pid": _pid_of(row), "image_name": _image_name(row),
+            "session_id": row.get("session_id"), "start_time": started}
+
+
+def _protected(row: dict) -> str:
+    """Why this process is not killed or suspended without force, or ''."""
+    key = _image_key(_image_name(row))
+    if key in _CRITICAL_IMAGES or _pid_of(row) == 4:
+        return ("is a critical Windows process: stopping it would bugcheck "
+                "or hang the target")
+    if key in _AGENT_IMAGES:
+        return ("is pry's own agent: the connection to the target would be "
+                "lost")
+    return ""
+
+
+async def _confirm_exits(c, acted: list[tuple[dict, dict]]) -> None:
+    """Set ``exited`` on each ``(answer row, process row)`` of a kill, so a
+    caller can overwrite the exe next. Left unset when nobody can tell."""
+    import time as _t
+
+    def _alive(target: dict, live: dict[int, dict]) -> bool:
+        now = live.get(_pid_of(target))
+        return now is not None and (not _born(target)
+                                    or _born(now) == _born(target))
+
+    end = _t.monotonic() + _KILL_CONFIRM_S
+    while True:
+        try:
+            live = {_pid_of(r): r for r in await _process_rows(c)}
+        except Exception:  # noqa: BLE001 — the kill results still stand
+            return
+        waiting = any(out["ok"] and _alive(t, live) for out, t in acted)
+        if not waiting or _t.monotonic() >= end:
+            break
+        await asyncio.sleep(_KILL_CONFIRM_POLL_S)
+    for out, target in acted:
+        # a failed kill of a pid that was never listed says nothing
+        if out["ok"] or "image_name" in target:
+            out["exited"] = not _alive(target, live)
+
+
+async def _process_control(c, verb: str, *, pid: int, image: str,
+                           all_matches: bool, force: bool) -> dict[str, Any]:
+    """``kill`` / ``suspend`` / ``resume`` by pid or exact image name."""
+    if bool(pid) == bool(image):
+        return {"ok": False, "kind": "bad_arg",
+                "error": f"process_manage.{verb}: pass pid= or image= (one "
+                         "of them; pid 0 is refused)"}
+    if image and (bad := _bad_image(verb, image)):
+        return bad
+    try:
+        rows = await _process_rows(c)
+    except Exception as exc:  # noqa: BLE001 — reported, nothing was touched
+        if image or not force:
+            return {"ok": False, "kind": "list_processes_failed",
+                    "error": f"{verb}: cannot list processes, so nothing was "
+                             f"touched: {exc}",
+                    "hint": "retry; by pid, force=true acts without the "
+                            "protected-process check"}
+        rows = []
+
+    if pid:
+        targets = [next((r for r in rows if _pid_of(r) == pid), {"pid": pid})]
+    else:
+        key = _image_key(image)
+        targets = [r for r in rows if _image_key(_image_name(r)) == key]
+        if not targets:
+            running = {_image_name(r).lower(): _image_name(r) for r in rows
+                       if _image_name(r)}
+            similar = [n for n in running if key in n]
+            similar += difflib.get_close_matches(image.lower(), list(running),
+                                                 n=5, cutoff=0.6)
+            return {"ok": False, "kind": "not_found",
+                    "error": f"{verb}: no running process is named {image!r}",
+                    "similar": [running[n]
+                                for n in dict.fromkeys(similar)][:5],
+                    "hint": "process_manage(action='list', filter=...) shows "
+                            "what runs"}
+        if len(targets) > 1 and not all_matches:
+            return {"ok": False, "kind": "too_many_instances",
+                    "error": f"{verb}: {len(targets)} processes are named "
+                             f"{image!r}; nothing was touched",
+                    "candidates": [_candidate(r) for r in targets],
+                    "hint": "pass pid= of one of data.candidates, or "
+                            "all_matches=true for all of them"}
+
+    if verb != "resume" and not force:
+        for target in targets:
+            why = _protected(target)
+            if why:
+                return {"ok": False, "kind": "not_allowed",
+                        "error": f"{verb} refused: pid {_pid_of(target)} "
+                                 f"({_image_name(target) or '?'}) {why}",
+                        "hint": "pass force=true only if that is what you "
+                                "mean to do"}
+
+    act = {"kill": c.kill_process, "suspend": c.suspend_process,
+           "resume": c.resume_process}[verb]
+    done: list[dict[str, Any]] = []
+    acted: list[tuple[dict, dict]] = []
+    for target in targets:
+        out = {"pid": _pid_of(target), "image_name": _image_name(target)}
+        done.append(out)
+        try:
+            if image:
+                # the pid may have been freed and handed out again since
+                # the list: look once more right before acting on it
+                now = next((r for r in await _process_rows(c)
+                            if _pid_of(r) == out["pid"]), None)
+                if now is None or (_born(now), _image_key(_image_name(now))) \
+                        != (_born(target), _image_key(_image_name(target))):
+                    if verb == "kill":
+                        out.update(ok=True, error="", exited=True,
+                                   note="exited on its own before the kill; "
+                                        "pid not touched")
+                    else:
+                        out.update(ok=False, error=f"exited before the {verb};"
+                                                   " pid not touched")
+                    continue
+            res = await act(out["pid"])
+        except Exception as exc:  # noqa: BLE001 — keep the partial result
+            res = {"ok": False, "error": str(exc)}
+        out.update(ok=bool(res.get("ok")), error=str(res.get("error") or ""))
+        acted.append((out, target))
+    if verb == "kill" and acted:
+        await _confirm_exits(c, acted)
+
+    failed = [r for r in done if not r["ok"]]
+    result: dict[str, Any] = {"ok": not failed, "processes": done}
+    if failed:
+        kind = _classify(failed[0]["error"])[0]
+        result.update(
+            kind=kind if kind != "unknown" else "run_failed",
+            error=f"{verb} failed for {len(failed)} of {len(done)}: pid "
+                  f"{failed[0]['pid']}: {failed[0]['error']}",
+            hint="data.items has the result for each one")
+    stuck = [str(r["pid"]) for r in done
+             if r["ok"] and r.get("exited") is False]
+    if stuck:
+        result["warnings"] = [
+            f"pid {', '.join(stuck)} still listed {_KILL_CONFIRM_S:g} s after "
+            "the kill (blocked in the kernel?): do not overwrite its file yet"]
+    return result
+
+
+async def _process_wait(c, *, pid: int, image: str, timeout_s: float,
+                        exact: str = "") -> dict[str, Any]:
     """Server-side wait, so a caller needs no sleep/poll loop:
 
     * ``pid=N``  — until that process exits;
-    * ``filter='<image substring>'`` (no pid) — until a process whose
-      image name contains it appears that was NOT running when the wait
-      began (a (re)start), case-insensitive.
+    * ``filter=`` (``image`` here: a substring) or ``image=`` (``exact``
+      here: the whole name), without a pid — until a matching process
+      appears that was NOT running when the wait began (a (re)start),
+      case-insensitive.
 
     Polls the process list every 0.5 s within ``timeout_s`` (default 30,
     cap 50). ``met: false`` = the budget ran out first."""
     import time as _t
-    if not pid and not image:
+    if exact:
+        if pid or image:
+            return {"ok": False, "kind": "bad_arg",
+                    "error": "wait: pass one of pid=, image= or filter="}
+        if bad := _bad_image("wait", exact):
+            return bad
+    if not (pid or image or exact):
         return {"ok": False, "kind": "bad_arg",
-                "error": "wait: pid=<pid> (wait for exit) or "
-                         "filter='<image name>' (wait for a new process)"}
+                "error": "wait: pid=<pid> (wait for exit), image='<name.exe>' "
+                         "or filter='<part of a name>' (wait for a new "
+                         "process)"}
     budget = min(float(timeout_s or 30.0), _PROCESS_WAIT_MAX_S)
     needle = (image or "").lower()
 
-    async def _rows() -> list[dict]:
-        res = await c.mem_processes(full=True)
-        rows = (res.get("processes") if isinstance(res, dict) else res) or []
-        return [r for r in rows if isinstance(r, dict)]
-
-    def _name(r: dict) -> str:
-        return str(r.get("image_name") or r.get("name") or "").lower()
+    def _matches(r: dict) -> bool:
+        if exact:
+            return _image_key(_image_name(r)) == _image_key(exact)
+        return needle in _image_name(r).lower()
 
     t0 = _t.monotonic()
     polls = 0
     baseline: set[int] = set()
     if not pid:
-        baseline = {int(r.get("pid") or 0) for r in await _rows()
-                    if needle in _name(r)}
+        baseline = {_pid_of(r) for r in await _process_rows(c) if _matches(r)}
         polls += 1
     found: list[dict] = []
     while True:
-        rows = await _rows()
+        rows = await _process_rows(c)
         polls += 1
         if pid:
             if not any(int(r.get("pid") or 0) == pid for r in rows):
@@ -122,7 +325,7 @@ async def _process_wait(c, *, pid: int, image: str,
         else:
             found = [{"pid": int(r.get("pid") or 0),
                       "image_name": r.get("image_name") or r.get("name")}
-                     for r in rows if needle in _name(r)
+                     for r in rows if _matches(r)
                      and int(r.get("pid") or 0) not in baseline]
             if found:
                 break
@@ -138,7 +341,7 @@ async def _process_wait(c, *, pid: int, image: str,
     if pid:
         out["pid"] = pid
     else:
-        out["image"] = image
+        out["image"] = exact or image
         out["new_processes"] = found
         out["already_running"] = sorted(baseline)
     return out
@@ -149,11 +352,12 @@ _PROCESS_ACTION_HELP = {
                 "key_args": "none",
                 "example": "process_manage(action='actions')"},
     "wait": {"one_liner": ("server-side wait (no sleep loop needed): "
-                           "pid=N until it exits, or filter='<image>' "
-                           "until a NEW process of that image appears; "
-                           "timeout_s default 30, cap 50"),
-             "key_args": "pid | filter, timeout_s",
-             "example": "process_manage(action='wait', filter='notepad.exe', "
+                           "pid=N until it exits, or image='<name.exe>' "
+                           "(exact) / filter='<part>' until a NEW process "
+                           "appears; timeout_s default 30, cap 50. Start one "
+                           "with exec_manage(action='run_detached')"),
+             "key_args": "pid | image | filter, timeout_s",
+             "example": "process_manage(action='wait', image='notepad.exe', "
                         "timeout_s=45)"},
     "list": {"one_liner": ("process inventory + optional cmdline/context + "
                            "opt-in mitigations enrichment "
@@ -182,14 +386,22 @@ _PROCESS_ACTION_HELP = {
                "key_args": "modes, pid_max, step, timeout_s",
                "example": "process_manage(action='hidden', "
                           "modes=['brute','registry','etw'])"},
-    "kill": {"one_liner": "terminate a process (actuator-trust gated)",
-             "key_args": "pid, name",
-             "example": "process_manage(action='kill', pid=4812)"},
-    "suspend": {"one_liner": "freeze every thread in a process",
-                "key_args": "pid, name",
+    "kill": {"one_liner": ("terminate by pid= or exact image= (all_matches="
+                           "true when several run); waits up to 2 s and says "
+                           "exited. Critical processes and pry's agents need "
+                           "force=true. Actuator-trust gated. To start a "
+                           "program: exec_manage(action='run_detached')"),
+             "key_args": "pid | image, all_matches, force, name",
+             "example": "process_manage(action='kill', image='notepad.exe')"},
+    "suspend": {"one_liner": ("freeze every thread in a process (pid= or "
+                              "exact image=, all_matches=true for several); "
+                              "critical processes and pry's agents need "
+                              "force=true"),
+                "key_args": "pid | image, all_matches, force, name",
                 "example": "process_manage(action='suspend', pid=4812)"},
-    "resume": {"one_liner": "unfreeze every thread in a process",
-               "key_args": "pid, name",
+    "resume": {"one_liner": ("unfreeze every thread in a process (pid= or "
+                             "exact image=, all_matches=true for several)"),
+               "key_args": "pid | image, all_matches, name",
                "example": "process_manage(action='resume', pid=4812)"},
 }
 
@@ -525,15 +737,20 @@ def register(mcp, ctx: Context) -> None:
         offset: int = 0,
         max_results: int = 64,
         name: str = "",
+        image: str = "",
+        all_matches: bool = False,
+        force: bool = False,
     ) -> str:
         """Process inventory, per-process detail, mitigations
         (verify_mitigations=True on list, or action='mitigations'),
-        hidden-process detection, and kill / suspend / resume (actuators,
-        pid 0 refused). Per-verb help:
+        hidden-process detection, wait, and kill / suspend / resume by pid
+        or image name (actuators, pid 0 refused). To START a program use
+        exec_manage(action='run_detached'). Per-verb help:
         process_manage(action='actions', verb='<verb>')."""
         args = {"action": action, "pid": pid, "name": name,
                 "verbosity": verbosity, "fields": fields or [],
-                "filter": filter}
+                "filter": filter, "image": image,
+                "all_matches": all_matches}
 
         async def run() -> Any:
             if action == "actions":
@@ -580,7 +797,7 @@ def register(mcp, ctx: Context) -> None:
                 return _j(await _process_wait(
                     c, pid=int(pid or 0),
                     image=filter if isinstance(filter, str) else "",
-                    timeout_s=timeout_s))
+                    exact=image, timeout_s=timeout_s))
             if action == "hidden":
                 return await _mem_hidden_proc.handle_hidden_proc(
                     ctx, c, modes=modes,
@@ -591,21 +808,10 @@ def register(mcp, ctx: Context) -> None:
                     limit=limit, offset=offset,
                     max_results=max_results,
                 )
-            if action == "kill":
-                if not pid:
-                    return _j({"ok": False, "kind": "bad_arg",
-                               "error": "process_manage.kill: pid= is required"})
-                return _j(await c.kill_process(pid))
-            if action == "suspend":
-                if not pid:
-                    return _j({"ok": False, "kind": "bad_arg",
-                               "error": "process_manage.suspend: pid= is required"})
-                return _j(await c.suspend_process(pid))
-            if action == "resume":
-                if not pid:
-                    return _j({"ok": False, "kind": "bad_arg",
-                               "error": "process_manage.resume: pid= is required"})
-                return _j(await c.resume_process(pid))
+            if action in ("kill", "suspend", "resume"):
+                return _j(await _process_control(
+                    c, action, pid=int(pid or 0), image=image,
+                    all_matches=all_matches, force=force))
 
             return _unknown_action("process_manage", action,
                                    PROCESS_ACTIONS, _PROCESS_ACTION_HELP)

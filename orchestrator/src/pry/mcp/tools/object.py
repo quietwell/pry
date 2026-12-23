@@ -21,7 +21,6 @@ from .mem import handle_ops as _mem_handle_ops
 from .mem import handles as _mem_handles
 from .mem import obj_browse as _mem_obj_browse
 
-
 OBJECT_ACTIONS = [
     "handles", "handle_dup", "handle_close", "handle_compare",
     "enum",

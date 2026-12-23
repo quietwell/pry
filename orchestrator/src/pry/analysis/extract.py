@@ -8,6 +8,7 @@ hostile blob cannot grow output unboundedly.
 from __future__ import annotations
 
 import re
+from typing import Callable, Iterable
 
 MAX_STRINGS = 20_000
 MAX_IOCS = 4_096
@@ -19,37 +20,58 @@ _ASCII_MIN_RUN = 3  # internal floor regardless of caller min_len
 
 def find_strings(data: bytes, *, min_len: int = 5,
                  utf16: bool = True, cap: int = MAX_STRINGS,
-                 base_va: int = 0) -> list[dict]:
+                 base_va: int = 0,
+                 keep: Callable[[dict], bool] | None = None,
+                 stats: dict | None = None) -> list[dict]:
     """Extract ASCII and aligned UTF-16LE strings with file offsets.
 
     Returns ``[{offset, kind:"ascii"|"utf16", value}]`` sorted by offset,
-    capped at *cap* entries. ``truncated`` is implied by len == cap.
-    When *base_va* is non-zero each row also gets ``va`` = base_va+offset
-    (live-range scans).
+    capped at *cap* entries; when the two encodings overflow it together
+    neither can starve the other of its half. *keep* drops rows DURING
+    extraction, so a selective filter reaches the whole buffer rather
+    than the first *cap* strings. ``stats["capped"]`` says whether any
+    match was left out. When *base_va* is non-zero each row also gets
+    ``va`` = base_va+offset (live-range scans).
     """
     min_len = max(MIN_LEN_FLOOR, min(int(min_len or 5), MIN_LEN_CAP))
-    out: list[dict] = []
+
+    def _take(rows: Iterable[dict]) -> list[dict]:
+        """Up to cap+1 kept rows — the extra one proves there were more."""
+        picked: list[dict] = []
+        for row in rows:
+            if keep is None or keep(row):
+                picked.append(row)
+                if len(picked) > cap:
+                    break
+        return picked
+
     # Maximal printable runs via the C regex engine — byte-identical to
     # the old per-byte loop, ~50x faster on multi-MB buffers.
-    for m in re.finditer(rb"[\x20-\x7e]{%d,}" % min_len, data):
-        if len(out) >= cap:
-            break
-        out.append({"offset": m.start(), "kind": "ascii",
-                    "value": m.group().decode("ascii")})
-    if utf16 and len(out) < cap:
+    narrow = _take(
+        {"offset": m.start(), "kind": "ascii",
+         "value": m.group().decode("ascii")}
+        for m in re.finditer(rb"[\x20-\x7e]{%d,}" % min_len, data))
+    wide: list[dict] = []
+    if utf16:
         # UTF-16LE ASCII range: printable byte followed by NUL, aligned on
         # even offsets (the PE/loader convention knife follows). An
         # odd-offset run can never share a byte with an even-offset one
         # (a byte cannot be both printable and NUL), so scanning every
         # offset and keeping the even starts finds exactly the
         # even-aligned maximal runs the old stride-2 loop found.
-        for m in re.finditer(rb"(?:[\x20-\x7e]\x00){%d,}" % min_len, data):
-            if len(out) >= cap:
-                break
-            if m.start() & 1:
-                continue
-            out.append({"offset": m.start(), "kind": "utf16",
-                        "value": m.group()[::2].decode("ascii")})
+        wide = _take(
+            {"offset": m.start(), "kind": "utf16",
+             "value": m.group()[::2].decode("ascii")}
+            for m in re.finditer(rb"(?:[\x20-\x7e]\x00){%d,}" % min_len,
+                                 data)
+            if not m.start() & 1)
+    capped = len(narrow) + len(wide) > cap
+    if capped:
+        n_wide = min(len(wide), max(cap - len(narrow), cap // 2))
+        narrow, wide = narrow[:cap - n_wide], wide[:n_wide]
+    if stats is not None:
+        stats["capped"] = capped
+    out = narrow + wide
     out.sort(key=lambda r: r["offset"])
     if base_va:
         for r in out:

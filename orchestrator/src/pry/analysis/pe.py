@@ -32,6 +32,8 @@ MAX_EXPORTS = 65536
 MAX_PDATA_ENTRIES = 262144
 MAX_RELOC_BLOCKS = 4096
 MAX_DEBUG_ENTRIES = 256
+MAX_TABLE_ENTRIES = 1 << 20      # a GuardCF or SafeSEH table
+MAX_TLS_CALLBACKS = 256
 
 MACHINE_NAMES = {
     0x014C: "x86", 0x8664: "x64", 0x01C0: "arm", 0x01C4: "armv7",
@@ -177,7 +179,7 @@ class PeImage:
         for s in self.sections:
             if s.va <= rva < s.va + max(s.vsize, s.raw_size):
                 return s.exec
-        return rva < (self.sections[0].va if self.sections else 0)
+        return False    # headers, gaps and anything outside the image
 
     # ------------------------------------------------------------- helpers --
     _opt_size: int = 0
@@ -197,6 +199,69 @@ class PeImage:
     def u32_rva(self, rva: int) -> int:
         b = self.read_rva(rva, 4)
         return struct.unpack_from("<I", b)[0] if len(b) == 4 else 0
+
+    # -------------------------------------------- tables read when asked for --
+    # The load config and the TLS directory hold addresses, not RVAs. *base* is
+    # what they count from: the header's ImageBase in a file, the load address
+    # where the loader has patched them.
+
+    def relocations(self) -> list[int]:
+        """RVAs of the words the loader patches (any type but the padding)."""
+        rva, size = self.directories[DIR_RELOC]
+        out: list[int] = []
+        off, end = rva, rva + min(size, len(self.data))
+        while rva and off + 8 <= end:
+            head = self.read_rva(off, 8)
+            if len(head) < 8:
+                break
+            page, block = struct.unpack("<II", head)
+            if block < 8 or off + block > end:
+                break
+            raw = self.read_rva(off + 8, block - 8)
+            out.extend(page + (e & 0xFFF) for (e,) in struct.iter_unpack(
+                "<H", raw[:len(raw) & ~1]) if e >> 12)
+            off += block
+        return out
+
+    def guard_functions(self, base: int) -> list[int]:
+        """RVAs in the GuardCF function table: every function whose address
+        is taken."""
+        lc = self.load_config
+        return self._rvas(lc.get("guard_cf_table_va", 0) - base,
+                          lc.get("guard_cf_count", 0),
+                          4 + (lc.get("guard_flags", 0) >> 28))
+
+    def safe_seh_handlers(self, base: int) -> list[int]:
+        """RVAs in the SafeSEH table (x86)."""
+        lc = self.load_config
+        return self._rvas(lc.get("seh_table_va", 0) - base,
+                          lc.get("seh_count", 0), 4)
+
+    def _rvas(self, rva: int, count: int, stride: int) -> list[int]:
+        out: list[int] = []
+        for i in range(min(count, MAX_TABLE_ENTRIES)):
+            b = self.read_rva(rva + i * stride, 4)
+            if len(b) < 4:
+                break
+            out.append(struct.unpack("<I", b)[0])
+        return out
+
+    def tls_callbacks(self, base: int) -> list[int]:
+        """RVAs of the TLS callbacks."""
+        rva = self.directories[DIR_TLS][0]
+        if not rva:
+            return []
+        w = 8 if self.pe32_plus else 4
+        # AddressOfCallBacks, the fourth pointer: a null-ended array
+        at = int.from_bytes(self.read_rva(rva + 3 * w, w), "little") - base
+        out: list[int] = []
+        for i in range(MAX_TLS_CALLBACKS):
+            b = self.read_rva(at + i * w, w)
+            va = int.from_bytes(b, "little")
+            if len(b) < w or not va:
+                break
+            out.append(va - base)
+        return out
 
 
 def header_extent(hdr: bytes) -> int:
@@ -444,7 +509,7 @@ def _parse_delay_imports(img: PeImage, rva: int,
 
 
 def _parse_exports(img: PeImage) -> None:
-    rva, _size = img.directories[DIR_EXPORT]
+    rva, size = img.directories[DIR_EXPORT]
     if not rva:
         return
     hdr = img.read_rva(rva, 40)
@@ -455,6 +520,11 @@ def _parse_exports(img: PeImage) -> None:
     dll_name = img.cstr_rva(name_rva)
     out: list[dict] = []
     seen_rvas: set[int] = set()
+
+    def forwarder(frva: int) -> str | None:
+        """An address inside the directory is a "dll.name" string."""
+        return img.cstr_rva(frva) or None if rva <= frva < rva + size else None
+
     for i in range(min(nnames, MAX_EXPORTS)):
         nb = img.read_rva(names_rva + i * 4, 4)
         ob = img.read_rva(ords_rva + i * 2, 2)
@@ -469,14 +539,10 @@ def _parse_exports(img: PeImage) -> None:
             continue
         frva = struct.unpack_from("<I", fb)[0]
         seen_rvas.add(frva)
-        forwarder = ""
-        er = img.directories[DIR_EXPORT]
-        if er[0] <= frva < er[0] + er[1]:
-            forwarder = img.cstr_rva(frva)
         out.append({"name": img.cstr_rva(name_r), "rva": frva,
                     "va": img.image_base + frva,
                     "ordinal": ordinal_base + ord_i,
-                    "forwarder": forwarder or None})
+                    "forwarder": forwarder(frva)})
     # Unnamed exports reachable only by ordinal.
     for i in range(min(nfuncs, MAX_EXPORTS)):
         fb = img.read_rva(funcs_rva + i * 4, 4)
@@ -486,7 +552,8 @@ def _parse_exports(img: PeImage) -> None:
         if frva and frva not in seen_rvas:
             out.append({"name": None, "rva": frva,
                         "va": img.image_base + frva,
-                        "ordinal": ordinal_base + i, "forwarder": None})
+                        "ordinal": ordinal_base + i,
+                        "forwarder": forwarder(frva)})
     img.exports = out
     img.exports_dll_name = dll_name
 
@@ -516,10 +583,13 @@ def _parse_load_config(img: PeImage) -> None:
     rva, size = img.directories[DIR_LOADCFG]
     if not rva or size < 0x40:
         return
-    raw = img.read_rva(rva, min(size, 0x200))
+    raw = img.read_rva(rva, 0x200)
     if len(raw) < 0x40:
         return
     lc: dict[str, Any] = {"size": struct.unpack_from("<I", raw, 0)[0]}
+    # The loader goes by the structure's own size: x86 linkers leave 0x40 in
+    # the data directory.
+    raw = raw[:max(size, lc["size"])]
     q = "<Q" if img.pe32_plus else "<I"
     w = 8 if img.pe32_plus else 4
 

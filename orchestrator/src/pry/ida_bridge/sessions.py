@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import IdaBridgeError
-from .helpers import _NON_SESSION_ACTIONS
+from .helpers import _NON_SESSION_ACTIONS, _SESSION_OPTIONAL_ACTIONS
 
 log = logging.getLogger(__name__)
 
@@ -174,6 +174,8 @@ class IdaSessionsMixin:
         if name:
             return name, False
         mru = self._mru_session
+        if mru is None and action in _SESSION_OPTIONAL_ACTIONS:
+            return None, False
         return mru, True
 
     @property

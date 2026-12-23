@@ -18,7 +18,6 @@ from pry.trace import view as V
 from .fake_trace import FakeEvent, TraceHarness
 from .test_trace_verbs import call, finish, mk, start_session
 
-
 # ------------------------------------------------------------------- view --
 
 def test_file_rename_shows_both_paths() -> None:

@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-
 # manifest bookkeeping — a caller-restart survives if
 # ``~/.pry/ida_sessions.json`` remembers which input paths were
 # open. On the first session-scoped call after a cold start the
@@ -50,6 +49,7 @@ class IdaConfigLite:
     symbols_allow_download: bool = True
     symbol_servers: list[str] = field(default_factory=list)
     pdb_name_fallback: bool = True
+    scratchpad_dir: str = ""     # the shim's logs; empty = the temp folder
 
     @classmethod
     def from_config(cls, cfg: Any, root_cfg: Any = None) -> "IdaConfigLite":
@@ -68,4 +68,5 @@ class IdaConfigLite:
             symbols_allow_download=getattr(symbols, "allow_download", True),
             symbol_servers=list(getattr(symbols, "servers", []) or []),
             pdb_name_fallback=getattr(cfg, "pdb_name_fallback", True),
+            scratchpad_dir=str(root_cfg.scratchpad_dir()) if root_cfg else "",
         )

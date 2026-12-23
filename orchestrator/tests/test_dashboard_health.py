@@ -179,6 +179,7 @@ def test_classify_orchestrator_dead_ignores_other_errors():
 
 def test_classify_orchestrator_dead_catches_grpc_unavailable():
     import grpc
+
     from pry.mcp.tools.common import _classify_orchestrator_dead
 
     class _Rpc(grpc.RpcError):

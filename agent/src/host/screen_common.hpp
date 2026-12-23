@@ -14,10 +14,21 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pry {
+
+class ScreenCaptureRequest;
+class ScreenCaptureResponse;
+
 namespace screen {
+
+// Runs `exe --screenshot` under `token` and fills resp from its reply
+// (screen_dispatch.cpp). The dispatcher passes the console user's token and
+// this binary.
+bool RunScreenWorker(HANDLE token, const std::wstring& exe, const ScreenCaptureRequest& req,
+                     ScreenCaptureResponse* resp);
 
 // --screenshot child entry (screen_worker.cpp). Declared here so main()'s
 // fast-path hook sees one canonical prototype.
@@ -26,7 +37,7 @@ int RunScreenWorkerCli(int argc, char** argv);
 #pragma pack(push, 1)
 struct ScreenIpcHeader {
     uint32_t magic;      // 'SCRN' little-endian (0x4E524353)
-    uint32_t status;     // 0 = OK, >0 = Win32/custom error
+    uint32_t status;     // ScreenStatus
     uint32_t width;
     uint32_t height;
     uint32_t png_len;    // PNG payload length (0 for list/displays)
@@ -35,6 +46,14 @@ struct ScreenIpcHeader {
 #pragma pack(pop)
 
 constexpr uint32_t SCREEN_IPC_MAGIC = 0x4E524353;
+
+enum ScreenStatus : uint32_t {
+    SCREEN_OK = 0,
+    SCREEN_FAILED = 1,          // the desktop or display query failed
+    SCREEN_NO_MATCH = 2,        // no visible window matches the target
+    SCREEN_MINIMIZED = 3,       // only minimized windows match
+    SCREEN_CAPTURE_FAILED = 4,  // the window is there; capturing it failed
+};
 
 // ---------------------------------------------------------------- text ----
 
@@ -78,12 +97,18 @@ inline std::string JsonEscape(const std::wstring& ws)
     return out;
 }
 
+// Whether `text` holds `part`, without case ("Explorer" finds explorer.exe).
+inline bool ContainsNoCase(std::wstring_view text, std::wstring_view part)
+{
+    return FindStringOrdinal(FIND_FROMSTART, text.data(), (int)text.size(), part.data(),
+                             (int)part.size(), TRUE) >= 0;
+}
+
 // Hex-encoded UTF-8 CLI args (--title-hex / --proc-hex / --query-hex):
 // arbitrary filter text survives the command line without quoting bugs.
-inline std::string WsToHexArg(const std::wstring& ws)
+inline std::string HexArg(const std::string& utf8)
 {
     static const char* hex = "0123456789abcdef";
-    const std::string utf8 = ToUtf8(ws);
     std::string out;
     out.reserve(utf8.size() * 2);
     for (unsigned char c : utf8) {
@@ -146,6 +171,37 @@ inline bool QueryProcessImage(DWORD pid, std::wstring& name, std::wstring& full)
     name = slash ? (slash + 1) : path;
     return true;
 }
+
+// ------------------------------------------------------- top-level walk ----
+
+// Top-level windows of the worker's desktop, from two walks (window_enum.cpp,
+// window_walk_version=2). EnumWindows lists only desktop apps' top-level
+// windows on Windows 8 and later, and on 26200 GetWindow(GW_CHILD) under the
+// desktop missed the same windows (Start, Search, Game Bar's CoreWindows).
+// FindWindowExW(NULL, prev, NULL, NULL) is the second walk; the union is
+// what the list, the desktop-rooted tree and the capture resolver use.
+struct TopLevelWindow {
+    HWND hwnd = nullptr;
+    bool by_enum = false;   // EnumWindows saw it
+    bool by_find = false;   // the FindWindowExW walk saw it
+};
+
+struct TopLevelWalk {
+    // FindWindowExW order (top-most first), then windows only EnumWindows saw.
+    std::vector<TopLevelWindow> windows;
+    size_t enum_count = 0;
+    size_t find_count = 0;
+    // The FindWindowExW walk stopped early (cap, cycle, or a window it was
+    // stepping from was destroyed more often than it may restart). The
+    // EnumWindows half is still merged in, so only immersive windows can be
+    // missing.
+    bool find_incomplete = false;
+};
+
+TopLevelWalk CollectTopLevelWindows();
+
+// "both" | "enum_windows" | "find_window_ex"
+const char* FoundBy(const TopLevelWindow& w);
 
 // ------------------------------------------------------------------ WIC ----
 

@@ -8,9 +8,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 import _pefixture as fx
+import pytest
 
 PLUGIN_PATH = (Path(__file__).resolve().parents[2]
                / "plugins" / "code_integrity" / "run.py")

@@ -265,17 +265,17 @@ def _disasm_at(view: ImageView, va: int, max_ins: int = 16) -> list[str]:
     return out
 
 
-def _verdict(ctx: _EmuCtx, res: dict, max_ins: int,
-             completed: str = "returns") -> str:
+def _verdict(ctx: _EmuCtx, res: dict, completed: str = "returns") -> str:
     if ctx.unmapped:
         return f"fault:{ctx.unmapped[0]['access']}"
     if res["end_ip"] == SENTINEL_VA:
         return completed
-    if res["halt_reason"] != "ok":
-        return "fault:exception"
-    if ctx.insn_count >= max_ins:
+    if res["halt_reason"] in ("instruction_limit", "time_limit"):
         return "cap"
-    return "diverged"
+    # it stopped elsewhere: a hlt, or a return past the chain's own stack
+    if res["halt_reason"] in ("ok", "halted"):
+        return "diverged"
+    return "fault:exception"
 
 
 def _regs_diff(regs_in: dict, regs_out: dict) -> dict:
@@ -331,7 +331,7 @@ def validate_gadget(view: ImageView, va: int, *, max_ins: int = 32,
         "ok": True,
         "va": va,
         "disasm": _disasm_at(view, va),
-        "verdict": _verdict(ctx, res, max_ins),
+        "verdict": _verdict(ctx, res),
         "end_ip": res["end_ip"],
         "insns_executed": ctx.insn_count,
         "regs_changed": _regs_diff(regs_in, regs_out),
@@ -422,7 +422,7 @@ def validate_chain(view: ImageView, chain: list[int], *,
 
     out: dict[str, Any] = {
         "ok": True,
-        "verdict": _verdict(ctx, res, max_ins, completed="completed"),
+        "verdict": _verdict(ctx, res, completed="completed"),
         "chain_len": len(chain),
         "consumed": consumed,
         "trace": trace,

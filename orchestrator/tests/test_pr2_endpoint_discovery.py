@@ -25,19 +25,18 @@ import pytest
 
 from pry.caller import CLIENT_ID
 from pry.clients import ClientRegistry
-from pry.config import PryConfig, TargetConfig, MachineConfig
+from pry.config import MachineConfig, PryConfig, TargetConfig
 from pry.findings import FindingsLedger
 from pry.ida_bridge import IdaBridge, IdaConfigLite
 from pry.leases import LeaseManager
 from pry.mcp.tools import Context, build_server
 from pry.mcp.tools.target import (
-    _resolve_port,
-    _expand_cidr,
     _compact_connect_status,
+    _expand_cidr,
+    _resolve_port,
 )
 from pry.ownership import OwnershipRegistry
 from pry.session import Session, probe_hosts_concurrent
-
 
 # --------------------------------------------------------------------------- #
 # fakes

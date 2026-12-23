@@ -28,7 +28,6 @@ if str(_ORCH_DIR) not in sys.path:
 
 from src.pry.generated import pry_pb2 as pb  # noqa: E402
 
-
 # --------------------------------------------- StatusResponse.dissect_version
 
 def test_status_response_has_dissect_version_field():

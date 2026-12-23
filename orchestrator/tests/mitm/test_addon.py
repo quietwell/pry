@@ -774,10 +774,10 @@ def test_module_reads_config_from_env_and_opens_store(monkeypatch, tmp_path: Pat
 
 def test_hook_names_exist_in_installed_mitmproxy():
     pytest.importorskip("mitmproxy")
-    from mitmproxy import hooks
+    import mitmproxy.proxy.layer  # noqa: F401  registers next_layer
     import mitmproxy.proxy.layers.tls  # noqa: F401  registers tls_* hooks
     import mitmproxy.proxy.server_hooks  # noqa: F401  registers client_connected
-    import mitmproxy.proxy.layer  # noqa: F401  registers next_layer
+    from mitmproxy import hooks
 
     for name in (
         "client_connected",
@@ -895,6 +895,7 @@ def test_expiry_file_extends_but_never_shortens(tmp_path):
 
 def test_addon_from_env_wires_expiry_file_next_to_config(tmp_path, monkeypatch):
     import json
+
     from pry.mitm import addon as mod
     cfgp = tmp_path / "addon.json"
     cfgp.write_text(json.dumps({"session_id": "s", "db_path": str(tmp_path / "f.db"),

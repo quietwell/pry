@@ -10,9 +10,16 @@ import pytest
 import yaml
 
 from pry.config import PryConfig
-from pry.plugins import (PluginError, discover, file_result, plugin_dir,
-                            resolve_plugins_dir, run_plugin, validate_params)
 from pry.findings import FindingsLedger
+from pry.plugins import (
+    PluginError,
+    discover,
+    file_result,
+    plugin_dir,
+    resolve_plugins_dir,
+    run_plugin,
+    validate_params,
+)
 from pry.session import Session
 
 EXAMPLE_YAML = """

@@ -25,7 +25,6 @@ from pry.mcp.tools import net as net_tool
 from pry.mcp.tools.net import _is_kernel_name, _list_row, _net_trace_row
 from pry.session import Session
 
-
 # ---------------------------------------------------------------------------
 # Fakes
 # ---------------------------------------------------------------------------

@@ -23,7 +23,6 @@ from src.pry.mcp.tools.mem.region_filter import (  # noqa: E402
     resolve_spans,
 )
 
-
 # PAGE_* flag constants used by the tests (kept local so the test
 # doesn't have to track module-private names).
 PAGE_NOACCESS = 0x01
@@ -71,7 +70,7 @@ class MockClient:
             raise AssertionError("mock: vad_list unexpectedly called")
         return list(self._vads)
 
-    async def mem_heaps(self, pid, want_blocks=False, max_blocks=0):
+    async def mem_heaps(self, pid):
         if "mem_heaps" in self._raises:
             raise self._raises["mem_heaps"]
         if self._heaps is None:
@@ -326,22 +325,6 @@ def test_resolve_guard_kept_with_include_guarded():
     assert spans == [(0x10000, 0x1000)]
 
 
-def test_resolve_scope_heap_intersects_with_vad():
-    vads = [
-        {"start": 0x10000, "end": 0x20000, "protect": PAGE_READWRITE,
-         "vad_type": 0},
-        {"start": 0x20000, "end": 0x30000, "protect": PAGE_READWRITE,
-         "vad_type": 0},
-    ]
-    heaps = [{"base": 0x15000, "committed": 0x2000}]
-    c = MockClient(vads=vads, heaps=heaps)
-    spans, _info, err = _run(resolve_spans(
-        c, pid=1, space="user", kernel_lookup=False, writable=True,
-        scope="heap"))
-    assert err is None
-    assert spans == [(0x15000, 0x2000)]
-
-
 def test_resolve_scope_image_uses_modules():
     vads = [
         {"start": 0x400000, "end": 0x500000,
@@ -426,26 +409,6 @@ def test_resolve_vad_failure_falls_back_with_note():
     assert err is None
     assert spans == [(0x1000, 0x1000)]
     assert any(n.startswith("vad_failed:") for n in info["notes"])
-
-
-def test_resolve_scope_heap_intersects_with_base_range():
-    """If address+size is set alongside region flags, the intersect
-    drops heap regions outside that window."""
-    vads = [
-        {"start": 0x10000, "end": 0x40000, "protect": PAGE_READWRITE,
-         "vad_type": 0},
-    ]
-    heaps = [{"base": 0x15000, "committed": 0x10000},  # inside window
-             {"base": 0x30000, "committed": 0x10000}]  # outside window
-    c = MockClient(vads=vads, heaps=heaps)
-    spans, _info, err = _run(resolve_spans(
-        c, pid=1, space="user", kernel_lookup=False, writable=True,
-        scope="heap", address=0x14000, size=0x8000))
-    assert err is None
-    # intersect: (heaps ∩ writable-vad) ∩ (0x14000..0x1C000)
-    # heaps ∩ vad = [0x15000, 0x25000) + [0x30000, 0x40000)
-    # ∩ [0x14000, 0x1C000) = [0x15000, 0x1C000) size 0x7000
-    assert spans == [(0x15000, 0x7000)]
 
 
 # ------------------------------------- regions RPC vs VAD fallback (new) ----
@@ -570,3 +533,139 @@ def test_mem_types_to_ints_accepts_mapped_label():
     notes: list[str] = []
     assert _mem_types_to_ints(["mapped"], notes) == {0}
     assert notes == []
+
+
+# ------------------------------- scope='heap': private memory, no stacks ----
+
+TEB = 0x7FF700000000
+STACK_LO = 0x90000000      # the stack's reservation
+STACK_GUARD = 0x900FD000
+STACK_LIMIT = 0x900FE000   # TEB.StackLimit
+STACK_BASE = 0x90100000    # TEB.StackBase, top of the reservation
+
+
+def _teb_reads(limit=STACK_LIMIT, base=STACK_BASE):
+    return {(TEB + 0x08, 16):
+            base.to_bytes(8, "little") + limit.to_bytes(8, "little")}
+
+
+def _private(base, size, protect=PAGE_READWRITE, allocation=None):
+    row = _region(base, size, protect, MEM_PRIVATE)
+    row["allocation_base"] = str(allocation or base)
+    return row
+
+
+def _stack_rows():
+    return [_private(STACK_GUARD, 0x1000, PAGE_READWRITE | PAGE_GUARD, STACK_LO),
+            _private(STACK_LIMIT, 0x2000, allocation=STACK_LO)]
+
+
+def _heap(c, **kw):
+    return _run(resolve_spans(
+        c, pid=1, space="user", kernel_lookup=False, scope="heap", **kw))
+
+
+def _one_thread():
+    return {"threads": [{"tid": 100, "teb": TEB}]}
+
+
+def test_scope_heap_takes_every_private_region_and_asks_for_no_heap_list():
+    # heaps=None: mem_heaps raises if it is called
+    c = RegionsMockClient(regions=[_private(0x10000, 0x1000),
+                                   _private(0x7000000, 0x4000),
+                                   *_stack_rows()],
+                          threads=_one_thread(), reads=_teb_reads())
+    spans, info, err = _heap(c)
+    assert err is None
+    assert spans == [(0x10000, 0x1000), (0x7000000, 0x4000)]
+    assert info["notes"] == []
+    assert info["scope_heap_span_count"] == 2
+
+
+def test_scope_heap_removes_the_whole_stack_reservation_guard_included():
+    c = RegionsMockClient(regions=[_private(0x10000, 0x1000), *_stack_rows()],
+                          threads=_one_thread(), reads=_teb_reads())
+    spans, _info, err = _heap(c, include_guarded=True)
+    assert err is None
+    assert spans == [(0x10000, 0x1000)]
+
+
+def test_scope_heap_keeps_what_surrounds_a_stack_placed_inside_a_bigger_block():
+    """A coroutine stack can live inside a heap block: only the stack goes."""
+    block = _private(0xA0000000, 0x10000)
+    c = RegionsMockClient(regions=[block], threads=_one_thread(),
+                          reads=_teb_reads(0xA0004000, 0xA0008000))
+    spans, _info, err = _heap(c)
+    assert err is None
+    assert spans == [(0xA0000000, 0x4000), (0xA0008000, 0x8000)]
+
+
+def test_scope_heap_excludes_images_and_mapped_views():
+    c = RegionsMockClient(regions=[
+        _private(0x10000, 0x1000),
+        _region(0x20000, 0x1000, PAGE_READWRITE, MEM_MAPPED),
+        _region(0x30000, 0x1000, PAGE_READWRITE, MEM_IMAGE),
+    ], threads={"threads": []})
+    spans, _info, err = _heap(c)
+    assert err is None
+    assert spans == [(0x10000, 0x1000)]
+
+
+def test_scope_heap_combines_with_flags_and_address_window():
+    c = RegionsMockClient(regions=[
+        _private(0x10000, 0x10000),
+        _private(0x20000, 0x1000, PAGE_EXECUTE_READ),
+        _private(0x40000, 0x1000),
+    ], threads={"threads": []})
+    spans, _info, err = _heap(c, writable=True, address=0x14000, size=0x20000)
+    assert err is None
+    assert spans == [(0x14000, 0xC000)]
+
+
+@pytest.mark.parametrize("kw, note", [
+    ({"raises": {"mem_read": RuntimeError("paged out")}}, "teb_read_failed:1"),
+    ({"raises": {"thread_list": RuntimeError("denied")}},
+     "thread_list_failed:RuntimeError"),
+    ({"threads": {"threads": [{"tid": 100, "teb": 0}]}}, "teb_read_failed:1"),
+    ({"threads": {"ok": False, "error": "x", "threads": []}},
+     "thread_list_failed:x"),
+])
+def test_scope_heap_without_stack_bounds_still_scans_and_says_so(kw, note):
+    kw.setdefault("threads", _one_thread())
+    c = RegionsMockClient(regions=[_private(0x10000, 0x1000), *_stack_rows()],
+                          **kw)
+    spans, info, err = _heap(c)
+    assert err is None
+    assert (0x10000, 0x1000) in spans and (STACK_LIMIT, 0x2000) in spans
+    assert note in info["notes"]
+    assert "stacks_not_all_excluded" in info["notes"]
+
+
+def test_scope_heap_on_the_vad_path():
+    def vad(start, end, vt=0, private=True):
+        return {"start": start, "end": end, "protect": PAGE_READWRITE,
+                "vad_type": vt, "ext_valid": True, "private_memory": private}
+
+    c = MockClient(vads=[
+        vad(0x10000, 0x11000),
+        vad(0x20000, 0x21000, private=False),          # mapped
+        vad(0x30000, 0x31000, vt=2, private=False),    # image
+        vad(0x40000, 0x41000, vt=4),                   # write-watch (GC heaps)
+        vad(STACK_LO, STACK_BASE),
+    ], threads=_one_thread(), reads=_teb_reads())
+    spans, info, err = _heap(c)
+    assert err is None
+    assert spans == [(0x10000, 0x1000), (0x40000, 0x1000)]
+    assert "mem_type_private_vs_mapped_unknown" not in info["notes"]
+
+
+def test_scope_heap_on_an_old_driver_keeps_what_may_be_private():
+    vads = [{"start": 0x10000, "end": 0x11000, "protect": PAGE_READWRITE,
+             "vad_type": 0},
+            {"start": 0x30000, "end": 0x31000, "protect": PAGE_READWRITE,
+             "vad_type": 2}]
+    c = MockClient(vads=vads, threads={"threads": []})
+    spans, info, err = _heap(c)
+    assert err is None
+    assert spans == [(0x10000, 0x1000)]
+    assert "mem_type_private_vs_mapped_unknown" in info["notes"]

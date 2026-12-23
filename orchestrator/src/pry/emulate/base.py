@@ -8,6 +8,8 @@ from __future__ import annotations
 import atexit
 from typing import TYPE_CHECKING, Any
 
+from ..codegen import _load_capstone
+
 if TYPE_CHECKING:
     from .session import EmuSession
 
@@ -37,8 +39,8 @@ def _shutdown_sessions() -> None:
 
 atexit.register(_shutdown_sessions)
 
-# Default event ring size — same shape used by mem watch (bounded deque).
-EVENT_RING_DEFAULT = 4096
+# Hook events one run answers with; the total is always reported.
+EVENTS_CAP = 200
 # Idle-close TTL. The MCP layer runs a cleanup pass whenever `list` is
 # called, so this is the wall-clock idle threshold after which a session
 # is treated as abandoned.
@@ -48,6 +50,44 @@ SESSION_TTL_S = 1800.0
 def _next_id() -> str:
     _SESSION_SEQ[0] += 1
     return f"e{_SESSION_SEQ[0]:04d}"
+
+
+class _EventLog:
+    """What the hooks saw during one run. A hook in a loop fires without
+    end, so only the first rows are kept, next to how many there were."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+        self.total = 0
+
+    def add(self, row: dict[str, Any]) -> None:
+        self.total += 1
+        if len(self.rows) < EVENTS_CAP:
+            self.rows.append(row)
+
+    def report(self) -> dict[str, Any]:
+        """The ``events`` part of a run's answer."""
+        out: dict[str, Any] = {"events": list(self.rows)}
+        if self.total > len(self.rows):
+            out["events_total"] = self.total
+            out["truncated"] = True
+        return out
+
+
+def callee_pops(code: bytes, address: int, arch: str) -> int:
+    """How many bytes of arguments the function at *address* takes off the
+    stack when it returns: the N of its ``ret N``, 0 when it has none. A
+    hook that returns in the function's place has to do the same."""
+    if arch != "x86":
+        return 0
+    cs = _load_capstone()
+    for ins in cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_32).disasm(code, address):
+        if ins.mnemonic == "ret":
+            return int(ins.op_str or "0", 0)
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -60,15 +100,36 @@ class _Engine:
 
     Only the operations the ``emulate_manage`` MCP surface reaches are
     exposed. Anything richer stays inside the concrete engine class.
+
+    ``run`` and ``step`` say in ``halt_reason`` why the CPU stopped:
+
+    * ``ok``                 the code ran to its end (it returned or exited)
+    * ``until_reached``      execution arrived at ``until``
+    * ``stepped``            ``step`` executed the instructions asked for
+    * ``instruction_limit``  ``max_ins`` was used up
+    * ``time_limit``         ``timeout_s`` was used up
+    * anything else          the code failed; the text says how
+
+    Only the first three are what the caller asked for; every other one
+    comes with a ``warnings`` entry. ``events`` holds what the hooks saw
+    during this run, not earlier ones.
+
+    Both go on from where the CPU stopped. Once the code has ended
+    (``ok``) they start again at the entry; memory stays as it is. A run
+    that already stands at its ``until`` runs on to the next arrival.
     """
 
     arch: str = "x64"
+    #: What load_shellcode takes: the arch of `create`. `arch` is that of the
+    #: loaded image, which load_pe may have changed.
+    code_arch: str = "x64"
     entry: int = 0
     kind: str = "abstract"
+    #: What the last load put there: "" | "shellcode" | "pe".
+    loaded: str = ""
 
     def load_shellcode(self, data: bytes, entry: int) -> int: ...
-    def load_pe(self, path: str, cmdline: str = "",
-                image_base: int = 0) -> int: ...
+    def load_pe(self, path: str, cmdline: str = "") -> int: ...
     def run(self, *, until: int = 0, max_ins: int = 0,
             timeout_s: float = 0.0) -> dict[str, Any]: ...
     def step(self, n: int = 1) -> dict[str, Any]: ...

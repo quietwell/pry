@@ -21,7 +21,6 @@ from typing import Any
 from .._runtime.response import _hexify_dict, _j
 from .pointer_map import _map_agent_error_kind
 
-
 log = logging.getLogger("pry.mcp.tools.mem")
 
 # once-per-session WARN gate for
@@ -405,8 +404,11 @@ def _wrap(data: dict[str, Any], *, view: str = "") -> str:
         "kind": kind,
         "tool": "memory_manage",
         "action": "dissect",
-        "data": {k: v for k, v in data.items() if k not in ("ok", "kind")},
+        "data": {k: v for k, v in data.items()
+                 if k not in ("ok", "kind", "warnings")},
     }
+    if data.get("warnings"):
+        env["warnings"] = list(data["warnings"])
     if view:
         env["target"] = view
     return _j(_hexify_dict(env, add_int_mirror=True))
@@ -426,7 +428,10 @@ def _dissect_version(ctx, name: str) -> int:
         sess = ctx.session
         info_map = sess._machine_info or {}
         view = name or ""
-        if not view and hasattr(sess, "focus_view"):
+        if (view not in info_map and hasattr(sess, "resolve_view_name")
+                and (view in ("", "kernel", "user") or "." in view)):
+            view = sess.resolve_view_name(view)     # -> the view key
+        elif not view and hasattr(sess, "focus_view"):
             view = sess.focus_view()
         info = info_map.get(view)
         if info:
@@ -452,19 +457,15 @@ def _dissect_version(ctx, name: str) -> int:
     return 0
 
 
-async def _list_modules_via_mem(c, pid: int) -> list[dict[str, Any]]:
+async def _list_modules_via_mem(c, pid: int,
+                                kernel: bool) -> list[dict[str, Any]]:
     """v16 fallback: fetch module list through the agent's existing
     ListModules RPC. Returns [] on failure."""
     try:
-        if not hasattr(c, "list_modules"):
-            return []
-        r = await c.list_modules(pid=pid)
-        if not r.get("ok"):
-            return []
         return [{"name": m.get("name", ""), "base": int(m.get("base", 0)),
                  "size": int(m.get("size", 0))}
-                for m in (r.get("modules") or [])]
-    except Exception:
+                for m in await c.mem_modules(pid, kernel)]
+    except Exception:  # noqa: BLE001 - classification is best-effort
         return []
 
 
@@ -472,10 +473,7 @@ async def _read_bytes_via_mem(c, *, pid: int, address: int,
                               size: int, space: str) -> bytes:
     """v16 fallback: fetch `size` bytes via the existing memory read.
     Returns whatever the agent handed back; may be short on partial."""
-    r = await c.mem_read(pid=pid, va=address, size=size, space=space)
-    if not r.get("ok"):
-        return b""
-    return bytes(r.get("data") or b"")
+    return bytes(await c.mem_read(pid, address, size, space))
 
 
 async def _decorate_dissect_slots(ctx, *, view: str, pid: int,
@@ -537,8 +535,16 @@ async def handle_dissect(ctx, c, *, pid: int, address: int, size: int,
     if align not in (4, 8):
         return _wrap({"ok": False, "kind": "bad_arg",
                       "error": f"align must be 4 or 8, got {align}",
+                      "hint": "options={'align': 8}",
                       "slots": []},
                      view=name)
+    cut: list[str] = []
+    if size // align > DISSECT_MAX_ROWS:
+        cut.append(f"only the first {DISSECT_MAX_ROWS} slots "
+                   f"({DISSECT_MAX_ROWS * align:#x} bytes) are decoded: "
+                   + ("options={'align': 8} covers twice as much, or "
+                      if align == 4 else "")
+                   + "dissect again from a higher address")
 
     ver = _dissect_version(ctx, name)
     if ver >= 1:
@@ -549,19 +555,25 @@ async def handle_dissect(ctx, c, *, pid: int, address: int, size: int,
         if decorate and bool(result.get("ok", True)):
             await _decorate_dissect_slots(ctx, view=name, pid=pid,
                                            data=result)
+        if cut and result.get("ok", True):
+            result["warnings"] = [*(result.get("warnings") or []), *cut]
         return _wrap(result, view=name)
 
     # v16 orchestrator-side fallback: one read + pure-python decode.
-    buf = await _read_bytes_via_mem(c, pid=pid, address=address,
-                                     size=size, space=space)
+    failure = "memory read returned no bytes"
+    try:
+        buf = await _read_bytes_via_mem(c, pid=pid, address=address,
+                                        size=size, space=space)
+    except RuntimeError as exc:
+        buf, failure = b"", f"memory read failed: {exc}"
     if not buf:
         return _wrap({"ok": False, "kind": "read_failed",
-                      "error": "memory read returned no bytes",
+                      "error": failure,
                       "slots": []},
                      view=name)
     modules: list[dict[str, Any]] = []
     if with_modules:
-        modules = await _list_modules_via_mem(c, pid)
+        modules = await _list_modules_via_mem(c, pid, space == "kernel")
     rows = dissect_decode(buf, address=address, align=align,
                            modules=modules, with_modules=with_modules)
     fallback_payload: dict[str, Any] = {"ok": True, "slots": rows,
@@ -569,6 +581,8 @@ async def handle_dissect(ctx, c, *, pid: int, address: int, size: int,
     if decorate:
         await _decorate_dissect_slots(ctx, view=name, pid=pid,
                                        data=fallback_payload)
+    if cut:
+        fallback_payload["warnings"] = cut
     return _wrap(fallback_payload, view=name)
 
 
@@ -593,8 +607,11 @@ def _wrap_compare(data: dict[str, Any], *, view: str = "") -> str:
         "kind": kind,
         "tool": "memory_manage",
         "action": "dissect_compare",
-        "data": {k: v for k, v in data.items() if k not in ("ok", "kind")},
+        "data": {k: v for k, v in data.items()
+                 if k not in ("ok", "kind", "warnings")},
     }
+    if data.get("warnings"):
+        env["warnings"] = list(data["warnings"])
     if view:
         env["target"] = view
     return _j(_hexify_dict(env, add_int_mirror=True))
@@ -755,6 +772,7 @@ async def handle_dissect_compare(ctx, c, *, pid: int,
     if align not in (4, 8):
         return _wrap_compare({"ok": False, "kind": "bad_arg",
                                "error": f"align must be 4 or 8, got {align}",
+                               "hint": "options={'align': 8}",
                                "offsets": [], "per_instance": [],
                                "n_instances": 0, "n_offsets": 0},
                               view=name)
@@ -772,4 +790,13 @@ async def handle_dissect_compare(ctx, c, *, pid: int,
     if decorate and bool(result.get("ok", True)):
         await _decorate_dissect_compare(ctx, view=name, pid=pid,
                                          data=result)
+    offsets = result.get("offsets") or []
+    if (result.get("ok", True) and offsets and not min_instances_for_class
+            and len(_bases) >= 2
+            and all(o.get("classification") == "inconclusive"
+                    for o in offsets)):
+        result["warnings"] = [
+            *(result.get("warnings") or []),
+            "every offset is inconclusive: fewer than 3 readable instances; "
+            "options={'min_instances_for_class': 2}"]
     return _wrap_compare(result, view=name)

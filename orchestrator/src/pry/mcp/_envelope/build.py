@@ -13,14 +13,12 @@ from typing import Any, Iterable
 
 from .._error_enrich import enrich_error
 from .._hex_addresses import protect_big_ints
-
 from .opts import EnvelopeOpts, resolve_kind
 from .render import (
     _apply_compact_transform,
     _collapse_flag_wrappers,
     _strip_mirror_keys,
 )
-
 
 # ---------------------------------------------------------------------------
 # Envelope constructors
@@ -313,6 +311,16 @@ def envelope_from_result(
 # Layer 4 will hook hex/decode/flag compaction in.
 # ---------------------------------------------------------------------------
 
+def _weaken_coverage(env: dict, limit: str) -> None:
+    """The request could not be applied as asked, so a coverage block the
+    producer declared no longer supports concluding absence. None is added
+    where none was declared."""
+    cov = env.get("coverage")
+    if isinstance(cov, dict):
+        env["coverage"] = {**cov, "status": "unknown",
+                           "limits": [*(cov.get("limits") or []), limit]}
+
+
 def finalize(env: dict, *, opts: EnvelopeOpts | None = None) -> dict:
     """Post-process an envelope. Runs in `_guard` after every tool returns.
 
@@ -341,6 +349,9 @@ def finalize(env: dict, *, opts: EnvelopeOpts | None = None) -> dict:
     """
     if opts is None:
         opts = EnvelopeOpts()
+    shaping = env.pop("_shaping", None) or {}       # from list_envelope
+    if shaping.get("coverage_limit"):
+        _weaken_coverage(env, shaping["coverage_limit"])
 
     if opts.verbosity == "raw":
         # raw skips every strip/collapse, but it must still be wire-safe:
@@ -382,7 +393,10 @@ def finalize(env: dict, *, opts: EnvelopeOpts | None = None) -> dict:
         # the documented 55-70% row-collapse savings on disasm/handles/vad/
         # heaps/exports/imports now fire by default. verbosity="full"/"raw"
         # still return the structured rows for programmatic callers.
-        if opts.verbosity in ("compact", "normal"):
+        # Not after fields=: the line renderers print a default for every
+        # column the projection removed.
+        if (opts.verbosity in ("compact", "normal")
+                and not shaping.get("projected")):
             _apply_compact_transform(env)
 
     # Wire-safety net (fix plan §2): every int past 2**53 - 1 becomes an

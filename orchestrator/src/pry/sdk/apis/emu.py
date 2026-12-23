@@ -13,11 +13,9 @@ class EmuApi:
     releases the emulator; a plugin should always close what it opens.
     """
 
-    def create(self, *, arch: str = "x64", mode: str = "shellcode",
-                engine: str = "speakeasy", flavor: str = "latest"):
+    def create(self, *, arch: str = "x64", engine: str = "speakeasy"):
         from ... import emulate as _emu
-        return _emu.create_session(arch=arch, mode=mode, engine=engine,
-                                    flavor=flavor)
+        return _emu.create_session(arch=arch, engine=engine)
 
     def get(self, session_id: str):
         from ... import emulate as _emu

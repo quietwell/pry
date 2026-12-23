@@ -112,7 +112,7 @@ def decode_memop(rip_bytes: bytes, rip: int = 0) -> Optional[Memop]:
       * the decoded instruction has no memory operand
     """
     try:
-        from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_OP_MEM
+        from capstone import CS_ARCH_X86, CS_MODE_64, CS_OP_MEM, Cs
         from capstone.x86 import X86_REG_INVALID
     except ImportError as exc:  # pragma: no cover — guarded at call site
         raise RuntimeError(

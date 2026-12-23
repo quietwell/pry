@@ -63,6 +63,7 @@ set(PRY_AGENT_SOURCES
     src/dbg/dbg_mem.cpp
     src/dbg/dbg_bp.cpp
     src/dbg/dbg_exec.cpp
+    src/dbg/debug_lease.cpp
     src/dump/dumper.cpp
     src/host/host_info.cpp
     src/host/net_pin.cpp
@@ -235,7 +236,10 @@ target_link_libraries(pry_agent PRIVATE
 # (MapperSymbolPathArgs). Run:
 # ctest --test-dir build -C Release --output-on-failure
 add_executable(pry_unit_tests tests/unit_tests.cpp src/exec.cpp src/driver_svc.cpp
-    src/driver_mgr.cpp)
+    src/driver_mgr.cpp src/exec/detached.cpp src/exec/call_user.cpp
+    src/grpc/services_exec.cpp src/log_ring.cpp src/files.cpp src/pe/heap_walker.cpp
+    src/host/screen_dispatch.cpp src/host/screen_worker.cpp src/host/window_enum.cpp
+    src/host/capture_wgc.cpp src/host/capture_dxgi.cpp)
 add_dependencies(pry_unit_tests pry_proto_gen pry_build_version)
 target_include_directories(pry_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -245,10 +249,40 @@ target_include_directories(pry_unit_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/comm
     "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
 target_compile_definitions(pry_unit_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
-target_compile_options(pry_unit_tests PRIVATE /Z7)
-target_link_libraries(pry_unit_tests PRIVATE pry_comm pry_proto gRPC::grpc++ protobuf::libprotobuf ws2_32 shell32)
+target_compile_options(pry_unit_tests PRIVATE /Z7 /bigobj)
+target_link_libraries(pry_unit_tests PRIVATE pry_comm pry_proto gRPC::grpc++ protobuf::libprotobuf ws2_32 shell32
+    shlwapi user32 advapi32 userenv wtsapi32
+    gdi32 ole32 psapi dwmapi d3d11 dxgi windowscodecs windowsapp)
 add_test(NAME pry_unit_tests COMMAND pry_unit_tests)
 set_tests_properties(pry_unit_tests PROPERTIES TIMEOUT 120)
+
+# ---- typed value scan tests (fake paged reader, no driver) ----------------
+# Drives the real RunFirstScan / RunRefine loops and the ScanService RPC
+# handlers over simulated holes, short reads and result caps.
+add_executable(pry_scan_tests tests/scan_service_tests.cpp src/scan/scan_service.cpp)
+add_dependencies(pry_scan_tests pry_proto_gen pry_build_version)
+target_include_directories(pry_scan_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${PRY_PROTO_GEN_DIR}
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/comm
+    "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
+target_compile_definitions(pry_scan_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(pry_scan_tests PRIVATE /Z7 /bigobj)
+target_link_libraries(pry_scan_tests PRIVATE pry_comm pry_proto gRPC::grpc++ protobuf::libprotobuf ws2_32 shell32)
+add_test(NAME pry_scan_tests COMMAND pry_scan_tests)
+set_tests_properties(pry_scan_tests PROPERTIES TIMEOUT 120)
+
+# ---- ETW event ring tests (no session, no driver) -------------------------
+add_executable(pry_etw_ring_tests tests/etw_ring_tests.cpp src/etw/etw_consumer.cpp
+    src/etw/etw_session.cpp src/etw/etw_registry.cpp)
+target_include_directories(pry_etw_ring_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(pry_etw_ring_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(pry_etw_ring_tests PRIVATE /Z7)
+target_link_libraries(pry_etw_ring_tests PRIVATE tdh advapi32 ole32 ws2_32)
+add_test(NAME pry_etw_ring_tests COMMAND pry_etw_ring_tests)
+set_tests_properties(pry_etw_ring_tests PROPERTIES TIMEOUT 120)
 
 # ---- proc_trace M2a store/query tests (gRPC-free, no driver) --------------
 # Default run is fast. The 5M-event performance run is opt-in: pry_trace_tests --perf
@@ -345,3 +379,21 @@ target_compile_options(pry_trace_syscall_tests PRIVATE /Z7 /bigobj)
 target_link_libraries(pry_trace_syscall_tests PRIVATE unofficial::sqlite3::sqlite3 advapi32 bcrypt shell32 ws2_32)
 add_test(NAME pry_trace_syscall_tests COMMAND pry_trace_syscall_tests)
 set_tests_properties(pry_trace_syscall_tests PROPERTIES TIMEOUT 300)
+
+# ---- debug lease (real DbgEng session on a child process) and umagent desktop input (no injection) ----
+add_executable(pry_lease_tests tests/debug_lease_tests.cpp src/dbg/debug_lease.cpp src/dbg/dbg_engine.cpp
+    src/dbg/dbg_process.cpp src/dbg/dbg_state.cpp src/dbg/dbg_mem.cpp src/dbg/dbg_bp.cpp src/dbg/dbg_exec.cpp)
+add_executable(pry_input_tests tests/input_tests.cpp ../umagent/src/input_inject.cpp)
+add_dependencies(pry_lease_tests pry_build_version)
+add_dependencies(pry_input_tests pry_proto_gen)
+target_include_directories(pry_lease_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}/generated)
+target_include_directories(pry_input_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../umagent ${PRY_PROTO_GEN_DIR}
+    ${CMAKE_SOURCE_DIR}/comm)
+foreach(t pry_lease_tests pry_input_tests)
+    target_compile_definitions(${t} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(${t} PRIVATE /Z7 /bigobj)
+    add_test(NAME ${t} COMMAND ${t})
+    set_tests_properties(${t} PROPERTIES TIMEOUT 300)
+endforeach()
+target_link_libraries(pry_lease_tests PRIVATE ole32 advapi32)
+target_link_libraries(pry_input_tests PRIVATE pry_proto protobuf::libprotobuf user32 advapi32 userenv wtsapi32)

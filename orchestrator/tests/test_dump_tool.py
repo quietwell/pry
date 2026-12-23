@@ -185,7 +185,7 @@ async def test_latest_pulls_newest_and_parses(tmp_path, monkeypatch):
     assert body["ok"] is True, body
     assert body["bugcheck"]["code"] == 0x133
     assert body["bugcheck"]["name"] == "DPC_WATCHDOG_VIOLATION"
-    assert body["params"] == [0, 100, 200, "0xfffff80000001234"]
+    assert body["params"] == ["0x0", "0x64", "0xc8", "0xfffff80000001234"]
     # newest by mtime — the -02 file, not -01 and never the .txt.
     assert body["source"]["name"] == DUMP_NAME
     assert body["source"]["remote_path"] == DUMP_REMOTE
@@ -296,8 +296,8 @@ async def test_parse_corrupt_surfaces_bad_dump(tmp_path, monkeypatch):
     assert body["kind"] == "bad_dump"
 
 
-async def test_parse_carries_hex_mirrors(tmp_path, monkeypatch):
-    """params/context/faulting come back with `*_hex` siblings —
+async def test_parse_carries_addresses_in_hex(tmp_path, monkeypatch):
+    """params/context/faulting come back in hex under their own keys —
     no value_manage round-trip needed to eyeball an address."""
     _ctx, server = await _build_ctx(tmp_path, monkeypatch)
     dmp = tmp_path / "local.dmp"
@@ -305,13 +305,11 @@ async def test_parse_carries_hex_mirrors(tmp_path, monkeypatch):
     body = await _call(server, "dump_manage",
                        {"action": "parse", "path": str(dmp)})
     assert body["ok"] is True, body
-    assert body["params_hex"][-1] == "0xfffff80000001234"
-    assert body["faulting_va_hex"] == "0xfffff80000001234"
-    assert body["context_hex"]["rip"] == "0xfffff80000001234"
-    assert body["context_hex"]["rsp"] == "0xfffff80011119000"
-    # small decimal originals stay untouched; values past 2**53 are
-    # hex-stringified at the envelope edge (JSON doubles mangle them)
     assert body["params"][-1] == "0xfffff80000001234"
+    assert body["faulting_va"] == "0xfffff80000001234"
+    assert body["context"]["rip"] == "0xfffff80000001234"
+    assert body["context"]["rsp"] == "0xfffff80011119000"
+    assert not [k for k in body if k.endswith("_hex")]
 
 
 async def test_stack_action_reports_empty_region_honestly(tmp_path,

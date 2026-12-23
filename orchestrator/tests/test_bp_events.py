@@ -33,7 +33,6 @@ from pry.mcp.tools import Context, build_server
 from pry.ownership import OwnershipRegistry
 from pry.session import Session
 
-
 _BP_HIT = 6  # EventsKind EVENTS_KIND_BP_HIT
 
 

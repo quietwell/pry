@@ -5,10 +5,10 @@ Split out of test_multi_agent.py; fakes and fixture live in _multi_fakes.
 
 from __future__ import annotations
 
+from _multi_fakes import fake_agent_class  # noqa: F401  (pytest fixture)
+
 from pry.config import PryConfig, TargetConfig
 from pry.session import Session
-
-from _multi_fakes import fake_agent_class  # noqa: F401  (pytest fixture)
 
 
 def _view_key(s: Session, kind: str) -> str:

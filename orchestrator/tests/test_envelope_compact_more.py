@@ -187,26 +187,14 @@ def test_compact_vad_legacy_rows_still_render():
 def test_compact_heaps_uses_heaps_source_key():
     env = _mk("memory_manage", "heaps", {"count": 1, "heaps": [
         {"handle": 0x1000000, "flags": 0, "base": 0x1000000,
-         "committed": 0x8000, "reserved": 0x100000, "blocks": []},
+         "committed": 0x8000, "allocated": 0x6000},
     ]})
     _finalize_compact(env)
     heaps = env["data"]["heaps"]
     assert isinstance(heaps[0], str)
     assert "heap=0x1000000" in heaps[0]
     assert "committed=32768" in heaps[0]
-    assert "blocks=0" in heaps[0]
-
-
-def test_compact_heaps_reports_block_count():
-    env = _mk("memory_manage", "heaps", {"count": 1, "heaps": [
-        {"handle": 0x1000000, "flags": 0, "base": 0x1000000,
-         "committed": 0, "reserved": 0,
-         "blocks": [{"address": i, "size": 8, "flags": 0}
-                     for i in range(5)]},
-    ]})
-    _finalize_compact(env)
-    (line,) = env["data"]["heaps"]
-    assert "blocks=5" in line
+    assert "allocated=24576" in heaps[0]
 
 
 # ---------------------------------------------------------------------------

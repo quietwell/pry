@@ -10,8 +10,7 @@ from __future__ import annotations
 
 from pry.agent_client.wire import proto_to_dict
 from pry.generated import pry_pb2 as pb
-from pry.mcp._decode_enums import (decode_thread_state, decode_wait_reason,
-                                   name_thread_row)
+from pry.mcp._decode_enums import decode_thread_state, decode_wait_reason, name_thread_row
 from pry.mcp._envelope.build import envelope_ok, finalize
 from pry.mcp._envelope.opts import EnvelopeOpts
 from pry.mcp._envelope.paging import list_envelope

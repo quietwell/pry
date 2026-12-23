@@ -5,25 +5,35 @@ from __future__ import annotations
 from typing import Any
 
 from ..generated import pry_pb2 as pb
+from ..powershell import with_preamble
 from .wire import status_dict
+
+
+def _with_ran_as(out: dict[str, Any], msg: Any) -> dict[str, Any]:
+    """``ran_as`` (DOMAIN\\user) is set only when the call asked for run_as."""
+    if msg.ran_as:
+        out["ran_as"] = msg.ran_as
+    return out
 
 
 class ExecMixin:
     # ------------------------------------------------------------------ Exec ----
 
     async def run_exe(self, exe: str, args: list[str] | None = None, workdir: str = "",
-                      timeout_ms: int = 30000) -> dict[str, Any]:
+                      timeout_ms: int = 30000,
+                      run_as: str = "") -> dict[str, Any]:
         # v14: wire deadline must outlive the agent-side timeout — the old
         # always-10s deadline abandoned the call while the agent kept
         # burning a poller for the full 30 s (the exec-wedge amplifier).
         msg = await self._call(
             self.exec_.RunExe,
-            pb.RunExeRequest(exe=exe, args=args or [], working_dir=workdir, timeout_ms=timeout_ms),
+            pb.RunExeRequest(exe=exe, args=args or [], working_dir=workdir,
+                             timeout_ms=timeout_ms, run_as=run_as),
             timeout=timeout_ms / 1000.0 + 10,
         )
         if not msg.status.ok:
             raise RuntimeError(msg.status.error)
-        return {
+        return _with_ran_as({
             "exit_code": msg.exit_code,
             "stdout": msg.stdout_data.decode("utf-8", "replace"),
             "stderr": msg.stderr_data.decode("utf-8", "replace"),
@@ -36,11 +46,12 @@ class ExecMixin:
             "survivor_pids": (list(msg.survivor_pids)
                               if getattr(msg, "survivors_known", False)
                               else None),
-        }
+        }, msg)
 
     async def run_shell(self, command: str, shell: str = "cmd", workdir: str = "",
                         timeout_ms: int = 30000,
-                        preserve_clixml: bool = False) -> dict[str, Any]:
+                        preserve_clixml: bool = False,
+                        run_as: str = "") -> dict[str, Any]:
         # PowerShell goes through -EncodedCommand on new
         # agents to sidestep the double-parse mangling (quotes, backticks,
         # newlines, non-ASCII). Legacy agents without the field continue
@@ -50,6 +61,7 @@ class ExecMixin:
             "command": command,
             "working_dir": workdir,
             "timeout_ms": timeout_ms,
+            "run_as": run_as,
         }
         if shell == "powershell":
             try:
@@ -62,9 +74,9 @@ class ExecMixin:
                 # callers see the raw CLIXML <Objs ...> stream.
                 body = command
                 if not preserve_clixml:
-                    body = ("$ProgressPreference='SilentlyContinue'; "
-                            "$ErrorActionPreference='Continue'; "
-                            + body)
+                    # UTF-8 output too, as on the agent's plain path: without
+                    # it non-ASCII stdout arrives in the OEM code page.
+                    body = with_preamble(body)
                 enc = _b64.b64encode(
                     body.encode("utf-16-le")).decode("ascii")
                 # Only pass encoded_command when the proto has the field —
@@ -89,7 +101,7 @@ class ExecMixin:
         # survivors_known sentinel. A pre-fix agent omits all of them —
         # surface None ("unknown"), never False / [], so the tool layer
         # can tell "didn't time out" from "the agent can't tell".
-        return {
+        return _with_ran_as({
             "exit_code": msg.exit_code,
             "output": msg.output.decode("utf-8", "replace"),
             "timed_out": (bool(msg.timed_out)
@@ -99,17 +111,18 @@ class ExecMixin:
             "survivor_pids": (list(msg.survivor_pids)
                               if getattr(msg, "survivors_known", False)
                               else None),
-        }
+        }, msg)
 
-    async def start_shell(self, shell: str = "cmd", workdir: str = "") -> dict[str, Any]:
+    async def start_shell(self, shell: str = "cmd", workdir: str = "",
+                          run_as: str = "") -> dict[str, Any]:
         msg = await self._call(
             self.exec_.StartShell,
             pb.StartShellRequest(shell=pb.POWERSHELL if shell == "powershell" else pb.CMD,
-                                 working_dir=workdir),
+                                 working_dir=workdir, run_as=run_as),
         )
         if not msg.status.ok:
             raise RuntimeError(msg.status.error)
-        return {"session_id": msg.session_id}
+        return _with_ran_as({"session_id": msg.session_id}, msg)
 
     async def shell_write(self, session_id: int, data: str) -> dict[str, Any]:
         st = await self._call(
@@ -182,7 +195,8 @@ class ExecMixin:
                            stdout_path: str = "", stderr_path: str = "",
                            hidden_window: bool = True,
                            log_path: str = "",
-                           env: dict[str, str] | None = None) -> dict[str, Any]:
+                           env: dict[str, str] | None = None,
+                           run_as: str = "") -> dict[str, Any]:
         """``log_path=`` sugar.
 
         When ``log_path`` is non-empty the agent writes BOTH stdout and
@@ -224,7 +238,8 @@ class ExecMixin:
         req = pb.RunDetachedRequest(cmdline=cmdline, working_dir=workdir,
                                      stdout_path=eff_stdout,
                                      stderr_path=eff_stderr,
-                                     hidden_window=hidden_window)
+                                     hidden_window=hidden_window,
+                                     run_as=run_as)
         # ``env`` field only present in newer pb2 builds; guard so stale
         # bindings still work (child just won't get the overrides).
         if env_map and hasattr(req, "env"):
@@ -233,7 +248,7 @@ class ExecMixin:
         msg = await self._call(self.exec_.RunDetached, req)
         if not msg.status.ok:
             raise RuntimeError(msg.status.error)
-        return {"ok": True, "handle_id": msg.handle_id, "pid": msg.pid,
+        return _with_ran_as({"ok": True, "handle_id": msg.handle_id, "pid": msg.pid,
                 "stdout_path": msg.stdout_path, "stderr_path": msg.stderr_path,
                 "started_ts": msg.started_ts,
                 # v14: the detached log files are opened share R/W/D so a
@@ -245,14 +260,15 @@ class ExecMixin:
                 "follow_hint": {
                     "action": "follow_start",
                     "remote_path": msg.stdout_path,
-                }}
+                }}, msg)
 
     async def detached_status(self, handle_id: str) -> dict[str, Any]:
         req = pb.DetachedHandleRequest(handle_id=handle_id)
         msg = await self._call(self.exec_.DetachedStatus, req)
         if not msg.status.ok:
             raise RuntimeError(msg.status.error)
-        return {"ok": True, "running": msg.running, "exit_code": msg.exit_code,
+        return {"ok": True, "running": msg.running,
+                "exit_code": None if msg.running else msg.exit_code,
                 "stdout_size": msg.stdout_size, "stderr_size": msg.stderr_size,
                 "exited_ts": msg.exited_ts, "pid": msg.pid,
                 "stdout_path": msg.stdout_path, "stderr_path": msg.stderr_path}

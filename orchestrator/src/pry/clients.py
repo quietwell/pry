@@ -212,6 +212,16 @@ class ClientRegistry:
     # ------------------------------------------------------------------ #
     # Reap
     # ------------------------------------------------------------------ #
+    async def remove(self, client_id: str, reason: str) -> None:
+        """Drop a peer that is known to be gone, whatever it still held."""
+        async with self._lock:
+            info = self._clients.pop(client_id, None)
+        if info is not None:
+            now = time.time()
+            await self.publish({
+                "kind": "leave", "client_id": client_id, "reason": reason,
+                "seconds_idle": now - info.last_op, "at": _iso(now)})
+
     async def reap_idle(self, idle_reap_s: float) -> list[str]:
         """Evict peers whose ``last_op`` is older than ``idle_reap_s``
         seconds — but leave alone any peer that still holds an attach

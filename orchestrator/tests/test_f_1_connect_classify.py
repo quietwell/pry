@@ -17,7 +17,6 @@ import pytest
 from pry.mcp._error_enrich import HINT_RULES, classify, enrich_error
 from pry.session import _probe_tcp
 
-
 # --------------------------------------------------------------------------- #
 # F-1a — net-layer regex classifiers
 # --------------------------------------------------------------------------- #

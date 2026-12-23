@@ -22,7 +22,6 @@ from .bugcheck import (
 from .context import _decode_context64, _decode_exception64
 from .header import _filetime_to_iso, _u32, _u64
 from .offsets import (
-    HEADER_SIZE_64,
     _KD_DEBUGGER_KERNBASE,
     _OFF_BUGCHECK,
     _OFF_COMMENT,
@@ -57,6 +56,7 @@ from .offsets import (
     _TRI_STRING_POOL_OFFSET,
     _TRI_STRING_POOL_SIZE,
     _TRI_TOP_OF_STACK,
+    HEADER_SIZE_64,
 )
 from .phys import _phys_reader_from_header, _stack_qwords, _vtop
 

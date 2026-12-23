@@ -33,7 +33,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator
 
-
 # ---------------------------------------------------------------------------
 # Capability shape
 # ---------------------------------------------------------------------------
@@ -190,21 +189,19 @@ _bulk([
     Capability(
         tool="process_manage", action="kill", domain="process", object="process",
         mutating=True, gate="min_trust_actuator",
-        required=("pid",),
-        help="terminate a process (actuator-trust gated)",
+        help="terminate a process by pid or image name (actuator-trust "
+             "gated)",
         aliases=(("exec_manage", "kill_process"),),
     ),
     Capability(
         tool="process_manage", action="suspend", domain="process", object="process",
         mutating=True, gate=None,  # existing exec_manage.suspend is unguarded; preserved
-        required=("pid",),
         help="freeze every thread in a process",
         aliases=(("exec_manage", "suspend"),),
     ),
     Capability(
         tool="process_manage", action="resume", domain="process", object="process",
         mutating=True, gate=None,  # mirror of suspend
-        required=("pid",),
         help="unfreeze every thread in a process",
         aliases=(("exec_manage", "resume"),),
     ),
@@ -286,6 +283,9 @@ _bulk([
     Capability(tool="memory_manage", action="write",      domain="memory", object="memory",
                mutating=True, gate="min_trust_actuator",
                help="raw byte write (actuator-trust gated)"),
+    Capability(tool="memory_manage", action="inject",     domain="memory", object="memory",
+               mutating=True, gate="min_trust_actuator",
+               help="run a code blob in the target (actuator-trust gated)"),
     Capability(tool="memory_manage", action="alloc",      domain="memory", object="memory",
                mutating=True, gate=None,
                help="user VirtualAlloc / kernel ExAllocatePool wrapper"),
@@ -308,7 +308,7 @@ _bulk([
                help="per-heap summary (handle / flags / base / blocks)"),
     Capability(tool="memory_manage", action="heap_info",  domain="memory", object="heap",
                spaces=_USER_ONLY, required=("pid",),
-               help="segment-heap decode (slice 03 Feature 7)"),
+               help="heaps, their segments and blocks (NT + segment heap)"),
     Capability(tool="memory_manage", action="pattern_scan", domain="memory", object="memory",
                help="single-shot pattern scan"),
     Capability(tool="memory_manage", action="scan_start",   domain="memory", object="memory",
@@ -509,6 +509,13 @@ _bulk([
                views=_USER_ONLY, mutating=True, gate="min_trust_actuator",
                required=("key",),
                help="SendInput key / chord ('Ctrl+C'); actuator-trust gated"),
+    Capability(tool="desktop_manage", action="scroll", domain="desktop", object="window",
+               views=_USER_ONLY, mutating=True, gate="min_trust_actuator",
+               help="mouse wheel at a point; actuator-trust gated"),
+    Capability(tool="desktop_manage", action="wait_window", domain="desktop", object="window",
+               views=_USER_ONLY,
+               help="server-side wait for a window to appear or close "
+                    "(<= 50 s)"),
     Capability(tool="desktop_manage", action="actions", domain="desktop", object="screen",
                help="per-verb discovery"),
 ])
@@ -809,6 +816,9 @@ _bulk([
                # would newly gate it via guard._ACTUATOR_PAIRS
               
                required=("handle_id",), help="terminate a detached job"),
+    Capability(tool="exec_manage", action="sleep", domain="exec",
+               object="process", views=_NO_VIEW,
+               help="pause server-side (<= 50 s); runs nothing on the target"),
     Capability(tool="exec_manage", action="actions", domain="exec",
                object="process", views=_NO_VIEW,
                help="per-verb discovery"),
@@ -833,6 +843,13 @@ _bulk([
                     "reads a local artifact instead)"),
     Capability(tool="file_manage", action="tail", domain="file",
                object="file", help="last N bytes of a remote file"),
+    Capability(tool="file_manage", action="search", domain="file",
+               object="file", required=("pattern",),
+               help="regex with context over a remote file"),
+    Capability(tool="file_manage", action="wait", domain="file",
+               object="file",
+               help="server-side wait for a remote file to appear, match a "
+                    "regex or go away (<= 50 s)"),
     Capability(tool="file_manage", action="hash", domain="file",
                object="file", help="hash a remote file without pulling it"),
     Capability(tool="file_manage", action="list_dir", domain="file",

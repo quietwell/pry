@@ -12,31 +12,31 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from ....allowlist import TargetNotAllowed as TargetNotAllowedError
 from ....agent_client._errors import rpc_label
 from ....agent_client.client import ROUTED_VIA
+from ....allowlist import TargetNotAllowed as TargetNotAllowedError
 from ....ghidra_bridge import GhidraBridgeError
 from ....ida_bridge import IdaBridgeError
 from ....plugins import PluginError
 from ....session import AmbiguousTargetError
-
+from ....session.boot_monitor import claim_boot_notice
 from ..._envelope import warn as _envelope_warn
-
 from .capabilities import (
     _actuator_pairs_from_registry,
+)
+from .capabilities import (
     resolve_alias as _resolve_alias,
 )
 from .envelope import (
+    _NAME_NOT_VIEW_TOOLS,
     _coerce_to_envelope,
     _emit,
     _envelope_err,
-    _NAME_NOT_VIEW_TOOLS,
     _opts_from_args,
     _resolve_stamp,
     _stamp_provenance,
     _stamp_target,
 )
-
 
 # actuator verbs checked against machine trust (registry / machines:
 # metadata) when security.min_trust_actuator is raised above "untrusted".
@@ -90,6 +90,9 @@ def _check_actuator_trust(ctx, tool: str, action: str,
         cap = _resolve_alias(tool, action)
         if cap is not None and cap.mutating and cap.gate is not None:
             is_actuator = True
+    if tool == "exec_manage" and _raw_call_args(tool).get("run_as"):
+        # acts on the logged-in user's desktop, like click / type / key
+        is_actuator = True
     if not is_actuator:
         return
     # The per-tool ``args`` dict is a hand-picked subset of the call; the
@@ -311,10 +314,9 @@ async def _guard(ctx, tool: str, action: str, args: dict[str, Any],
                      elapsed_ms=int((_time.monotonic() - started) * 1000))
 
 
-# Fix-13 item 1: parked boot notices ride along on every response.
-# The notice itself is NOT popped here — status/wait_boot_change keep
-# owning the drain — and each notice is emitted to a client at most once
-# (``seen_by`` on the notice dict, keyed by current_client_id()).
+# Fix-13 item 1: parked boot notices ride along on every response. The
+# notice stays parked; each chat is alerted at most once, and not at all
+# when status / wait_boot_change already told it (claim_boot_notice).
 
 def _compact_minidump(md: dict[str, Any]) -> dict[str, Any]:
     """One-line summary of a parsed minidump (see dump._parse_artifact):
@@ -329,6 +331,11 @@ def _compact_minidump(md: dict[str, Any]) -> dict[str, Any]:
     return {"bugcheck": bug or None,
             "bugcheck_name": str(bc.get("name") or ""),
             "path": str(src.get("remote_path") or src.get("name") or "")}
+
+
+def _dump_summary(md: dict[str, Any]) -> dict[str, Any]:
+    """A parked dump as status / wait_boot_change / timeline carry it."""
+    return {**_compact_minidump(md), "details": "dump_manage(action='latest')"}
 
 
 def _compact_boot_alert(view: str, notice: dict[str, Any]) -> dict[str, Any]:
@@ -377,7 +384,7 @@ def _alert_view(ctx, tool: str, args: dict[str, Any]) -> str | None:
 
 def _boot_alerts(ctx, tool: str, args: dict[str, Any]) -> list[dict[str, Any]]:
     """Compact summaries of the boot notices parked for the call's view,
-    emitted at most once per client. Never raises."""
+    emitted at most once per chat. Never raises."""
     try:
         notices = getattr(getattr(ctx, "session", None),
                           "pending_boot_notices", None)
@@ -387,14 +394,9 @@ def _boot_alerts(ctx, tool: str, args: dict[str, Any]) -> list[dict[str, Any]]:
         if not view:
             return []
         notice = notices.get(view)
-        if not isinstance(notice, dict):
+        if not isinstance(notice, dict) \
+                or not claim_boot_notice(notice, "alert"):
             return []
-        from ....caller import current_client_id
-        seen = notice.setdefault("seen_by", set())
-        cid = current_client_id()
-        if cid in seen:
-            return []
-        seen.add(cid)
         return [_compact_boot_alert(view, notice)]
     except Exception:  # noqa: BLE001 — alerts are decoration
         return []
@@ -471,6 +473,10 @@ async def _guard_body(ctx, tool: str, action: str, args: dict[str, Any],
         result, tool=tool, action=action, kind=kind,
         elapsed_ms=elapsed_ms,
     )
+    # A body reports most failures by returning them, not by raising: the
+    # audit row records what the caller is told.
+    if env.get("ok") is False:
+        outcome.update(ok=False, error=_err_text(env), status="error")
     # Fix-05 item 3: surface the cross-view reroutes the RPC wrapper made
     # (env["routed_via"] + one warning line per detour).
     routed = ROUTED_VIA.get()
@@ -482,8 +488,7 @@ async def _guard_body(ctx, tool: str, action: str, args: dict[str, Any],
                 f"ran on {_r.get('to')}: {_r.get('from')} does not "
                 f"implement {rpc_label(str(_r.get('rpc') or ''))}")
     # Fix-13 item 1: parked boot notices for the call's view ride along
-    # on every response (once per client; the notice itself is drained
-    # by status/wait_boot_change as before).
+    # on every response, once per chat.
     alerts = _boot_alerts(ctx, tool, args)
     if alerts:
         env["alerts"] = alerts
@@ -497,17 +502,29 @@ async def _guard_body(ctx, tool: str, action: str, args: dict[str, Any],
     )
 
 
+def _record_failure(ctx, tool: str, action: str, args: dict[str, Any],
+                    error: str, elapsed_ms: int) -> None:
+    """The :func:`_guard_pure` row for a failure the body returned."""
+    try:
+        ctx.session.record_tool_call(
+            tool, action, args=args, ok=False, error=error,
+            extra={"status": "error", "elapsed_ms": elapsed_ms})
+    except TypeError:           # duck-typed test sessions without ``extra``
+        ctx.session.record_tool_call(tool, action, args=args, ok=False,
+                                     error=error)
+
+
 async def _guard_pure(ctx, tool: str, action: str,
                       args: dict[str, Any], fn, *, kind: str | None = None) -> str:
     """Like _guard but skips assert_allowed — pure-compute tools have no
     target, so the allowlist gate is meaningless. Errors surface through the
     same unified envelope."""
     import time as _time
+
     from ...conversions import ConversionError
     started = _time.monotonic()
     try:
         result = await fn()
-        ctx.session.record_tool_call(tool, action, args=args, ok=True)
     except ConversionError as exc:
         # ConversionError carries its own {kind, hint}; preserve them by
         # constructing the envelope directly rather than going through
@@ -534,12 +551,16 @@ async def _guard_pure(ctx, tool: str, action: str,
             env["error"]["hint"] = orch_dead["hint"]
         return _emit(_stamp_provenance(env, tool, action), ctx=ctx)
     elapsed_ms = int((_time.monotonic() - started) * 1000)
+    env = _coerce_to_envelope(
+        result, tool=tool, action=action, kind=kind,
+        elapsed_ms=elapsed_ms,
+    )
+    if env.get("ok") is False:
+        _record_failure(ctx, tool, action, args, _err_text(env), elapsed_ms)
+    else:
+        ctx.session.record_tool_call(tool, action, args=args, ok=True)
     return _emit(
-        _stamp_provenance(
-            _coerce_to_envelope(
-                result, tool=tool, action=action, kind=kind,
-                elapsed_ms=elapsed_ms,
-            ), tool, action),
+        _stamp_provenance(env, tool, action),
         ctx=ctx,
         request=args,
     )
