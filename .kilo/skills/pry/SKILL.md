@@ -318,7 +318,9 @@ Debug, emulate, and binary analysis:
   mem_*, hooks, `api_calls`. `run` answers `halt_reason` (`ok` = the code
   ended), the API calls, and for a driver its devices and IRP handlers;
   `all_entries=true` also calls exports / IRP handlers / unload. Another
-  `run` goes on where the last one stopped. **`faked_apis` got a made-up
+  `run` goes on where the last one stopped. The C/C++ runtime is this PC's
+  own (`real_dlls`; `msvcp140+0x…` in `api_calls` is a call it made; hook its
+  functions to see the program's calls to it). **`faked_apis` got a made-up
   success**: what the code did after them is not evidence of what it does on
   Windows.
 - `bin_manage` — static analysis without IDA: info/sections/imports/

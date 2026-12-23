@@ -5,7 +5,8 @@ handlers for some 1700 APIs. This wrapper decides what an answer says
 about it. Speakeasy keeps going where it knows nothing — an API it has no
 handler for gets a made-up success value — and ends a run for good at
 every limit. Here a made-up value is named, and a run that hit a limit
-goes on when asked to.
+goes on when asked to. The C and C++ runtime of a program is the real one
+(``speakeasy_runtime``).
 
 Neither has a public interface in Speakeasy, so ``_adapt`` reaches into
 the emulator. That is why pyproject pins the exact version.
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ..codegen import CodegenUnavailable, _load_speakeasy
-from . import speakeasy_kernel
+from . import speakeasy_kernel, speakeasy_runtime
 from .base import _Engine, _EventLog, callee_pops
 
 SPEAKEASY_VERSION = "2.2.0"
@@ -48,6 +49,27 @@ _EXITS = {"exitprocess": 0, "corexitprocess": 0, "rtlexituserprocess": 0,
           "exit": 0, "_exit": 0, "quick_exit": 0,
           "terminateprocess": 1, "ntterminateprocess": 1,
           "zwterminateprocess": 1}
+
+#: What a real runtime DLL does all day for itself. Its other calls are the
+#: program's doing (a window, a file) and belong in the answer.
+_HOUSEKEEPING = frozenset("""
+    entercriticalsection leavecriticalsection initializecriticalsection
+    initializecriticalsectionex initializecriticalsectionandspincount
+    deletecriticalsection acquiresrwlockexclusive releasesrwlockexclusive
+    acquiresrwlockshared releasesrwlockshared initializesrwlock
+    initoncebegininitialize initoncecomplete initonceexecuteonce
+    tlsalloc tlsfree tlsgetvalue tlssetvalue
+    flsalloc flsfree flsgetvalue flsgetvalue2 flssetvalue
+    getlasterror setlasterror encodepointer decodepointer
+    getprocessheap heapalloc heapfree heaprealloc heapsize
+    localalloc localfree globalalloc globalfree
+    malloc calloc realloc free _malloc_crt _calloc_crt
+    ??2@yapeax_k@z ??3@yaxpeax@z ??2@yapaxi@z ??3@yaxpax@z
+    memcpy memmove memset memcmp memcpy_s memmove_s
+    strlen wcslen strcmp wcscmp strncmp wcsncmp strcpy_s wcscpy_s
+    _lock _unlock _lock_locales _unlock_locales
+    getcurrentthreadid getcurrentprocessid isprocessorfeaturepresent
+""".split())
 
 _IRP_NAMES = (
     "CREATE", "CREATE_NAMED_PIPE", "CLOSE", "READ", "WRITE",
@@ -92,11 +114,15 @@ class _SpeakeasyEngine(_Engine):
         # What the guest does ends up in the answer, not in the server's log.
         logging.getLogger("speakeasy").setLevel(logging.CRITICAL + 1)
         speakeasy_kernel.extend()
+        speakeasy_runtime.extend()
         _share_safely()
         self.arch = self.code_arch = arch
         #: One Speakeasy object per load; it takes a single input.
         self._se: Any = None
         self._module: Any = None
+        #: The real runtime DLLs; None in a driver.
+        self._runtime: speakeasy_runtime.Runtime | None = None
+        self._program_folder: Path | None = None
         self._log = _EventLog()
         self._hooks: dict[str, dict[str, Any]] = {}
         self._hook_seq = 0
@@ -119,11 +145,14 @@ class _SpeakeasyEngine(_Engine):
         self._faked: set[str] = set()
         self._guessed: set[str] = set()
         self._refused = 0
+        #: Limits of the call in progress.
+        self._config: Any = None
 
     # --- loading ----------------------------------------------------------
 
     def load_shellcode(self, data: bytes, entry: int) -> int:
         """Load raw code, at *entry* when one is given."""
+        self._program_folder = None
         offset = entry & 0xFFF
         page = entry - offset
         se = self._new_guest(base=page)
@@ -144,6 +173,7 @@ class _SpeakeasyEngine(_Engine):
     def load_pe(self, path: str, cmdline: str = "") -> int:
         """Load a program, DLL or driver; returns its entry point."""
         file = Path(path)
+        self._program_folder = file.absolute().parent
         se = self._new_guest(cmdline=cmdline)
         # As bytes: given a path, Speakeasy shows the guest every file next
         # to it.
@@ -182,6 +212,7 @@ class _SpeakeasyEngine(_Engine):
         if self._se is not None:
             self._se.shutdown()
         self._se = se
+        self._runtime = getattr(se.emu, "pry_runtime", None)
         self.loaded = loaded
         self.entry = entry
         self.base = base
@@ -189,6 +220,7 @@ class _SpeakeasyEngine(_Engine):
         self.api_log = []
         self._forget_run()
         for hook in self._hooks.values():
+            hook["handles"] = []
             self._install(hook)
 
     def _guest(self) -> Any:
@@ -225,6 +257,11 @@ class _SpeakeasyEngine(_Engine):
 
         def prepare_run(run):
             regs = {}
+            if self._config is not None:
+                # The start of a DLL is not what a step or max_ins is about.
+                emu.config = (_without_step_limit(self._config)
+                              if run.type.value in _DLL_START
+                              else self._config)
             if self._regs and run.type.value in (
                     "shellcode", "module_entry", "dll_entry", "driver_entry"):
                 regs, self._regs = self._regs, {}
@@ -265,6 +302,12 @@ class _SpeakeasyEngine(_Engine):
         emu._capture_memory_layout = lambda run: None
         if emu.is_kernel_mode:
             speakeasy_kernel.complete_objects(emu)
+        else:
+            runtime = speakeasy_runtime.Runtime(
+                emu, self._program_folder,
+                lambda *function: self._hook_real(emu, *function))
+            runtime.install()
+            emu.pry_runtime = runtime
 
     # --- API calls --------------------------------------------------------
 
@@ -273,7 +316,6 @@ class _SpeakeasyEngine(_Engine):
         from speakeasy.windows.api_resolution import (
             HandlerImplementation, SignatureImplementation, StubImplementation,
             UnsupportedImplementation)
-        from speakeasy.windows.common import get_dll_hosts
         from speakeasy.winenv import arch as se_arch
         impl = emu.resolve_api_implementation(dll, name)
         argc, conv, known = 4, emu._get_stub_call_conv(dll, name), False
@@ -298,11 +340,14 @@ class _SpeakeasyEngine(_Engine):
             if code_at == 0 or args[0] in (0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
                 emu.curr_run.exit_code = args[code_at] & 0xFFFFFFFF
         value = None
+        if not known and self.arch == "x86" and self._runtime is not None:
+            pops = self._runtime.argument_bytes(dll, name)
+            if pops is not None:
+                known = True
+                argc, conv = ((pops // 4, se_arch.CALL_CONV_STDCALL) if pops
+                              else (4, se_arch.CALL_CONV_CDECL))
         for hook in self._hooks.values():
-            if hook["kind"] != "api" or not fnmatch(name.lower(), hook["name"]):
-                continue
-            if not any(fnmatch(host.lower(), hook["module"])
-                       for host in (dll, *get_dll_hosts(dll))):
+            if hook["kind"] != "api" or not _names(hook, dll, name):
                 continue
             self._log.add({"kind": "api_call", "api": api, "args": [
                 hex(a) for a in emu.get_func_argv(conv, argc)]})
@@ -315,8 +360,10 @@ class _SpeakeasyEngine(_Engine):
                 # Speakeasy answers an API it has never heard of with 1. Most
                 # kernel routines return an NTSTATUS: that is no success.
                 value = 0
+            elif isinstance(impl, StubImplementation) and known:
+                value = 1       # its answer, but the right stack
             if not isinstance(impl, HandlerImplementation) and (
-                    value == 0 or not isinstance(
+                    value is not None or not isinstance(
                         impl, UnsupportedImplementation)):
                 self._faked.add(api)
             if value is None:
@@ -351,7 +398,7 @@ class _SpeakeasyEngine(_Engine):
         config = emu.config
         run = emu.curr_run
         seconds = timeout_s or DEFAULT_RUN_TIMEOUT_S
-        emu.config = config.model_copy(update={
+        emu.config = self._config = config.model_copy(update={
             "limits": config.limits.model_copy(update={
                 "instructions": max_ins, "total_time": seconds,
                 "per_run_time": seconds / 5 if all_entries else 0}),
@@ -459,7 +506,9 @@ class _SpeakeasyEngine(_Engine):
     def _answer(self, emu: Any, *, crash: str, reached: bool,
                 notes: list[str], start_ip: int, all_entries: bool,
                 duration: float) -> dict[str, Any]:
-        entries = [self._entry_row(emu, run, reached) for run in self._ran]
+        entries = [row for run in self._ran
+                   if (row := self._entry_row(emu, run, reached)).get(
+                       "error") or run.type.value not in _DLL_START]
         errors = [row.pop("error") for row in entries if "error" in row]
         bad = next((row["halt_reason"] for row in entries
                     if row["halt_reason"] not in ("ok", "until_reached")), "")
@@ -483,6 +532,8 @@ class _SpeakeasyEngine(_Engine):
             out["errors"] = errors[:_ROWS]
         if self._faked:
             out["faked_apis"] = sorted(self._faked)
+        if self._runtime is not None and self._runtime.names():
+            out["real_dlls"] = self._runtime.names()
         if emu.is_kernel_mode:
             out["driver"] = self._driver(emu)
         fresh = [{"address": hex(code.base), "size": hex(code.size)}
@@ -556,7 +607,8 @@ class _SpeakeasyEngine(_Engine):
 
     def _api_lines(self) -> dict[str, Any]:
         """The calls this run added to the record, as text lines."""
-        lines = []
+        lines: list[str] = []
+        every: list[str] = []
         for run in self._ran:
             seen = self._shown.get(id(run), 0)
             self._shown[id(run)] = len(run.events)
@@ -579,6 +631,14 @@ class _SpeakeasyEngine(_Engine):
                 # A call through a thunk is known by its return address only.
                 site = (hex(event.pos.pc) if event.pos.pc
                         else f"ret:{event.return_address or 0:#x}")
+                housekeeping = False
+                if self._runtime is not None:
+                    inside = self._runtime.site(
+                        event.pos.pc or event.return_address or 0)
+                    housekeeping = bool(inside) and (
+                        run.type.value in _DLL_START or event.api_name
+                        .rpartition(".")[2].lower() in _HOUSEKEEPING)
+                    site = inside or site
                 line = f"{site} {event.api_name}({', '.join(args)})"
                 if event.return_value is not None:
                     line += f" -> {event.return_value:#x}"
@@ -586,14 +646,19 @@ class _SpeakeasyEngine(_Engine):
                     line += f" x{event.calls}"
                 if event.api_name in self._faked:
                     line += " [faked]"
-                lines.append(line)
-        self.api_log += lines
-        if len(lines) <= API_HEAD + API_TAIL:
-            return {"api_calls": lines}
-        left_out = len(lines) - API_HEAD - API_TAIL
-        return {"api_calls": [*lines[:API_HEAD], f"... {left_out} calls left "
-                              "out here ...", *lines[-API_TAIL:]],
-                "api_calls_total": len(lines), "truncated": True}
+                every.append(line)
+                if not housekeeping:
+                    lines.append(line)
+        self.api_log += every
+        out: dict[str, Any] = {"api_calls": lines}
+        if len(lines) > API_HEAD + API_TAIL:
+            left_out = len(lines) - API_HEAD - API_TAIL
+            out = {"api_calls": [*lines[:API_HEAD], f"... {left_out} calls "
+                                 "left out here ...", *lines[-API_TAIL:]],
+                   "api_calls_total": len(lines), "truncated": True}
+        if len(every) > len(lines):
+            out["housekeeping_calls_left_out"] = len(every) - len(lines)
+        return out
 
     @staticmethod
     def _driver(emu: Any) -> dict[str, Any]:
@@ -683,7 +748,7 @@ class _SpeakeasyEngine(_Engine):
         action = spec.get("action", "log")
         raw = spec.get("return_value") or 0
         hook: dict[str, Any] = {
-            "kind": kind, "action": action, "handle": None,
+            "kind": kind, "action": action, "handles": [],
             "value": int(raw, 0) if isinstance(raw, str) else int(raw)}
         if kind == "api":
             module, bang, name = str(spec.get("api", "")).lower().partition("!")
@@ -705,8 +770,12 @@ class _SpeakeasyEngine(_Engine):
         return hook_id
 
     def _install(self, hook: dict[str, Any]) -> None:
-        """API hooks need nothing: ``_on_api`` looks at every call."""
+        """``_on_api`` looks at every call for the API hooks; only a function
+        of a real DLL needs one of its own."""
         if hook["kind"] != "addr":
+            if self._runtime is not None:
+                for address, function in self._runtime.functions.items():
+                    self._hook_function(self._se.emu, hook, address, *function)
             return
         action = hook["action"]
 
@@ -715,22 +784,48 @@ class _SpeakeasyEngine(_Engine):
             if action == "skip":
                 emu.set_pc(address + size)
             elif action == "return":
-                emu.do_call_return(0, emu.get_ret_address(), hook["value"])
-                pops = callee_pops(emu.mem_read(
-                    address, emu.get_address_map(address).size
-                    - (address - emu.get_address_map(address).base)),
-                    address, self.arch)
-                emu.set_stack_ptr(emu.get_stack_ptr() + pops)
+                self._return_early(emu, address, hook["value"])
 
-        hook["handle"] = self._se.add_code_hook(
-            arrive, hook["address"], hook["address"])
+        hook["handles"] = [self._se.add_code_hook(
+            arrive, hook["address"], hook["address"])]
+
+    def _return_early(self, emu: Any, address: int, value: int) -> None:
+        """Return from the function at *address* before it did anything."""
+        emu.do_call_return(0, emu.get_ret_address(), value)
+        block = emu.get_address_map(address)
+        code = emu.mem_read(
+            address, min(0x4000, block.base + block.size - address))
+        emu.set_stack_ptr(emu.get_stack_ptr()
+                          + callee_pops(code, address, self.arch))
+
+    def _hook_real(self, emu: Any, address: int, dll: str, name: str) -> None:
+        """The guest got a function of a real DLL: it needs the hooks that
+        name it."""
+        if self._se is not None and self._se.emu is emu:
+            for hook in self._hooks.values():
+                if hook["kind"] == "api":
+                    self._hook_function(emu, hook, address, dll, name)
+
+    def _hook_function(self, emu: Any, hook: dict[str, Any], address: int,
+                       dll: str, name: str) -> None:
+        if not _names(hook, dll, name):
+            return
+
+        def arrive(emu, address, _size):
+            self._log.add({"kind": "api_call", "api": f"{dll}.{name}",
+                           "args": [hex(a) for a in emu.get_func_argv(
+                               emu._get_stub_call_conv(dll, name), 4)]})
+            if hook["action"] != "log":
+                self._return_early(emu, address, hook["value"])
+
+        hook["handles"].append(self._se.add_code_hook(arrive, address, address))
 
     def remove_hook(self, hook_id: str) -> bool:
         hook = self._hooks.pop(hook_id, None)
         if hook is None:
             return False
-        if hook["handle"] is not None:
-            self._se.remove_hook(hook["handle"])
+        for handle in hook["handles"]:
+            self._se.remove_hook(handle)
         return True
 
     # --- the rest ---------------------------------------------------------
@@ -746,7 +841,20 @@ class _SpeakeasyEngine(_Engine):
     def close(self) -> None:
         if self._se is not None:
             self._se.shutdown()
-            self._se = self._module = None
+            self._se = self._module = self._runtime = None
+
+
+def _names(hook: dict[str, Any], dll: str, name: str) -> bool:
+    """Whether an API hook means this function, under any of its DLLs."""
+    from speakeasy.windows.common import get_dll_hosts
+    return fnmatch(name.lower(), hook["name"]) and any(
+        fnmatch(host.lower(), hook["module"])
+        for host in (dll, *get_dll_hosts(dll)))
+
+
+def _without_step_limit(config: Any) -> Any:
+    return config.model_copy(update={"limits": config.limits.model_copy(
+        update={"instructions": 0})})
 
 
 def _release_freed(emu: Any) -> None:
@@ -766,6 +874,9 @@ def _release_freed(emu: Any) -> None:
 #: Reasons to stop that are not a failure of the code.
 _RESUMABLE = ("instruction_limit", "per_run_time_limit", "total_time_limit",
               "api_call_limit", "api_loop_limit")
+
+#: The runs that start the real DLLs, before the program itself.
+_DLL_START = ("dependency_dll_entry", "dependency_tls_callback")
 
 #: Speakeasy's own cap on the API calls of a run.
 _API_LIMIT = 10_000

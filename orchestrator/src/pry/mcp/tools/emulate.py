@@ -52,8 +52,10 @@ def register(mcp, ctx: Context) -> None:
                              "next run goes on from there. halt_reason 'ok' = "
                              "it ended. Lists the API calls, and in "
                              "faked_apis those the emulator only pretends to "
-                             "have; for a driver also its devices and IRP "
-                             "handlers",
+                             "have. real_dlls: the C/C++ runtime DLLs whose "
+                             "own code ran ('msvcp140+0x…' in api_calls is a "
+                             "call they made). For a driver also its devices "
+                             "and IRP handlers",
                 "key_args": "session_id, until, max_ins, timeout_s, "
                             "all_entries (also call a DLL's exports / a "
                             "driver's IRP handlers and unload routine)",

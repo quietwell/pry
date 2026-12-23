@@ -179,6 +179,7 @@ answer has
   the first and last ones; `api_calls` as a verb pages and filters all of them;
 - `faked_apis`: APIs Speakeasy knows by name only. They answer with a made-up
   success, so what the code did after them may differ from real Windows;
+- `real_dlls`: the runtime DLLs whose own code ran, see below;
 - `driver`: the devices a driver created and the handler of each IRP;
 - `dynamic_code`: memory the code allocated and then ran, such as an unpacked
   payload. Read it with `mem_read`;
@@ -189,6 +190,27 @@ unload routine of a driver. Each gets a fifth of `timeout_s`; `entries` says
 how each one ended.
 
 A guest gets at most 512 MB of memory and sees no file of the host.
+
+**The C and C++ runtime is the real one.** A program that needs a function of
+the runtime Speakeasy has no handler for gets it from this PC's Windows
+(`System32` / `SysWOW64`), or from the program's own folder when the runtime is
+not installed: `msvcrt`, `ucrtbase`, `vcruntime*`, `msvcp*`, MFC and ATL, and
+any DLL the program uses C++ classes of. That code runs in the emulator too, on
+Speakeasy's Windows calls. So C++ exceptions are caught, and strings, locales,
+streams and MFC programs work. What it means for the answer:
+
+- a call such a DLL makes itself starts with its name (`mfc42u+0x2f555
+  user32.SetWindowsHookExW(…)`). Its locks, heap and thread data are left out
+  and counted in `housekeeping_calls_left_out`; the `api_calls` verb has them;
+- a call *to* a real function is no line in `api_calls`. An API hook on it works
+  (`hook_add api='msvcp140!*'`, `hook_action='log'`);
+- `step` and `max_ins` start with the program, after its DLLs have started.
+
+Without a Windows folder (an orchestrator on Linux) these functions answer with
+a made-up value like any other.
+
+`GetProcAddress` finds only what the DLL on this PC exports, so a program that
+looks for `wine_get_version` learns nothing.
 
 ### The bridge action — `seed_from_target`
 
@@ -287,13 +309,14 @@ lightweight assemble → verify → emulate loop your analysis needs.
 
 - **One Speakeasy version.** The engine reaches into Speakeasy's internals,
   so `pyproject.toml` pins 2.2.0 and `create` refuses any other version.
-- **An emulated Windows is not Windows.** Of a sample of Windows' own files
-  (24H2), started without arguments, 37 of 60 64-bit and 41 of 50 32-bit
-  programs ran until they ended themselves, 17 and 16 of them with exit code
-  0; DriverEntry of 92 of 110 drivers returned, 67 times with success. The
-  rest mostly fail on COM, RPC, MFC and C++ runtime functions Speakeasy only
-  knows by name; `faked_apis` and `errors` show it. Framework drivers (KMDF)
-  register their handlers where the emulator does not call them.
+- **An emulated Windows is not Windows.** Of 200 of Windows' own programs
+  (24H2), started without arguments, 175 ran until they ended themselves (89 of
+  109 64-bit, 86 of 91 32-bit). 136 of them were also run on a real machine
+  and ended there by themselves: 90 gave the same exit code in the emulator.
+  DriverEntry of 92 of 110 drivers returned, 67 times with success. The rest
+  mostly fail on COM, RPC and services Speakeasy only knows by name;
+  `faked_apis` and `errors` show it. Framework drivers (KMDF) register their
+  handlers where the emulator does not call them.
 - **.NET assemblies** do not load.
 - **Snapshots and `seed_from_target`** need `engine="unicorn"`, `load_pe` and
   API hooks need `engine="speakeasy"`.
