@@ -88,6 +88,10 @@ def _remote_entry(url: str, token: str | None) -> dict[str, Any]:
     return {"type": "remote", "url": url, "enabled": True, **_auth(token)}
 
 
+def _opencode_entry(url: str, token: str | None) -> dict[str, Any]:
+    return {"type": "remote", "url": url, **_auth(token)}
+
+
 def _devin_entry(url: str, token: str | None) -> dict[str, Any]:
     return {"url": url, "transport": "http"}
 
@@ -108,6 +112,8 @@ class ClientAdapter:
     # file-backed clients
     config_path: Callable[[], Path] | None = None
     key_path: tuple[str, ...] = ("mcpServers",)
+    # where an earlier version of the client had it; an entry there moves
+    old_key_path: tuple[str, ...] = ()
     entry: Callable[[str, str | None], dict[str, Any]] | None = None
     new_file_root: dict[str, Any] = field(default_factory=dict)
     # CLI-backed clients
@@ -142,7 +148,9 @@ ADAPTERS: tuple[ClientAdapter, ...] = (
         config_path=lambda: _first_existing(
             *(_xdg_config() / "opencode" / n
               for n in ("opencode.json", "opencode.jsonc", "config.json"))),
-        key_path=("mcp",), entry=_remote_entry,
+        # opencode 1 had the servers directly under "mcp"
+        key_path=("mcp", "servers"), old_key_path=("mcp",),
+        entry=_opencode_entry,
         new_file_root={"$schema": "https://opencode.ai/config.json"},
         binaries=("opencode",),
         restart_hint="restart opencode"),
@@ -232,7 +240,7 @@ def status(adapter: ClientAdapter, url: str, name: str = DEFAULT_NAME) -> Status
     if not path.exists():
         return st
     try:
-        entry = jsonc.get_member(_read(path), adapter.key_path, name)
+        entry = _member(adapter, _read(path), name)
     except (OSError, jsonc.JsoncError) as exc:
         st.error = str(exc)
         return st
@@ -258,6 +266,19 @@ class Change:
 
     def as_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
+
+
+def _member(adapter: ClientAdapter, text: str, name: str) -> Any:
+    entry = jsonc.get_member(text, adapter.key_path, name)
+    if entry is None and adapter.old_key_path:
+        entry = jsonc.get_member(text, adapter.old_key_path, name)
+    return entry
+
+
+def _without_old(adapter: ClientAdapter, text: str, name: str) -> str:
+    if not adapter.old_key_path:
+        return text
+    return jsonc.remove_member(text, adapter.old_key_path, name)
 
 
 def _read(path: Path) -> str:
@@ -308,7 +329,7 @@ def add(adapter: ClientAdapter, url: str, *, name: str = DEFAULT_NAME,
             old_for_edit = json.dumps(adapter.new_file_root, indent=2) + "\n"
         else:
             old_for_edit = old
-        current = jsonc.get_member(old_for_edit, adapter.key_path, name)
+        current = _member(adapter, old_for_edit, name)
         msgs: list[str] = []
         if transport is None:
             is_bridge = isinstance(current, dict) and "command" in current
@@ -329,7 +350,8 @@ def add(adapter: ClientAdapter, url: str, *, name: str = DEFAULT_NAME,
         msg = "; ".join(msgs)
         if current == entry:
             return Change(adapter.id, "unchanged", str(path), message=msg)
-        new = jsonc.set_member(old_for_edit, adapter.key_path, name, entry)
+        new = jsonc.set_member(_without_old(adapter, old_for_edit, name),
+                               adapter.key_path, name, entry)
     except (OSError, jsonc.JsoncError) as exc:
         return Change(adapter.id, "failed", str(path),
                       message=f"{exc} - fix or move the file aside, nothing written")
@@ -356,7 +378,8 @@ def remove(adapter: ClientAdapter, *, name: str = DEFAULT_NAME,
         return Change(adapter.id, "absent", str(path))
     try:
         old = _read(path)
-        new = jsonc.remove_member(old, adapter.key_path, name)
+        new = jsonc.remove_member(_without_old(adapter, old, name),
+                                  adapter.key_path, name)
     except (OSError, jsonc.JsoncError) as exc:
         return Change(adapter.id, "failed", str(path),
                       message=f"{exc} - nothing written")

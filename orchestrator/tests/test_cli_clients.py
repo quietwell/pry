@@ -117,7 +117,34 @@ def test_add_creates_opencode_file_with_schema(home):
     assert c.action == "added" and c.backup is None
     data = json.loads((home / ".config" / "opencode" / "opencode.json").read_text())
     assert data["$schema"] == "https://opencode.ai/config.json"
-    assert data["mcp"]["pry"] == {"type": "remote", "url": URL, "enabled": True}
+    assert data["mcp"] == {"servers": {"pry": {"type": "remote", "url": URL}}}
+
+
+def test_opencode_entry_moves_from_the_old_place(home):
+    a = mc.BY_ID["opencode"]
+    p = home / ".config" / "opencode" / "opencode.jsonc"
+    p.parent.mkdir(parents=True)
+    p.write_text('{\n  // keep\n  "mcp": {\n    "other": {"type": "local"},\n'
+                 '    "pry": {"type": "remote", "url": "http://old/mcp", '
+                 '"enabled": true}\n  }\n}\n', encoding="utf-8")
+    assert mc.status(a, URL).url == "http://old/mcp"
+    c = mc.add(a, URL)
+    assert c.action == "updated" and c.backup
+    text = p.read_text(encoding="utf-8")
+    assert "// keep" in text
+    assert jsonc.loads(text)["mcp"] == {
+        "other": {"type": "local"},
+        "servers": {"pry": {"type": "remote", "url": URL}}}
+    assert mc.add(a, URL).action == "unchanged"
+
+
+def test_opencode_remove_finds_the_old_place(home):
+    a = mc.BY_ID["opencode"]
+    p = home / ".config" / "opencode" / "opencode.json"
+    p.parent.mkdir(parents=True)
+    p.write_text(json.dumps({"mcp": {"pry": {"url": URL}}}), encoding="utf-8")
+    assert mc.remove(a).action == "removed"
+    assert not mc.status(a, URL).registered
 
 
 def test_add_prefers_existing_jsonc(home):
@@ -169,7 +196,7 @@ def test_token_written_as_header_or_flagged(home):
     c = mc.add(mc.BY_ID["opencode"], URL, token="t0k")
     assert c.action == "added"
     p = home / ".config" / "opencode" / "opencode.json"
-    assert json.loads(p.read_text())["mcp"]["pry"]["headers"] == {
+    assert json.loads(p.read_text())["mcp"]["servers"]["pry"]["headers"] == {
         "Authorization": "Bearer t0k"}
     c = mc.add(mc.BY_ID["pi"], URL, token="t0k")
     assert "by hand" in c.message
@@ -299,4 +326,4 @@ def test_cli_stdio_fallback_only_for_desktop(home, cfg):
 def test_cli_snippet(home, cfg, capsys):
     assert main(["clients", "snippet", "opencode", "--url", URL]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert data["mcp"]["pry"]["url"] == URL
+    assert data["mcp"]["servers"]["pry"]["url"] == URL

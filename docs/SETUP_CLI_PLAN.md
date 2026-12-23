@@ -253,7 +253,7 @@ class ClientAdapter:
 |---|---|---|---|
 | Claude Code | `claude mcp add --transport http --scope user pry <url>` (remove + add to update) | managed by the CLI | — |
 | Claude Desktop | JSON merge | `%APPDATA%\Claude\claude_desktop_config.json` | `mcpServers.pry = {type: http, url}`; `--stdio-fallback` → `npx mcp-remote` |
-| opencode | JSON merge | `~/.config/opencode/opencode.json` | `mcp.pry = {type: remote, url, enabled: true}` |
+| opencode | JSON merge | `~/.config/opencode/opencode.json` | `mcp.servers.pry = {type: remote, url}` |
 | Cursor | JSON merge | `~/.cursor/mcp.json` | `mcpServers.pry = {type: http, url}` |
 | Kilo | JSON merge | `~/.config/kilo/kilo.json` or `kilo.jsonc` | `mcp.pry = {type: remote, url, enabled: true}` |
 | Devin | JSON merge | `%APPDATA%\devin\mcp_config.json` | as in `configs/mcp_clients/devin.mcp_config.json` |
