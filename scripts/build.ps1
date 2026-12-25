@@ -2,6 +2,7 @@ param(
     [ValidateSet("all", "user", "driver", "clrhost", "orchestrator")]
     [string]$Target = "all",
     [string]$Configuration = "Release",
+    [Alias("DotnetRoot")]
     [string]$Dotnet = "",
     [switch]$SkipVcpkgCheck
 )
@@ -26,17 +27,14 @@ function Invoke-Step([string]$name, [scriptblock]$body) {
     }
 }
 
-# -Dotnet, else the places where build_clrhost.ps1 looks. Empty when none of
-# them has a .NET 10 SDK.
-function Find-DotnetSdk {
-    $candidates = @($Dotnet)
-    if (-not $Dotnet) {
-        $onPath = Get-Command dotnet.exe -ErrorAction SilentlyContinue
-        $candidates = @((Join-Path $env:USERPROFILE ".pry\toolchains\dotnet-10\dotnet.exe"))
-        if ($onPath) { $candidates += $onPath.Source }
-    }
-    foreach ($path in $candidates) {
-        if ((Test-Path $path) -and ((& $path --list-sdks) -match "^10\.")) { return $path }
+# Empty when there is no .NET 10 SDK. The same in build_clrhost.ps1 and build_clr_fixture.ps1.
+function Find-Dotnet {
+    $places = @($env:PRY_DOTNET_ROOT, (Join-Path $env:USERPROFILE ".pry\toolchains\dotnet-10"), "dotnet.exe")
+    if ($Dotnet) { $places = @($Dotnet) }
+    foreach ($place in $places | Where-Object { $_ }) {
+        if (Test-Path $place -PathType Container) { $place = Join-Path $place "dotnet.exe" }
+        $found = Get-Command $place -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($found -and ((& $found.Source --list-sdks) -match "^10\.")) { return $found.Source }
     }
     return ""
 }
@@ -105,7 +103,7 @@ if ($Target -in @("all", "driver")) {
 # 4) .NET inspection helper (clr_manage). The rest of pry works without it, so
 # a missing SDK is an error only when the helper was asked for.
 if ($Target -in @("all", "clrhost")) {
-    $sdk = Find-DotnetSdk
+    $sdk = Find-Dotnet
     if ($sdk) {
         Invoke-Step "dotnet publish (.NET inspection helper: pry-clrhost.exe, x64 and x86)" {
             try {
@@ -119,7 +117,7 @@ if ($Target -in @("all", "clrhost")) {
         Write-Host ""
         Write-Host "==> .NET inspection helper (pry-clrhost.exe): NOT BUILT, no .NET 10 SDK found" -ForegroundColor Yellow
         Write-Host "    Without it clr_manage answers 'clr_helper_missing'; everything else works." -ForegroundColor Yellow
-        Write-Host "    Install the SDK (docs\CLR.md) or pass -Dotnet <path to dotnet.exe>, then run:" -ForegroundColor Yellow
+        Write-Host "    Install the SDK (docs\CLR.md) or pass -Dotnet <dotnet.exe or its folder>, then run:" -ForegroundColor Yellow
         Write-Host "    .\scripts\build.ps1 -Target clrhost" -ForegroundColor Yellow
         if ($Target -eq "clrhost") { $failures += "no .NET 10 SDK for the .NET inspection helper" }
         else { $skipped += ".NET inspection helper (no .NET 10 SDK)" }

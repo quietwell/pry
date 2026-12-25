@@ -1,31 +1,30 @@
 # Third-party notices for pry-clrhost
 
-pry's own code is under the MIT licence in [LICENSE](../LICENSE). This file is about everything else in the
-published helper, that is, in `build/clrhost/win-x64/` and `build/clrhost/win-x86/`.
+pry's own code is under the MIT licence in the file `LICENSE`. This file is about everything else in the
+published helper, that is, in `build/clrhost/win-x64/` and `build/clrhost/win-x86/`. The build puts a copy of
+both files into each of the two folders. In the repository, `LICENSE` is in the root folder.
 
-It describes a build with the .NET SDK 10.0.405 and the packages in `src/packages.lock.json`. Every file of
+It describes a build with the .NET SDK 10.0.405 and the packages in `clrhost/src/packages.lock.json`. Every file of
 such a build that is not pry's own was traced to its package by comparing SHA-256 hashes, except for
 `pry-clrhost.exe`, which the SDK changes. Another SDK packs another version of the
 .NET runtime; update this file then.
 
 | Files | From | Licence |
 |---|---|---|
-| `pry-clrhost.dll`, `pry-clrhost.deps.json`, `pry-clrhost.runtimeconfig.json` | pry | [MIT](../LICENSE) |
+| `pry-clrhost.dll`, `pry-clrhost.deps.json`, `pry-clrhost.runtimeconfig.json` | pry | MIT; `LICENSE` |
 | `pry-clrhost.exe` | The start program of .NET, `Microsoft.NETCore.App.Host.win-x64` or `.win-x86` 10.0.16, with the name of the helper written into it | See section 1 |
 | The 20 DLLs listed in section 2 | NuGet packages | MIT |
-| All other files: 187 for x64, 186 for x86 | The .NET runtime, `Microsoft.NETCore.App.Runtime.win-x64` or `.win-x86` 10.0.16 | MIT; section 1 |
+| All other DLLs: 183 for x64, 182 for x86 | The .NET runtime, `Microsoft.NETCore.App.Runtime.win-x64` or `.win-x86` 10.0.16 | MIT; section 1 |
 
 ## Microsoft's debugging DLLs
 
 To inspect a program, the helper needs Microsoft's debugging DLL for exactly that program's .NET build
-(`mscordacwks.dll` or `mscordaccore.dll`). **pry ships none for this purpose.** The helper fetches it when it
+(`mscordacwks.dll` or `mscordaccore.dll`). **pry ships none.** The helper fetches it when it
 is needed, from Microsoft's symbol server or from the inspected machine, and keeps it in
 `artifacts/clr/dac/`. It is Microsoft's file and not a part of pry.
 
-The folder does hold debugging DLLs, however: `mscordaccore.dll`,
-`mscordaccore_amd64_amd64_10.0.1626.57010.dll` (x86: `mscordaccore_x86_x86_...`), `mscordbi.dll` and the program
-`createdump.exe`. They are parts of the .NET runtime that the helper itself runs on, and the .NET SDK
-copies them along with the rest of it. The helper does not use them to inspect anything.
+The .NET runtime that the helper itself runs on has such files as well: `mscordaccore.dll`, a copy of it with a
+longer name, `mscordbi.dll` and `createdump.exe`. The helper never uses them, so the build leaves them out.
 
 ## 1. The .NET runtime
 

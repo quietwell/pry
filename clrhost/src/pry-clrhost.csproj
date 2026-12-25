@@ -20,4 +20,16 @@
   <ItemGroup>
     <InternalsVisibleTo Include="pry-clrhost-tests" />
   </ItemGroup>
+  <!-- The licences go wherever the published helper goes. -->
+  <ItemGroup>
+    <None Include="../THIRD-PARTY-NOTICES.md;../../LICENSE" Link="%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <!-- These are for debugging the helper itself. For a target it needs the debugging DLL of that target's runtime, never its own. -->
+  <Target Name="LeaveOutDebuggingFiles" AfterTargets="ResolveRuntimePackAssets">
+    <ItemGroup>
+      <DebuggingFile Include="@(RuntimePackAsset)" Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(Filename)%(Extension)', '^(mscordaccore.*\.dll|mscordbi\.dll|createdump\.exe)$'))" />
+      <RuntimePackAsset Remove="@(DebuggingFile)" />
+      <ReferenceCopyLocalPaths Remove="@(DebuggingFile)" />
+    </ItemGroup>
+  </Target>
 </Project>

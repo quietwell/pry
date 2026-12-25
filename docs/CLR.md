@@ -58,18 +58,18 @@ A small program on **pry's own PC**, `pry-clrhost.exe`, does the work. It uses C
 
 If PowerShell answers that running scripts is disabled, use `powershell -ExecutionPolicy Bypass -File .\scripts\build_clrhost.ps1`.
 
-The script looks for the SDK in the folder above, then on `PATH`. For any other place pass `-Dotnet <path to dotnet.exe>`. The first build downloads packages from nuget.org. Their versions and hashes are fixed in `clrhost/src/packages.lock.json`; anything else fails the build. At the end it says:
+The script looks for the SDK in the folder that the environment variable `PRY_DOTNET_ROOT` names, in the folder above, and on `PATH`. Or pass `-Dotnet <dotnet.exe or its folder>`; then only that one counts. `build.ps1` and `build_clr_fixture.ps1` do the same. The first build downloads packages from nuget.org. Their versions and hashes are fixed in `clrhost/src/packages.lock.json`; anything else fails the build. At the end it says:
 
 ```text
 built <repo>\build\clrhost\win-x64\pry-clrhost.exe
 built <repo>\build\clrhost\win-x86\pry-clrhost.exe
 ```
 
-That is all. pry finds the helper there and starts it when a call needs it. The two folders have about 160 MB together. To use them on another PC, copy both and set `clr.helper_dir`.
+That is all. pry finds the helper there and starts it when a call needs it. The two folders have about 150 MB together. To use them on another PC, copy both and set `clr.helper_dir`. The licences of everything in them are in the folders.
 
 `scripts\build.ps1` builds the helper as well, together with the rest of pry. Without the SDK it says so and goes on. `scripts\build.ps1 -Target clrhost` builds the helper alone.
 
-**To build again**, stop pry first (`pry stop`). A helper that still runs keeps its files in use. The build then fails with "access is denied" and leaves the old helper incomplete; stop pry and build once more.
+**To build again**, run the script again. The old helper stays until the new one is complete. If the old one is in use, the script leaves it as it is, names the program that uses it, and ends with exit code 1. Stop pry (`pry stop`) and build again.
 
 ## First steps on a running process
 
@@ -309,7 +309,7 @@ The DLL is code that runs on pry's PC, and a copy may come from the machine you 
 
 Old builds of .NET Framework 4.8.1, such as 4.8.9032, have only a DLL with an older kind of signature. They answer `dac_untrusted`. Builds 4.8.9266 and 4.8.9363 pass. The way out is to update .NET Framework on the target.
 
-The helper's own folder also contains a file `mscordaccore.dll`. It belongs to the .NET that the helper runs on. The helper does not use it to inspect a target.
+pry ships no debugging DLL, not even the one that belongs to the .NET the helper itself runs on.
 
 ## Working offline
 
@@ -408,7 +408,7 @@ The helper is in `clrhost/src`, pry's side in `orchestrator/src/pry/clr` and `or
 .\scripts\build_clr_fixture.ps1
 ```
 
-They end up in `build\clrhost\fixture\<variant>\pry-clr-fixture.exe`. The .NET 10 ones need the SDK; if it is on neither of the usual places, pass `-DotnetRoot <its folder>`. The .NET Framework ones need nothing. To follow the examples above on a lab machine, copy a variant there and start it with `--hold 600`: it then runs for ten minutes. `net48-x64` is a single file of 26 KB. `--manifest <file>` writes down what the program contains.
+They end up in `build\clrhost\fixture\<variant>\pry-clr-fixture.exe`. The .NET 10 ones need the SDK; if it is in none of the usual places, pass `-Dotnet <dotnet.exe or its folder>`. The .NET Framework ones need nothing. To follow the examples above on a lab machine, copy a variant there and start it with `--hold 600`: it then runs for ten minutes. `net48-x64` is a single file of 26 KB. `--manifest <file>` writes down what the program contains.
 
 **The tests.**
 

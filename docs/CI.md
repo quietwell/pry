@@ -26,7 +26,8 @@ a stand-in plays it in the others. The `clrhost` job covers the rest:
   package that differs from `clrhost/src/packages.lock.json` fails the job.
   The SDK version is pinned as well, because the SDK decides which .NET
   runtime is packed into the helper. `clrhost/THIRD-PARTY-NOTICES.md` names
-  that runtime: change both together.
+  that runtime: change both together. The build also fails if the published
+  helper lacks its licences, or if the runtime's own debugging DLLs are in it.
 - **The test programs.** `scripts/build_clr_fixture.ps1` builds eight small
   .NET programs whose contents are known. It skips what it cannot build and
   still succeeds, so the job counts them afterwards.

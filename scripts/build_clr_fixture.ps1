@@ -1,13 +1,15 @@
 param(
     [string[]]$Variant = @(),
-    [string]$DotnetRoot = "",
+    [Alias("DotnetRoot")]
+    [string]$Dotnet = "",
     [int]$Parallel = 4
 )
 
 # Builds the clr_manage test fixture, clrhost/fixture/Fixture.cs, into
 # build/clrhost/fixture/<variant>/. The .NET Framework variants use the C#
 # compiler inside Windows; the .NET 10 ones need the .NET 10 SDK, taken from
-# -DotnetRoot, PRY_DOTNET_ROOT, ~\.pry\toolchains\dotnet-10 or PATH.
+# -Dotnet (dotnet.exe or its folder), PRY_DOTNET_ROOT, ~\.pry\toolchains\dotnet-10
+# or PATH.
 # A variant that cannot be built here is skipped and named. The exit code is 1
 # when a build failed.
 
@@ -30,13 +32,14 @@ function Find-Csc([string]$arch) {
     return ""
 }
 
+# The same in build.ps1 and build_clrhost.ps1.
 function Find-Dotnet {
-    $folders = @($DotnetRoot, $env:PRY_DOTNET_ROOT, (Join-Path $env:USERPROFILE ".pry\toolchains\dotnet-10"))
-    $candidates = @($folders | Where-Object { $_ } | ForEach-Object { Join-Path $_ "dotnet.exe" })
-    $onPath = Get-Command dotnet.exe -ErrorAction SilentlyContinue
-    if ($onPath) { $candidates += $onPath.Source }
-    foreach ($path in $candidates) {
-        if ((Test-Path $path) -and ((& $path --list-sdks) -match "^10\.")) { return $path }
+    $places = @($env:PRY_DOTNET_ROOT, (Join-Path $env:USERPROFILE ".pry\toolchains\dotnet-10"), "dotnet.exe")
+    if ($Dotnet) { $places = @($Dotnet) }
+    foreach ($place in $places | Where-Object { $_ }) {
+        if (Test-Path $place -PathType Container) { $place = Join-Path $place "dotnet.exe" }
+        $found = Get-Command $place -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($found -and ((& $found.Source --list-sdks) -match "^10\.")) { return $found.Source }
     }
     return ""
 }
@@ -73,10 +76,10 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $payload) | Out-Nu
     /define:PAYLOAD "/out:$payload" (Join-Path $source "Fixture.cs")
 if ($LASTEXITCODE -ne 0) { throw "the payload assembly does not compile" }
 
-$dotnet = ""
-if ($Variant -match "^net10") { $dotnet = Find-Dotnet }
-if ($dotnet) {
-    $env:DOTNET_ROOT = Split-Path -Parent $dotnet
+$sdk = ""
+if ($Variant -match "^net10") { $sdk = Find-Dotnet }
+if ($sdk) {
+    $env:DOTNET_ROOT = Split-Path -Parent $sdk
     $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
     $env:DOTNET_NOLOGO = "1"
     # no build servers that stay behind
@@ -97,8 +100,8 @@ foreach ($name in $Variant) {
         }
         $arguments += (Join-Path $source "Fixture.cs")
     } else {
-        $tool = $dotnet
-        if (-not $tool) { $skipped[$name] = "no .NET 10 SDK; pass -DotnetRoot"; continue }
+        $tool = $sdk
+        if (-not $tool) { $skipped[$name] = "no .NET 10 SDK; pass -Dotnet"; continue }
         $arguments = @("publish", (Join-Path $source "pry-clr-fixture.csproj"), "-c", "Release", "-o", $out,
                        "-p:FixtureVariant=$name", "-p:FixturePayload=$payload", "-p:UseSharedCompilation=false",
                        "-nodeReuse:false", "-v:minimal")
