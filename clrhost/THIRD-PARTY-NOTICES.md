@@ -19,8 +19,8 @@ such a build that is not pry's own was traced to its package by comparing SHA-25
 ## Microsoft's debugging DLLs
 
 To inspect a program, the helper needs Microsoft's debugging DLL for exactly that program's .NET build
-(`mscordacwks.dll` or `mscordaccore.dll`). **pry ships none.** The helper fetches it when it
-is needed, from Microsoft's symbol server or from the inspected machine, and keeps it in
+(`mscordacwks.dll` or `mscordaccore.dll`). **pry ships none.** It gets one when it is
+needed, from Microsoft's symbol server or from the inspected machine, and keeps it in
 `artifacts/clr/dac/`. It is Microsoft's file and not a part of pry.
 
 The .NET runtime that the helper itself runs on has such files as well: `mscordaccore.dll`, a copy of it with a

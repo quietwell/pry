@@ -47,10 +47,11 @@ CLR_ACTION_HELP: dict[str, dict] = {
         "one_liner": "code address -> .NET method, type, module, token and IL offset; one row "
                      "per address (at most 1024), in input order. status: method; jit_helper "
                      "(a routine of the runtime); not_managed; unknown (part of the memory "
-                     "could not be read, so nothing is claimed). An address in a version of "
-                     "the method that .NET has replaced since has no offsets. kind 'dynamic': "
-                     "made at run time, or a stub, so it has no type; 'unloaded': its assembly "
-                     "is gone",
+                     "could not be read, so nothing is claimed). native_start, native_size and "
+                     "offset are those of the code at the address, also when .NET has replaced "
+                     "it since; il_offset is null then, and jit_snapshot has the code that calls "
+                     "go to now (current=true). kind 'dynamic': made at run time, or a stub, so "
+                     "it has no type; 'unloaded': its assembly is gone",
         "key_args": _WHERE + ", address | addresses, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='method_at', pid=4321, "

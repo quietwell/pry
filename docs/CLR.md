@@ -282,7 +282,7 @@ Take the first call in `next`: `desktop_manage(action='capture', hwnd='0xf0916')
 **Other ways in:**
 
 - `find_objects(type='MyApp.Order', where={'State': 'Open', 'Customer.Name': 'anna'})` finds objects by their values. A key may be a path. `summary.matches` counts all of them.
-- `statics(type='MyApp.Settings')` shows the static fields of a type. A `[ThreadStatic]` field has a row for each thread that has a value; on .NET 10 that can be a 0 in a thread that never used the field. A nested type is `Outer+Inner`, a generic one `Cache<System.Int32>`.
+- `statics(type='MyApp.Settings')` shows the static fields of a type. A `[ThreadStatic]` field has a row for each thread that has a value; on .NET 10 that can be a 0 in a thread that never used the field. In a program with several application domains each row has its `app_domain`. A nested type is `Outer+Inner`, a generic one `Cache<System.Int32>`.
 - `from_char=1024` gets the next part of a long text, `max_chars=65536` a longer part at once.
 
 **What `kind` says when there is no value.** `null` is a real null of the program. These four mean that the value is **not known**:
@@ -300,8 +300,9 @@ Take the first call in `next`: `desktop_manage(action='capture', hwnd='0xf0916')
 - On .NET Framework, a generic type that exists only in an NGEN image, like `KeyValuePair<String, Int32>` in that of `mscorlib`, is not searched for. Its values are `unreadable` with the limit `not_supported`.
 - Static fields whose data lies in the file of the module are not read. The compiler makes them for the contents of arrays; the arrays themselves are read.
 - On .NET Framework, `[ThreadStatic]` fields that hold plain numbers can be read only if another field of this kind in the same assembly holds an object. Microsoft's debugging DLL does not find them otherwise. They are `unreadable`, with the limit `not_supported`; so are those of generic types.
+- On .NET Framework, a thread has a `[ThreadStatic]` value of its own in each application domain where it has been, and only the one in the domain where the thread is now can be read. For the others, `statics` has one `unreadable` row per domain, with its `app_domain`; `note` says how many threads may have a value there. In a running program, call again when the thread is back in that domain.
 - A property whose getter computes something has no value to read. The error says so.
-- A hostile program can claim that its types are derived from each other in a circle. That ends the helper: the call answers `deadline_exceeded`, and so does `heap_stat`. The next call starts a new helper. Look at another object.
+- A hostile program can claim that its types are derived from each other in a circle. The helper cannot follow that and ends itself at once: `read_path`, `find_objects` or `heap_stat` then answer `clr_helper_failed`, with "exited with code 3221225725" (0xC00000FD, the stack is used up) and "nested in itself" in the text. The same call ends the same way again. The next call starts a new helper, so look at another object.
 
 ## The code: C#, saved assemblies, compiled methods
 
@@ -411,7 +412,7 @@ Three things tell what an answer is worth. Look at them before you conclude anyt
 | `gc_running` | A garbage collection was moving the objects | Call again in a moment. Of a dump, take another one |
 | `inconsistent_data` | What was read does not add up: it changed meanwhile, or it is damaged | Call again. If that does not help, use a dump |
 | `moving_objects` | The garbage collector moved the objects during each try, so their values are not told | Call again, suspend the process, or use a dump |
-| `not_supported` | This tool cannot read such a value; `note` says why | Nothing helps: neither another call nor a dump |
+| `not_supported` | This tool cannot read such a value; `note` says why | Mostly nothing helps, neither another call nor a dump. The exception is a `[ThreadStatic]` value in [another application domain](#the-values-forms-objects-fields) |
 | `text_in_windows` | The text of a control is in Windows, not in the program | See [above](#the-values-forms-objects-fields) |
 | `max_frames` | A stack is longer than you asked for | Raise `max_frames` (64 by default, 1000 at most) |
 | `process_gone` | The process ended during the call | |
@@ -455,7 +456,7 @@ Names, messages and paths in an answer come from the inspected program. They are
 - **`threads`, `exception`:** on .NET Framework it is the last exception the thread threw, even if it was handled long ago. On .NET 10 it is there only while the `catch` block runs. An empty `message` means that it was thrown without a text; `null` means that the text could not be read. `lock_count` is always `null` on .NET 10.
 - **`threads` and `stack`** suspend each thread of a live process for a moment to read its registers, twice per call. The other verbs only read memory.
 - **`stack`** shows .NET frames only, and leaves out threads that have none. `summary.ended_tids` lists threads that have just ended. `thread_manage(action='stack')` shows native frames.
-- **`method_at`** takes up to 1024 `addresses=[...]` and judges each by itself. `not_managed` means: no .NET method, and nothing was missing when pry looked. `unknown` means: it could not be told. `jit_helper` is a routine of the runtime. .NET 10 compiles a busy method again; for an address in the old code you get the method, but no offsets.
+- **`method_at`** takes up to 1024 `addresses=[...]` and judges each by itself. `not_managed` means: no .NET method, and nothing was missing when pry looked. `unknown` means: it could not be told. `jit_helper` is a routine of the runtime. .NET 10 compiles a busy method again. An address in the old code gets `native_start`, `native_size` and `offset` of that old code; only `il_offset` is `null` there. Which code the calls go to now is in `jit_snapshot`: `current: true`.
 - **`modules`, `in_memory`** is `null` when it cannot be told. That is so for the assemblies of a single-file app: its own look the same as hidden ones. A filter such as `{'in_memory': true}` leaves these rows out and says so in `warnings`.
 - **`heap_stat` and `find_objects`** count garbage too that was not collected yet. `min_count` of `heap_stat` hides rare types, so leave it out when you look for one with `filter`.
 - **`object`** needs an address of now. Pass `type` as well: then pry checks that this object is still there, and not another one.
@@ -470,7 +471,7 @@ Names, messages and paths in an answer come from the inspected program. They are
 |---|---|---|
 | `clr_helper_missing` | The helper for this bitness is not there | [Build it](#build-the-helper), or check `clr.helper_dir` |
 | `clr_helper_lost` | The helper was killed or closed during the call, or was too slow to start | Call again: a new one starts |
-| `clr_helper_failed` | The helper crashed, or cannot start | The same call would end the same way. Report the end of the error text; it is what the helper wrote last. For `decompile` the code itself may be the reason: take single methods with `token` |
+| `clr_helper_failed` | The helper crashed, or cannot start | The same call on the same data would end the same way. Report the end of the error text; it is what the helper wrote last. "Nested in itself" there means that the data of the program is the reason: see [what `read_path` cannot do](#the-values-forms-objects-fields). For `decompile` the code itself may be the reason: take single methods with `token` |
 | `no_clr` | No .NET runtime was found, and nothing speaks for one. The text says what pry looked at: the module list alone, or also the program files in the memory of the process | Mostly it is no .NET program, or it has not started .NET yet. A program can change its module list, so if the text names only that list, try the other view |
 | `read_failed` | Something could not be read, so the answer is not known. Either no runtime was found, but there may be one: memory was refused, or something is loaded that only .NET programs have. Or there is one, and a part of its module could not be read (`status: "unreadable"`) | Do what the hint says: use the other view, or take a full dump |
 | `clr_unsupported` | This runtime cannot be inspected: NativeAOT, .NET Framework before 4, or a 32-bit program in a dump that a 64-bit tool wrote. Also a dump that was taken while the program was starting | `runtimes` says which. For NativeAOT use `bin_manage` and IDA. If the hint says that the program was starting, take another dump |
@@ -483,7 +484,7 @@ Names, messages and paths in an answer come from the inspected program. They are
 | `offset_out_of_range`, `not_found` | The array has no such item, the dictionary no such key, or something on the way is null | The error names the step and what is there |
 | `decode_failed`, `pe_parse` | The assembly is damaged, or made to break tools | Take single members, or save it and use another tool |
 | `not_supported` | It cannot be done. For `dump_assembly`: an assembly built with Reflection.Emit has no file | The error says why. `stack`, `method_at` and `jit_snapshot` show the methods of such an assembly |
-| `deadline_exceeded` | The time was up before anything was learned | Raise `timeout_s`. Calls on one target wait for each other. If it comes each time, see [what `read_path` cannot do](#the-values-forms-objects-fields) |
+| `deadline_exceeded` | The time was up before anything was learned | Raise `timeout_s`. Calls on one target wait for each other |
 | `process_gone` | The process is not there any more | `process_manage(action='list')` |
 | `file_not_found`, `artifact_missing` | There is no such dump in the artifacts folder | `file_manage(action='list_artifacts')` |
 | `feature_disabled` | `clr.enabled` is off | Turn it on in the config |

@@ -76,8 +76,10 @@ HELP: dict[str, dict] = {
                      "modules or application domains. A [ThreadStatic] field has a row for each "
                      "thread that has a value. Not read: fields whose data lies in the module's file "
                      "(the compiler makes them for array initializers), and on .NET Framework "
-                     "generic types that exist only in an NGEN image, and some numbers per "
-                     "thread. kind: see object",
+                     "generic types that exist only in an NGEN image, some numbers per thread, and "
+                     "what a thread has in another application domain than the one where it is now: "
+                     "one 'unreadable' row per app_domain says how many threads that concerns. "
+                     "kind: see object",
         "key_args": _WHERE + ", type, max_chars, filter, limit, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='statics', pid=4321, type='MyApp.Settings')"},

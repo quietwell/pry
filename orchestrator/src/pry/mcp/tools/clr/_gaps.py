@@ -41,10 +41,10 @@ REASONS: dict[str, tuple[str, str, str]] = {
         "the answer is full: the rows after the last one are left out"),
     "unsupported": (
         "not_supported",
-        "{n} thing(s) are of a kind that this tool cannot read; note says why. Neither another "
-        "call nor a dump changes that",
-        "{n} thing(s) are of a kind that this tool cannot read; note says why. Another dump does "
-        "not change that"),
+        "{n} thing(s) are of a kind that this tool cannot read; note says why. As a rule "
+        "neither another call nor a dump changes that",
+        "{n} thing(s) are of a kind that this tool cannot read; note says why. As a rule "
+        "another dump does not change that"),
 }
 # the limits that stand for memory which did not give what it should
 HOLES = {REASONS[reason][0] for reason in ("refused", "metadata", "gc", "inconsistent")}

@@ -378,8 +378,8 @@ Debug, emulate, and binary analysis:
   `ida_manage` and `ghidra_manage` (`next` has the calls; for functions in
   Ghidra make the second one, too). On .NET Framework the methods of NGEN
   images are left out, and coverage is `partial`, until you pass
-  `ngen=['*']`. These verbs write under `artifacts/clr` on the orchestrator's
-  PC, and nothing on the target.
+  `ngen=['*']`. What they save goes to `artifacts/clr` on the orchestrator's
+  PC; nothing is written on the target.
   `consistency: "live"` means the process ran on while it was read: a stack
   is right where `stable` is true, and counts are of no single moment. For
   exact answers inspect a dump. `in_memory: null` means that it cannot be told
@@ -674,7 +674,8 @@ reconstruct_manage(action='verify', path='dumps/ntdll.dll', func='RtlCharToInteg
   case counts, seed, coverage, run ID and the bound.
 
 **8 — Look inside a .NET program.** `clr_manage` knows what native tools
-cannot see: methods in JIT code, managed stacks, objects and their fields.
+cannot see: methods in JIT code, managed stacks, objects and their fields
+(full guide in `docs/CLR.md`).
 
 ```
 process_manage(action='list', filter='MyApp')
@@ -786,4 +787,4 @@ See `docs/MCP_PROMPTS.md`.
 completion), `docs/SDK.md` (SDK + plugin authoring),
 `docs/E2E_SCENARIO.md` (full walkthrough), `docs/KDNET.md` (kernel
 debugging over the network), `docs/RECONSTRUCT.md` (reconstruct and
-verify), `README.md` (tool surface + safety model).
+verify), `docs/CLR.md` (.NET programs), `README.md` (tool surface + safety model).
