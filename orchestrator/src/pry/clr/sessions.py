@@ -24,6 +24,8 @@ _READING = 0.85
 _WORKING = 0.92
 _CHECKING = 0.8           # for the second look at the threads
 
+_RUNTIMES = ("clr.dll", "coreclr.dll")
+
 _MAX_STREAMS = 4096       # of a dump
 _ARCH_OF_DUMP = {0: "x86", 9: "x64"}
 
@@ -98,19 +100,26 @@ class ClrSession:
         self._on_idle = on_idle
         self._host: ClrHost | None = None
         self._starting: asyncio.Task[None] | None = None
+        self._loaded: set[tuple[int, str]] = set()    # the runtimes' modules at the open
 
     async def call(self, op: str, args: dict[str, Any], *, timeout_s: float,
                    threads: bool = False, max_bytes: int = MAX_BYTES) -> dict[str, Any]:
         """The RESULT of ``op`` on the target as it is now; ClrError when refused.
 
+        ``runtime`` in ``args`` is an index into :attr:`runtimes` as they are now.
+        A runtime that came or went since makes the helper open the target again;
+        the call still goes to the one that was meant, or fails if that is gone.
+
         With ``threads`` the helper gets every thread's registers, and each row
         that has a ``tid`` says in ``stable`` whether that thread stood still
         meanwhile. ``max_bytes`` bounds what is read from a process."""
         end = time.monotonic() + timeout_s
+        meant = self.runtimes
         with self.in_use():
             async with _until(end, op), self.lock:
-                await self.ready(end, max_bytes)
+                modules = await self.ready(end, max_bytes)
                 assert self._host is not None
+                args = self._renumbered(args, meant)
                 if self.path is not None:
                     result = await self._host.call(op, args, memory=None,
                                                    timeout_s=_left(end, _WORKING))
@@ -118,7 +127,6 @@ class ClrSession:
                         _mark_stable(result, None, {})
                     return result
                 memory = self._memory(end, max_bytes)
-                modules = await self._modules()
                 before, complete = await self._threads() if threads else ([], True)
                 fresh = await self._host.call(
                     "refresh", {"modules": _for_helper(modules), "threads": before},
@@ -149,16 +157,21 @@ class ClrSession:
             if not self.users:
                 self._on_idle(self)
 
-    async def ready(self, end: float, max_bytes: int, *, retry: bool = False) -> None:
-        """Have a helper that has the target open. Needs the lock. ``retry``: open
-        it again if the last time left something out that may be there now."""
+    async def ready(self, end: float, max_bytes: int, *, retry: bool = False) -> list[_Module]:
+        """Have a helper that has the target open, with the runtimes it has now.
+        Needs the lock; returns the modules of a process. ``retry``: open it again
+        if the last time left something out that may be there now."""
         if self.closed:
             raise _closed()
-        if self._host is not None and self.opened:
-            if await self._host.settled() and not (retry and self._is_provisional()):
-                return
+        usable = self._host is not None and bool(self.opened) and await self._host.settled()
+        modules = await self._modules() if self.path is None else []
+        # ClrMD never looks at the module list again, so a refresh would not do
+        if usable and not (retry and self._is_provisional()) \
+                and _runtime_modules(modules, self.runtimes) == self._loaded:
+            return modules
         self.opened = {}
-        await self._open(end, max_bytes)
+        await self._open(modules, end, max_bytes)
+        return modules
 
     async def close(self, *, patient: bool = False) -> None:
         """End the helper, and with it a call in hand; no other will start.
@@ -182,7 +195,25 @@ class ClrSession:
         return bool(self.opened.get("stop")) or not any(
             row.get("status") in ("ready", "unsupported") for row in self.runtimes)
 
-    async def _open(self, end: float, max_bytes: int) -> None:
+    def _renumbered(self, args: dict[str, Any], meant: list[dict[str, Any]]) -> dict[str, Any]:
+        """``args`` with the index that the runtime has now, when the caller took
+        it from an earlier list."""
+        if meant is self.runtimes or "runtime" not in args:
+            return args
+        old = next((row for row in meant if row.get("index") == args["runtime"]), None)
+        if old is None:
+            return args
+        name, known = _leaf(old.get("module")), {row.get("base") for row in meant}
+        now = [row for row in self.runtimes if _leaf(row.get("module")) == name]
+        # the same place, or else the only one that is new: it has moved
+        found = [row for row in now if row.get("base") == old.get("base")] \
+            or [row for row in now if row.get("base") not in known]
+        if len(found) != 1:
+            raise ClrError("module_not_found", f"the .NET runtime {name} at {old.get('base')} "
+                           "is no longer loaded", "action='runtimes' lists those that are")
+        return {**args, "runtime": found[0].get("index")}
+
+    async def _open(self, modules: list[_Module], end: float, max_bytes: int) -> None:
         what = f"pid {self.pid}" if self.path is None else self.path.name
         copies: list[dac.Copy] = []
         if self.path is not None:
@@ -190,7 +221,6 @@ class ClrSession:
             target: dict[str, Any] = {"source": "dump", "path": str(self.path)}
             result = await self._open_with(arch, target, self._settings.dac_path, end, max_bytes)
         else:
-            modules = await self._modules()
             arch = "x86" if _is_wow64(modules) else "x64"
             target = {"source": "live", "pid": self.pid, "arch": arch,
                       "modules": _for_helper(modules), "threads": []}
@@ -214,8 +244,10 @@ class ClrSession:
             if result["holes"]:
                 raise unsure(what, result["holes"], KERNEL_HINT if self.path is None else
                              "the dump lacks memory: take a full one")
+            self.runtimes = []
             raise ClrError("no_clr", f"{what} has no .NET runtime loaded")
         self.opened, self.runtimes = result, runtimes
+        self._loaded = _runtime_modules(modules, runtimes)
 
     async def _open_with(self, arch: str, target: dict[str, Any], dac_path: str, end: float,
                          max_bytes: int) -> dict[str, Any]:
@@ -285,8 +317,7 @@ class ClrSession:
 
     async def _modules(self) -> list[_Module]:
         rows = await self.client.mem_modules(self.pid)
-        return [_Module(_int(row.get("base")), _int(row.get("size")),
-                        PureWindowsPath(str(row.get("name") or "")).name,
+        return [_Module(_int(row.get("base")), _int(row.get("size")), _leaf(row.get("name")),
                         str(row.get("path") or "")) for row in rows]
 
     async def _threads(self) -> tuple[list[dict[str, Any]], bool]:
@@ -392,7 +423,7 @@ class ClrSessions:
                     try:
                         await session.ready(end, max_bytes, retry=True)
                     except BaseException:
-                        if self._remove(session):
+                        if not session.opened and self._remove(session):
                             self._spawn_close(session)
                         raise
                     return session
@@ -458,6 +489,20 @@ def _int(value: Any) -> int:
         return int(str(value), 0)
     except ValueError:
         return 0
+
+
+def _leaf(name: Any) -> str:
+    return PureWindowsPath(str(name or "")).name
+
+
+def _runtime_modules(modules: list[_Module],
+                     runtimes: list[dict[str, Any]]) -> set[tuple[int, str]]:
+    """Base and name of the modules that hold a runtime: by name, or as the helper
+    found them. In a single-file app that is the program itself."""
+    names = {*_RUNTIMES, *(_leaf(row.get("module")).lower() for row in runtimes)}
+    bases = {_int(row.get("base")) for row in runtimes}
+    return {(module.base, module.name.lower()) for module in modules
+            if module.name.lower() in names or module.base in bases}
 
 
 def _is_wow64(modules: list[_Module]) -> bool:

@@ -31,6 +31,7 @@ KERNEL_HINT = "a protected process is closed to the user view: use the kernel vi
 
 _STOPS = ("", "read_budget", "timeout", "channel", "cancelled")
 _PASSED_ON = ("SystemRoot", "TEMP", "TMP", "PATH", "LOCALAPPDATA", "HTTPS_PROXY")
+# .NET reads it as hex, "0x" or not. The 32-bit one ignores it and ends near 1.2 GiB.
 _HEAP_LIMIT = {"x64": 2 << 30, "x86": 1 << 30}
 
 
@@ -42,7 +43,7 @@ def _command(exe: Path) -> list[str]:
 def _environment(arch: str) -> dict[str, str]:
     env = {name: os.environ[name] for name in _PASSED_ON if name in os.environ}
     env["DOTNET_EnableDiagnostics"] = "0"
-    env["DOTNET_GCHeapHardLimit"] = hex(_HEAP_LIMIT[arch])      # .NET reads it as hex
+    env["DOTNET_GCHeapHardLimit"] = hex(_HEAP_LIMIT[arch])
     return env
 
 

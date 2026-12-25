@@ -27,6 +27,8 @@ pytestmark = pytest.mark.skipif(os.name != "nt", reason="the helper runs on Wind
 
 TESTS = Path(__file__).resolve().parents[1]
 DOTNET = "C:\\Program Files\\dotnet\\shared\\Microsoft.NETCore.App\\10.0.12"
+FRAMEWORK = {**CORE, "index": 0, "flavor": "framework", "version": "4.8.9363.0",
+             "base": "0x7ff900000000", "module": "clr.dll"}
 LOST = AgentRpcError("unavailable", "gone", code=grpc.StatusCode.UNAVAILABLE)
 
 
@@ -49,6 +51,15 @@ class Client:
         self.refuse_reads = False
         self.error: Exception | None = None         # of the module list
         self.file_error: Exception | None = None
+
+    def load(self, name: str, base: int, path: str = "C:\\app") -> None:
+        """The process loads a module, or has it somewhere else than before."""
+        self.unload(name)
+        self.modules = [*self.modules, {"name": name, "path": f"{path}\\{name}",
+                                        "base": base, "size": 0x1000}]
+
+    def unload(self, name: str) -> None:
+        self.modules = [module for module in self.modules if module["name"] != name]
 
     async def mem_processes(self) -> list[dict]:
         return [{"pid": pid, "image_name": "app.exe", "create_time_100ns": started}
@@ -313,6 +324,132 @@ async def test_an_incomplete_open_is_done_again(rig):
 async def test_helper_without_runtimes_list(rig):
     rig.configure(open={"data": {}})
     await _fails(rig.live(), "clr_helper_failed")
+
+
+# ------------------------------------------ runtimes that come, move and go ----
+
+async def _with_two(rig, **options):
+    """A session opened with .NET 10 alone; now .NET Framework is there too, and
+    the helper lists it first."""
+    session = await rig.live()
+    rig.client.load("clr.dll", 0x7FF900000000)
+    rig.configure(runtimes=[FRAMEWORK, {**CORE, "index": 1}], **options)
+    return session
+
+
+async def test_a_call_finds_a_second_runtime(rig):
+    session = await _with_two(rig)
+    result = await session.call("echo", {"runtime": 0, "n": 1}, timeout_s=10, threads=True)
+    assert [row["flavor"] for row in session.runtimes] == ["framework", "core"]
+    assert result["data"]["args"] == {"runtime": 1, "n": 1}       # still the one it meant
+    first, second = rig.pids()
+    assert [(call["pid"], call["op"]) for call in rig.calls()] == [
+        (first, "open"), (second, "open"), (second, "refresh"), (second, "echo")]
+    assert "clr.dll" in [module["name"] for module in rig.calls("open")[1]["args"]["modules"]]
+    assert rig.calls("refresh")[0]["args"]["threads"]
+    assert rig.running() == [second]
+    # the caller has seen the new list now, and nothing changes any more
+    result = await session.call("echo", {"runtime": 0}, timeout_s=10)
+    assert result["data"]["args"] == {"runtime": 0} and len(rig.pids()) == 2
+
+
+async def test_live_finds_a_second_runtime(rig):
+    session = await _with_two(rig)
+    assert await rig.live() is session
+    assert [row["flavor"] for row in session.runtimes] == ["framework", "core"]
+    assert await rig.live() is session
+    assert len(rig.pids()) == 2 and len(rig.running()) == 1
+
+
+async def test_callers_at_once_open_it_once(rig):
+    session = await _with_two(rig, slow_open=0.2)
+    results = await asyncio.gather(
+        *(session.call("echo", {"runtime": 0}, timeout_s=10) for _ in range(3)), rig.live())
+    assert [result["data"]["args"]["runtime"] for result in results[:3]] == [1, 1, 1]
+    assert results[3] is session and len(rig.pids()) == 2
+
+
+async def test_a_runtime_that_moved(rig):
+    session = await rig.live()
+    rig.client.load("coreclr.dll", 0x7FFA00000000, DOTNET)
+    rig.configure(runtimes=[{**CORE, "base": "0x7ffa00000000"}])
+    result = await session.call("echo", {"runtime": 0}, timeout_s=10)
+    assert result["data"]["args"] == {"runtime": 0} and len(rig.pids()) == 2
+    assert session.runtimes[0]["base"] == "0x7ffa00000000"
+
+
+async def test_a_runtime_that_went(rig):
+    session = await _with_two(rig)
+    await rig.live()
+    rig.client.unload("clr.dll")
+    rig.configure()
+    assert "clr.dll at 0x7ff900000000" in await _fails(
+        session.call("echo", {"runtime": 0}, timeout_s=10), "module_not_found")
+    assert not rig.calls("echo") and session.runtimes == [CORE]
+    assert (await session.call("echo", {"runtime": 0}, timeout_s=10))["ok"]
+    rig.client.unload("coreclr.dll")
+    rig.configure(runtimes=[])
+    await _fails(session.call("echo", {"runtime": 0}, timeout_s=10), "no_clr")
+    assert session.runtimes == []
+
+
+async def test_one_of_two_with_the_same_name_is_not_taken_for_the_other(rig):
+    other = {**CORE, "index": 1, "base": "0x7ffa00000000"}
+    rig.client.modules = [*rig.client.modules, {"name": "coreclr.dll", "path": "C:\\x\\coreclr.dll",
+                                                "base": 0x7FFA00000000, "size": 0x1000}]
+    rig.configure(runtimes=[CORE, other])
+    session = await rig.live()
+    rig.client.modules = rig.client.modules[:-1]
+    rig.configure(runtimes=[CORE])
+    await _fails(session.call("echo", {"runtime": 1}, timeout_s=10), "module_not_found")
+
+
+async def test_single_file_app(rig):
+    """Its runtime is inside the program, whatever that is called."""
+    rig.client.unload("coreclr.dll")
+    single = {**CORE, "module": "app.exe", "base": "0x7ff600000000", "single_file": True}
+    rig.configure(runtimes=[single])
+    session = await rig.live()
+    rig.client.load("other.exe", 0x7FFB00000000)
+    await session.call("echo", {}, timeout_s=10)
+    assert len(rig.pids()) == 1
+    rig.client.load("app.exe", 0x7FF700000000)
+    await session.call("echo", {}, timeout_s=10)
+    assert len(rig.pids()) == 2
+
+
+async def test_other_modules_come_and_go_without_a_new_open(rig):
+    session = await rig.live()
+    for n in range(3):
+        rig.client.load(f"plugin{n}.dll", 0x7FFB00000000 + n * 0x100000)
+        rig.client.load("app.exe", 0x7FF600000000 + n * 0x100000)
+        rig.client.load("coreclr.dll.mui", 0x7FFC00000000 + n * 0x100000)
+        rig.client.modules = rig.client.modules[::-1]
+        await session.call("echo", {}, timeout_s=10)
+        assert await rig.live() is session
+    assert len(rig.pids()) == 1
+    assert len(rig.calls("refresh")[-1]["args"]["modules"]) == 6
+
+
+async def test_the_new_open_is_within_the_deadline(rig, monkeypatch):
+    monkeypatch.setattr(host_module, "CANCEL_S", 0.3)
+    session = await _with_two(rig, slow_open=30)
+    began = time.monotonic()
+    await _fails(session.call("echo", {}, timeout_s=0.5), "deadline_exceeded")
+    assert time.monotonic() - began < 3
+    rig.configure(runtimes=[FRAMEWORK, {**CORE, "index": 1}])
+    # the caller still goes by the old list, which was never replaced
+    result = await session.call("echo", {"runtime": 0}, timeout_s=15)
+    assert result["data"]["args"] == {"runtime": 1} and len(rig.running()) == 1
+
+
+async def test_a_module_list_that_fails_once_costs_no_helper(rig):
+    session = await rig.live()
+    rig.client.error = RuntimeError("module walk returned no entries")
+    with pytest.raises(RuntimeError):
+        await rig.live()
+    rig.client.error = None
+    assert await rig.live() is session and len(rig.pids()) == 1
 
 
 # ----------------------------------------------------------- debugging DLL ----
