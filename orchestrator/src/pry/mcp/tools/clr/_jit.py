@@ -1,0 +1,1018 @@
+"""``jit_snapshot``, ``jit_diff`` and ``export_symbols``: which .NET methods are compiled,
+where their machine code is, and that code for IDA and Ghidra.
+
+A snapshot is a file below ``artifacts/clr/jit``, so a later one can be compared with it
+although the helper, the server or the process itself has ended since. The helper op
+``jit_map`` says whether it has seen every piece of code. Only then does a method that is
+not listed count as not compiled; otherwise the diff says 'maybe'."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import csv
+import heapq
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import struct
+import time
+import unicodedata
+import zlib
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, NamedTuple
+
+from ..._envelope import _filter_rows
+from ..._envelope.paging import unknown_filter_warning
+from ..context import Context
+from ..mem.heap_open import Refused
+from ._common import MAX_READ, TIMEOUT_S, TOOL, Look, Page, _options, _step
+
+_KINDS = ("jit", "r2r", "ngen")            # as jit_map numbers them
+_NGEN = 2
+# DacpTieredVersionData.OptimizationTier. .NET 10 was looked at; older versions count
+# differently from 5 on.
+_TIERS = {1: "minopt", 2: "optimized", 3: "tier0", 4: "tier1", 5: "r2r", 6: "osr",
+          7: "tier0_instrumented", 8: "tier1_instrumented"}
+_SAME_TIERS = 4
+
+_WHERE = "pid | path | sha256"
+_NGEN_LIMIT = "ngen_not_listed"
+
+PARAMS: dict[str, str] = {
+    "ngen": "jit_snapshot, export_symbols: list the methods of these NGEN images too: parts of "
+            "module names, or ['*'] for all. Only .NET Framework has such images",
+    "before": "jit_diff: id of the earlier jit_snapshot",
+    "after": "jit_diff: id of the later one; without it the process or dump is looked at now",
+}
+
+HELP: dict[str, dict] = {
+    "jit_snapshot": {
+        "one_liner": "every .NET method that has machine code: type, signature, module, token, "
+                     "address and size, by address, and kept under an id (summary.snapshot) for "
+                     "jit_diff. A method can have several rows: .NET 10 compiles "
+                     "often used ones again and keeps the old code; current=true is the one "
+                     "that calls go to. compilation: jit; r2r (came ready in the file; listed "
+                     "once the program has used it); ngen. cold_*: a rarely used part that "
+                     "lies elsewhere. Methods made at run time (DynamicMethod, stubs) are "
+                     "there, with token 0x06000000. An NGEN image (.NET "
+                     "Framework) contains all its methods, used or not: such images are "
+                     "left out and counted in ngen_not_listed; ngen= adds them. Methods that "
+                     "the runtime implements in C++ are not compiled code and not listed. "
+                     "Every page is a new snapshot, so use filter= instead of paging. The newest "
+                     "32 are kept",
+        "key_args": _WHERE + ", ngen, filter, limit, runtime",
+        "options": MAX_READ,
+        "example": "clr_manage(action='jit_snapshot', pid=4321, filter={'module': 'app.dll'})"},
+    "jit_diff": {
+        "one_liner": "what was compiled between two jit_snapshots, or since one. change: new; "
+                     "moved (calls go to other code now: from_* says where it was); added "
+                     "(one more version, not used for calls); gone; module_loaded; "
+                     "module_unloaded. maybe_new, maybe_added and maybe_gone: the snapshot "
+                     "that lacks the code is not complete, so it proves nothing. reason: "
+                     "compiled, first_use (r2r code taken from its file), freed, "
+                     "module_loaded or module_unloaded. A method is the same if module "
+                     "instance, token and type arguments are, whatever its name. Code of a "
+                     "module that was unloaded is gone, and new if the module comes back; one "
+                     "that comes back at exactly the same addresses cannot be told from one "
+                     "that stayed. "
+                     "A method made at run time has no lasting identity: compiled "
+                     "again, it is gone and new. Only one process can be compared with "
+                     "itself: a pid that Windows gave to another process is refused. "
+                     "With after= neither process nor connection is needed",
+        "key_args": "before, after | " + _WHERE + ", filter, limit, runtime",
+        "options": MAX_READ,
+        "example": "clr_manage(action='jit_diff', pid=4321, "
+                   "before='jit-4321-20261225-081522-3fa9')"},
+    "export_symbols": {
+        "one_liner": "the compiled .NET code for IDA and Ghidra. filter= chooses the methods "
+                     "(same columns as jit_snapshot; without it all). Writes code_<n>.pe, a "
+                     "PE image that has the code at its real addresses and each method as an "
+                     "exported symbol, and symbols.csv with the full names, below "
+                     "artifacts/clr/exports. ida_manage(action='open', path=...) "
+                     "and ghidra_manage(action='open', path=...) load the image with the names "
+                     "in place; next has the calls, and for Ghidra a second one that makes "
+                     "functions of the names. It takes several images when code is more than "
+                     "1.75 GB apart. An image is no program: it cannot run. In symbols, "
+                     "characters other than letters, digits, _ . $ are _; equal names get their "
+                     "address, .old_ is replaced code, .cold the second part. Bytes between "
+                     "methods are filled with 0xCC. In the CSV control characters and "
+                     "backslashes are escaped (\\u000a), and a cell that a spreadsheet "
+                     "would run as a formula starts with '",
+        "key_args": _WHERE + ", filter, ngen, runtime",
+        "options": MAX_READ,
+        "example": "clr_manage(action='export_symbols', pid=4321, filter={'module': 'app.dll'})"},
+}
+
+
+# ------------------------------------------------------------------- a snapshot ----
+
+class Method(NamedTuple):
+    """As the helper's JitTable writes it."""
+
+    desc: str                  # address of the runtime's record of the method
+    module: str | None         # id of the module
+    token: int
+    type: int                  # index into the types, or -1
+    name: str | None
+    rest: str | None           # of the signature, behind type and name
+    dynamic: int
+    current: str | None        # start of the code that calls go to
+    signature: str | None      # if it does not start with type and name
+
+    @property
+    def is_made(self) -> bool:
+        """Made at run time, by the program or by the runtime itself."""
+        return bool(self.dynamic) or not self.token & 0xFFFFFF
+
+
+class Body(NamedTuple):
+    method: int
+    start: str
+    size: int
+    cold_start: str | None
+    cold_size: int
+    kind: int
+    tier: int | None
+
+
+@dataclass
+class Snapshot:
+    """``about`` is what the file says in its first line."""
+
+    about: dict[str, Any]
+    table: dict[str, Any]
+    id: str = ""
+    by_method: dict[int, list[Body]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.types: list[str] = self.table["types"]
+        self.methods = [Method(*row) for row in self.table["methods"]]
+        self.bodies = [Body(*row) for row in self.table["bodies"]]
+        self.modules: dict[str, dict[str, Any]] = {
+            row["id"]: row for row in self.about["modules"] if row.get("id")}
+        for body in self.bodies:
+            self.by_method.setdefault(body.method, []).append(body)
+
+    @property
+    def is_complete(self) -> bool:
+        """Whether every module is there, and every piece of code with its method."""
+        return bool(self.about["complete"])
+
+    def current(self, index: int) -> Body | None:
+        """The code that calls go to; None if that is not known."""
+        bodies = self.by_method.get(index, [])
+        wanted = self.methods[index].current
+        if wanted is None:
+            return bodies[0] if len(bodies) == 1 else None
+        return next((body for body in bodies if body.start == wanted), None)
+
+    def identifies(self, index: int) -> bool:
+        """Whether module and token could be read. An NGEN image has methods of types that
+        were never made: of those the runtime knows neither."""
+        method = self.methods[index]
+        return method.module is not None and not (
+            method.is_made and self.by_method[index][0].kind == _NGEN)
+
+    def words(self, method: Method) -> dict[str, Any]:
+        kind = self.types[method.type] if method.type >= 0 else None
+        signature = method.signature
+        if signature is None and method.name is not None:
+            signature = f"{kind}." * bool(kind) + f"{method.name}{method.rest}"
+        module = self.modules.get(method.module or "", {})
+        return {"type": kind, "method": method.name, "signature": signature,
+                "module": module.get("name"), "token": f"0x{method.token:08x}"}
+
+    def tier(self, body: Body) -> str | None:
+        if body.tier is None or body.kind == _NGEN:
+            return None
+        known = body.tier <= _SAME_TIERS or str(self.about["runtime"].get("version") or "") \
+            .startswith("10.")
+        return _TIERS.get(body.tier) if known else f"unknown_{body.tier}"
+
+    def rows(self) -> list[dict[str, Any]]:
+        out = []
+        for body in sorted(self.bodies, key=lambda body: int(body.start, 16)):
+            now = self.current(body.method)
+            out.append({
+                "native_start": body.start, "native_size": body.size,
+                "cold_start": body.cold_start, "cold_size": body.cold_size,
+                "compilation": _KINDS[body.kind], "tier": self.tier(body),
+                "current": None if now is None else body.start == now.start,
+                **self.words(self.methods[body.method])})
+        return out
+
+
+# ------------------------------------------------------------------- their files ----
+
+class _NotOurs(ValueError):
+    """The file was not written by this feature."""
+
+
+class _File(NamedTuple):
+    time: float
+    path: Path
+    size: int
+    about: dict[str, Any]
+
+
+class _Store:
+    """The snapshots on disk: a line that says what it is, a line of JSON about the
+    snapshot, and the table as the helper packed it."""
+
+    MAGIC = b"pry .NET code map 1\n"
+    NAME = re.compile(r"jit-\d{1,10}-\d{8}-\d{6}-[0-9a-f]{4}")
+    KEEP = 32
+    MAX_BYTES = 256 << 20
+    MAX_LINE = 16 << 20
+    MAX_TABLE = 512 << 20      # unpacked
+
+    def __init__(self, ctx: Context) -> None:
+        self.folder = Path(ctx.cfg.artifacts_dir()) / "clr" / "jit"
+
+    def save(self, about: dict[str, Any], packed: bytes) -> str:
+        self.folder.mkdir(parents=True, exist_ok=True)
+        name = _new_id("jit", about["pid"])
+        part = self.folder / f"{name}.part"
+        try:
+            with part.open("xb") as file:
+                file.write(self.MAGIC + json.dumps(about).encode() + b"\n")
+                file.write(packed)
+            os.replace(part, self.folder / f"{name}.jit")
+        finally:
+            part.unlink(missing_ok=True)
+        self._tidy(name)
+        return name
+
+    def _tidy(self, newest: str) -> None:
+        """Removes the oldest files of this store beyond its bounds, and nothing else."""
+        size = 0
+        # the new one counts first: it stays, however large it is
+        files = sorted(self._files(), key=lambda file: file.path.stem != newest)
+        for count, file in enumerate(files, 1):
+            size += file.size
+            if file.path.stem != newest and (count > self.KEEP or size > self.MAX_BYTES):
+                try:
+                    file.path.unlink()
+                except OSError:
+                    pass           # somebody reads it: the next snapshot tries again
+
+    def _files(self) -> list[_File]:
+        """What is there, newest first. The time is the one inside: that of a file has
+        steps of two seconds on some disks. A damaged file is the oldest."""
+        found = []
+        for path in self.folder.glob("jit-*.jit"):
+            if not self.NAME.fullmatch(path.stem) or path.is_symlink():
+                continue
+            try:
+                size = path.stat().st_size
+                about, _ = self._about(path)
+                found.append(_File(float(about["time"]), path, size, about))
+            except (_NotOurs, OSError):
+                continue
+            except (ValueError, KeyError, TypeError):
+                found.append(_File(0.0, path, size, {}))
+        return sorted(found, key=lambda file: file.time, reverse=True)
+
+    def of_process(self, about: dict[str, Any]) -> list[str]:
+        """The ids of the snapshots of the same process, newest first."""
+        return [file.path.stem for file in self._files()
+                if file.about and not _other_process(file.about, about)]
+
+    def _about(self, path: Path) -> tuple[dict[str, Any], int]:
+        with path.open("rb") as file:
+            if file.readline(len(self.MAGIC)) != self.MAGIC:
+                raise _NotOurs
+            return json.loads(file.readline(self.MAX_LINE)), file.tell()
+
+    def load(self, action: str, name: str) -> Snapshot:
+        path = self.folder / f"{name}.jit"
+        if not self.NAME.fullmatch(name) or not path.is_file():
+            there = [file.path.stem for file in self._files()[:8]]
+            raise Refused(action, "artifact_missing", f"there is no snapshot {name[:64]!r}",
+                          f"the newest ones: {', '.join(there)}" if there else
+                          "clr_manage(action='jit_snapshot', pid=...) makes one")
+        try:
+            about, at = self._about(path)
+            with path.open("rb") as file:
+                file.seek(at)
+                return Snapshot(about, _unpack(file.read(), self.MAX_TABLE), name)
+        except (OSError, ValueError, KeyError, TypeError, zlib.error) as exc:
+            raise Refused(action, "artifact_missing", f"the file of snapshot {name} is damaged: "
+                          f"{type(exc).__name__}", "take a new one") from None
+
+
+def _new_id(kind: str, pid: int) -> str:
+    return f"{kind}-{pid}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+
+
+def _unpack(packed: bytes, most: int) -> dict[str, Any]:
+    unpacker = zlib.decompressobj()
+    data = unpacker.decompress(packed, most)
+    if not unpacker.eof:
+        raise ValueError("cut short, or too large")
+    return json.loads(data)
+
+
+# ------------------------------------------------------------------ whose code it is ----
+
+def _origin(look: Look, session: Any) -> dict[str, Any]:
+    """What tells this process from every other one."""
+    if look.dump is None:
+        return {"source": "live", "machine": look.ctx.session.machine_of(look.view),
+                "view": look.view, "pid": look.pid, "created": session.key[2],
+                "moment": time.time()}
+    pid, seconds, written = _process_of_dump(look.dump)
+    # a dump says it in seconds; FILETIME counts 100 ns since 1601
+    created = (seconds + 11_644_473_600) * 10_000_000 if seconds else 0
+    return {"source": "dump", "machine": "", "view": "", "pid": pid, "created": created,
+            "moment": float(written), "dump": look.dump.name,
+            "dump_key": [str(part) for part in session.key[1:]]}
+
+
+def _process_of_dump(path: Path) -> tuple[int, int, int]:
+    """Pid and start time from the MINIDUMP_MISC_INFO of a dump, and when it was written; 0
+    for what it does not say."""
+    written = 0
+    try:
+        with path.open("rb") as file:
+            count, at, _, written = struct.unpack_from("<IIII", file.read(24), 8)
+            file.seek(at)
+            table = file.read(min(count, 4096) * 12)
+            for kind, size, rva in struct.iter_unpack("<III", table[:len(table) // 12 * 12]):
+                if kind == 15 and size >= 16:
+                    file.seek(rva)
+                    _, flags, pid, seconds = struct.unpack("<IIII", file.read(16))
+                    return pid if flags & 1 else 0, seconds if flags & 2 else 0, written
+    except (OSError, struct.error):
+        pass
+    return 0, 0, written
+
+
+def _other_process(a: dict[str, Any], b: dict[str, Any]) -> str:
+    """Why these are not known to be of the same process; empty if they are."""
+    if a.get("dump_key") and a.get("dump_key") == b.get("dump_key"):
+        return _other_runtime(a, b)
+    if a["machine"] and b["machine"] and a["machine"] != b["machine"]:
+        return f"they are of two machines, {a['machine']} and {b['machine']}"
+    if a["pid"] != b["pid"]:
+        return f"they are of two processes, pid {a['pid']} and {b['pid']}"
+    if not a["created"] or not b["created"]:
+        return "it is not known when the process was started, and Windows uses pids again"
+    exact = a["source"] == b["source"] == "live"
+    if abs(a["created"] - b["created"]) > (0 if exact else 20_000_000):
+        return f"pid {a['pid']} belongs to another process now: it was started at another time"
+    return _other_runtime(a, b)
+
+
+def _other_runtime(a: dict[str, Any], b: dict[str, Any]) -> str:
+    one, two = a["runtime"], b["runtime"]
+    if any(one.get(key) != two.get(key) for key in ("base", "flavor", "version")):
+        return (f"they are of two .NET runtimes, {one.get('version')} at {one.get('base')} and "
+                f"{two.get('version')} at {two.get('base')}")
+    return ""
+
+
+# ------------------------------------------------------------------- taking one ----
+
+def _parts(action: str, ngen: Any) -> list[str]:
+    parts = [ngen] if isinstance(ngen, str) and ngen else list(ngen or ()) \
+        if isinstance(ngen, (list, tuple, type(None), str)) else [None]
+    if len(parts) > 64 or not all(isinstance(part, str) and 0 < len(part) <= 200
+                                  for part in parts):
+        raise Refused(action, "bad_arg", "ngen= is a list of up to 64 parts of module names",
+                      "e.g. ngen=['System.Windows.Forms'], or ngen=['*'] for all images")
+    return parts
+
+
+async def _look_at_code(look: Look, runtime: int, ngen: list[str]) -> tuple[Snapshot, bytes, Any]:
+    """The compiled code now, the table as it is stored, and the helper's answer. What is
+    missing goes to ``look.limits``."""
+    found = await look.ask("jit_map", {"ngen": ngen}, runtime=runtime)
+    data = found.data
+
+    def build() -> tuple[Snapshot, bytes]:
+        packed = base64.b64decode(data["packed"])
+        about = {**_origin(look, found.session), "time": round(time.time(), 3),
+                 "runtime": {key: found.runtime.get(key)
+                             for key in ("index", "flavor", "version", "arch", "base")},
+                 "ngen": sorted(set(ngen)), "complete": bool(data["complete"]),
+                 "limits": sorted(look.limits), "modules": data["modules"]}
+        return Snapshot(about, _unpack(packed, _Store.MAX_TABLE)), packed
+
+    taken, packed = await asyncio.to_thread(build)
+    if data["left_out"]:
+        look.limits["too_large"] = (f"{data['left_out']} pieces of code did not fit into the "
+                                    "answer: name fewer images in ngen=")
+    if taken.is_complete and "unreadable_memory" in look.limits:
+        # the code is all there: what is missing are names and tiers
+        look.limits.pop("unreadable_memory")
+        nameless = sum(method.name is None for method in taken.methods)
+        look.limits["names_missing"] = (
+            f"all code is listed, but of {nameless} method(s) the name could not be read, or a "
+            "module or tier of some" + (". An NGEN image has methods of types that the program "
+                                        "never made: those have no name" if ngen else ""))
+    return taken, packed, found
+
+
+def _not_listed(taken: Snapshot) -> list[str]:
+    """The NGEN images whose methods were left out."""
+    listed = {taken.methods[body.method].module for body in taken.bodies if body.kind == _NGEN}
+    wanted = [part.lower() for part in taken.about["ngen"]]
+    return sorted({str(row.get("name")) for row in taken.modules.values()
+                   if row.get("image") == "ngen" and row["id"] not in listed
+                   and not any(part == "*" or part in str(row.get("name")).lower()
+                               for part in wanted)})
+
+
+async def jit_snapshot(look: Look, page: Page, *, runtime: int, ngen: Any = None) -> str:
+    """One row per piece of code, by address. The snapshot is stored even if it is not
+    complete; a diff knows what that means."""
+    parts = _parts(look.action, ngen)
+    taken, packed, found = await _look_at_code(look, runtime, parts)
+    steps: dict[str, Any] = {}
+    if look.limits:
+        steps = look.by_dump(found.runtime)
+        if steps and parts:
+            steps[look.action]["args"]["ngen"] = parts
+    left = _not_listed(taken)
+    if left:
+        look.limits[_NGEN_LIMIT] = (
+            f"the methods of {len(left)} NGEN image(s) are not listed, all of which are compiled: "
+            f"{', '.join(left[:6])}{', ...' if len(left) > 6 else ''}. Pass ngen=['*'] or some "
+            "of the names")
+    store = _Store(look.ctx)
+    if taken.bodies:
+        def save() -> list[str]:
+            earlier = store.of_process(taken.about)
+            taken.id = store.save(taken.about, packed)
+            return earlier
+
+        earlier = await asyncio.to_thread(save)
+        if earlier:
+            steps["jit_diff"] = _step(TOOL, "jit_diff", before=earlier[0], after=taken.id)
+        elif look.is_live and not look.ended:
+            steps["jit_diff"] = _step(TOOL, "jit_diff", before=taken.id, pid=look.pid,
+                                      name=look.view)
+    kinds = Counter(body.kind for body in taken.bodies)
+    totals = {"snapshot": taken.id or None, "methods": len(taken.methods),
+              **{kind: kinds[number] for number, kind in enumerate(_KINDS)},
+              "ngen_not_listed": len(left)}
+    return await asyncio.to_thread(lambda: look.answer(
+        taken.rows(), page, session=found.session, runtime=found.runtime, totals=totals,
+        follow_up=steps, default_limit=32, lacks="a method that is not listed may be compiled"))
+
+
+# --------------------------------------------------------------------- comparing ----
+
+def stored_look(ctx: Context, action: str, *, timeout_s: float = TIMEOUT_S,
+                options: Any = None) -> Look:
+    """A look at files only: for ``jit_diff`` with both ids, which needs no target.
+    :meth:`Look.at` would refuse the call."""
+    return Look(ctx, action, time.monotonic() + (timeout_s if timeout_s > 0 else TIMEOUT_S),
+                _options(action, options))
+
+
+async def jit_diff(look: Look, page: Page, *, runtime: int, before: str = "",
+                   after: str = "") -> str:
+    """The changes from one snapshot to another, or to now, which is stored as well."""
+    if not before:
+        raise Refused(look.action, "bad_arg", "pass before=, the id of a jit_snapshot",
+                      "and after= with a later one, or pid= to compare with the process now")
+    has_target = look.dump is not None or look.client is not None
+    if not after and not has_target:
+        raise Refused(look.action, "bad_arg", "pass after=, the id of a later jit_snapshot, or "
+                      "pid= / path= to compare with the process or dump as it is now")
+    store = _Store(look.ctx)
+    old = await asyncio.to_thread(store.load, look.action, str(before))
+    session: Any
+    steps: dict[str, Any] = {}
+    if after:
+        new = await asyncio.to_thread(store.load, look.action, str(after))
+        if look.pid and look.pid != new.about["pid"]:
+            raise Refused(look.action, "bad_arg", f"the snapshots are of pid {new.about['pid']}, "
+                          f"not of {look.pid}", "leave out pid=, or leave out after=")
+        session = SimpleNamespace(source=new.about["source"])
+    else:
+        new, session = await _now(look, runtime, old, store)
+        if not new.is_complete:
+            steps = look.by_dump(new.about["runtime"])
+            if steps:
+                steps[look.action]["args"]["before"] = old.id
+    why = _other_process(old.about, new.about)
+    if why:
+        raise Refused(look.action, "bad_arg", f"{old.id} and {new.id or 'now'} cannot be "
+                      f"compared: {why}", "take two snapshots of the same process")
+    # the time of a dump has no fractions
+    seconds = round(new.about["moment"] - old.about["moment"], 1) \
+        if old.about["moment"] and new.about["moment"] else None
+    if seconds is not None and seconds < -1:
+        look.warnings.append("before= is the later of the two: new and gone are swapped")
+    for side, which in ((old, "before"), (new, "after")):
+        if not side.is_complete:
+            other, module = ("maybe_new", "loaded") if which == "before" \
+                else ("maybe_gone", "unloaded")
+            look.limits[f"{which}_incomplete"] = (
+                f"{side.id or 'the look now'} is not complete, so what it lacks may have been "
+                f"there: such methods are {other}, and no module is reported as {module}")
+
+    left = _not_listed(new)
+    if left:
+        look.warnings.append(f"the code in {len(left)} NGEN image(s) is not compared: it was "
+                             "ready before the program started")
+
+    def compare() -> str:
+        diff = _Diff(old, new)
+        if diff.skips_ngen:
+            look.warnings.append("the two list different NGEN images, so the code in such "
+                                 "images is not compared")
+        totals = {"before": old.id, "after": new.id or None,
+                  "seconds": seconds,
+                  **{change: diff.counts[change] for change in _CHANGES}, "same": diff.same}
+        # that nothing has changed is an answer, too, once something was compared
+        return look.answer(diff.rows, page, session=session, runtime=new.about["runtime"],
+                           learned=bool(diff.rows or diff.same), totals=totals, follow_up=steps,
+                           lacks="methods may be missing, and maybe_* rows prove nothing")
+
+    return await asyncio.to_thread(compare)
+
+
+async def _now(look: Look, runtime: int, old: Snapshot, store: _Store) -> tuple[Snapshot, Any]:
+    """A new snapshot of the same runtime, with the same images as the old one."""
+    if runtime == -1:
+        session = await look.open()
+        base = old.about["runtime"].get("base")
+        same = [row["index"] for row in session.runtimes if row.get("base") == base]
+        runtime = same[0] if same else -1
+    new, packed, found = await _look_at_code(look, runtime, list(old.about["ngen"]))
+    if new.bodies and not _other_process(old.about, new.about):
+        new.id = await asyncio.to_thread(store.save, new.about, packed)
+    look.limits.pop("unreadable_memory", None)         # after_incomplete says what it means
+    look.limits.pop("names_missing", None)             # and names decide nothing here
+    return new, found.session
+
+
+_CHANGES = ("new", "moved", "added", "gone", "maybe_new", "maybe_added", "maybe_gone",
+            "module_loaded", "module_unloaded")
+
+
+class _Diff:
+    """``rows``, one for each change; ``same``: how many methods have none."""
+
+    def __init__(self, old: Snapshot, new: Snapshot) -> None:
+        self.old, self.new = old, new
+        self.skips_ngen = old.about["ngen"] != new.about["ngen"]
+        self.same = 0
+        self.rows: list[dict[str, Any]] = []
+        # the same id with other contents is another module at the same place
+        self.replaced = {name for name in old.modules.keys() & new.modules.keys()
+                         if not _is_same_module(old.modules[name], new.modules[name])}
+        self._compare()
+        self.rows.sort(key=lambda row: _CHANGES.index(row["change"]))
+        self.counts = Counter(row["change"] for row in self.rows)
+
+    def _compare(self) -> None:
+        old, new = self._methods(self.old), self._methods(self.new)
+        for key, index in new.items():
+            was = old.get(key)
+            if was is None or self._is_other(was, index):
+                self._appeared(index)
+                if was is not None:
+                    self._vanished(was)
+            else:
+                self._stayed(was, index)
+        for key, index in old.items():
+            if key not in new:
+                self._vanished(index)
+        for change, one, other in (("module_loaded", self.new, self.old),
+                                   ("module_unloaded", self.old, self.new)):
+            for name, row in one.modules.items():
+                if name in other.modules and name not in self.replaced:
+                    continue
+                if other.is_complete or name in self.replaced:
+                    self.rows.append({"change": change, "module": row.get("name"),
+                                      "native_start": row.get("base"),
+                                      "native_size": row.get("size")})
+
+    def _methods(self, side: Snapshot) -> dict[str, int]:
+        """The methods by the address of their record, which they keep as long as they exist.
+        A generic method has a record for each set of type arguments."""
+        return {method.desc: index for index, method in enumerate(side.methods)
+                if not self.skips_ngen
+                or any(body.kind != _NGEN for body in side.by_method.get(index, ()))}
+
+    def _is_other(self, was: int, now: int) -> bool:
+        """Whether the record belongs to another method by now. Only what is known of both
+        counts: that something could not be read is no difference."""
+        a, b = self.old.methods[was], self.new.methods[now]
+        one, two = self.old.words(a)["signature"], self.new.words(b)["signature"]
+        if a.module in self.replaced or None not in (one, two) and one != two:
+            return True
+        if not self.old.identifies(was) or not self.new.identifies(now):
+            return False
+        if a.is_made and b.is_made:             # the next one may get the same record
+            return self.old.by_method[was][0].start != self.new.by_method[now][0].start
+        return (a.module, a.token) != (b.module, b.token)
+
+    def _row(self, change: str, side: Snapshot, index: int, body: Body | None,
+             **more: Any) -> dict[str, Any]:
+        return {"change": change, **side.words(side.methods[index]),
+                "native_start": body.start if body else None,
+                "native_size": body.size if body else None,
+                "compilation": _KINDS[body.kind] if body else None,
+                "tier": side.tier(body) if body else None, **more}
+
+    def _appeared(self, index: int) -> None:
+        self._one_sided("new", self.new, self.old, index, "module_loaded", "")
+
+    def _vanished(self, index: int) -> None:
+        self._one_sided("gone", self.old, self.new, index, "module_unloaded", "freed")
+
+    def _one_sided(self, change: str, side: Snapshot, other: Snapshot, index: int,
+                   by_module: str, by_itself: str) -> None:
+        module = side.methods[index].module
+        certain = other.is_complete or module in self.replaced
+        came_or_went = module in side.modules and module not in other.modules
+        body = side.current(index) or side.by_method[index][0]
+        reason = by_module if module in self.replaced or came_or_went else \
+            by_itself or ("compiled" if body.kind == 0 else "first_use")
+        self.rows.append(self._row(change if certain else f"maybe_{change}", side, index, body,
+                                   reason=reason if certain else None))
+
+    def _stayed(self, was: int, now: int) -> None:
+        a, b = self.old.current(was), self.new.current(now)
+        if a is not None and b is not None and _place(a) != _place(b):
+            self.rows.append(self._row(
+                "moved", self.new, now, b, from_start=a.start, from_size=a.size,
+                from_compilation=_KINDS[a.kind], from_tier=self.old.tier(a)))
+            return
+        known = {body.start for body in self.old.by_method[was]}
+        more = [body for body in self.new.by_method[now] if body.start not in known]
+        change = "added" if self.old.is_complete else "maybe_added"
+        self.rows += [self._row(change, self.new, now, body) for body in more]
+        self.same += not more
+
+
+def _place(body: Body) -> tuple[Any, ...]:
+    return body.start, body.size, body.cold_start, body.cold_size
+
+
+def _is_same_module(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Nothing that is known of both differs."""
+    return all(a.get(key) is None or b.get(key) is None or a[key] == b[key]
+               for key in ("name", "base", "size", "assembly", "metadata", "mvid"))
+
+
+# --------------------------------------------------------------- for IDA and Ghidra ----
+
+_PER_READ = 5000                 # pieces of code in one question
+_MAX_EXPORT = 128 << 20          # bytes of code
+_CSV = ("address", "size", "part", "symbol", "image", "file_offset", "compilation", "tier",
+        "current", "type", "method", "signature", "module", "token")
+
+# Constant: nothing from the target goes into it. pry's backend for Ghidra starts the
+# analysis outside a transaction, where it cannot make functions of the exports.
+_GHIDRA_FUNCTIONS = """\
+from ghidra.app.cmd.disassemble import DisassembleCommand
+from ghidra.app.cmd.function import CreateFunctionCmd
+tx = program.startTransaction("functions of the exported methods")
+try:
+    made = 0
+    for entry in list(program.getSymbolTable().getExternalEntryPointIterator()):
+        DisassembleCommand(entry, None, True).applyTo(program, monitor)
+        made += bool(CreateFunctionCmd(entry).applyTo(program, monitor))
+finally:
+    program.endTransaction(tx, True)
+result = made
+"""
+
+
+class Part(NamedTuple):
+    """Bytes that belong together at one address, and their symbol."""
+
+    address: int
+    code: bytes
+    symbol: str
+    row: dict[str, Any]
+
+
+async def export_symbols(look: Look, page: Page, *, runtime: int, ngen: Any = None) -> str:
+    """One row per file that was written. The filter chooses the methods."""
+    parts = _parts(look.action, ngen)
+    taken, _, found = await _look_at_code(look, runtime, parts)
+    has_holes = "unreadable_memory" in look.limits
+
+    def choose() -> list[dict[str, Any]]:
+        rows = taken.rows()
+        wrong = unknown_filter_warning(rows, page.filter)
+        if wrong:
+            raise Refused(look.action, "bad_arg", wrong[0])
+        descs = {body.start: taken.methods[body.method].desc for body in taken.bodies}
+        return [{**row, "desc": descs[row["native_start"]]}
+                for row in _filter_rows(rows, page.filter)]
+
+    chosen = await asyncio.to_thread(choose)
+    size = sum(row["native_size"] + row["cold_size"] for row in chosen)
+    if size > _MAX_EXPORT:
+        raise Refused(look.action, "too_wide", f"{len(chosen)} pieces of code with {size >> 20} "
+                      f"MB are too much for one export; the most is {_MAX_EXPORT >> 20} MB",
+                      "choose with filter=, e.g. filter={'module': 'app.dll'}")
+    if not chosen and not look.limits:
+        raise Refused(look.action, "not_found", "no compiled method matches the filter",
+                      "clr_manage(action='jit_snapshot', filter=...) shows what there is")
+    code = await _read_code(look, found, chosen)
+    if not has_holes:                  # what could not be read since is told by the count
+        look.limits.pop("unreadable_memory", None)
+    missing = len(chosen) - len(code)
+    if missing:
+        look.limits["code_not_read"] = (
+            f"{missing} of {len(chosen)} pieces of code are not in the files: they could not be "
+            "read, or were replaced since the list was made")
+    left = _not_listed(taken)
+    if left:
+        look.warnings.append(f"the methods of {len(left)} NGEN image(s) are not included: pass "
+                             "ngen=['*'] or parts of their names")
+    x64 = found.runtime.get("arch") == "x64"
+    name = _new_id("code", look.pid or int(taken.about["pid"]))
+    folder = Path(look.ctx.cfg.artifacts_dir()) / "clr" / "exports" / name
+    files = await asyncio.to_thread(_write_export, folder, code, x64) if code else []
+    images = [row["path"] for row in files if row["format"] == "pe"]
+    steps = look.by_dump(found.runtime) if look.limits else {}
+    if steps:
+        steps[look.action]["args"].update({"ngen": parts} if parts else {},
+                                          **({"filter": page.filter} if page.filter else {}))
+    if images:
+        steps["ida"] = _step("ida_manage", "open", path=images[0], name=name)
+        steps["ghidra"] = _step("ghidra_manage", "open", path=images[0], name=name)
+        steps["ghidra_functions"] = _step(
+            "ghidra_manage", "exec_ghidra_script", name=name,
+            args_json=json.dumps({"source": _GHIDRA_FUNCTIONS}))
+    totals = {"exported": len(code), "matched": len(chosen),
+              "code_bytes": sum(len(hot) + len(cold) for _, hot, cold in code)}
+    return look.answer(files, Page(page.limit, page.offset, page.fields, "", page.summary),
+                       session=found.session, runtime=found.runtime, totals=totals,
+                       follow_up=steps, lacks="methods are missing in the files")
+
+
+async def _read_code(look: Look, found: Any, rows: list[dict[str, Any]]
+                     ) -> list[tuple[dict[str, Any], bytes, bytes]]:
+    """Rows with their two parts, as far as they can be read. The helper checks that each
+    address still belongs to the method."""
+    out: list[tuple[dict[str, Any], bytes, bytes]] = []
+    at = 0
+    while at < len(rows) and look.left > 1 and "connection_lost" not in look.limits:
+        some = rows[at:at + _PER_READ]
+        answer = await look.ask("jit_read", {"bodies": [[row["native_start"], row["desc"]]
+                                                        for row in some]},
+                                runtime=found.runtime["index"])
+        sizes = answer.data["sizes"]
+        if not sizes:
+            break
+        packed = answer.data["packed"]
+        data = await asyncio.to_thread(lambda text=packed: zlib.decompress(
+            base64.b64decode(text)))
+        start = 0
+        for row, size in zip(some, sizes):
+            if size is None:
+                continue
+            middle, end = start + size[0], start + size[0] + size[1]
+            if size == [row["native_size"], row["cold_size"]]:
+                out.append((row, data[start:middle], data[middle:end]))
+            start = end
+        at += len(sizes)
+    if at < len(rows) and not look.limits:
+        look.limits["timeout"] = "the time was up: raise timeout_s, or choose with filter="
+    return out
+
+
+def _write_export(folder: Path, code: list[tuple[dict[str, Any], bytes, bytes]],
+                  x64: bool) -> list[dict[str, Any]]:
+    """Writes the images and the list; a folder is there with all its files or not at all."""
+    parts = []
+    names = _symbols([row for row, _, _ in code])
+    for (row, hot, cold), symbol in zip(code, names):
+        parts.append(Part(int(row["native_start"], 16), hot, symbol, row))
+        if cold:
+            parts.append(Part(int(row["cold_start"], 16), cold, f"{symbol}.cold", row))
+    parts.sort(key=lambda part: part.address)
+    work = folder.with_name(folder.name + ".part")
+    work.mkdir(parents=True)
+    files = []
+    try:
+        text = io.StringIO(newline="")
+        table = csv.writer(text, quoting=csv.QUOTE_ALL)
+        table.writerow(_CSV)
+        for number, group in enumerate(split_images(parts)):
+            image = build_image(group, x64)
+            name = f"code_{number}.pe"
+            (work / name).write_bytes(image.data)
+            files.append({"path": f"clr/exports/{folder.name}/{name}", "format": "pe",
+                          "base": hex(image.base), "first": hex(group[0].address),
+                          "last": hex(max(part.address + len(part.code) for part in group) - 1),
+                          "symbols": len(group), "bytes": len(image.data)})
+            for part in group:
+                row = part.row
+                table.writerow(map(cell, (
+                    hex(part.address), len(part.code),
+                    "cold" if part.symbol.endswith(".cold") else "hot", part.symbol, name,
+                    image.offset(part.address), *(row[key] for key in _CSV[6:]))))
+        # a byte order mark, without which Excel takes UTF-8 for something else
+        data = text.getvalue().encode("utf-8-sig")
+        (work / "symbols.csv").write_bytes(data)
+        files.append({"path": f"clr/exports/{folder.name}/symbols.csv", "format": "csv",
+                      "base": None, "first": hex(parts[0].address),
+                      "last": files[-1]["last"], "symbols": len(parts), "bytes": len(data)})
+        os.replace(work, folder)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return files
+
+
+# Names come from the target and can be anything.
+
+def _symbols(rows: list[dict[str, Any]]) -> list[str]:
+    """A name for each row that no other has, of characters that mean nothing to any tool."""
+    names = []
+    for row in rows:
+        words = [str(row[key]) for key in ("type", "method") if row[key]]
+        text = ".".join(words) if row["method"] else f"token_{row['token'][2:]}"
+        name = re.sub(r"[^A-Za-z0-9_.$]", "_", text)[:200]
+        # not a number, nor one that IDA makes up itself, such as sub_401000
+        if len(words) < 2 or not (name[0].isalpha() or name[0] == "_"):
+            name = f"m_{name}"
+        names.append(f"{name}.old" if row["current"] is False else name)
+    often = Counter(names)
+    used = {name for name, count in often.items() if count == 1 and not name.endswith(".old")}
+    out = []
+    for name, row in zip(names, rows):
+        if name not in used:
+            name = f"{name}_{row['native_start'][2:]}"
+            while name in used:
+                name += "_"
+            used.add(name)
+        out.append(name)
+    return out
+
+
+def cell(value: Any) -> str:
+    """A CSV cell that is one cell in any program, and never a formula."""
+    text = "" if value is None else str(value)
+    text = "".join(f"\\u{ord(char):04x}" if unicodedata.category(char) in _UNSEEN
+                   else "\\\\" if char == "\\" else char for char in text)
+    return f"'{text}" if text[:1] in ("=", "+", "-", "@") else text
+
+
+_UNSEEN = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+
+
+# ------------------------------------------------------------------- a PE image ----
+
+_PAGE = 0x1000
+_MAX_SPAN = 0x7000_0000          # Ghidra loses exports that are 2 GB or more from the base
+_MAX_SECTIONS = 90               # Windows takes 96
+_MAX_NAMES = 60_000              # exports are numbered with 16 bits
+_MAX_FILL = 16 << 20             # bytes between the methods
+
+
+def _end(part: Part) -> int:
+    return -(-(part.address + len(part.code)) // _PAGE) * _PAGE
+
+
+def split_images(parts: Iterable[Part]) -> Iterator[list[Part]]:
+    """The parts, sorted by address, in as few images as the limits allow. An image has at
+    most so many sections, so where the code is scattered the smaller gaps get filled."""
+    group: list[Part] = []
+    gaps: list[int] = []         # the largest ones, which separate sections
+    fill = start = end = 0
+    for part in parts:
+        low, high = part.address // _PAGE * _PAGE, _end(part)
+        gap = max(0, low - end) if group else 0
+        small = 0
+        if gap:
+            if len(gaps) < _MAX_SECTIONS - 1:
+                heapq.heappush(gaps, gap)
+            else:
+                small = heapq.heappushpop(gaps, gap)
+        if group and (high - start > _MAX_SPAN or fill + small > _MAX_FILL
+                      or len(group) == _MAX_NAMES):
+            yield group
+            group, gaps, fill, small = [], [], 0, 0
+        if not group:
+            start, end = low, high
+        group.append(part)
+        fill += small
+        end = max(end, high)
+    if group:
+        yield group
+
+
+@dataclass
+class Image:
+    base: int
+    data: bytes
+    sections: list[tuple[int, int, int]]          # address, size, offset in the file
+
+    def offset(self, address: int) -> int:
+        return next(at + address - start for start, size, at in self.sections
+                    if start <= address < start + size)
+
+
+def build_image(parts: list[Part], x64: bool) -> Image:
+    """A DLL without entry point or imports. Its sections lie where the code lies in the
+    process, and its export table names each part."""
+    regions: list[list[int]] = []
+    for part in parts:
+        low, high = part.address // _PAGE * _PAGE, _end(part)
+        if regions and low <= regions[-1][1]:
+            regions[-1][1] = max(regions[-1][1], high)
+        else:
+            regions.append([low, high])
+    gaps = sorted(range(1, len(regions)), reverse=True,
+                  key=lambda i: regions[i][0] - regions[i - 1][1])
+    borders = {0, *gaps[:_MAX_SECTIONS - 1]}
+    merged: list[list[int]] = []
+    for i, region in enumerate(regions):
+        if i in borders:
+            merged.append(region)
+        else:
+            merged[-1][1] = region[1]
+
+    names = [part.symbol.encode("ascii") + b"\0" for part in parts]
+    size = 40 + 10 * len(parts) + len(_LIBRARY) + sum(map(len, names))
+    space = -(-size // _PAGE) * _PAGE
+    first, last = merged[0][0], merged[-1][1]
+    # behind the code; before it when a 32-bit address space ends there
+    table = last if x64 or last + space < 1 << 32 else first - space
+    base = (min(first, table) - _PAGE) // 0x10000 * 0x10000
+    content = [(low, _filled(low, high, parts)) for low, high in merged]
+    exports = (table, _export_table(parts, names, table - base, base))
+    return _layout(base, sorted([*content, exports]), exports, x64)
+
+
+_LIBRARY = b"code.dll\0"
+
+
+def _filled(low: int, high: int, parts: list[Part]) -> bytes:
+    data = bytearray(b"\xcc" * (high - low))
+    for part in parts:
+        if low <= part.address < high:
+            data[part.address - low:part.address - low + len(part.code)] = part.code
+    return bytes(data)
+
+
+def _export_table(parts: list[Part], names: list[bytes], rva: int, base: int) -> bytes:
+    """IMAGE_EXPORT_DIRECTORY and its lists. The names have to be sorted."""
+    count = len(parts)
+    order = sorted(range(count), key=lambda i: names[i])
+    functions = rva + 40
+    strings = functions + 10 * count
+    at, pointers = strings + len(_LIBRARY), []
+    for i in order:
+        pointers.append(at)
+        at += len(names[i])
+    head = struct.pack("<IIHHIIIIIII", 0, 0, 0, 0, strings, 1, count, count, functions,
+                       functions + 4 * count, functions + 8 * count)
+    return b"".join((head, struct.pack(f"<{count}I", *(part.address - base for part in parts)),
+                     struct.pack(f"<{count}I", *pointers), struct.pack(f"<{count}H", *order),
+                     _LIBRARY, *(names[i] for i in order)))
+
+
+def _layout(base: int, sections: list[tuple[int, bytes]], exports: tuple[int, bytes],
+            x64: bool) -> Image:
+    """The file: headers, then the sections one after the other."""
+    optional = 240 if x64 else 224
+    headers = -(-(64 + 24 + optional + 40 * len(sections)) // 512) * 512
+    at, table, body, places = headers, [], [], []
+    for number, (address, data) in enumerate(sections):
+        raw = -(-len(data) // 512) * 512
+        is_code = address != exports[0]
+        # IDA's loader crashes when two sections have the same name
+        name = f".jit{number}".encode() if is_code else b".edata"
+        table.append(struct.pack("<8sIIIIIIHHI", name, len(data), address - base, raw, at,
+                                 0, 0, 0, 0, 0x60000020 if is_code else 0x40000040))
+        body.append(data.ljust(raw, b"\0"))
+        places.append((address, len(data), at))
+        at += raw
+    end = -(-(sections[-1][0] + len(sections[-1][1]) - base) // _PAGE) * _PAGE
+    code = sum(len(data) for address, data in sections if address != exports[0])
+    where = struct.pack("<II", exports[0] - base, len(exports[1]))
+    if x64:
+        start = struct.pack("<HBBIIIIIQ", 0x20B, 14, 0, code, 0, 0, 0, _PAGE, base)
+        stack = struct.pack("<QQQQ", 1 << 20, _PAGE, 1 << 20, _PAGE)
+    else:
+        start = struct.pack("<HBBIIIIIII", 0x10B, 14, 0, code, 0, 0, 0, _PAGE, _PAGE, base)
+        stack = struct.pack("<IIII", 1 << 20, _PAGE, 1 << 20, _PAGE)
+    middle = struct.pack("<IIHHHHHHIIIIHH", _PAGE, 512, 6, 0, 0, 0, 6, 0, 0, end, headers, 0,
+                         3, 0)
+    head = b"".join((
+        b"MZ".ljust(60, b"\0"), struct.pack("<I", 64), b"PE\0\0",
+        struct.pack("<HHIIIHH", 0x8664 if x64 else 0x14C, len(sections), 0, 0, 0, optional,
+                    0x2022 if x64 else 0x2102),
+        start, middle, stack, struct.pack("<II", 0, 16), where.ljust(16 * 8, b"\0"), *table))
+    return Image(base, head.ljust(headers, b"\0") + b"".join(body), places)

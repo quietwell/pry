@@ -1,0 +1,301 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text.Json;
+using Microsoft.Diagnostics.Runtime;
+using Pry.ClrHost.Ops;
+using Xunit;
+
+namespace Pry.ClrHost.Tests;
+
+/// <summary>
+/// The programs of <see cref="JitTests"/>. They are not those of the other tests, and nothing else runs meanwhile: a
+/// picture of the memory keeps each page as it was when it was first read, so it matters who reads what and when.
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class OnJitPrograms : ICollectionFixture<RunningPrograms>
+{
+    public const string Name = "running programs for the map";
+}
+
+/// <summary>The map of the compiled code. What it says is compared with what ClrMD finds in another way: by the types.</summary>
+[Collection(OnJitPrograms.Name)]
+public sealed class JitTests(RunningPrograms programs)
+{
+    /// <summary>A piece of code, with everything that must be right whatever could not be read.</summary>
+    private sealed record Body(string Start, uint Size, string? ColdStart, uint ColdSize, int Kind, string Method, string? Module, int Token);
+
+    private sealed record Map(bool IsComplete, bool IsClean, Dictionary<string, Body> Bodies, Dictionary<string, string?> Names, string Modules);
+
+    public static TheoryData<string> Variants => [.. Programs.Variants];
+
+    private static byte[] Unpack(JsonElement data)
+    {
+        using var zlib = new ZLibStream(new MemoryStream(data.GetProperty("packed").GetBytesFromBase64()), CompressionMode.Decompress);
+        var bytes = new MemoryStream();
+        zlib.CopyTo(bytes);
+        return bytes.ToArray();
+    }
+
+    private static Map Read(JsonElement answer)
+    {
+        Assert.True(answer.GetProperty("ok").GetBoolean(), answer.ToString());
+        JsonElement data = answer.GetProperty("data"), table = JsonDocument.Parse(Unpack(data)).RootElement;
+        JsonElement[] methods = table.GetProperty("methods").EnumerateArray().ToArray(), types = table.GetProperty("types").EnumerateArray().ToArray();
+        var bodies = new Dictionary<string, Body>();
+        var names = new Dictionary<string, string?>();
+        foreach (JsonElement b in table.GetProperty("bodies").EnumerateArray())
+        {
+            JsonElement m = methods[b[0].GetInt32()];
+            var body = new Body(b[1].GetString()!, b[2].GetUInt32(), b[3].GetString(), b[4].GetUInt32(), b[5].GetInt32(), m[0].GetString()!,
+                                m[1].GetString(), m[2].GetInt32());
+            Assert.True(bodies.TryAdd(body.Start, body), $"{body} is there twice");
+            string type = m[3].GetInt32() < 0 ? "" : types[m[3].GetInt32()].GetString() + ".";
+            names[body.Start] = m[8].GetString() ?? (m[4].GetString() is string name ? $"{type}{name}{m[5]}" : null);
+        }
+        Assert.Equal(bodies.Count, data.GetProperty("bodies").GetInt32());
+        return new Map(data.GetProperty("complete").GetBoolean(), Helper.IsComplete(answer), bodies, names, data.GetProperty("modules").GetRawText());
+    }
+
+    private static JsonElement[] Rows(Map map) => JsonDocument.Parse(map.Modules).RootElement.EnumerateArray().ToArray();
+
+    private static string?[] Ids(Map map) => Rows(map).Select(m => m.GetProperty("id").GetString()).ToArray();
+
+    private static Map WholeOf(RunningProgram program, ProgramMemory memory)
+    {
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+        JsonElement answer = helper.Call("jit_map");
+        Assert.True(Helper.IsComplete(answer), $"{answer.GetProperty("stop")} {answer.GetProperty("holes")}");
+        Map map = Read(answer);
+        Assert.True(map.IsComplete);
+        return map;
+    }
+
+    /// <summary>Whatever is missing: what is said is right, and "complete" means that no code is missing.</summary>
+    private static void AssertNoFalseClaim(Map map, Map whole, string where)
+    {
+        foreach ((string start, Body body) in map.Bodies)
+        {
+            Assert.True(whole.Bodies.TryGetValue(start, out Body? right), $"{where}: makes up {body}");
+            Assert.True(body == right || (!map.IsComplete && body with { Module = right!.Module, Token = right.Token } == right),
+                        $"{where}: {body} instead of {right}");
+            Assert.True(map.Names[start] is null || map.Names[start] == whole.Names[start], $"{where}: {map.Names[start]} instead of {whole.Names[start]}");
+        }
+        ILookup<string?, JsonElement> known = Rows(whole).ToLookup(m => m.GetProperty("id").GetString());
+        foreach (JsonElement row in Rows(map))
+        {
+            Assert.True(known.Contains(row.GetProperty("id").GetString()), $"{where}: makes up {row}");
+            JsonElement right = Assert.Single(known[row.GetProperty("id").GetString()]);
+            Assert.True(row.EnumerateObject().All(f => f.Value.ValueKind == JsonValueKind.Null || f.Value.GetRawText() == right.GetProperty(f.Name).GetRawText()),
+                        $"{where}: {row} instead of {right}");
+        }
+        if (map.IsComplete)
+        {
+            Assert.True(map.Bodies.Count == whole.Bodies.Count, $"{where}: complete with {map.Bodies.Count} of {whole.Bodies.Count}");
+            Assert.Equal(Ids(whole), Ids(map));
+        }
+        if (map.IsClean)
+        {
+            Assert.True(map.IsComplete, $"{where}: nothing says why it is not complete");
+            Assert.Equal(whole.Names, map.Names);
+            Assert.Equal(whole.Modules, map.Modules);
+        }
+    }
+
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void The_map_has_all_code_that_the_types_have(string variant)
+    {
+        RunningProgram program = programs[variant];
+        using var helper = new Helper(new ProgramMemory(program));
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+        Map map = Read(helper.Call("jit_map", new { ngen = new[] { "*" } }));
+        Assert.True(map.IsComplete);
+        using var folder = new PrivateFolder();
+        using var session = new Session(new ProgramMemory(program), folder);
+        var calls = new Calls(session);
+        calls.Answer(JsonSerializer.SerializeToUtf8Bytes(new { op = "open", args = program.LiveArgs() }), default);
+        ClrRuntime runtime = session.Runtime(JsonSerializer.SerializeToElement(new { }));
+        int found = 0;
+        foreach (ClrModule module in runtime.EnumerateModules())
+        {
+            foreach ((ulong table, int _) in module.EnumerateTypeDefToMethodTableMap())
+            {
+                foreach (ClrMethod method in runtime.GetTypeByMethodTable(table)?.Methods ?? [])
+                {
+                    // a method that the runtime itself implements, in C++, was not compiled from IL
+                    if (method.NativeCode is 0 or uint.MaxValue or ulong.MaxValue || method.HotColdInfo.HotSize == 0
+                        || IsIn(runtime.ClrInfo.ModuleInfo, method.NativeCode))
+                        continue;
+                    Assert.True(map.Bodies.TryGetValue(Text.Hex(method.HotColdInfo.HotStart), out Body? body), $"{method} is missing");
+                    Assert.Equal((method.HotColdInfo.HotSize, method.HotColdInfo.ColdSize, method.MetadataToken), (body.Size, body.ColdSize, body.Token));
+                    // a type also lists what it inherits, which may be of another module
+                    if (runtime.GetMethodByHandle(method.MethodDesc) is ClrMethod same)
+                    {
+                        Assert.Equal(Text.Hex(same.Type.Module.Address), body.Module);
+                        // "System.Core.dll!Unknown" is no name
+                        Assert.Equal(same.Signature is string s && !s.EndsWith("!Unknown", StringComparison.Ordinal) ? Text.Cut(s) : null, map.Names[body.Start]);
+                    }
+                    found++;
+                }
+            }
+        }
+        Assert.True(found > 20, $"only {found} methods: this tests nothing");
+    }
+
+    private static bool IsIn(ModuleInfo module, ulong address) =>
+        address >= module.ImageBase && address < module.ImageBase + (ulong)module.ImageSize;
+
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void The_map_knows_the_methods_that_the_program_names(string variant)
+    {
+        RunningProgram program = programs[variant];
+        Map map = WholeOf(program, new ProgramMemory(program));
+        foreach (JsonElement thread in program.Manifest.GetProperty("threads").EnumerateArray())
+        {
+            ulong at = Convert.ToUInt64(thread.GetProperty("code_address").GetString(), 16);
+            Body body = Assert.Single(map.Bodies.Values, b => Convert.ToUInt64(b.Start, 16) is ulong start && at >= start && at < start + b.Size);
+            Assert.StartsWith(thread.GetProperty("method").GetString() + "(", map.Names[body.Start], StringComparison.Ordinal);
+        }
+        string made = program.Manifest.GetProperty("dynamic_method").GetString()!;
+        Assert.Contains(map.Names.Values, n => n is not null && n.Contains(made, StringComparison.Ordinal));
+    }
+
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void With_refused_pages_the_map_makes_no_false_claim(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var all = new ProgramMemory(program);
+        Map whole = WholeOf(program, all);
+        ulong[] pages = all.Served.Order().ToArray();
+        var random = new Random(20261225);
+        int harmed = 0, partial = 0;
+        for (int trial = 0; trial < 90; trial++)
+        {
+            int count = trial % 3 == 0 ? 1 : trial % 3 == 1 ? 5 : pages.Length / 10;
+            var memory = new ProgramMemory(program)
+            {
+                Refused = Enumerable.Range(0, count).Select(_ => pages[random.Next(pages.Length)]).ToHashSet(),
+            };
+            using var helper = new Helper(memory);
+            JsonElement open = helper.Call("open", program.LiveArgs());
+            if (!open.GetProperty("ok").GetBoolean())
+                continue;
+            JsonElement answer = helper.Call("jit_map");
+            if (!answer.GetProperty("ok").GetBoolean())
+                continue;
+            Map map = Read(answer);
+            AssertNoFalseClaim(map, whole, $"trial {trial}, {count} pages refused");
+            harmed += map.IsClean ? 0 : 1;
+            partial += map.IsComplete ? 0 : 1;
+        }
+        Assert.True(harmed > 10 && partial > 5, $"only {harmed} answers were harmed and {partial} not complete: this tests nothing");
+    }
+
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void After_a_stop_the_map_is_not_complete_and_the_next_one_is(string variant)
+    {
+        RunningProgram program = programs[variant];
+        Map whole = WholeOf(program, new ProgramMemory(program));
+        for (int budget = 0; ; budget = budget * 5 / 4 + 1)
+        {
+            var memory = new ProgramMemory(program);
+            using var helper = new Helper(memory);
+            helper.Rows("open", program.LiveArgs(), "runtimes");
+            helper.Call("refresh", program.LiveArgs());
+            memory.Budget = budget;
+
+            JsonElement answer = helper.Call("jit_map");
+
+            bool stopped = memory.Budget < 0;
+            Assert.Equal(stopped ? "read_budget" : "", answer.GetProperty("stop").GetString());
+            Map map = Read(answer);
+            AssertNoFalseClaim(map, whole, $"after {budget} reads");
+            Assert.False(stopped && map.IsClean);
+            memory.Budget = int.MaxValue;
+            helper.Call("refresh", program.LiveArgs());
+            Assert.Equal(whole.Bodies, Read(helper.Call("jit_map")).Bodies);
+            if (!stopped)
+                break;
+        }
+    }
+
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Code_is_read_byte_for_byte_or_not_at_all(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        Map map = WholeOf(program, memory);
+        Body[] bodies = map.Bodies.Values.OrderBy(b => b.Start, StringComparer.Ordinal).ToArray();
+        Body refused = bodies[bodies.Length / 2];
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+
+        // the last two are not what they were: another method, and no start of a method
+        object[] asked = [.. bodies.Select(b => new[] { b.Start, b.Method }), new[] { bodies[0].Start, bodies[^1].Method },
+                          new[] { Text.Hex(Convert.ToUInt64(bodies[0].Start, 16) + 1), bodies[0].Method }];
+        JsonElement answer = helper.Call("jit_read", new { bodies = asked });
+
+        Assert.True(Helper.IsComplete(answer), answer.ToString()[..200]);
+        JsonElement[] sizes = answer.GetProperty("data").GetProperty("sizes").EnumerateArray().ToArray();
+        Assert.Equal(asked.Length, sizes.Length);
+        Assert.All(sizes[^2..], s => Assert.Equal(JsonValueKind.Null, s.ValueKind));
+        byte[] bytes = Unpack(answer.GetProperty("data"));
+        int at = 0;
+        foreach ((Body body, JsonElement size) in bodies.Zip(sizes))
+        {
+            Assert.Equal((body.Size, body.ColdSize), (size[0].GetUInt32(), size[1].GetUInt32()));
+            Assert.Equal(Bytes(program, body.Start, body.Size), bytes[at..(at += (int)body.Size)]);
+            Assert.Equal(Bytes(program, body.ColdStart, body.ColdSize), bytes[at..(at += (int)body.ColdSize)]);
+        }
+        Assert.Equal(bytes.Length, at);
+
+        // a page that is not there: its code is left out, and that is said
+        helper.Call("refresh", program.LiveArgs());
+        memory.Refused.Add(PageCache.PageOf(Convert.ToUInt64(refused.Start, 16)));
+        answer = helper.Call("jit_read", new { bodies = new[] { new[] { refused.Start, refused.Method } } });
+        Assert.Equal(JsonValueKind.Null, Assert.Single(answer.GetProperty("data").GetProperty("sizes").EnumerateArray()).ValueKind);
+        Assert.NotEqual(0, answer.GetProperty("holes").GetInt32());
+
+        // a stop: no word about the rest
+        memory.Refused.Clear();
+        helper.Call("refresh", program.LiveArgs());
+        memory.Budget = 0;
+        answer = helper.Call("jit_read", new { bodies = asked });
+        Assert.Equal(("read_budget", 0), (answer.GetProperty("stop").GetString(), answer.GetProperty("data").GetProperty("sizes").GetArrayLength()));
+    }
+
+    private static byte[] Bytes(RunningProgram program, string? start, uint size)
+    {
+        ulong at = start is null ? 0 : Convert.ToUInt64(start, 16);
+        var bytes = new List<byte>();
+        while (bytes.Count < size)
+        {
+            byte[] page = program.Page(PageCache.PageOf(at));
+            bytes.AddRange(page.Skip((int)(at % PageCache.PageSize)).Take((int)(size - bytes.Count)));
+            at = PageCache.PageOf(at) + PageCache.PageSize;
+        }
+        return [.. bytes];
+    }
+
+    [Theory]
+    [InlineData("""{"ngen": "*"}""", "jit_map")]
+    [InlineData("""{"ngen": [1]}""", "jit_map")]
+    [InlineData("""{"bodies": [["0x10"]]}""", "jit_read")]
+    [InlineData("""{"bodies": ["0x10"]}""", "jit_read")]
+    [InlineData("""{"bodies": [["x", "0x10"]]}""", "jit_read")]
+    public void Bad_arguments_are_named(string args, string op)
+    {
+        using var helper = new Helper();
+        JsonElement answer = helper.Call(op, JsonDocument.Parse(args).RootElement);
+        Assert.False(answer.GetProperty("ok").GetBoolean());
+        Assert.Contains(answer.GetProperty("kind").GetString(), new[] { "bad_arg", "not_open" });
+    }
+}

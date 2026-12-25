@@ -1,0 +1,412 @@
+"""The map of the compiled code with the real helper on real .NET programs of this PC.
+
+``scripts/build_clrhost.ps1`` and ``scripts/build_clr_fixture.ps1`` build what it needs;
+without them these tests are skipped."""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from pry.analysis import pe
+
+from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
+    BUILD,
+    VARIANTS,
+    ask_debugger,
+    in_job,
+    start_debugger,
+    start_target,
+    target,
+)
+from ._local_client import LocalClient
+from .test_clr_real import helpers, write_dump
+from .test_jit_rig import Verbs, changes, items
+
+HELPERS = BUILD.parent
+ON_DEMAND = "CompiledOnRequest"
+FAR_S = 0.0025              # what a read takes over a network
+
+pytestmark = [
+    pytest.mark.skipif(sys.platform != "win32", reason="Windows only"),
+    *(pytest.mark.skipif(not (HELPERS / arch / "pry-clrhost.exe").is_file(),
+                         reason=f"helper {arch} is not built: run scripts/build_clrhost.ps1")
+      for arch in ("win-x64", "win-x86"))]
+
+
+@pytest.fixture(autouse=True)
+def long_answers(monkeypatch):
+    """One page is enough: another one would be another snapshot."""
+    monkeypatch.setenv("PRY_MCP_MAX_ITEMS", "100000")
+
+
+@pytest.fixture(scope="module")
+def store(tmp_path_factory) -> Path:
+    folder = tmp_path_factory.mktemp("store")
+    (folder / "dumps").mkdir()
+    return folder
+
+
+@pytest.fixture
+async def verbs(store):
+    """``verbs(client)``: an orchestrator that has this program as its user view."""
+    made: list[Verbs] = []
+
+    def start(client: LocalClient | None = None) -> Verbs:
+        made.append(Verbs(store, **({"lab_user": client} if client else {})))
+        return made[-1]
+
+    yield start
+    for one in made:
+        await one.close()
+    assert not helpers()
+
+
+def dump_of(made, store: Path) -> str:
+    """A full dump of the program, as path= takes it. That of a 32-bit one comes from a
+    32-bit debugger: nothing else writes a usable one."""
+    name = f"dumps/{made.variant}-{made.pid}-{time.monotonic_ns()}.dmp"
+    if made.manifest["arch"] == "x64":
+        write_dump(made.pid, store / name)
+    else:
+        proc = start_debugger("x86", made.pid, "-c", f".dump /ma {store / name};q",
+                              stdin=subprocess.DEVNULL)
+        out, _ = proc.communicate(timeout=120)
+        assert (store / name).is_file(), out
+    return name
+
+
+def is_core(made) -> bool:
+    return made.manifest["runtime"] == "core"
+
+
+def is_whole(body: dict) -> bool:
+    """Complete, but for the NGEN images that nobody asked for."""
+    return set(body["coverage"]["limits"]) <= {"ngen_not_listed"}
+
+
+# ------------------------------------------------ the same as the program says ----
+
+async def test_a_snapshot_has_what_the_program_says(target, store, verbs):
+    live = await verbs(target.client).ok("jit_snapshot", pid=target.pid, limit=5000)
+    dump = await verbs().ok("jit_snapshot", path=dump_of(target, store), limit=5000)
+    assert is_whole(live) and is_whole(dump), (live.get("warnings"), dump.get("warnings"))
+    assert is_core(target) is (live["coverage"]["status"] == "complete")
+    assert items(live) == items(dump)
+    rows = items(live)
+    assert len(rows) == live["summary"]["item_total"]
+    for thread in target.manifest["threads"]:
+        at = int(thread["code_address"], 16)
+        row, = [row for row in rows if int(row["native_start"], 16) <= at
+                < int(row["native_start"], 16) + row["native_size"]]
+        assert f"{row['type']}.{row['method']}" == thread["method"]
+        assert (row["module"], row["compilation"]) == (target.manifest["module"], "jit")
+        assert row["current"] is True
+    made, = [row for row in rows if row["method"] == target.manifest["dynamic_method"]]
+    assert made["token"] == "0x06000000" and made["compilation"] == "jit"
+    assert {row["compilation"] for row in rows} == ({"jit", "r2r"} if is_core(target) else {"jit"})
+    assert all((row["tier"] is None) is not is_core(target) for row in rows
+               if row["compilation"] == "jit")
+    # a dump and the process it is of can be compared
+    body = await verbs().ok("jit_diff", before=live["summary"]["snapshot"],
+                            after=dump["summary"]["snapshot"])
+    assert items(body) == [] and body["summary"]["same"] == live["summary"]["methods"]
+
+
+async def test_the_sizes_are_those_of_method_at(target, verbs):
+    """The other way to the same facts: ClrMD's own, by address."""
+    from .test_clr_real import Tool
+    keys = ["native_start", "native_size", "token", "module", "type", "method", "signature"]
+    one = verbs(target.client)
+    rows = [row for row in items(await one.ok("jit_snapshot", pid=target.pid, limit=5000))
+            if row["current"] and row["token"] != "0x06000000"]
+    rows = random.Random(5).sample(rows, 48)            # more would come as text
+    await one.close()
+    async with Tool(one.exports.parent.parent, target.client) as tool:
+        body = await tool.call("method_at", pid=target.pid, limit=64, fields=["status", *keys],
+                               addresses=[row["native_start"] for row in rows])
+    assert body["coverage"]["status"] == "complete"
+    for row, known in zip(rows, body["data"]["items"], strict=True):
+        assert known["status"] == "method"
+        assert [row[key] for key in keys] == [known[key] for key in keys]
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+async def test_compile_and_heat(start_target, store, verbs, variant):
+    made = start_target(variant)
+    mine = {"module": made.manifest["module"]}
+    one = verbs(made.client)
+    first = (await one.ok("jit_snapshot", pid=made.pid))["summary"]["snapshot"]
+    said = made.command("compile")
+    fresh = await one.ok("jit_diff", pid=made.pid, before=first, filter=mine, limit=100)
+    assert fresh["coverage"]["status"] == "complete"
+    assert changes(fresh) == [("new", ON_DEMAND)]
+    row, = items(fresh)
+    assert int(row["native_start"], 16) <= int(said["code_address"], 16) \
+        < int(row["native_start"], 16) + row["native_size"]
+    second = fresh["summary"]["after"]
+    in_dump = await one.ok("jit_diff", path=dump_of(made, store), before=first, filter=mine)
+    assert items(in_dump) == items(fresh) and in_dump["data"]["consistency"] == "dump"
+
+    said = made.command("heat")
+    hot = await one.ok("jit_diff", pid=made.pid, before=second, limit=1000)
+    assert hot["coverage"]["status"] == "complete" and hot["summary"]["gone"] == 0
+    moved = [row for row in items(hot) if row["method"] == ON_DEMAND]
+    if is_core(made):
+        row, = moved
+        assert (row["change"], row["from_tier"], row["tier"]) == ("moved", "tier0", "tier1")
+        assert row["from_start"] == items(fresh)[0]["native_start"] != row["native_start"]
+        assert int(row["native_start"], 16) <= int(said["code_address"], 16) \
+            < int(row["native_start"], 16) + row["native_size"]
+        rows = items(await one.ok("jit_snapshot", pid=made.pid, filter={"method": ON_DEMAND}))
+        assert [(r["tier"], r["current"]) for r in rows if r["current"]] == [("tier1", True)]
+        assert "tier0" in {r["tier"] for r in rows if not r["current"]}, "the old code is kept"
+    else:
+        assert moved == [], ".NET Framework compiles a method once"
+
+    # the server starts again, and the process has ended
+    await one.close()
+    made.close()
+    later = await verbs().ok("jit_diff", before=first, after=second, filter=mine)
+    assert items(later) == items(fresh)
+
+
+async def test_a_reused_pid_is_noticed(start_target, verbs):
+    made = start_target("net48-x64")
+    one = verbs(made.client)
+    before = (await one.ok("jit_snapshot", pid=made.pid))["summary"]["snapshot"]
+    listed = made.client.mem_processes
+
+    async def later(**kw):
+        return [{**row, "create_time_100ns": row["create_time_100ns"] + 1}
+                for row in await listed(**kw)]
+
+    made.client.mem_processes = later
+    assert "another process now" in await one.refused("bad_arg", "jit_diff", pid=made.pid,
+                                                      before=before)
+
+
+# ------------------------------------------------------- what it could not see ----
+
+@pytest.mark.parametrize("variant", VARIANTS)
+async def test_refused_memory_never_makes_a_method_new_or_gone(start_target, verbs, variant):
+    """Nothing happens in the program, so every 'new', 'gone' or 'moved' is a wrong answer."""
+    made = start_target(variant)
+    one = verbs(made.client)
+    read, pages = made.client.mem_read, set()
+
+    async def noting(pid, address, size, *args, **kw):
+        pages.update(range(address & ~0xFFF, address + size, 0x1000))
+        return await read(pid, address, size, *args, **kw)
+
+    made.client.mem_read = noting
+    whole = await one.ok("jit_snapshot", pid=made.pid, limit=5000)
+    await one.close()
+    refused: set[int] = set()
+
+    async def refusing(pid, address, size, *args, **kw):
+        if any(page in refused for page in range(address & ~0xFFF, address + size, 0x1000)):
+            raise RuntimeError("ReadProcessMemory gle=299")
+        return await read(pid, address, size, *args, **kw)
+
+    made.client.mem_read = refusing
+    pick, known = random.Random(7), {row["native_start"]: row for row in items(whole)}
+    harmed = 0
+    for trial in range(12):
+        refused.clear()
+        refused.update(pick.sample(sorted(pages), 1 if trial % 2 else 20))
+        taken = await one.call("jit_snapshot", pid=made.pid, limit=5000)
+        await one.close()
+        if not taken["ok"] or taken["summary"]["snapshot"] is None:
+            harmed += 1
+            continue
+        for row in items(taken):
+            right = known[row["native_start"]]
+            assert all(row[key] in (None, right[key]) for key in right if key != "token"), row
+        assert is_whole(taken) is False or items(taken) == items(whole)
+        for before, after in ((whole, taken), (taken, whole)):
+            body = await one.ok("jit_diff", before=before["summary"]["snapshot"],
+                                after=after["summary"]["snapshot"], limit=5000)
+            assert not {"new", "gone", "moved", "module_loaded", "module_unloaded"} \
+                & {row["change"] for row in items(body)}, items(body)[:3]
+            if items(body):
+                harmed += 1
+                assert body["coverage"]["status"] == "partial"
+    assert harmed > 2, "this tests nothing"
+
+
+async def test_a_tiny_budget_and_no_time(target, verbs):
+    one = verbs(target.client)
+    whole = await one.ok("jit_snapshot", pid=target.pid, limit=5000)
+    x64 = target.manifest["arch"] == "x64"
+    for changed in ({"options": {"max_read_mb": 1}}, {"timeout_s": 0.4}):
+        target.client.delay_s = 0.02 if "timeout_s" in changed else 0.0
+        try:
+            tiny = await one.call("jit_snapshot", pid=target.pid, limit=5000, **changed)
+            diff = await one.call("jit_diff", pid=target.pid, limit=5000,
+                                  before=whole["summary"]["snapshot"], **changed)
+        finally:
+            target.client.delay_s = 0.0
+        if tiny["ok"] and is_whole(tiny):
+            assert items(tiny) == items(whole)
+        elif tiny["ok"]:
+            assert tiny["warnings"] and (not x64 or tiny["next"]["dump"]), tiny
+        else:
+            assert tiny["kind"] in ("bad_arg", "deadline_exceeded"), tiny
+        if diff["ok"]:
+            assert not {"new", "gone"} & {row["change"] for row in items(diff)}
+
+
+# ------------------------------------------------------------- the second judge ----
+
+@pytest.mark.parametrize("variant", ["net48-x64", "net48-x86"])
+async def test_sos_says_the_same(start_target, verbs, variant):
+    made = start_target(variant)
+    rows = [row for row in items(await verbs(made.client).ok(
+        "jit_snapshot", pid=made.pid, limit=5000)) if row["token"] != "0x06000000"]
+    sample = random.Random(3).sample(rows, 12)
+    widget = "Pry.Fixture.OnDemand"
+    *said, found = ask_debugger(made, *(f"!ip2md {row['native_start']}" for row in sample),
+                                f"!name2ee {made.manifest['module']} {widget}")
+    for row, text in zip(sample, said):
+        field = dict(re.findall(r"^\s*([\w ]+?):\s+(.*?)\s*$", text, re.M))
+        assert field["Method Name"] == row["signature"], text
+        assert int(field["mdToken"], 16) == int(row["token"], 16)
+        assert int(field["CodeAddr"], 16) == int(row["native_start"], 16)
+        assert field["IsJitted"] == "yes"
+
+    def compiled(text: str) -> dict[str, bool]:
+        """Method -> whether SOS says that it is compiled."""
+        out = {}
+        for line in text.splitlines():
+            match = re.match(r"\s*[0-9a-f]+\s+[0-9a-f]+\s+(JIT|NONE|PreJIT)\s+(.*?)\s*$", line)
+            if match and match[2].startswith(widget + "."):
+                out[match[2]] = match[1] == "JIT"
+        return out
+
+    table, = re.findall(r"MethodTable:\s+([0-9a-f]+)", found)
+    one = verbs(made.client)
+    for command in ("", "compile"):
+        if command:
+            made.command(command)
+        text, = ask_debugger(made, f"!dumpmt -md {table}")
+        listed = {row["signature"] for row in items(await one.ok(
+            "jit_snapshot", pid=made.pid, filter={"type": widget}, limit=100))}
+        judged = compiled(text)
+        assert judged and listed == {name for name, is_there in judged.items() if is_there}, text
+
+
+# ------------------------------------------------------------------- the export ----
+
+async def test_the_exported_code_is_that_of_the_process(target, verbs, store):
+    one = verbs(target.client)
+    body = await one.ok("export_symbols", pid=target.pid)
+    # what is exported is whole; which methods there are is another question
+    assert body["summary"]["exported"] == body["summary"]["matched"] > 50
+    assert "code_not_read" not in body["coverage"]["limits"]
+    images, rows = {}, []
+    for file in items(body):
+        data = (store / file["path"]).read_bytes()
+        if file["format"] == "csv":
+            rows = list(csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline="")))
+        else:
+            images[file["path"].rpartition("/")[2]] = pe.parse(data)
+            assert len(data) < 40 << 20
+    names = {(name, export["name"]): export["rva"] + image.image_base
+             for name, image in images.items() for export in image.exports}
+    assert len(names) == len(rows)
+    for row in rows:
+        address, size = int(row["address"], 16), int(row["size"])
+        assert names[row["image"], row["symbol"]] == address
+        assert images[row["image"]].read_va(address, size) == await target.client.mem_read(
+            target.pid, address, size)
+    main, = [row for row in rows if row["symbol"] == "Pry.Fixture.Program.Main"]
+    assert main["module"] == target.manifest["module"]
+    in_dump = await verbs().ok("export_symbols", path=dump_of(target, store),
+                               filter={"module": target.manifest["module"]})
+    assert in_dump["summary"]["exported"] > 20
+
+
+# ------------------------------------------------------------------------ speed ----
+
+def many_methods(folder: Path, types: int = 500, each: int = 100) -> Path:
+    """A program with this many compiled methods, built with the C# compiler of Windows."""
+    compiler = Path(os.environ["WINDIR"], "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe")
+    if not compiler.is_file():
+        pytest.skip("no csc.exe of .NET Framework")
+    lines = ["using System; using System.Reflection; using System.Runtime.CompilerServices;"]
+    for k in range(types):
+        lines.append(f"public class K{k} {{")
+        lines += [f"public static int M{m}(int a, string b) {{ int r = a * {m}; for (int i = 0; "
+                  f"i < 3; i++) r += b.Length ^ (i * {m + 1}); return r; }}" for m in range(each)]
+        lines.append("}")
+    lines.append("""public static class P { public static int Main() { int count = 0;
+        foreach (Type t in typeof(P).Assembly.GetTypes()) if (t.Name[0] == 'K')
+        foreach (MethodInfo m in t.GetMethods(BindingFlags.Static | BindingFlags.Public)) {
+            RuntimeHelpers.PrepareMethod(m.MethodHandle); count++; }
+        Console.WriteLine(count); Console.Out.Flush(); Console.ReadLine(); return 0; } }""")
+    (folder / "many.cs").write_text("\n".join(lines))
+    subprocess.run([str(compiler), "/nologo", "/platform:x64", "/out:many.exe", "many.cs"],
+                   cwd=folder, check=True, capture_output=True, timeout=120)
+    return folder / "many.exe"
+
+
+WINFORMS = ("Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; "
+            "$f.Text = 'x'; $null = $f.Handle; 1; [Console]::ReadLine()")
+
+
+@pytest.mark.parametrize("program", ["many", "powershell"])
+async def test_large_programs_over_a_slow_connection(tmp_path, verbs, program):
+    if program == "many":
+        command = [str(many_methods(tmp_path))]
+    else:
+        command = [shutil.which("powershell.exe") or "powershell.exe", "-NoProfile", "-STA",
+                   "-Command", WINFORMS]
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, creationflags=0x08000000)
+    client = None
+    try:
+        in_job(proc)
+        count = int(proc.stdout.readline())
+        client = LocalClient(proc.pid, delay_s=FAR_S)
+        one = verbs(client)
+        ngen = [] if program == "many" else ["*"]
+        for _ in range(3):              # a program that has just started may still change
+            started = time.monotonic()
+            body = await one.ok("jit_snapshot", pid=proc.pid, ngen=ngen)
+            seconds = time.monotonic() - started
+            if set(body["coverage"]["limits"]) <= {"ngen_not_listed", "names_missing"}:
+                break
+        else:
+            pytest.fail(json.dumps(body)[-900:])
+        print(f"\n{program}: {body['summary']['item_total']} pieces of code, {seconds:.1f} s")
+        assert body["summary"]["item_total"] > (count if program == "many" else 100_000)
+        assert seconds < 30
+        started = time.monotonic()
+        diff = await one.ok("jit_diff", pid=proc.pid, before=body["summary"]["snapshot"])
+        print(f"{program}: diff {time.monotonic() - started:.1f} s, {diff['summary']}")
+        assert diff["coverage"]["status"] == "complete" and diff["summary"]["gone"] == 0
+        assert time.monotonic() - started < 30
+        if program == "many":
+            started = time.monotonic()
+            body = await one.ok("export_symbols", pid=proc.pid, filter={"compilation": "jit"})
+            print(f"{program}: export {time.monotonic() - started:.1f} s, {body['summary']}")
+            assert body["summary"]["exported"] == body["summary"]["matched"] > count
+            assert time.monotonic() - started < 40
+    finally:
+        if client is not None:
+            client.close()
+        proc.kill()
+        proc.wait()
+        proc.stdin.close()
+        proc.stdout.close()
