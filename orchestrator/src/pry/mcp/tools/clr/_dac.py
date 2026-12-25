@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ._text import own_words, quoted
+from ....clr.errors import quoted
+from ._text import own_words
 
 # in the helper's ``reason``: where a DLL that it refused was from
 _REFUSED = re.compile(r"\((config|cache|symbol_server|target)\) is not signed")

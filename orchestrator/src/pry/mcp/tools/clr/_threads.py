@@ -7,6 +7,7 @@ from ..mem.heap_open import Refused
 from ._common import Look, Page
 from ._pages import Seen
 
+MAX_ENDED = 64
 MAX_FRAMES = 1000          # per thread; the helper itself stops at 1024
 
 
@@ -16,7 +17,7 @@ async def threads(look: Look, page: Page, *, runtime: int) -> str:
         _note_unstable(look, found.rows)
         return Seen(found.rows, found.runtime)
 
-    return look.answer(await look.seen(page, see, runtime=runtime), page)
+    return await look.answer(await look.seen(page, see, runtime=runtime), page)
 
 
 async def stack(look: Look, page: Page, *, runtime: int, tid: int, max_frames: int) -> str:
@@ -30,7 +31,7 @@ async def stack(look: Look, page: Page, *, runtime: int, tid: int, max_frames: i
     async def see() -> Seen:
         return await _stack(look, runtime, tid, max_frames)
 
-    return look.answer(await look.seen(page, see, runtime=runtime, tid=tid,
+    return await look.answer(await look.seen(page, see, runtime=runtime, tid=tid,
                                        max_frames=max_frames), page)
 
 
@@ -52,12 +53,16 @@ async def _stack(look: Look, runtime: int, tid: int, max_frames: int) -> Seen:
                                      f"max_frames ({max_frames})")
         if max_frames < MAX_FRAMES:
             look.steps["more_frames"] = look.repeat(max_frames=min(4 * max_frames, MAX_FRAMES))
-    if tid and not rows and not look.limits:
+    # gone from Windows, although the runtime has not noticed yet
+    ended = [int(one) for one in found.data.get("ended_tids") or ()]
+    if tid and tid in ended:
+        look.warnings.append(f"thread {tid} has ended, so it has no stack any more")
+    elif tid and not rows and not look.limits:
         look.warnings.append(f"thread {tid} has no .NET frames: it runs native code only, or "
                              "is not a .NET thread. clr_manage(action='threads') lists those; "
                              "thread_manage(action='stack') shows native frames")
     _note_unstable(look, rows)
-    return Seen(rows, found.runtime)
+    return Seen(rows, found.runtime, totals={"ended_tids": ended[:MAX_ENDED]} if ended else {})
 
 
 def _note_unstable(look: Look, rows: list[dict[str, Any]]) -> None:

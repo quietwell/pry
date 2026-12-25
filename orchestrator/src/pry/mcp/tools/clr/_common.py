@@ -10,12 +10,12 @@ import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from ....agent_client._errors import AgentRpcError
-from ....clr.errors import ClrError
+from ....clr.errors import ClrError, quoted
 from ....clr.sessions import ClrSession
 from ..._artifacts import (
     find_artifact_by_sha_async,
@@ -29,15 +29,16 @@ from .._runtime.response import _j
 from ..context import Context
 from ..mem.heap_open import Refused, unreadable
 from ._dac import advice, why_not
-from ._gaps import REASONS, gaps_of, lacks
+from ._gaps import AGAIN, REASONS, gaps_of, lacks
 from ._pages import KEEP_S, Pages, Seen
-from ._text import own_words, quoted, version_of
+from ._text import own_words, version_of
 
 TOOL = "clr_manage"
 TIMEOUT_S = 45.0
 MAX_TIMEOUT_S = 55.0       # MCP hosts drop a call after about 60 s
 _ENDED_S = 3.0             # to ask whether the process is still there
 MAX_TOLD = 8               # runtimes in a hint or in warnings; the target may name many
+_MANY = 5000               # rows, after which filtering them would hold up other calls
 _LOG_TOLD = 300            # characters of the helper's log in an error
 
 READ_MB = 256              # of target memory, per call
@@ -100,16 +101,9 @@ class Look:
                           if len(given) > 1 else
                           "pass pid= for a process, or path= / sha256= for a dump of one",
                           "process_manage(action='list') shows the processes")
-        seconds = timeout_s if timeout_s > 0 else TIMEOUT_S
-        look = cls(ctx, action, time.monotonic() + min(seconds, MAX_TIMEOUT_S),
-                   _options(action, options), pages=pages, seconds=seconds)
-        look.asked = {"pid": pid, "path": path, "sha256": sha256, "options": look.options,
-                      "timeout_s": 0 if seconds == TIMEOUT_S else min(seconds, MAX_TIMEOUT_S),
-                      "filter": page.filter, "fields": page.fields, "limit": page.limit,
-                      "summary": page.summary}
-        if seconds > MAX_TIMEOUT_S:
-            look.warnings.append(f"timeout_s is {MAX_TIMEOUT_S:g} at most: MCP clients give "
-                                 "up on a call after about a minute")
+        look = cls.at_files(ctx, action, timeout_s=timeout_s, options=options, page=page,
+                            pages=pages)
+        look.asked.update(pid=pid, path=path, sha256=sha256)
         if pid:
             look.client = ctx.session.require_client(name)
             look.view = ctx.session.resolve_view_name(name)
@@ -120,9 +114,25 @@ class Look:
                 look.warnings.append("max_read_mb does nothing here: a dump is read whole")
         return look
 
+    @classmethod
+    def at_files(cls, ctx: Context, action: str, *, timeout_s: float, options: Any, page: Page,
+                 pages: Pages) -> Look:
+        """A look without a target, at what earlier ones have stored."""
+        seconds = timeout_s if timeout_s > 0 else TIMEOUT_S
+        look = cls(ctx, action, time.monotonic() + min(seconds, MAX_TIMEOUT_S),
+                   _options(action, options), pages=pages, seconds=seconds)
+        look.asked = {"options": look.options,
+                      "timeout_s": 0 if seconds == TIMEOUT_S else min(seconds, MAX_TIMEOUT_S),
+                      "filter": page.filter, "fields": page.fields, "limit": page.limit,
+                      "summary": page.summary}
+        if seconds > MAX_TIMEOUT_S:
+            look.warnings.append(f"timeout_s is {MAX_TIMEOUT_S:g} at most: MCP clients give "
+                                 "up on a call after about a minute")
+        return look
+
     @property
     def is_live(self) -> bool:
-        return self.dump is None
+        return self.client is not None
 
     @property
     def user_view(self) -> bool:
@@ -150,7 +160,7 @@ class Look:
                     self.client, view=self.view, pid=self.pid, timeout_s=self.left,
                     max_bytes=self.read_mb << 20)
         except (ClrError, RuntimeError) as exc:
-            raise await self._refusal(exc, None) from exc
+            raise await self.refusal(exc, None) from exc
         return self.session
 
     async def ask(self, op: str, args: dict[str, Any], *, runtime: int,
@@ -164,7 +174,7 @@ class Look:
                                         timeout_s=self.left, threads=threads,
                                         max_bytes=self.read_mb << 20)
         except (ClrError, RuntimeError) as exc:
-            raise await self._refusal(exc, session, row) from exc
+            raise await self.refusal(exc, session, row) from exc
         await self.note(result, session)
         return Answer(row, result["data"], session)
 
@@ -185,7 +195,7 @@ class Look:
                       if wanted == -1 else f"there is no runtime {wanted}",
                       f"pass runtime= with one of these: {there}")
 
-    async def _refusal(self, exc: Exception, session: ClrSession | None,
+    async def refusal(self, exc: Exception, session: ClrSession | None = None,
                        runtime: dict[str, Any] | None = None) -> Exception:
         """What to tell the caller about an error of the bridge or the agent,
         in a call about ``runtime``."""
@@ -195,7 +205,7 @@ class Look:
         # an empty process looks like one without .NET
         if self.is_live and kind in ("", "no_clr", "read_failed", "module_not_found") \
                 and await self._has_ended(session):
-            return self._gone()
+            return self.gone()
         if isinstance(exc, ClrError):
             text = own_words(str(exc).removeprefix(f"{self.action}: "))
             said, wrote, stderr = str(exc).partition("; it wrote: ")
@@ -208,15 +218,13 @@ class Look:
                             f"inspected: {why_not(runtime)}")
                     hint = ""
                 hint = hint or self.advice(kind, runtime)
-            elif runtime is not None and kind == "module_not_found":
-                text = f"the .NET runtime {quoted(runtime.get('module'))} is no longer loaded"
             return Refused(self.action, kind, text, hint)
         return unreadable(self.action, self.user_view, f"pid {self.pid}", own_words(exc))
 
     def advice(self, kind: str, runtime: dict[str, Any]) -> str:
         return advice(kind, runtime, self.ctx.cfg.symbols.allow_download)
 
-    def _gone(self) -> Refused:
+    def gone(self) -> Refused:
         return Refused(self.action, "process_gone", f"pid {self.pid} ended during the call",
                        "process_manage(action='list') shows what is running")
 
@@ -253,36 +261,59 @@ class Look:
             self.ended = True
             self.limits["process_gone"] = f"pid {self.pid} ended during the call"
 
-    async def seen(self, page: Page, see: Callable[[], Awaitable[Seen]], **args: Any) -> Seen:
+    async def seen(self, page: Page, see: Callable[[], Awaitable[Seen]], *,
+                   in_files: bool = False, **args: Any) -> Seen:
         """What ``see`` finds; for a later page, what it found for the first one.
-        ``args`` are those of the verb that its rows depend on."""
+        ``args`` are those of the verb that its rows depend on. ``in_files``: it looks
+        only at what is stored, so the target may be gone."""
         self.asked.update(args)
-        session = await self.open()
+        session = None if in_files else await self.open()
         wanted = {**args, "min_count": self.options.get("min_count", 0)}
-        key = (session.key, self.action, json.dumps(wanted, sort_keys=True, default=str))
-        kept = self.pages.get(key) if page.offset > 0 else None
+        key = (session.key if session else None, self.action,
+               json.dumps(wanted, sort_keys=True, default=str))
+        kept = await self._kept(key) if page.offset > 0 else None
         if kept is not None:
             self.look_age_s = int(time.monotonic() - kept.at)
             self.limits, self.steps, self.ended = dict(kept.limits), dict(kept.steps), kept.ended
             self.warnings += kept.warnings
             self.runtime = kept.runtime
             return kept
-        if page.offset > 0 and self.is_live:
+        if page.offset > 0 and self.is_live and not in_files:
             self.warnings.append("this page is from a new look, because none that earlier pages "
                                  f"came from is kept (that is for {KEEP_S:g} s): between those "
                                  "pages and this one, rows may be missing or come twice")
         before = len(self.warnings)
         found = await see()
-        found.key, found.source, found.ended = key, session.source, self.ended
+        found.key, found.ended = key, self.ended
+        found.source = found.source or (session.source if session else "")
         found.limits, found.steps = dict(self.limits), dict(self.steps)
         found.warnings = self.warnings[before:]
         return found
 
-    def answer(self, seen: Seen, page: Page, *, default_limit: int = 64) -> str:
-        """The envelope: this page of what was seen, and what it may lack."""
+    async def _kept(self, key: Any) -> Seen | None:
+        kept = self.pages.get(key)
+        if kept is None or kept.reload is None:
+            return kept
+        try:
+            return replace(kept, rows=await asyncio.to_thread(kept.reload))
+        except Refused:                    # its file is gone, too
+            return None
+
+    async def answer(self, seen: Seen, page: Page, *, default_limit: int = 64) -> str:
+        return _j(await self.envelope(seen, page, default_limit=default_limit))
+
+    async def envelope(self, seen: Seen, page: Page, *, default_limit: int = 64) -> dict[str, Any]:
+        """This page of what was seen, and what it may lack."""
+        env = await asyncio.to_thread(self._envelope, seen, page, default_limit) \
+            if len(seen.rows) > _MANY else self._envelope(seen, page, default_limit)
+        if self.look_age_s is None and env["summary"]["truncated"]:
+            self.pages.put(seen)
+        return env
+
+    def _envelope(self, seen: Seen, page: Page, default_limit: int) -> dict[str, Any]:
         learned = bool(seen.rows) if seen.learned is None else seen.learned
         if self.ended and not learned:
-            raise self._gone()
+            raise self.gone()
         about: dict[str, Any] = {"consistency": seen.source}
         if self.dump is not None:
             about["dump"] = self.dump.name
@@ -293,7 +324,7 @@ class Look:
                                 for key in ("index", "flavor", "version", "arch")}
         warnings = list(self.warnings)
         if self.limits:
-            warnings.append(f"not complete ({lacks(self.action, self.limits)}): "
+            warnings.append(f"not complete ({lacks(self.action, self.limits, seen.lacks)}): "
                             + "; ".join(self.limits.values()))
         env = _list_envelope(
             seen.rows, tool=TOOL, action=self.action, limit=page.limit, offset=page.offset,
@@ -307,30 +338,28 @@ class Look:
         env["coverage"] = coverage(seen.scope, status, *self.limits)
         if steps := self.next_steps():
             env["next"] = steps
-        if self.look_age_s is None and env["summary"]["truncated"]:
-            self.pages.put(seen)
-        return _j(env)
+        return env
 
     # ---------------------------------------------------------- what to do next ----
 
     def next_steps(self) -> dict[str, Any]:
         """A call for each reason why the answer is not complete, where one helps."""
-        limits, steps = self.limits, {}
+        limits = self.limits
+        steps: dict[str, Any] = {}
         if "connection_lost" in limits:
-            return {"status": _step("target_manage", "status", name=self.view)}
+            return {"status": _step("target_manage", "status", name=self.view), **self.steps}
         if self.ended:
-            return {}
+            return self.steps
         if self.is_live:
-            if limits.keys() & {"unreadable_memory", "unreadable_metadata", "gc_running",
-                                "inconsistent_data", "runtimes_incomplete"}:
+            if limits.keys() & AGAIN:
                 steps["again"] = self.repeat()
             if "read_budget" in limits and self.read_mb < MAX_READ_MB:
                 steps["more_memory"] = self.repeat(options={
                     **self.options, "max_read_mb": min(4 * self.read_mb, MAX_READ_MB)})
-            if "timeout" in limits and self.seconds < MAX_TIMEOUT_S:
-                steps["more_time"] = self.repeat(timeout_s=int(MAX_TIMEOUT_S))
-            if limits.keys() & {"read_budget", "timeout", "inconsistent_data"}:
-                steps.update(self._by_dump())
+        if "timeout" in limits and self.seconds < MAX_TIMEOUT_S:
+            steps["more_time"] = self.repeat(timeout_s=int(MAX_TIMEOUT_S))
+        if self.is_live and limits.keys() & {"read_budget", "timeout", "inconsistent_data"}:
+            steps.update(self._by_dump())
         return {**steps, **self.steps}
 
     def repeat(self, **changes: Any) -> dict[str, Any]:
@@ -375,7 +404,7 @@ class Answer:
         return rows if isinstance(rows, list) else []
 
 
-_DEFAULTS = {"runtime": -1, "max_frames": 64}      # else an empty value need not be passed
+_DEFAULTS = {"runtime": -1, "max_frames": 64}     # else an empty value need not be passed
 
 
 def _step(tool: str, action: str, **args: Any) -> dict[str, Any]:

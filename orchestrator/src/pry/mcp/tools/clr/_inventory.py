@@ -1,13 +1,14 @@
 """``runtimes``, ``modules`` and ``close``."""
 from __future__ import annotations
 
+from ....clr.errors import quoted
 from .._runtime.response import _j
 from ..context import Context
 from ..mem.heap_open import Refused
 from ._common import MAX_TOLD, Look, Page, dump_file
 from ._dac import why_not
 from ._pages import Seen
-from ._text import quoted, version_of
+from ._text import version_of
 
 
 async def runtimes(look: Look, page: Page) -> str:
@@ -26,7 +27,7 @@ async def runtimes(look: Look, page: Page) -> str:
                                  "inspected: see status and reason in the rows")
         return Seen(session.runtimes)
 
-    return look.answer(await look.seen(page, see), page)
+    return await look.answer(await look.seen(page, see), page)
 
 
 async def modules(look: Look, page: Page, *, runtime: int) -> str:
@@ -42,7 +43,7 @@ async def modules(look: Look, page: Page, *, runtime: int) -> str:
             if untold and str(page.filter.get(key)).lower() not in "none":
                 look.warnings.append(f"{untold} module(s) with {key}=null were left out: it "
                                      "cannot be told for them. List them without filter=")
-    return look.answer(seen, page)
+    return await look.answer(seen, page)
 
 
 async def close(ctx: Context, *, name: str, pid: int, path: str, sha256: str) -> str:

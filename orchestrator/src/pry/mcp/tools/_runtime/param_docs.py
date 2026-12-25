@@ -350,13 +350,22 @@ OVERLOADED: dict[str, dict[str, str]] = {
     },
     "clr_manage": {
         "pid": "a running process; pass one of pid, path, sha256",
-        "path": "a process dump under artifacts/",
-        "sha256": "a process dump in the artifact store (prefix ok)",
+        "path": "a process dump under artifacts/; decompile: or a .NET file",
+        "sha256": "the same by its hash in the artifact store (prefix ok)",
         "runtime": "index from action='runtimes'; -1 = the only one",
         "address": "method_at: int, '0x..'; live also 'module+0xN'",
         "addresses": "method_at: a list of them, at most 1024",
         "tid": "stack: Windows thread id; 0 = all .NET threads",
         "max_frames": "stack: frames per thread, at most 1000",
+        "module": ("dump_assembly / decompile: file or assembly name, or base "
+                   "'0x..' (see modules)"),
+        "type": ("decompile: full type name; 'Outer+Inner', 'List`1' and "
+                 "'List<T>' work"),
+        "token": "decompile: metadata token of a type or member",
+        "ngen": ("jit_snapshot / export_symbols: list these NGEN images too: "
+                 "parts of module names, or ['*']"),
+        "before": "jit_diff: id of the earlier jit_snapshot",
+        "after": "jit_diff: id of the later one; without it: as it is now",
         "timeout_s": "seconds the call may take, at most 55",
     },
     "reconstruct_manage": {
@@ -424,6 +433,9 @@ TYPED: dict[tuple[str, str], dict[str, Any]] = {
     ("bin_manage", "func"): {**_INT_OR_STR,
                              "description": "function VA or name"},
     ("clr_manage", "address"): {**_INT_OR_STR},
+    ("clr_manage", "token"): {**_INT_OR_STR},
+    ("clr_manage", "ngen"): {"anyOf": [
+        {"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
     ("clr_manage", "options"): {
         "type": "object",
         "description": ("max_read_mb: MB of the process to read at most "

@@ -28,16 +28,16 @@ internal static class AssemblyModules
             return found[0];
         if (found.Length != 0)
         {
-            throw new OpException("ambiguous_module", $"{found.Length} modules are called {Text.Cut(wanted)}",
+            throw new OpException("ambiguous_module", $"{found.Length} modules are called {Text.Quote(wanted)}",
                 "pass the base address of one as module=: " + string.Join(", ", found.Take(MaxNamed).Select(m =>
                     m.ImageBase == 0 ? "(one without, built at run time)" : Text.Hex(m.ImageBase))));
         }
         int built = all.Count(m => m.IsDynamic && m.Name is null);
         string[] near = Near.To(wanted, all.Select(NameOf).OfType<string>().Distinct(), MaxNamed, Path.GetFileNameWithoutExtension);
-        throw new OpException("module_not_found", $"no module {Text.Cut(wanted)} is loaded"
+        throw new OpException("module_not_found", $"no module {Text.Quote(wanted)} is loaded"
             + (s.Reader.Incomplete ? ", or the target does not give its name" : "")
             + (built != 0 ? $"; {built} more without a name {BuiltAtRunTime}" : ""),
-            near.Length != 0 ? "similar names: " + string.Join(", ", near) : "action='modules' lists them");
+            near.Length != 0 ? "similar names: " + string.Join(", ", near.Select(Text.Quote)) : "action='modules' lists them");
     }
 
     /// <summary>What the file of a module is called; for one that never was a file, what its assembly is called.</summary>
@@ -57,7 +57,7 @@ internal static class AssemblyModules
     {
         if (!module.IsDynamic && module.ImageBase != 0)
             return null;
-        string name = Text.Cut(NameOf(module) ?? "this module");
+        string name = NameOf(module) is string known ? Text.Quote(known) : "this module";
         return module.IsDynamic
             ? new OpException("not_supported", $"{name} {BuiltAtRunTime}",
                 "its compiled methods can be looked at: stack and method_at name them with their machine code")

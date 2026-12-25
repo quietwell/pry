@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
+using System.Text.RegularExpressions;
 using System.Threading;
 using Pry.ClrHost.Ops;
 using Xunit;
@@ -88,7 +89,7 @@ public sealed class AssemblyTypesTests : IDisposable
     [InlineData("Pry.ClrHost.Tests.AssemblyTypeTests", "Pry.ClrHost.Tests.AssemblyTypesTests")]
     [InlineData("Wrong.Space.AssemblyTypesTests", "Pry.ClrHost.Tests.AssemblyTypesTests")]
     [InlineData("AssemblyTypesTests", "Pry.ClrHost.Tests.AssemblyTypesTests")]
-    [InlineData("Pry.ClrHost.Tests.AssemblyTypesTests+Outr", "Pry.ClrHost.Tests.AssemblyTypesTests+Outer`1")]
+    [InlineData("Pry.ClrHost.Tests.AssemblyTypesTests+Outr", "\"Pry.ClrHost.Tests.AssemblyTypesTests+Outer_1\"")]
     [InlineData("Pry.ClrHost.Tests.AssemblyTypesTests.Outer.Number", "token='0x04")]
     [InlineData("Pry.ClrHost.Tests.AssemblyTypesTests.Outer.Text", "(property)")]
     [InlineData("zzzzzzzzzzzzzzzz", "category='types'")]
@@ -98,6 +99,12 @@ public sealed class AssemblyTypesTests : IDisposable
         Assert.Equal("type_not_found", error.Kind);
         Assert.Contains(hint, error.Hint);
         Assert.True(error.Hint.Length < 2000);
+        // a quoted name is changed where it has quotation marks, so its token goes with it
+        foreach (Match one in Regex.Matches(error.Hint, "(0x02[0-9a-f]{6}) \"([^\"]*)\""))
+        {
+            string found = _types.NameOf(_types.OwnerOf(_types.Resolve(Convert.ToInt32(one.Groups[1].Value, 16))))!;
+            Assert.Equal(found.Replace('`', '_'), one.Groups[2].Value);
+        }
     }
 
     [Fact]

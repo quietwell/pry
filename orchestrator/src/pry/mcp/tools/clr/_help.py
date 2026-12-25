@@ -1,6 +1,7 @@
 """``clr_manage(action='actions')``: what each verb does, and what it cannot."""
 from __future__ import annotations
 
+from . import _assemblies, _jit
 from ._common import MAX_READ, OPTIONS
 
 _WHERE = "pid | path | sha256"
@@ -31,9 +32,11 @@ CLR_ACTION_HELP: dict[str, dict] = {
                      "(in_memory: loaded from bytes; dynamic: built at run time) and those "
                      "that no list of Windows modules shows. in_memory is null when it cannot "
                      "be told, as for the assemblies of a single-file program, which look the "
-                     "same as hidden ones. For types and methods of one pass its base and "
+                     "same as hidden ones. kind 'unloaded': its AppDomain is gone, and only the "
+                     "runtime's record is left. For types and methods of one pass its base and "
                      "size to bin_manage(action='dotnet', pid=4321, address='0x7ff9a1b20000', "
-                     "size=40960); that works unless layout is 'flat' or in_memory is true",
+                     "size=40960); where layout is 'flat' or in_memory is true, save it with "
+                     "dump_assembly first",
         "key_args": _WHERE + ", runtime, filter, limit",
         "options": MAX_READ,
         "example": "clr_manage(action='modules', pid=4321, filter={'in_memory': true})"},
@@ -42,7 +45,9 @@ CLR_ACTION_HELP: dict[str, dict] = {
                      "per address (at most 1024), in input order. status: method; jit_helper "
                      "(a routine of the runtime); not_managed; unknown (part of the memory "
                      "could not be read, so nothing is claimed). An address in a version of "
-                     "the method that .NET has replaced since has no offsets",
+                     "the method that .NET has replaced since has no offsets. kind 'dynamic': "
+                     "made at run time, or a stub, so it has no type; 'unloaded': its assembly "
+                     "is gone",
         "key_args": _WHERE + ", address | addresses, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='method_at', pid=4321, "
@@ -52,9 +57,11 @@ CLR_ACTION_HELP: dict[str, dict] = {
                      "held (always null on .NET 10), current exception. exception differs by "
                      "runtime: on .NET Framework it is the last one the thread threw, even "
                      "if handled long ago; on .NET 10 it is there only while its catch "
-                     "block runs. stable=false: the thread ran on meanwhile. Rows with "
-                     "alive=false have ended. In a live process this suspends each thread "
-                     "for a moment, as stack does",
+                     "block runs. message '' means that it was thrown without a text, null "
+                     "that the text could not be read. stable=false: the thread ran on "
+                     "meanwhile. Rows with alive=false have ended; kind 'ended' means that the "
+                     "runtime has not noticed yet. In a live process this suspends each "
+                     "thread for a moment, as stack does",
         "key_args": _WHERE + ", runtime, filter",
         "options": MAX_READ,
         "example": "clr_manage(action='threads', pid=4321)"},
@@ -66,7 +73,8 @@ CLR_ACTION_HELP: dict[str, dict] = {
                      "stack is right; with stable=false frames may be missing or from another "
                      "moment. To read its registers, each thread of the process is suspended "
                      "for a moment, twice per call. In a dump stable is always true. During "
-                     "exception handling the frames of the throw can still be listed. A "
+                     "exception handling the frames of the throw can still be listed. "
+                     "summary.ended_tids: threads that have just ended, so without rows. A "
                      "page has 256 rows at most; the pages of one list belong together",
         "key_args": _WHERE + ", tid, max_frames, runtime",
         "options": MAX_READ,
@@ -78,10 +86,14 @@ CLR_ACTION_HELP: dict[str, dict] = {
                      "numbers of one moment use a dump (next names the calls when a count is "
                      "cut short). A page has 256 rows at most; the pages of one count belong "
                      "together. options.min_count hides rare types: leave it out when you look "
-                     "for one with filter=",
+                     "for one with filter=. type is null where kind says why: 'dynamic' (its "
+                     "methods were made at run time) or 'unloaded' (its assembly is gone, "
+                     "objects are left)",
         "key_args": _WHERE + ", filter, options, limit, runtime",
         "options": OPTIONS["heap_stat"],
         "example": "clr_manage(action='heap_stat', path='dumps/app.dmp', filter='MyApp.')"},
+    **_assemblies.HELP,
+    **_jit.HELP,
     "close": {
         "one_liner": "end the helper of one process (pid=) or dump (path= | sha256=), or of all "
                      "processes of this view. Needed only to delete or replace a dump file: "

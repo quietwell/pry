@@ -187,6 +187,9 @@ reconstruct:
 # dac_path, the cache (artifacts/clr/dac), Microsoft's symbol server (with
 # symbols.allow_download) and the target's own .NET folder, in this order. One
 # that Microsoft did not sign for this purpose is refused; no key changes that.
+# Below artifacts/clr: dac (that cache, 200 files and 512 MB at most), incoming
+# (a file from the target while it is checked), jit (snapshots, the newest 32),
+# assemblies and exports (kept until you delete them).
 clr:
   enabled: true
   helper_dir: ""                 # holds win-x64/ and win-x86/pry-clrhost.exe; empty = build/clrhost

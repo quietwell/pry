@@ -39,7 +39,7 @@ internal sealed class JitMap : IOp
             bool listIsWhole = s.Reader.Failures == 0;
             ClrModule[] loaded = listed.Where(m => m.Address != 0).ToArray();
             if (loaded.Length != listed.Length)
-                s.Reader.Miss();                    // one is there of which not even the place could be read
+                s.Reader.MissUnlessExplained(0);    // one is there of which not even the place could be read
             HashSet<ClrModule> known = loaded.Where(m => IsKnown(s, m, listIsWhole)).ToHashSet();
             using var dac = new JitDac(runtime);
             walk = new JitWalk(s, runtime, dac);
@@ -82,6 +82,7 @@ internal sealed class JitMap : IOp
                         isWhole = false;
                 }
             });
+            isWhole &= walk.ImageOf(module) != JitImage.Composite;      // its code is in an image that is not looked at
         }
         return isWhole && !s.IsStopped;
     }

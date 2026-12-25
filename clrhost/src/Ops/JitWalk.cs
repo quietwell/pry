@@ -160,8 +160,7 @@ internal sealed class JitWalk(Session session, ClrRuntime runtime, JitDac dac)
                     _images[module.Address] = JitImage.ReadyToRun;
                     return OfReadyToRun(image, header);
                 }
-                _images[module.Address] = JitImage.Composite;
-                _reader.Miss();                 // the code is in an image that several modules share
+                _images[module.Address] = JitImage.Composite;       // the code is in an image that several modules share
                 return [];
             case Ngen:
                 _images[module.Address] = JitImage.Ngen;
@@ -212,7 +211,7 @@ internal sealed class JitWalk(Session session, ClrRuntime runtime, JitDac dac)
         // may be the reason why a method was not found.
         ulong nothing = FirstUnreadableBelow(table.Start);
         if (nothing >= image || _known.Any(e => e.Start <= nothing && nothing < e.End))
-            _reader.Miss();
+            _reader.Miss(Gap.Refused);
         for (ulong at = image + last; at >= image + first && !session.IsStopped;)
         {
             JitCode? code = null;

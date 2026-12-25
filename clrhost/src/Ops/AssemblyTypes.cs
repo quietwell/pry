@@ -79,9 +79,9 @@ internal sealed class AssemblyTypes
                 return MetadataTokens.TypeDefinitionHandle(found[0] + 1);
             if (found.Length > 1)
             {
-                throw new OpException("bad_arg", $"more than one type fits {Text.Cut(wanted)}",
+                throw new OpException("bad_arg", $"more than one type fits {Text.Quote(wanted)}",
                     "pass one of these as token=: " + string.Join(", ", found.Take(MaxNamed).Select(i =>
-                        $"{TokenOf(MetadataTokens.TypeDefinitionHandle(i + 1))} {_names[i]}")));
+                        Told(i))));
             }
         }
         throw NotFound(wanted, plain);
@@ -89,13 +89,17 @@ internal sealed class AssemblyTypes
 
     private OpException NotFound(string wanted, string plain)
     {
-        string error = $"no type {Text.Cut(wanted)} is in this module, which has {_names.Length}";
+        string error = $"no type {Text.Quote(wanted)} is in this module, which has {_names.Length}";
         if (plain.LastIndexOf('.') is var dot and > 0 && MembersNamed(plain[..dot], plain[(dot + 1)..]) is { Length: > 0 } members)
             return new OpException("type_not_found", error + "; it is a member of a type", "pass one of these: " + members);
         string[] near = Near.To(plain, _names.OfType<string>().Distinct(), MaxNamed, LastPart);
-        return new OpException("type_not_found", error, near.Length != 0 ? "similar names: " + string.Join(", ", near)
+        return new OpException("type_not_found", error, near.Length != 0
+            ? "similar ones, to be passed as token=: " + string.Join(", ", near.Select(n => Told(Array.IndexOf(_names, n))))
             : "bin_manage(action='dotnet', category='types') lists the types of a file");
     }
+
+    /// <summary>A type for a sentence. Its name is quoted, which changes some characters, so the token goes with it.</summary>
+    private string Told(int index) => $"{TokenOf(MetadataTokens.TypeDefinitionHandle(index + 1))} {Text.Quote(_names[index])}";
 
     /// <summary>For "App.Main.Run", which is no type: the methods and others called Run of App.Main, or of App.Main`1.</summary>
     private string MembersNamed(string type, string name)

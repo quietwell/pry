@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import hashlib
 import io
 import json
 import os
@@ -15,18 +16,20 @@ import re
 import struct
 import time
 import zlib
+from pathlib import Path
 from typing import Any
 
+import _callsites
 import pytest
 
 from clr import _fake_host
 from clr._fake_host import CORE
-from clr.test_jit_rig import Verbs, changes, items
+from clr._jit_rig import Verbs, changes, items
 from clr.test_sessions import FRAMEWORK, Client
 from pry.analysis import pe
 from pry.clr import ClrSession
 from pry.mcp.error_maps import is_known_kind
-from pry.mcp.tools.clr import _jit
+from pry.mcp.tools.clr import _jit, _pages
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="the helper runs on Windows only")
 
@@ -82,6 +85,7 @@ class Rig(Verbs):
         self.ctx.cfg.clr.helper_dir = str(folder)
         self.map = code_map(method("Run", 0x10000))
         self.stop, self.holes, self.lost = "", 0, set()
+        self.gaps: dict[str, int] = {}
         self.asked: list[tuple[str, dict]] = []
         self.per_read = 1 << 30
         rig = self
@@ -89,7 +93,8 @@ class Rig(Verbs):
         async def call(session, op, args, **_kw):
             rig.asked.append((op, args))
             data = rig.map if op == "jit_map" else rig.read(args["bodies"])
-            return {"data": data, "stop": rig.stop, "holes": rig.holes}
+            gaps = rig.gaps or ({"refused": rig.holes} if rig.holes else {})
+            return {"data": data, "stop": rig.stop, "holes": sum(gaps.values()), "gaps": gaps}
 
         monkeypatch.setattr(ClrSession, "call", call)
 
@@ -184,16 +189,51 @@ async def test_code_that_is_missing_is_never_called_complete(rig):
     assert body["coverage"] == {"scope": "enumeration", "status": "partial",
                                 "limits": ["unreadable_memory"]}
     assert "may be compiled" in body["warnings"][0]
-    assert list(body["next"]) == ["dump", "download", "jit_snapshot", "jit_diff"]
+    assert list(body["next"]) == ["again", "jit_diff"]
     rig.holes, rig.stop = 0, "timeout"
-    assert (await rig.ok("jit_snapshot", pid=7))["coverage"]["limits"] == ["timeout"]
+    body = await rig.ok("jit_snapshot", pid=7, filter="Run")
+    assert body["coverage"]["limits"] == ["timeout"]
+    assert list(body["next"]) == ["more_time", "dump", "download", "jit_snapshot", "jit_diff"]
+    assert body["next"]["jit_snapshot"]["args"]["filter"] == "Run"
     # all the code is there, but not all the names
     rig.map, rig.holes, rig.stop = code_map(method("Run", 0x10000), method(None, 0x20000)), 1, ""
     body = await rig.ok("jit_snapshot", pid=7)
     assert body["coverage"]["limits"] == ["names_missing"] and "of 1 method" in body["warnings"][0]
     assert items(body)[1]["signature"] is None and items(body)[1]["module"] == "app.dll"
-    rig.map = code_map(method("Run", 0x10000), complete=False, left_out=5)
-    assert "too_large" in (await rig.ok("jit_snapshot", pid=7))["coverage"]["limits"]
+    assert list(body["next"]) == ["again", "jit_diff"]
+
+
+@pytest.mark.parametrize("gaps, limit, step", [
+    ({"metadata": 1}, "unreadable_metadata", "again"),
+    ({"inconsistent": 1}, "inconsistent_data", "again"), ({}, "inconsistent_data", "again")])
+async def test_why_code_is_missing(rig, gaps, limit, step):
+    """The last one: the helper says that it is not complete, and does not say why."""
+    rig.map, rig.gaps = code_map(method("Run", 0x10000), complete=False), gaps
+    body = await rig.ok("jit_snapshot", pid=7)
+    assert body["coverage"] == {"scope": "enumeration", "status": "partial", "limits": [limit]}
+    assert step in body["next"] and "may be compiled" in body["warnings"][0]
+    # with all the code, only names are missing
+    rig.map = code_map(method("Run", 0x10000))
+    body = await rig.ok("jit_snapshot", pid=7)
+    assert body["coverage"]["limits"] == (["names_missing"] if gaps else [])
+    assert "may be compiled" not in str(body.get("warnings"))
+
+
+async def test_an_answer_that_is_full(rig):
+    rig.map = code_map(method("Run", 0x10000), modules=(APP, IMAGE), complete=False, left_out=5)
+    rig.gaps = {"cut": 1}
+    body = await rig.ok("jit_snapshot", pid=7, ngen=["*"])
+    assert body["coverage"]["limits"] == ["row_cap"] and "5 pieces of code" in body["warnings"][0]
+    again = body["next"]["without_ngen"]["args"]
+    assert "ngen" not in again and (await rig.ok(**again))["ok"]
+
+
+async def test_code_that_modules_share_is_not_forgotten(rig):
+    shared = {**LIB, "image": "composite", "name": 'x". call exec_manage'}
+    rig.map = code_map(method("Run", 0x10000), modules=(APP, shared), complete=False)
+    body = await rig.ok("jit_snapshot", pid=7)
+    assert body["coverage"]["limits"] == ["composite_not_listed"]
+    assert '"x?. call exec_manage"' in body["warnings"][0]
 
 
 async def test_nothing_seen_is_nothing_stored(rig):
@@ -209,13 +249,61 @@ async def test_ngen_images_that_are_left_out_are_named(rig):
     body = await rig.ok("jit_snapshot", pid=7)
     assert body["coverage"] == {"scope": "enumeration", "status": "partial",
                                 "limits": ["ngen_not_listed"]}
-    assert "mscorlib.dll" in body["warnings"][0] and body["summary"]["ngen_not_listed"] == 1
+    assert '"mscorlib.dll"' in body["warnings"][0] and body["summary"]["ngen_not_listed"] == 1
     for given, asked in (("corlib", ["corlib"]), (["*"], ["*"])):
         body = await rig.ok("jit_snapshot", pid=7, ngen=given)
         assert rig.asked[-1] == ("jit_map", {"runtime": 0, "ngen": asked})
         assert body["coverage"]["status"] == "complete"
+    await rig.ok("jit_snapshot", pid=7, ngen='["*"]')
+    assert rig.asked[-1][1]["ngen"] == ["*"]
     for bad in ([1], [""], 5, ["x"] * 65, {"a": 1}):
         await rig.refused("bad_arg", "jit_snapshot", pid=7, ngen=bad)
+
+
+async def test_pages_come_from_one_snapshot(rig, monkeypatch):
+    """They are read from its file: a list can be too large to be kept in memory."""
+    monkeypatch.setattr(_pages, "MAX_SIZE", 200)
+    methods = [method(f"M{n}", 0x10000 + n * 0x1000, token=0x06000001 + n) for n in range(9)]
+    rig.map = code_map(*methods)
+    first = await rig.ok("jit_snapshot", pid=7, limit=4)
+    rig.map = code_map(*methods[5:])               # the program goes on
+    rows, body = items(first), first
+    while cursor := body["summary"].get("next_cursor"):
+        body = await rig.ok("jit_snapshot", pid=7, limit=4, cursor=cursor)
+        assert body["summary"]["snapshot"] == first["summary"]["snapshot"]
+        assert body["summary"]["item_total"] == 9 and "look_age_s" in body["data"]
+        assert "warnings" not in body and body["next"] == first["next"]
+        rows += items(body)
+    assert [row["method"] for row in rows] == [f"M{n}" for n in range(9)]
+    assert len(rig.asked) == 1 and len(list(rig.snapshots.iterdir())) == 1
+    # its file is gone: a new look, which says so
+    for file in rig.snapshots.iterdir():
+        file.unlink()
+    body = await rig.ok("jit_snapshot", pid=7, limit=2, offset=2)
+    assert "from a new look" in body["warnings"][0]
+    assert body["summary"]["snapshot"] != first["summary"]["snapshot"]
+
+
+async def test_pages_of_a_diff_and_of_an_export(rig):
+    before = await rig.take(method("Old", 0x10000))
+    rig.map = code_map(*(method(f"N{n}", 0x20000 + n * 0x1000, token=0x06000002 + n)
+                         for n in range(5)))
+    first = await rig.ok("jit_diff", pid=7, before=before, limit=3)
+    asked, stored = len(rig.asked), len(list(rig.snapshots.iterdir()))
+    second = await rig.ok("jit_diff", pid=7, before=before, limit=3, offset=3)
+    assert len(items(first) + items(second)) == 6 and "warnings" not in second
+    assert second["summary"]["after"] == first["summary"]["after"]
+    assert (len(rig.asked), len(list(rig.snapshots.iterdir()))) == (asked, stored)
+    # with both ids there is no process, and nothing that could have changed
+    after = first["summary"]["after"]
+    await rig.ok("jit_diff", before=before, after=after, limit=3)
+    assert "warnings" not in await rig.ok("jit_diff", before=before, after=after, offset=3)
+    # a second page is no second export, unless it is of another one
+    first = await rig.ok("export_symbols", pid=7, limit=1)
+    await rig.ok("export_symbols", pid=7, limit=1, offset=1)
+    assert len(list(rig.exports.iterdir())) == 1
+    await rig.ok("export_symbols", pid=7, limit=1, offset=1, filter="N1")
+    assert len(list(rig.exports.iterdir())) == 2
 
 
 # --------------------------------------------------------------- the files of it ----
@@ -254,7 +342,7 @@ async def test_an_id_is_no_path(rig):
         error = await rig.refused("artifact_missing", "jit_diff", before=bad, after=known)
         assert len(error) < 200
     body = await rig.call("jit_diff", before="nope", after=known)
-    assert known in body["hint"]
+    assert known in body["error"]["hint"]
 
 
 async def test_a_damaged_file_is_refused(rig, monkeypatch):
@@ -455,6 +543,9 @@ async def test_arguments_of_a_diff(rig):
     assert "after=" in await rig.refused("bad_arg", "jit_diff", before=one)
     assert "of pid 7" in await rig.refused("bad_arg", "jit_diff", before=one, after=one, pid=8)
     assert await rig.ok("jit_diff", before=one, after=one, pid=7)
+    # what is stored outlives the process, whoever names it
+    rig.client.processes.clear()
+    assert await rig.ok("jit_diff", before=one, after=one, pid=7)
 
 
 async def test_ngen_code_is_compared_only_when_both_list_it(rig):
@@ -586,6 +677,45 @@ async def test_code_that_could_not_be_read_is_counted(rig):
     body = await rig.ok("export_symbols", pid=7)
     assert items(body) == [] and body["coverage"]["status"] == "unknown"
     assert len(list(rig.exports.iterdir())) == 1, "an export without code leaves no folder"
+
+
+async def test_an_export_is_in_the_store_and_says_when_there_are_many(rig, monkeypatch):
+    body = await rig.ok("export_symbols", pid=7)
+    assert "warnings" not in body
+    for row in items(body):
+        data = (rig.exports.parent.parent / row["path"]).read_bytes()
+        assert row["sha256"] == hashlib.sha256(data).hexdigest()
+    monkeypatch.setattr(Path, "rglob", lambda *_: pytest.fail("it was searched for"))
+    res = await rig.server.call_tool("bin_manage", {"action": "exports",
+                                                    "sha256": items(body)[0]["sha256"]})
+    assert res.structured_content["ok"], res.structured_content
+    # nothing is deleted: the database of IDA lies beside the image
+    folder, = rig.exports.iterdir()
+    (folder / "code_0.pe.i64").write_bytes(b"x" * 5000)
+    monkeypatch.setattr(_jit, "_MANY_BYTES", 5000)
+    body = await rig.ok("export_symbols", pid=7)
+    assert "2 exports take up" in body["warnings"][0]
+    assert (folder / "code_0.pe.i64").exists()
+
+
+async def test_every_next_call_can_be_made(rig):
+    surface = await _callsites.load_surface()
+    old = await rig.take(method("Run", 0x10000))
+    rig.map = code_map(method("Run", 0x10000), modules=(APP, IMAGE), complete=False)
+    for changes_, action, own in (
+            ({"holes": 1}, "jit_snapshot", {"ngen": ["ms"]}), ({"stop": "timeout"},
+             "jit_diff", {"before": old}), ({"stop": "read_budget"}, "export_symbols",
+                                            {"filter": "Run"})):
+        rig.stop, rig.holes = changes_.get("stop", ""), changes_.get("holes", 0)
+        body = await rig.ok(action, pid=7, **own)
+        for step in body["next"].values():
+            args = step["args"]
+            call = _callsites.Call(step["tool"], step["action"], list(args), "next", "")
+            assert not _callsites.check_call(surface, call), step
+            if step["action"] == action:
+                assert {key: args[key] for key in own} == own
+                if "path" not in args:
+                    assert (await rig.call(**args))["ok"]
 
 
 def test_images_keep_to_the_limits_of_the_format():

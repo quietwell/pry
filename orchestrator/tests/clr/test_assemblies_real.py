@@ -24,11 +24,11 @@ from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
     WINFORMS_VARIANTS,
     debugger,
     in_job,
+    start_debugger,
     start_target,
     target,
 )
 from ._local_client import LocalClient
-from .test_assemblies import call_verb
 from .test_clr_real import (  # noqa: F401
     HELPERS,
     Tool,
@@ -60,7 +60,7 @@ COMPUTE = """	public static int Compute(int seed)
 
 
 class Program(Tool):
-    """The tool with the new verbs; ``where`` is the process or dump it looks at."""
+    """The tool; ``where`` is the process or dump it looks at."""
 
     def __init__(self, store: Path, client: LocalClient | None, **where) -> None:  # noqa: F811
         super().__init__(store, client)
@@ -68,7 +68,7 @@ class Program(Tool):
 
     async def verb(self, action: str, **args) -> dict:
         where = {} if {"pid", "path", "sha256"} & set(args) else self.where
-        return await call_verb(self.ctx, action, **{"name": "user", **where, **args})
+        return await self.call(action, **{**where, **args})
 
     async def saved(self, module: str, **args) -> tuple[dict, bytes]:
         """The row of dump_assembly, and the file it names."""
@@ -212,7 +212,7 @@ async def test_winforms_itself(start_target, store, variant):  # noqa: F811
         paged = body["data"]["text"]
         for _ in range(3):
             args = body["next"]["rest"]["args"]
-            body = await call_verb(tool.ctx, **args)
+            body = await tool.call(**args)
             paged += body["data"]["text"]
         whole = await tool.verb("decompile", module="System.Windows.Forms", limit=1_000_000,
                                 type="System.Windows.Forms.Control")
@@ -367,8 +367,7 @@ async def test_references_come_from_the_target_or_not_at_all(
 async def test_no_file_is_opened_by_a_name_of_the_target(start_target, store):  # noqa: F811
     """A debugger lists every file that the helper opens or asks for. Files with the
     names of references, and one with documentation, lie where a decompiler looks."""
-    cdb = debugger("x64")
-    if cdb is None:
+    if debugger("x64") is None:
         pytest.skip("no x64 cdb.exe (Windows SDK debuggers)")
     made = start_target("net48-x64")
     async with Program(store, made.client, pid=made.pid) as tool:
@@ -380,13 +379,8 @@ async def test_no_file_is_opened_by_a_name_of_the_target(start_target, store):  
                          for name, reg in (("NtCreateFile", "r8"), ("NtOpenFile", "r8"),
                                            ("NtQueryAttributesFile", "rcx"),
                                            ("NtQueryFullAttributesFile", "rcx")))
-        # an empty symbol path: without one, cdb asks Microsoft's server. The exports are enough
-        (store / "no symbols").mkdir()
-        proc = subprocess.Popen([str(cdb), "-sins", "-y", str(store / "no symbols"), "-G", "-p",
-                                 str(helper), "-logo", str(seen), "-c",
-                                 f"{points}.echo READY;g"], stdin=subprocess.PIPE,
-                                stdout=subprocess.DEVNULL, creationflags=0x08000000)
-        in_job(proc)
+        proc = start_debugger("x64", helper, "-logo", str(seen), "-c", f"{points}.echo READY;g",
+                              attach=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
         try:
             while "READY" not in (seen.read_text(errors="replace") if seen.exists() else ""):
                 await asyncio.sleep(0.1)

@@ -208,9 +208,11 @@ def debugger(arch: str) -> Path | None:
     return path if path.is_file() else None
 
 
-def start_debugger(arch: str, pid: int, *args: str, **popen: Any) -> subprocess.Popen:
+def start_debugger(arch: str, pid: int, *args: str, attach: bool = False,
+                   **popen: Any) -> subprocess.Popen:
     """cdb of this bitness on a process, without invading it (-pv): the process stands
-    still meanwhile and runs on afterwards. Skips the test when there is no cdb.
+    still meanwhile and runs on afterwards. With ``attach`` it is debugged, so that
+    breakpoints work, and ends with cdb. Skips the test when there is no cdb.
 
     Start cdb only through here. Without a symbol path it uses ``srv*``: it fetches
     PDB files from Microsoft, tens of megabytes, into C:\\ProgramData\\Dbg\\sym. Only
@@ -223,9 +225,10 @@ def start_debugger(arch: str, pid: int, *args: str, **popen: Any) -> subprocess.
     env = {**os.environ, "_NT_SYMBOL_PATH": "", "_NT_ALT_SYMBOL_PATH": "",
            "_NT_EXECUTABLE_IMAGE_PATH": ""}
     proc = subprocess.Popen(
-        [str(exe), "-sins", "-y", str(nothing), "-i", str(nothing), "-pv", "-p", str(pid), *args],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
-        creationflags=_CREATE_NO_WINDOW, **popen)
+        [str(exe), "-sins", "-y", str(nothing), "-i", str(nothing), "-G" if attach else "-pv",
+         "-p", str(pid), *args],
+        **{"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "env": env,
+           "creationflags": _CREATE_NO_WINDOW, **popen})
     in_job(proc)
     return proc
 

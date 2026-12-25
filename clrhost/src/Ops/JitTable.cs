@@ -74,7 +74,7 @@ internal sealed class JitTable(Session session)
             return false;
         if (_bodies.Count == MaxBodies)
         {
-            session.Reader.Miss();
+            session.Reader.Miss(Gap.Cut);
             return false;
         }
         if (!_known.Add((code.MethodDesc, code.Start)))
@@ -97,6 +97,7 @@ internal sealed class JitTable(Session session)
         {
             if (session.IsStopped)
                 return false;
+            long failures = session.Reader.Failures;
             bool isKnown = dac.TryGetMethod(method.MethodDesc, out JitMethodData data) && !session.IsStopped;
             if (isKnown)
                 method.Data = data;
@@ -104,7 +105,10 @@ internal sealed class JitTable(Session session)
             else if (method.Kind == JitKind.Ngen && !session.IsStopped)
                 method.Data = new JitMethodData(method.Image!.Address, 0, 0, false, 0);
             else
+            {
                 isWhole = false;
+                session.Reader.MissUnlessExplained(failures);
+            }
             if (!isKnown || !dac.TryGetTiers(method.MethodDesc, versions, out int count) || session.IsStopped)
                 continue;
             foreach (JitTier version in versions.AsSpan(0, count))
@@ -190,7 +194,7 @@ internal sealed class JitTable(Session session)
         }
         leftOut = _bodies.Count - count;
         if (leftOut != 0)
-            session.Reader.Miss();
+            session.Reader.Miss(Gap.Cut);
         return Convert.ToBase64String(packed);
     }
 

@@ -12,17 +12,19 @@ import asyncio
 import json
 import weakref
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, NoReturn
 
-from ....clr.errors import ClrError
+from ....caller import current_client_id
+from ....clr.errors import ClrError, quoted
 from ....clr.host import ClrHost, cut_short
 from ....config import _project_root
 from ..._artifacts import artifact_sha256, flush_index
+from .._runtime.breadcrumbs import _kind_from_ext
 from .._runtime.driver_gate import sibling_view
 from .._runtime.response import _j
 from ..mem.heap_open import Refused
 from ._common import MAX_READ, MAX_TIMEOUT_S, TOOL, Look, Page, _step
+from ._pages import Seen
 
 FOLDER = "clr/assemblies"      # below artifacts/
 LINES = 400                    # of C#, unless limit= says otherwise
@@ -74,32 +76,36 @@ HELP: dict[str, dict] = {
                    "type='App.Main+Settings')"},
 }
 
-PARAMS: dict[str, str] = {
-    "module": "dump_assembly / decompile: file or assembly name, or base '0x..' (see modules)",
-    "type": "decompile: full type name; 'Outer+Inner', 'List`1' and 'List<T>' work",
-    "token": "decompile: metadata token of a type or member, int or '0x06000001'",
-}
-
-
 # ---------------------------------------------------------- dump_assembly ----
 
 async def dump_assembly(look: Look, page: Page, *, runtime: int, module: str) -> str:
+    module = _module(look, module)
+
+    async def see() -> Seen:
+        return await _dump_assembly(look, runtime, module)
+
     if look.dump is not None and await _is_program(look.dump):
-        raise Refused(look.action, "bad_arg", f"{look.dump.name} is a file already, not a dump "
-                      "of a process", "bin_manage(action='dotnet') and decompile take it as it is")
+        raise Refused(look.action, "bad_arg", f"{quoted(look.dump.name)} is a file already, not a "
+                      "dump of a process",
+                      "bin_manage(action='dotnet') and decompile take it as it is")
+    seen = await look.seen(Page(), see, runtime=runtime, module=module)
+    return await look.answer(seen, Page(fields=page.fields))
+
+
+async def _dump_assembly(look: Look, runtime: int, module: str) -> Seen:
     folder = look.ctx.cfg.artifacts_dir().absolute() / FOLDER
-    found = await look.ask("dump_assembly", {"module": _module(look, module),
-                                             "folder": str(folder)}, runtime=runtime)
+    found = await look.ask("dump_assembly", {"module": module, "folder": str(folder)},
+                           runtime=runtime)
     made = found.data.get("row")
     if not isinstance(made, dict):
-        _nothing(look, f"{module} was not read to its end, so nothing was saved")
+        _nothing(look, f"{quoted(module)} was not read to its end, so nothing was saved")
     sha256 = str(made["sha256"])
     file = folder / f"{sha256}{Path(str(made['file'])).suffix}"
     # it is under this name in the store from now on, so it had better be true
     if await asyncio.to_thread(artifact_sha256, file) != sha256:
         raise Refused(look.action, "write_failed", f"{FOLDER}/{file.name} is not what was "
                       "written there", "a virus scanner may have taken it away")
-    flush_index(look.ctx.ledger)
+    _record(look, file, sha256, made)
 
     row = {key: made.get(key) for key in ("assembly", "module", "base", "kind", "machine",
                                           "layout", "size", "sha256")}
@@ -117,11 +123,22 @@ async def dump_assembly(look: Look, page: Page, *, runtime: int, module: str) ->
                              "it has a copy of the metadata and IL. The assembly itself is "
                              "another file, see next.original" if made.get("target_path") else
                              "this is the native image that .NET Framework made of the assembly")
-    body = look.answer([row], Page(fields=page.fields), session=found.session,
-                       runtime=found.runtime, scope="mem-read",
-                       follow_up=_after_dump(look, made, bool(row["identical"])),
-                       lacks="the file has zeros where unreadable says")
-    return _j(json.loads(body))
+    look.steps.update(_after_dump(look, made, bool(row["identical"])))
+    return Seen([row], found.runtime, "mem-read", lacks="the file has zeros where unreadable says")
+
+
+def _record(look: Look, file: Path, sha256: str, made: dict[str, Any]) -> None:
+    """In the index, so that sha256= finds it at once, and in the ledger under the
+    name of the assembly, as dump_module of file_manage does."""
+    ledger, client = look.ctx.ledger, current_client_id()
+    flush_index(ledger)
+    name = f"{made.get('assembly') or 'assembly'}{file.suffix}"       # the helper made it harmless
+    ledger.upsert_artifact(sha256, name=name, kind=_kind_from_ext(name), size=int(made["size"]),
+                           origin="dump_assembly", alias=name)
+    ledger.event(TOOL, "dump_assembly", agent_id=client,
+                 session_id=look.ctx.get_current_session_id(client) or "",
+                 artifact_sha=sha256, module=name,
+                 summary=f"{name} -> {FOLDER}/{file.name} ({made['size']} bytes)")
 
 
 def _likeness(made: dict[str, Any]) -> tuple[bool | None, list[str]]:
@@ -172,21 +189,25 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
     budget = look.ctx.cfg.mcp_max_bytes()
     if page.limit <= 0 and budget > 0:         # else the whole of it goes to an artifact
         args["max_chars"] = max(2000, budget * 6 // 10)
+    look.asked.update(module=module, type=type, token=token, runtime=runtime)
     if in_file:
         if module:
             look.warnings.append("module= does nothing here: a file is one module")
+            del look.asked["module"]
         data = await _in_file(look, args)
-        session, picked = SimpleNamespace(source="file"), None
+        source, picked = "file", None
+        whose: Any = str(look.dump)
     else:
         args["module"] = _module(look, module)
         try:
             found = await look.ask("decompile", args, runtime=runtime)
         except Refused as refusal:
             raise _advised(refusal) from None
-        data, session, picked = found.data, found.session, found.runtime
+        data, source, picked = found.data, found.session.source, found.runtime
+        whose = found.session.key
     made = data.get("row")
     if not isinstance(made, dict):
-        _nothing(look, f"{module} was not read to its end, so nothing was decompiled")
+        _nothing(look, f"{quoted(module)} was not read to its end, so nothing was decompiled")
 
     row = {key: made[key] for key in ("kind", "name", "type", "token", "module", "base", "image")
            if key in made}
@@ -205,8 +226,8 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
     first, lines, every = data.get("first_line"), data.get("lines"), data.get("all_lines")
     is_cut = text is not None and first + lines < every
     if text is None:
-        look.limits.setdefault("timeout", "the time was up before there was any text: raise "
-                               f"timeout_s ({MAX_TIMEOUT_S:g} at most), or take members one by one")
+        look.limits["timeout"] = ("the time was up before there was any text: raise timeout_s "
+                                  f"({MAX_TIMEOUT_S:g} at most), or take members one by one")
     elif first >= every:
         look.warnings.append(f"the text has {every} lines, so there is none at offset={first}")
     if data.get("is_line_cut"):
@@ -218,24 +239,42 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
         row["members"] = [_member(member) for member in data["members"][:MAX_MEMBERS]]
         row["member_count"] = data["member_count"]
 
-    again = {key: value for key, value in
-             (("pid", look.pid), ("path", _relative(look)), ("module", made.get("base")),
-              ("token", made.get("token")), ("name", look.view)) if value}
-    if not in_file:
-        again["runtime"] = runtime
-    env = json.loads(look.answer(
-        [row], Page(fields=page.fields), session=session, runtime=picked,  # type: ignore[arg-type]
-        scope="decompiler", learned=text is not None or bool(data["member_count"]),
-        totals={"lines": every, "chars": data.get("all_chars")},
-        lacks="the text lacks code" if text is not None else "there is no text",
-        follow_up={"rest": _step(TOOL, "decompile", **again, offset=first + lines)}
-        if is_cut else None))
+    if made.get("token"):
+        # the same type or member, however it was named
+        look.asked.update(type="", token=made["token"])
+        if made.get("base") and not in_file:
+            look.asked["module"] = made["base"]
+    if text is not None and (is_cut or first):
+        _compare(look, (whose, made.get("base"), made.get("token")), data["text_id"], first)
+    if is_cut:
+        look.steps["rest"] = look.repeat(offset=first + lines)
+    env = await look.envelope(Seen(
+        [row], picked, "decompiler", {"lines": every, "chars": data.get("all_chars")},
+        learned=text is not None or bool(data["member_count"]), source=source,
+        lacks="the text lacks code" if text is not None else "there is no text"),
+        Page(fields=page.fields))
     if in_file:
         env["data"]["file"] = env["data"].pop("dump")
     env["data"].update(language="C#", first_line=first, line_count=lines, text=text)
     if is_cut:
         env["summary"].update(truncated=True, next_cursor=f"offset:{first + lines}")
     return _j(env)
+
+
+def _compare(look: Look, what: Any, text_id: str, first: int) -> None:
+    """Whether this part is of the text that the part before it was of. The helper
+    makes it anew when the memory has changed, or when an assembly that it refers to
+    has been loaded since."""
+    key = (look.action, what)
+    earlier = look.pages.get(key) if first else None
+    if first and earlier is not None and earlier.totals["text_id"] != text_id:
+        look.warnings.append("this is not the text that the lines before were from: the program "
+                             "has changed since. Read it again from the start")
+        look.steps["from_start"] = look.repeat()
+    elif first and earlier is None and look.is_live:
+        look.warnings.append("no part of this text was read in the last two minutes, so it may "
+                             "not be the one that earlier lines were from")
+    look.pages.put(Seen([], totals={"text_id": text_id}, key=key))
 
 
 def _what(look: Look, type: str, token: Any) -> dict[str, Any]:
@@ -276,10 +315,10 @@ async def _in_file(look: Look, args: dict[str, Any]) -> dict[str, Any]:
             finally:
                 await host.close()
     except TimeoutError:
-        raise Refused(look.action, "deadline_exceeded", f"{file.name}: out of time",
+        raise Refused(look.action, "deadline_exceeded", f"{quoted(file.name)}: out of time",
                       _BREAKS) from None
     except ClrError as exc:
-        raise _advised(Refused(look.action, exc.kind, str(exc), exc.hint)) from None
+        raise _advised(await look.refusal(exc)) from None
     return result["data"]
 
 
@@ -316,7 +355,7 @@ async def _is_program(path: Path) -> bool:
 def _nothing(look: Look, what: str) -> NoReturn:
     """There is no answer, because reading was stopped."""
     if look.ended:
-        raise look._gone()
+        raise look.gone()
     stop = next((_NO_FILE[limit] for limit in look.limits if limit in _NO_FILE), "")
     if not stop:
         raise Refused(look.action, "read_failed", what, "; ".join(look.limits.values()))
@@ -324,10 +363,12 @@ def _nothing(look: Look, what: str) -> NoReturn:
     raise Refused(look.action, error.kind, str(error), error.hint)
 
 
-def _advised(refusal: Refused) -> Refused:
+def _advised(refusal: Exception) -> Exception:
     """The same, with what helps when the code itself is the trouble."""
+    if not isinstance(refusal, Refused):
+        return refusal                     # an error of the connection
     body = json.loads(refusal.body)
-    if body["kind"] in ("clr_helper_failed", "deadline_exceeded"):
+    if body.get("kind") in ("clr_helper_failed", "deadline_exceeded"):
         body["hint"] = _BREAKS
         refusal.body = _j(body)
     return refusal
@@ -341,11 +382,3 @@ def _names(all_: list[str]) -> list[str]:
 def _member(member: dict[str, Any]) -> str:
     size = f", {member['il_size']} bytes of IL" if member.get("il_size") is not None else ""
     return f"{member['token']} {member['kind']} {member['name']}{size}"
-
-
-def _relative(look: Look) -> str:
-    """The dump or file as path= takes it; "" for a process."""
-    if look.dump is None:
-        return ""
-    root = look.ctx.cfg.artifacts_dir().resolve()
-    return look.dump.relative_to(root).as_posix() if root in look.dump.parents else str(look.dump)

@@ -23,7 +23,7 @@ async def heap_stat(look: Look, page: Page, *, runtime: int) -> str:
                 key: value for key, value in look.options.items() if key != "min_count"})
         else:
             look.warnings.append(f"options.min_count left out {which}; the totals count them")
-    return look.answer(seen, page)
+    return await look.answer(seen, page)
 
 
 async def _heap_stat(look: Look, runtime: int) -> Seen:

@@ -99,7 +99,7 @@ internal sealed class AssemblyReferences(Func<string, MetadataFile?> load) : IAs
         }
         catch (Exception e) when (e is BadImageFormatException or ArgumentException or OverflowException)
         {
-            Log.Write($"the metadata of {Text.Cut(module.Name ?? "a module")} is damaged: {e.Message}");
+            Log.Write($"the metadata of {Text.Quote(module.Name)} is damaged: {Text.Quote(e.Message)}");
             return null;
         }
     }

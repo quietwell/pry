@@ -9,8 +9,8 @@ import asyncio
 import contextlib
 import json
 import time
-from collections.abc import Hashable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Hashable
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 KEEP_S = 120.0
@@ -28,7 +28,10 @@ class Seen:
     totals: dict[str, Any] = field(default_factory=dict)
     learned: bool | None = None       # whether it says anything; None: if there are rows
     hidden: int | None = 0            # heap_stat: types below min_count; None: not told
-    # filled in by Look.seen()
+    lacks: str = ""                   # what an incomplete answer may lack, if not the usual
+    # Gets the rows again, from a file of ours. With it only that is kept.
+    reload: Callable[[], list[dict[str, Any]]] | None = None
+    # "live", "dump" or "file"; Look.seen() knows it for a process or dump, and fills in the rest
     source: str = ""
     limits: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -51,6 +54,9 @@ class Pages:
 
     def put(self, seen: Seen) -> None:
         self._kept.pop(seen.key, None)
+        if seen.reload is not None:
+            seen = replace(seen, rows=[], learned=bool(seen.rows) if seen.learned is None
+                           else seen.learned)
         seen.size = len(json.dumps(seen.rows, default=str))
         if seen.size > MAX_SIZE:
             return

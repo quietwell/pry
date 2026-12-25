@@ -41,7 +41,7 @@ internal sealed class AssemblyCode : IDisposable
                                     or OverflowException or ArgumentException)
         {
             _reader?.Dispose();
-            throw new OpException("pe_parse", $"its metadata is damaged: {e.Message}");
+            throw new OpException("pe_parse", $"its metadata is damaged: {Text.Quote(e.Message)}");
         }
     }
 
@@ -218,11 +218,11 @@ internal sealed class AssemblyCode : IDisposable
         return member;
     }
 
-    /// <summary>What went wrong at the bottom of it: the decompiler wraps its errors.</summary>
+    /// <summary>What went wrong at the bottom of it: the decompiler wraps its errors, and names things of the target in them.</summary>
     private static string Explain(Exception e)
     {
         while (e.InnerException is not null)
             e = e.InnerException;
-        return $"{e.GetType().Name}: {e.Message}";
+        return $"{e.GetType().Name}: {Text.Quote(e.Message)}";
     }
 }

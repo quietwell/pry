@@ -15,8 +15,11 @@ namespace Pry.ClrHost.Ops;
 /// </summary>
 internal static unsafe class DeepThread
 {
-    /// <summary>The exit code when the stack was used up; pry shows the reason, which is written to stderr.</summary>
-    public const int NestedTooDeep = 3;
+    /// <summary>
+    /// The exit code when the stack was used up: that of Windows for the same (STATUS_STACK_OVERFLOW). pry takes a small
+    /// code for one from outside, after which the same call may work. The reason is written to stderr.
+    /// </summary>
+    public const int NestedTooDeep = unchecked((int)0xC00000FD);
 
     private const int WatchMs = 10;
     private const uint Reserved = 0x2000;               // MEM_RESERVE
@@ -66,7 +69,7 @@ internal static unsafe class DeepThread
             if (Volatile.Read(ref low) is var end and not 0 && Unused(end) < (nuint)(s_stack - s_limit))
             {
                 Log.Write($"the {name} went {s_limit >> 20} MB deep into something that is nested in itself, or nearly without end");
-                TerminateProcess(-1, NestedTooDeep);
+                TerminateProcess(-1, unchecked((uint)NestedTooDeep));
             }
         }
         looked.Set();

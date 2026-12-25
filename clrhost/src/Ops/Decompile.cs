@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection.Metadata;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
@@ -96,7 +97,7 @@ internal sealed class Decompile : IOp
         }
         catch (BadImageFormatException e)
         {
-            throw new OpException("pe_parse", $"its metadata is damaged: {e.Message}");
+            throw new OpException("pe_parse", $"its metadata is damaged: {Text.Quote(e.Message)}");
         }
         return new Result("", what, owner, text, isFull, members, code.Problems, code.ProblemCount,
                           references.Used.ToArray(), references.Missing.ToArray());
@@ -124,6 +125,7 @@ internal sealed class Decompile : IOp
             lines = part?.Lines,
             all_lines = part?.AllLines,
             all_chars = result.Text?.Length,
+            text_id = result.TextId,
             is_line_cut = part?.IsLineCut,
             is_full = result.IsFull,
             out_of_time = result.Text is null,
@@ -137,5 +139,10 @@ internal sealed class Decompile : IOp
 
     /// <summary>What is <c>Text</c> null for: there was no time to make it.</summary>
     private sealed record Result(string Key, Member? What, string? Owner, string? Text, bool IsFull, List<Member> Members,
-                                 List<Member> Problems, int ProblemCount, string[] Used, string[] Missing);
+                                 List<Member> Problems, int ProblemCount, string[] Used, string[] Missing)
+    {
+        /// <summary>The same for the same text only: parts that were asked for one after the other may be of two.</summary>
+        public string? TextId { get; } = Text is null ? null
+            : Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes(Text.AsSpan())).AsSpan(0, 8));
+    }
 }

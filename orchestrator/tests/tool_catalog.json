@@ -59,7 +59,12 @@
       "actions": [
         "actions",
         "close",
+        "decompile",
+        "dump_assembly",
+        "export_symbols",
         "heap_stat",
+        "jit_diff",
+        "jit_snapshot",
         "method_at",
         "modules",
         "runtimes",

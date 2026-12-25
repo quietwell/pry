@@ -19,11 +19,12 @@ from clr import _fake_host
 from clr._fake_host import CORE, gone, is_running
 from clr.test_sessions import FRAMEWORK, LOST, Client
 from pry.clr import ClrSession, sessions
+from pry.clr.errors import quoted
 from pry.config import ClrConfig, load_config
 from pry.mcp._error_class import classify
 from pry.mcp.error_maps import is_known_kind
 from pry.mcp.tools import build_server
-from pry.mcp.tools.clr import CLR_ACTIONS, _common, _pages, _text
+from pry.mcp.tools.clr import CLR_ACTIONS, _common, _pages
 from pry.mcp.tools.clr._help import CLR_ACTION_HELP
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="the helper runs on Windows only")
@@ -551,6 +552,18 @@ async def test_a_thread_without_net_frames(rig):
     assert body["coverage"]["status"] == "complete"
 
 
+async def test_a_thread_that_has_ended(rig):
+    """Another reason for no frames than native code, and never a missing one."""
+    rig.configure(results={"stack": {**RESULTS["stack"], "ended_tids": [102, 103]}})
+    body = await rig.ok("stack")
+    assert body["summary"]["ended_tids"] == [102, 103]
+    assert body["coverage"]["status"] == "complete" and "warnings" not in body
+    rig.configure(results={"stack": {"rows": [], "ended_tids": [102]}})
+    await rig.call("close", pid=7)
+    body = await rig.ok("stack", tid=102)
+    assert body["warnings"] == ["thread 102 has ended, so it has no stack any more"]
+
+
 async def test_heap_stat_asks_for_every_type(rig):
     """Else filter= would miss the small ones."""
     await rig.ok("heap_stat", options={"min_count": 10}, limit=5, filter="x")
@@ -621,8 +634,8 @@ async def test_no_dump_where_it_would_not_help(rig, why):
         rig.spoil(stop="channel" if why == "connection lost" else "timeout")
     args = {"path": rig.dump().name} if why == "a dump" else {}
     body = await rig.ok("heap_stat", **args)
-    assert list(body.get("next", {})) == {"32-bit": ["more_time"],
-                                          "connection lost": ["status"]}.get(why, [])
+    assert list(body.get("next", {})) == {
+        "complete": [], "connection lost": ["status"]}.get(why, ["more_time"])
     assert (body["coverage"]["status"] == "complete") == (why == "complete")
 
 
@@ -653,7 +666,7 @@ async def test_capabilities(rig):
                                                        "tool": "clr_manage", "name": "user"})
     rows = res.structured_content["data"]["views"]["lab.user"]["capabilities"]
     assert {row["action"]: row["reason"] for row in rows} == {
-        **dict.fromkeys(LOOKS, "gate_disabled"), "close": None, "actions": None}
+        **dict.fromkeys(CLR_ACTIONS, "gate_disabled"), "close": None, "actions": None}
 
 
 def test_registry_entries():
@@ -662,7 +675,8 @@ def test_registry_entries():
         entry = capabilities.canonical(tool, verb)
         assert entry is not None and entry.help, (tool, verb)
         assert not entry.mutating and not entry.needs_driver
-        assert entry.gate == ("clr.enabled" if tool == "clr_manage" and verb in LOOKS else None)
+        assert entry.gate == ("clr.enabled" if tool == "clr_manage"
+                              and verb not in ("close", "actions") else None)
 
 
 # --------------------------------------------- why something is missing ----
@@ -928,11 +942,11 @@ async def test_many_runtimes_do_not_flood_the_answer(rig):
 
 
 def test_quoted():
-    assert _text.quoted("a.dll") == '"a.dll"'
-    assert _text.quoted('a" b\n\u201cc') == '"a? b??c"'
-    assert _text.quoted("x" * 80) == f'"{"x" * 80}"'
-    assert _text.quoted("x" * 81) == f'"{"x" * 80}…"'
-    assert _text.quoted(None) == '"None"'
+    assert quoted("a.dll") == '"a.dll"'
+    assert quoted('a" b\n\u201cc') == '"a? b??c"'
+    assert quoted("x" * 80) == f'"{"x" * 80}"'
+    assert quoted("x" * 81) == f'"{"x" * 80}…"'
+    assert quoted(None) == '"None"'
 
 
 # ------------------------------------------------------------ bad calls --------

@@ -204,6 +204,7 @@ public sealed class AssemblyHostileTests : IDisposable
         if (got == "end")
         {
             Assert.Equal(DeepThread.NestedTooDeep, helper.ExitCode);
+            Assert.True(helper.ExitCode < 0, "pry takes a small code for one from outside, and advises to call again");
             Assert.Contains("nested in itself", helper.LastWords);
         }
         else if (got != "late")

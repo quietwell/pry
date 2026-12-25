@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import csv
+import hashlib
 import heapq
 import io
 import json
@@ -25,14 +27,17 @@ from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, NamedTuple
 
+from ....clr.errors import quoted
+from ..._artifacts import flush_index, note_artifact
 from ..._envelope import _filter_rows
 from ..._envelope.paging import unknown_filter_warning
 from ..context import Context
 from ..mem.heap_open import Refused
-from ._common import MAX_READ, TIMEOUT_S, TOOL, Look, Page, _options, _step
+from ._common import MAX_READ, TOOL, Look, Page, _step
+from ._pages import Seen
+from ._text import named, version_of
 
 _KINDS = ("jit", "r2r", "ngen")            # as jit_map numbers them
 _NGEN = 2
@@ -43,14 +48,8 @@ _TIERS = {1: "minopt", 2: "optimized", 3: "tier0", 4: "tier1", 5: "r2r", 6: "osr
 _SAME_TIERS = 4
 
 _WHERE = "pid | path | sha256"
-_NGEN_LIMIT = "ngen_not_listed"
-
-PARAMS: dict[str, str] = {
-    "ngen": "jit_snapshot, export_symbols: list the methods of these NGEN images too: parts of "
-            "module names, or ['*'] for all. Only .NET Framework has such images",
-    "before": "jit_diff: id of the earlier jit_snapshot",
-    "after": "jit_diff: id of the later one; without it the process or dump is looked at now",
-}
+# Limits that are only about names and tiers once all code is listed.
+_OF_NAMES = {"unreadable_memory", "unreadable_metadata", "inconsistent_data"}
 
 HELP: dict[str, dict] = {
     "jit_snapshot": {
@@ -65,8 +64,8 @@ HELP: dict[str, dict] = {
                      "Framework) contains all its methods, used or not: such images are "
                      "left out and counted in ngen_not_listed; ngen= adds them. Methods that "
                      "the runtime implements in C++ are not compiled code and not listed. "
-                     "Every page is a new snapshot, so use filter= instead of paging. The newest "
-                     "32 are kept",
+                     "The next pages of a list are read from its snapshot. The newest 32 are "
+                     "kept, 256 MB at most",
         "key_args": _WHERE + ", ngen, filter, limit, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='jit_snapshot', pid=4321, filter={'module': 'app.dll'})"},
@@ -295,7 +294,7 @@ class _Store:
         path = self.folder / f"{name}.jit"
         if not self.NAME.fullmatch(name) or not path.is_file():
             there = [file.path.stem for file in self._files()[:8]]
-            raise Refused(action, "artifact_missing", f"there is no snapshot {name[:64]!r}",
+            raise Refused(action, "artifact_missing", f"there is no snapshot {quoted(name)}",
                           f"the newest ones: {', '.join(there)}" if there else
                           "clr_manage(action='jit_snapshot', pid=...) makes one")
         try:
@@ -374,14 +373,17 @@ def _other_process(a: dict[str, Any], b: dict[str, Any]) -> str:
 def _other_runtime(a: dict[str, Any], b: dict[str, Any]) -> str:
     one, two = a["runtime"], b["runtime"]
     if any(one.get(key) != two.get(key) for key in ("base", "flavor", "version")):
-        return (f"they are of two .NET runtimes, {one.get('version')} at {one.get('base')} and "
-                f"{two.get('version')} at {two.get('base')}")
+        return (f"they are of two .NET runtimes, {version_of(one)} at {one.get('base')} and "
+                f"{version_of(two)} at {two.get('base')}")
     return ""
 
 
 # ------------------------------------------------------------------- taking one ----
 
 def _parts(action: str, ngen: Any) -> list[str]:
+    if isinstance(ngen, str) and ngen.lstrip()[:1] == "[":        # a list as JSON text
+        with contextlib.suppress(ValueError):
+            ngen = json.loads(ngen)
     parts = [ngen] if isinstance(ngen, str) and ngen else list(ngen or ()) \
         if isinstance(ngen, (list, tuple, type(None), str)) else [None]
     if len(parts) > 64 or not all(isinstance(part, str) and 0 < len(part) <= 200
@@ -408,11 +410,26 @@ async def _look_at_code(look: Look, runtime: int, ngen: list[str]) -> tuple[Snap
 
     taken, packed = await asyncio.to_thread(build)
     if data["left_out"]:
-        look.limits["too_large"] = (f"{data['left_out']} pieces of code did not fit into the "
-                                    "answer: name fewer images in ngen=")
-    if taken.is_complete and "unreadable_memory" in look.limits:
+        look.limits["row_cap"] = (f"the answer is full: {data['left_out']} pieces of code did not "
+                                  "fit" + (". Name fewer images in ngen=" if ngen else ""))
+        if ngen:
+            look.steps["without_ngen"] = look.repeat(ngen=[])
+    shared = sorted(str(row.get("name")) for row in data["modules"]
+                    if row.get("image") == "composite")
+    if shared:
+        look.limits["composite_not_listed"] = (
+            f"the machine code of {len(shared)} module(s) lies in an image that they share, "
+            f"which cannot be listed: {named(shared)}")
+    if not taken.is_complete and not look.limits:
+        look.limits["inconsistent_data"] = ("what the runtime says about its code did not add up: "
+                                            "call again")
+    unread = look.limits.keys() & _OF_NAMES if taken.is_complete else set()
+    if unread:
         # the code is all there: what is missing are names and tiers
-        look.limits.pop("unreadable_memory")
+        for limit in unread:
+            del look.limits[limit]
+        if not ngen and look.is_live:
+            look.steps["again"] = look.repeat()
         nameless = sum(method.name is None for method in taken.methods)
         look.limits["names_missing"] = (
             f"all code is listed, but of {nameless} method(s) the name could not be read, or a "
@@ -435,18 +452,21 @@ async def jit_snapshot(look: Look, page: Page, *, runtime: int, ngen: Any = None
     """One row per piece of code, by address. The snapshot is stored even if it is not
     complete; a diff knows what that means."""
     parts = _parts(look.action, ngen)
+
+    async def see() -> Seen:
+        return await _jit_snapshot(look, runtime, parts)
+
+    return await look.answer(await look.seen(page, see, runtime=runtime, ngen=parts), page,
+                             default_limit=32)
+
+
+async def _jit_snapshot(look: Look, runtime: int, parts: list[str]) -> Seen:
     taken, packed, found = await _look_at_code(look, runtime, parts)
-    steps: dict[str, Any] = {}
-    if look.limits:
-        steps = look.by_dump(found.runtime)
-        if steps and parts:
-            steps[look.action]["args"]["ngen"] = parts
     left = _not_listed(taken)
     if left:
-        look.limits[_NGEN_LIMIT] = (
+        look.limits["ngen_not_listed"] = (
             f"the methods of {len(left)} NGEN image(s) are not listed, all of which are compiled: "
-            f"{', '.join(left[:6])}{', ...' if len(left) > 6 else ''}. Pass ngen=['*'] or some "
-            "of the names")
+            f"{named(left)}. Pass ngen=['*'] or some of the names")
     store = _Store(look.ctx)
     if taken.bodies:
         def save() -> list[str]:
@@ -456,28 +476,20 @@ async def jit_snapshot(look: Look, page: Page, *, runtime: int, ngen: Any = None
 
         earlier = await asyncio.to_thread(save)
         if earlier:
-            steps["jit_diff"] = _step(TOOL, "jit_diff", before=earlier[0], after=taken.id)
+            look.steps["jit_diff"] = _step(TOOL, "jit_diff", before=earlier[0], after=taken.id)
         elif look.is_live and not look.ended:
-            steps["jit_diff"] = _step(TOOL, "jit_diff", before=taken.id, pid=look.pid,
-                                      name=look.view)
+            look.steps["jit_diff"] = _step(TOOL, "jit_diff", before=taken.id, pid=look.pid,
+                                           name=look.view)
     kinds = Counter(body.kind for body in taken.bodies)
     totals = {"snapshot": taken.id or None, "methods": len(taken.methods),
               **{kind: kinds[number] for number, kind in enumerate(_KINDS)},
               "ngen_not_listed": len(left)}
-    return await asyncio.to_thread(lambda: look.answer(
-        taken.rows(), page, session=found.session, runtime=found.runtime, totals=totals,
-        follow_up=steps, default_limit=32, lacks="a method that is not listed may be compiled"))
+    return Seen(await asyncio.to_thread(taken.rows), found.runtime, totals=totals,
+                lacks="a method that is not listed may be compiled",
+                reload=(lambda: store.load(look.action, taken.id).rows()) if taken.id else None)
 
 
 # --------------------------------------------------------------------- comparing ----
-
-def stored_look(ctx: Context, action: str, *, timeout_s: float = TIMEOUT_S,
-                options: Any = None) -> Look:
-    """A look at files only: for ``jit_diff`` with both ids, which needs no target.
-    :meth:`Look.at` would refuse the call."""
-    return Look(ctx, action, time.monotonic() + (timeout_s if timeout_s > 0 else TIMEOUT_S),
-                _options(action, options))
-
 
 async def jit_diff(look: Look, page: Page, *, runtime: int, before: str = "",
                    after: str = "") -> str:
@@ -485,26 +497,27 @@ async def jit_diff(look: Look, page: Page, *, runtime: int, before: str = "",
     if not before:
         raise Refused(look.action, "bad_arg", "pass before=, the id of a jit_snapshot",
                       "and after= with a later one, or pid= to compare with the process now")
-    has_target = look.dump is not None or look.client is not None
-    if not after and not has_target:
+    if not after and not look.is_live and look.dump is None:
         raise Refused(look.action, "bad_arg", "pass after=, the id of a later jit_snapshot, or "
                       "pid= / path= to compare with the process or dump as it is now")
+
+    async def see() -> Seen:
+        return await _jit_diff(look, runtime, str(before), str(after))
+
+    return await look.answer(await look.seen(page, see, in_files=bool(after), runtime=runtime,
+                                             before=str(before), after=str(after)), page)
+
+
+async def _jit_diff(look: Look, runtime: int, before: str, after: str) -> Seen:
     store = _Store(look.ctx)
-    old = await asyncio.to_thread(store.load, look.action, str(before))
-    session: Any
-    steps: dict[str, Any] = {}
+    old = await asyncio.to_thread(store.load, look.action, before)
     if after:
-        new = await asyncio.to_thread(store.load, look.action, str(after))
+        new = await asyncio.to_thread(store.load, look.action, after)
         if look.pid and look.pid != new.about["pid"]:
             raise Refused(look.action, "bad_arg", f"the snapshots are of pid {new.about['pid']}, "
                           f"not of {look.pid}", "leave out pid=, or leave out after=")
-        session = SimpleNamespace(source=new.about["source"])
     else:
-        new, session = await _now(look, runtime, old, store)
-        if not new.is_complete:
-            steps = look.by_dump(new.about["runtime"])
-            if steps:
-                steps[look.action]["args"]["before"] = old.id
+        new = await _now(look, runtime, old, store)
     why = _other_process(old.about, new.about)
     if why:
         raise Refused(look.action, "bad_arg", f"{old.id} and {new.id or 'now'} cannot be "
@@ -527,35 +540,35 @@ async def jit_diff(look: Look, page: Page, *, runtime: int, before: str = "",
         look.warnings.append(f"the code in {len(left)} NGEN image(s) is not compared: it was "
                              "ready before the program started")
 
-    def compare() -> str:
-        diff = _Diff(old, new)
-        if diff.skips_ngen:
-            look.warnings.append("the two list different NGEN images, so the code in such "
-                                 "images is not compared")
-        totals = {"before": old.id, "after": new.id or None,
-                  "seconds": seconds,
-                  **{change: diff.counts[change] for change in _CHANGES}, "same": diff.same}
-        # that nothing has changed is an answer, too, once something was compared
-        return look.answer(diff.rows, page, session=session, runtime=new.about["runtime"],
-                           learned=bool(diff.rows or diff.same), totals=totals, follow_up=steps,
-                           lacks="methods may be missing, and maybe_* rows prove nothing")
+    diff = await asyncio.to_thread(_Diff, old, new)
+    if diff.skips_ngen:
+        look.warnings.append("the two list different NGEN images, so the code in such "
+                             "images is not compared")
+    totals = {"before": old.id, "after": new.id or None, "seconds": seconds,
+              **{change: diff.counts[change] for change in _CHANGES}, "same": diff.same}
 
-    return await asyncio.to_thread(compare)
+    def reload() -> list[dict[str, Any]]:
+        return _Diff(store.load(look.action, old.id), store.load(look.action, new.id)).rows
+
+    # that nothing has changed is an answer, too, once something was compared
+    return Seen(diff.rows, new.about["runtime"], totals=totals, source=new.about["source"],
+                learned=bool(diff.rows or diff.same), reload=reload if new.id else None,
+                lacks="methods may be missing, and maybe_* rows prove nothing")
 
 
-async def _now(look: Look, runtime: int, old: Snapshot, store: _Store) -> tuple[Snapshot, Any]:
+async def _now(look: Look, runtime: int, old: Snapshot, store: _Store) -> Snapshot:
     """A new snapshot of the same runtime, with the same images as the old one."""
     if runtime == -1:
         session = await look.open()
         base = old.about["runtime"].get("base")
         same = [row["index"] for row in session.runtimes if row.get("base") == base]
         runtime = same[0] if same else -1
-    new, packed, found = await _look_at_code(look, runtime, list(old.about["ngen"]))
+    new, packed, _ = await _look_at_code(look, runtime, list(old.about["ngen"]))
     if new.bodies and not _other_process(old.about, new.about):
         new.id = await asyncio.to_thread(store.save, new.about, packed)
-    look.limits.pop("unreadable_memory", None)         # after_incomplete says what it means
-    look.limits.pop("names_missing", None)             # and names decide nothing here
-    return new, found.session
+    if look.limits.pop("names_missing", None):         # names decide nothing here
+        look.steps.pop("again", None)
+    return new
 
 
 _CHANGES = ("new", "moved", "added", "gone", "maybe_new", "maybe_added", "maybe_gone",
@@ -673,6 +686,7 @@ def _is_same_module(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 _PER_READ = 5000                 # pieces of code in one question
 _MAX_EXPORT = 128 << 20          # bytes of code
+_MANY_BYTES = 2 << 30            # of all exports, from which on the answer mentions them
 _CSV = ("address", "size", "part", "symbol", "image", "file_offset", "compilation", "tier",
         "current", "type", "method", "signature", "module", "token")
 
@@ -705,17 +719,27 @@ class Part(NamedTuple):
 async def export_symbols(look: Look, page: Page, *, runtime: int, ngen: Any = None) -> str:
     """One row per file that was written. The filter chooses the methods."""
     parts = _parts(look.action, ngen)
+
+    async def see() -> Seen:
+        return await _export_symbols(look, page.filter, runtime, parts)
+
+    # another page is no reason for another export
+    seen = await look.seen(page, see, runtime=runtime, ngen=parts, filter=page.filter)
+    return await look.answer(seen, Page(page.limit, page.offset, page.fields, "", page.summary))
+
+
+async def _export_symbols(look: Look, wanted: Any, runtime: int, parts: list[str]) -> Seen:
     taken, _, found = await _look_at_code(look, runtime, parts)
-    has_holes = "unreadable_memory" in look.limits
+    known = dict(look.limits)
 
     def choose() -> list[dict[str, Any]]:
         rows = taken.rows()
-        wrong = unknown_filter_warning(rows, page.filter)
+        wrong = unknown_filter_warning(rows, wanted)
         if wrong:
             raise Refused(look.action, "bad_arg", wrong[0])
         descs = {body.start: taken.methods[body.method].desc for body in taken.bodies}
         return [{**row, "desc": descs[row["native_start"]]}
-                for row in _filter_rows(rows, page.filter)]
+                for row in _filter_rows(rows, wanted)]
 
     chosen = await asyncio.to_thread(choose)
     size = sum(row["native_size"] + row["cold_size"] for row in chosen)
@@ -727,8 +751,8 @@ async def export_symbols(look: Look, page: Page, *, runtime: int, ngen: Any = No
         raise Refused(look.action, "not_found", "no compiled method matches the filter",
                       "clr_manage(action='jit_snapshot', filter=...) shows what there is")
     code = await _read_code(look, found, chosen)
-    if not has_holes:                  # what could not be read since is told by the count
-        look.limits.pop("unreadable_memory", None)
+    for limit in _OF_NAMES - known.keys():     # what could not be read since is told by the count
+        look.limits.pop(limit, None)
     missing = len(chosen) - len(code)
     if missing:
         look.limits["code_not_read"] = (
@@ -743,21 +767,33 @@ async def export_symbols(look: Look, page: Page, *, runtime: int, ngen: Any = No
     folder = Path(look.ctx.cfg.artifacts_dir()) / "clr" / "exports" / name
     files = await asyncio.to_thread(_write_export, folder, code, x64) if code else []
     images = [row["path"] for row in files if row["format"] == "pe"]
-    steps = look.by_dump(found.runtime) if look.limits else {}
-    if steps:
-        steps[look.action]["args"].update({"ngen": parts} if parts else {},
-                                          **({"filter": page.filter} if page.filter else {}))
     if images:
-        steps["ida"] = _step("ida_manage", "open", path=images[0], name=name)
-        steps["ghidra"] = _step("ghidra_manage", "open", path=images[0], name=name)
-        steps["ghidra_functions"] = _step(
+        flush_index(look.ctx.ledger)
+        look.steps["ida"] = _step("ida_manage", "open", path=images[0], name=name)
+        look.steps["ghidra"] = _step("ghidra_manage", "open", path=images[0], name=name)
+        look.steps["ghidra_functions"] = _step(
             "ghidra_manage", "exec_ghidra_script", name=name,
             args_json=json.dumps({"source": _GHIDRA_FUNCTIONS}))
+        count, taken_up = await asyncio.to_thread(_taken_up, folder.parent)
+        if taken_up > _MANY_BYTES:
+            look.warnings.append(f"{count} exports take up {taken_up / (1 << 30):.1f} GB below "
+                                 "artifacts/clr/exports. They are never deleted by themselves, "
+                                 "because work of IDA and Ghidra can lie beside them")
     totals = {"exported": len(code), "matched": len(chosen),
               "code_bytes": sum(len(hot) + len(cold) for _, hot, cold in code)}
-    return look.answer(files, Page(page.limit, page.offset, page.fields, "", page.summary),
-                       session=found.session, runtime=found.runtime, totals=totals,
-                       follow_up=steps, lacks="methods are missing in the files")
+    return Seen(files, found.runtime, totals=totals, lacks="methods are missing in the files")
+
+
+def _taken_up(folder: Path) -> tuple[int, int]:
+    """How many exports there are, and the bytes of all that lies in them."""
+    count = size = 0
+    with contextlib.suppress(OSError):
+        for export in os.scandir(folder):
+            if export.is_dir(follow_symlinks=False):
+                count += 1
+                for file in os.scandir(export):
+                    size += file.stat(follow_symlinks=False).st_size
+    return count, size
 
 
 async def _read_code(look: Look, found: Any, rows: list[dict[str, Any]]
@@ -815,7 +851,8 @@ def _write_export(folder: Path, code: list[tuple[dict[str, Any], bytes, bytes]],
             files.append({"path": f"clr/exports/{folder.name}/{name}", "format": "pe",
                           "base": hex(image.base), "first": hex(group[0].address),
                           "last": hex(max(part.address + len(part.code) for part in group) - 1),
-                          "symbols": len(group), "bytes": len(image.data)})
+                          "symbols": len(group), "bytes": len(image.data),
+                          "sha256": hashlib.sha256(image.data).hexdigest()})
             for part in group:
                 row = part.row
                 table.writerow(map(cell, (
@@ -827,8 +864,11 @@ def _write_export(folder: Path, code: list[tuple[dict[str, Any], bytes, bytes]],
         (work / "symbols.csv").write_bytes(data)
         files.append({"path": f"clr/exports/{folder.name}/symbols.csv", "format": "csv",
                       "base": None, "first": hex(parts[0].address),
-                      "last": files[-1]["last"], "symbols": len(parts), "bytes": len(data)})
+                      "last": files[-1]["last"], "symbols": len(parts), "bytes": len(data),
+                      "sha256": hashlib.sha256(data).hexdigest()})
         os.replace(work, folder)
+        for file in files:             # so that sha256= finds them at once
+            note_artifact(folder / Path(file["path"]).name, file["sha256"])
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return files

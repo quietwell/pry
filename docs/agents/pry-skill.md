@@ -360,6 +360,16 @@ Debug, emulate, and binary analysis:
   file), `method_at` (JIT code address → method: `memory_manage` and native
   debuggers have no name for such code), `threads`, `stack` and `heap_stat`
   (objects and bytes per type).
+  Its code: `decompile` shows a type or member as C#, from memory or from a
+  .NET file under `artifacts/`; `dump_assembly` saves a loaded assembly,
+  also one that never was a file. `jit_snapshot` lists every compiled method
+  with address and size, `jit_diff` what was compiled, moved or freed since,
+  and `export_symbols` writes that code with its names as a file for
+  `ida_manage` and `ghidra_manage` (`next` has the calls; for functions in
+  Ghidra make the second one, too). On .NET Framework the methods of NGEN
+  images are left out, and coverage is `partial`, until you pass
+  `ngen=['*']`. These verbs write under `artifacts/clr` on the orchestrator's
+  PC, and nothing on the target.
   `consistency: "live"` means the process ran on while it was read: a stack
   is right where `stable` is true, and counts are of no single moment. For
   exact answers inspect a dump. `in_memory: null` means that it cannot be told
@@ -370,7 +380,9 @@ Debug, emulate, and binary analysis:
   each thread for a moment; the other verbs only read. A `partial` answer
   says why, and `next` has the call for each reason. The pages of one list
   come from one look, kept for two minutes. `min_count` of `heap_stat` hides
-  rare types: leave it out when you look for one.
+  rare types: leave it out when you look for one. `kind` in a row says why a
+  type is null although nothing is missing: `dynamic` (made at run time) or
+  `unloaded`; an `ended` thread is gone.
   `dac_missing` and `dac_untrusted` are about Microsoft's debugging DLL for
   that .NET build, not about the target's program. `clr_unsupported` with the
   hint to call again means that the program is still starting. `truncated:
@@ -657,6 +669,17 @@ clr_manage(action='method_at', pid=4321, address='0x7ff9a1b2c3d4')
 clr_manage(action='heap_stat', pid=4321, filter='MyApp.')
 clr_manage(action='modules', pid=4321)                       # base and size for the next call
 bin_manage(action='dotnet', pid=4321, address='<base>', size=<size>, category='types')
+clr_manage(action='decompile', pid=4321, module='MyApp.dll', type='MyApp.License')
+clr_manage(action='dump_assembly', pid=4321, module='Plugin.dll')   # → sha256 for bin_manage
+```
+
+Which code does one action of the program compile? Take a snapshot, trigger the
+action, compare:
+
+```
+clr_manage(action='jit_snapshot', pid=4321, limit=1)         # → summary.snapshot
+clr_manage(action='jit_diff', pid=4321, before='<snapshot>', filter='MyApp.')
+clr_manage(action='export_symbols', pid=4321, filter={'module': 'MyApp.dll'})   # → next.ida
 ```
 
 A live answer shows a moving target. For an exact one, take a dump and pass it

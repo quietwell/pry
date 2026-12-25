@@ -21,7 +21,7 @@ async def method_at(look: Look, page: Page, *, runtime: int, address: Any,
     async def see() -> Seen:
         return await _method_at(look, runtime, wanted)
 
-    return look.answer(
+    return await look.answer(
         await look.seen(page, see, runtime=runtime, addresses=wanted),
         Page(page.limit or len(wanted), page.offset, page.fields, page.filter, page.summary))
 

@@ -18,16 +18,16 @@ class ClrError(Exception):
         self.hint = hint
 
 
-def quoted(text: Any) -> str:
+def quoted(text: Any, most: int = _MAX_QUOTED) -> str:
     """Text of a target for a sentence of ours: in quotation marks that it cannot
     close, on one line, and not long. An agent follows our sentences, and a
     hostile program chooses its own names."""
-    clean = "".join("?" if char in _QUOTES or _is_control(char) else char
-                    for char in str(text)[:_MAX_QUOTED + 1])
-    return f'"{clean[:_MAX_QUOTED]}{"…" if len(clean) > _MAX_QUOTED else ""}"'
+    clean = "".join("?" if char in _QUOTES or is_control(char) else char
+                    for char in str(text)[:most + 1])
+    return f'"{clean[:most]}{"…" if len(clean) > most else ""}"'
 
 
-def _is_control(char: str) -> bool:
+def is_control(char: str) -> bool:
     # C*: control, format (it can turn the direction of the text), private;
     # Zl and Zp: line and paragraph separator
     kind = unicodedata.category(char)

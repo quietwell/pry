@@ -1096,6 +1096,26 @@ _bulk([
     Capability(tool="clr_manage", action="heap_stat", domain="dotnet",
                object="heap", gate="clr.enabled",
                help="object count and bytes per type on the .NET heap"),
+    Capability(tool="clr_manage", action="dump_assembly", domain="dotnet",
+               object="module", gate="clr.enabled",
+               help="save a loaded assembly as a file under artifacts/, "
+                    "in-memory ones included"),
+    Capability(tool="clr_manage", action="decompile", domain="dotnet",
+               object="method", gate="clr.enabled",
+               help="a type or member as C#, from a process, a dump or a "
+                    ".NET file under artifacts/"),
+    Capability(tool="clr_manage", action="jit_snapshot", domain="dotnet",
+               object="method", gate="clr.enabled",
+               help="all compiled .NET methods with address and size, kept "
+                    "for jit_diff"),
+    Capability(tool="clr_manage", action="jit_diff", domain="dotnet",
+               object="method", gate="clr.enabled",
+               help="what was compiled, moved or freed between two "
+                    "snapshots; with after= no process is needed"),
+    Capability(tool="clr_manage", action="export_symbols", domain="dotnet",
+               object="method", gate="clr.enabled",
+               help="compiled .NET code with method names as files for IDA "
+                    "and Ghidra"),
     Capability(tool="clr_manage", action="close", domain="dotnet",
                object="runtime", views=_NO_VIEW,
                help="end the orchestrator-side helper of a process, "

@@ -31,7 +31,7 @@ from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
 )
 from ._local_client import LocalClient
 from .test_clr_real import helpers, write_dump
-from .test_jit_rig import Verbs, changes, items
+from ._jit_rig import Verbs, changes, items
 
 HELPERS = BUILD.parent
 ON_DEMAND = "CompiledOnRequest"
@@ -46,8 +46,9 @@ pytestmark = [
 
 @pytest.fixture(autouse=True)
 def long_answers(monkeypatch):
-    """One page is enough: another one would be another snapshot."""
+    """All rows in one answer, and in the answer itself."""
     monkeypatch.setenv("PRY_MCP_MAX_ITEMS", "100000")
+    monkeypatch.setenv("PRY_MCP_MAX_BYTES", "-1")
 
 
 @pytest.fixture(scope="module")

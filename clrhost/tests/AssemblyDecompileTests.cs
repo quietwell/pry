@@ -83,14 +83,17 @@ public sealed class AssemblyDecompileTests : IDisposable
     [Fact]
     public void A_text_comes_in_parts()
     {
-        string path = Write("a.bin", Sample(out _, out _));
-        string whole = Ok(new { file = path, type = "N.T" }).GetProperty("text").GetString()!;
+        string path = Write("a.bin", Sample(out int add, out _));
+        JsonElement all = Ok(new { file = path, type = "N.T" });
+        string whole = all.GetProperty("text").GetString()!;
+        Assert.NotEqual(all.GetProperty("text_id").GetString(), Ok(new { file = path, token = add }).GetProperty("text_id").GetString());
 
         string joined = "";
         for (int line = 0; joined.Length < whole.Length;)
         {
             JsonElement part = Ok(new { file = path, type = "N.T", first_line = line, max_lines = 3 });
             Assert.Equal(line, part.GetProperty("first_line").GetInt32());
+            Assert.Equal(all.GetProperty("text_id").GetString(), part.GetProperty("text_id").GetString());
             joined += part.GetProperty("text").GetString();
             line += part.GetProperty("lines").GetInt32();
         }

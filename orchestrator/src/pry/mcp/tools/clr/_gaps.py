@@ -47,7 +47,11 @@ _LACKS = {
     "heap_stat": "objects are missing, so the counts are too low",
 }
 # limits of the list, or of the names in it; what was counted is right
-_OF_THE_LIST = {"row_cap", "min_count", "max_frames"}
+_OF_THE_LIST = {"row_cap", "min_count", "max_frames", "ngen_not_listed"}
+_OF_THE_NAMES = {"unreadable_metadata", "names_missing"}
+# the same call may give more a moment later
+AGAIN = {"unreadable_memory", "unreadable_metadata", "gc_running", "inconsistent_data",
+         "runtimes_incomplete", "code_not_read"}
 
 
 def gaps_of(result: dict[str, Any]) -> dict[str, int]:
@@ -60,13 +64,17 @@ def gaps_of(result: dict[str, Any]) -> dict[str, int]:
     return {reason: found[reason] for reason in REASONS if found.get(reason)}
 
 
-def lacks(action: str, limits: dict[str, str]) -> str:
-    """What the answer may lack, in a few words."""
+def lacks(action: str, limits: dict[str, str], usual: str = "") -> str:
+    """What the answer may lack, in a few words. ``usual``: if the verb is none of
+    the above."""
     parts = []
-    if limits.keys() - _OF_THE_LIST - {"unreadable_metadata"}:
-        parts.append(_LACKS[action])
-    if "unreadable_metadata" in limits:
+    # without its metadata a module has no names; other verbs lack more than that
+    if limits.keys() - _OF_THE_LIST - (_OF_THE_NAMES if not usual else {"names_missing"}):
+        parts.append(usual or _LACKS[action])
+    if limits.keys() & _OF_THE_NAMES:
         parts.append("names may be null")
+    if "ngen_not_listed" in limits:
+        parts.append("the code of NGEN images is not listed")
     if "max_frames" in limits:
         parts.append("stacks go on")
     if limits.keys() & {"row_cap", "min_count"}:

@@ -13,7 +13,7 @@ such a build that is not pry's own was traced to its package by comparing SHA-25
 |---|---|---|
 | `pry-clrhost.dll`, `pry-clrhost.deps.json`, `pry-clrhost.runtimeconfig.json` | pry | MIT; `LICENSE` |
 | `pry-clrhost.exe` | The start program of .NET, `Microsoft.NETCore.App.Host.win-x64` or `.win-x86` 10.0.16, with the name of the helper written into it | See section 1 |
-| The 20 DLLs listed in section 2 | NuGet packages | MIT |
+| The 21 DLLs listed in section 2 | NuGet packages | MIT |
 | All other DLLs: 183 for x64, 182 for x86 | The .NET runtime, `Microsoft.NETCore.App.Runtime.win-x64` or `.win-x86` 10.0.16 | MIT; section 1 |
 
 ## Microsoft's debugging DLLs
@@ -66,15 +66,40 @@ The runtime contains third-party code. Its notices are in section 3.
 
 ## 2. NuGet packages
 
-Each package says "© Microsoft Corporation. All rights reserved." and is under the MIT licence: 19 of them
-name it (`MIT` in the package's description) without bringing its text;
-`System.Security.Cryptography.ProtectedData` brings the text as `LICENSE.TXT`, the same as in section 1.
-`Microsoft.Diagnostics.Runtime` (ClrMD) is the one the helper is built on. The others are there because it
-depends on them.
+All of them are under the MIT licence. 20 name it (`MIT` in the package's description) without bringing its
+text; `System.Security.Cryptography.ProtectedData` brings the text as `LICENSE.TXT`, the same as in section 1.
+
+`Microsoft.Diagnostics.Runtime` (ClrMD) is the one the helper is built on. It and the others below, except for
+`ICSharpCode.Decompiler`, say "© Microsoft Corporation. All rights reserved." Those others are there because
+ClrMD depends on them.
+
+`ICSharpCode.Decompiler` is the decompiler of ILSpy. Its authors are the "ILSpy Contributors", and it says
+"Copyright 2011-2026 AlphaSierraPapa". Its licence:
+
+```text
+Copyright 2011-2026 AlphaSierraPapa
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this
+software and associated documentation files (the "Software"), to deal in the Software
+without restriction, including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or
+substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
 
 | File | Package | Source |
 |---|---|---|
 | `Microsoft.Diagnostics.Runtime.dll` | Microsoft.Diagnostics.Runtime 4.2.751201 | <https://github.com/Microsoft/clrmd> |
+| `ICSharpCode.Decompiler.dll` | ICSharpCode.Decompiler 11.2.0.10050 | <https://github.com/icsharpcode/ILSpy> |
 | `Azure.Core.dll` | Azure.Core 1.53.0 | <https://github.com/Azure/azure-sdk-for-net> |
 | `Azure.Identity.dll` | Azure.Identity 1.21.0 | <https://github.com/Azure/azure-sdk-for-net> |
 | `Microsoft.Bcl.AsyncInterfaces.dll` | Microsoft.Bcl.AsyncInterfaces 10.0.3 | <https://github.com/dotnet/dotnet> |
