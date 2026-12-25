@@ -1,0 +1,10 @@
+<Project>
+  <!-- This file also keeps the helper's settings one folder up away from the fixture. -->
+  <PropertyGroup>
+    <FixtureVariant Condition="'$(FixtureVariant)' == ''">net10-x64</FixtureVariant>
+    <FixtureBuildRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', '..', 'build', 'clrhost'))</FixtureBuildRoot>
+    <!-- One folder per variant, so that all of them can be built at the same time. -->
+    <BaseIntermediateOutputPath>$(FixtureBuildRoot)obj\fixture\$(FixtureVariant)\</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(BaseIntermediateOutputPath)bin\</BaseOutputPath>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The .NET 10 variants of the test fixture. scripts/build_clr_fixture.ps1 builds them;
+       it passes FixtureVariant and FixturePayload. The .NET Framework variants use csc.exe. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <!-- A program without a console, so that no window can open or stay behind. -->
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>pry-clr-fixture</AssemblyName>
+    <RootNamespace>Pry.Fixture</RootNamespace>
+    <Version>1.2.3</Version>
+    <!-- C# 5, as for the compiler inside Windows. Nullable references need C# 8. -->
+    <LangVersion>5</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <RuntimeIdentifier Condition="$(FixtureVariant.Contains('x64'))">win-x64</RuntimeIdentifier>
+    <RuntimeIdentifier Condition="$(FixtureVariant.Contains('x86'))">win-x86</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+  <PropertyGroup Condition="$(FixtureVariant.Contains('single'))">
+    <PublishSingleFile>true</PublishSingleFile>
+  </PropertyGroup>
+  <PropertyGroup Condition="$(FixtureVariant.Contains('winforms'))">
+    <UseWindowsForms>true</UseWindowsForms>
+    <DefineConstants>$(DefineConstants);WINFORMS</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="$(FixturePayload)" LogicalName="payload" />
+  </ItemGroup>
+</Project>
