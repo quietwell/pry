@@ -1417,7 +1417,8 @@ def _managed(img) -> dict | None:
     except _net.PeError as exc:
         return {"problem": str(exc)}
     return {**out, **{key: found for key, found in (
-        ("problems", net.problems), ("notes", net.notes)) if found}}
+        ("problems", net.problems + net.limits), ("notes", net.notes))
+        if found}}
 
 
 def _section_holes(img, salvage: dict | None) -> dict | None:
@@ -1456,10 +1457,23 @@ class _Member(dict):
     people write them, so that 'Type.Method' does not look like a method
     that does not exist. The row itself stays as it is."""
 
+    __slots__ = ()
+
     def __str__(self) -> str:
         name = self.get("name") or self.get("method")
         whole = f"\n{self['type']}.{name}" if name and self.get("type") else ""
         return dict.__repr__(self) + whole
+
+
+def _json_object(spec: Any) -> Any:
+    """A filter by column that arrived as JSON text -> the object. As plain
+    text it would be searched for in the rows and never found."""
+    if isinstance(spec, str) and spec.lstrip().startswith("{"):
+        try:
+            return json.loads(spec) or spec      # {} is a text to look for
+        except (ValueError, RecursionError):
+            pass
+    return spec
 
 
 def _dotnet(img, category: str, list_kw: dict, salvage: dict | None) -> dict:
@@ -1473,9 +1487,12 @@ def _dotnet(img, category: str, list_kw: dict, salvage: dict | None) -> dict:
         return {"ok": False, "kind": "bad_arg",
                 "error": f"dotnet: unknown category={category!r}",
                 "hint": "category= " + " | ".join(_net.CATEGORIES)}
+    list_kw = {**list_kw, "filter": _json_object(list_kw["filter"])}
     cut: list[tuple[str, str]] = []
     try:
         net = _net.parse(img)
+        # not needed any more, and up to 200 MB in a file made for it
+        img.pdata, img.imports, img.exports = [], [], []
         kind = net.kind if net else "none"
         if category == "summary":
             out = net.summary() if net else {"kind": kind}
@@ -1486,14 +1503,22 @@ def _dotnet(img, category: str, list_kw: dict, salvage: dict | None) -> dict:
             found = net.listing(category) if net else _net.Listing([], 0)
             rows = found.rows
             if category in ("methods", "pinvoke") and list_kw["filter"]:
-                rows = [_Member(r) for r in rows]
+                for i, row in enumerate(rows):   # in place: not twice as many
+                    rows[i] = _Member(row)
             out = _list_envelope(
                 rows, kind="dotnet", **list_kw,
                 extras={"category": category, "image_kind": kind})
             if found.truncated:
-                cut.append(("row_cap", f"only the first {len(found.rows)} of "
-                            f"{found.total} rows are listed and searched by "
-                            "filter="))
+                least = "" if found.counted else "at least "
+                full = len(rows) >= _net.MAX_LISTED and found.counted
+                cut.append(("row_cap" if full else "work_budget",
+                            f"only the first {len(rows)} of {least}"
+                            f"{found.total} entries are listed, counted in "
+                            "item_total and searched by filter="
+                            + ("" if full else ": reading stopped at the "
+                               "limit of work and memory for one call")
+                            + (", so how many there are is not known"
+                               if least else "")))
             if found.bad_rows:
                 cut.append(("bad_metadata", f"{found.bad_rows} row(s) are "
                             "damaged or incomplete; `problem` says why"))
@@ -1503,6 +1528,8 @@ def _dotnet(img, category: str, list_kw: dict, salvage: dict | None) -> dict:
                     warn(out, why)
                 else:
                     cut.append(("no_metadata", why))
+        if net and net.limits:
+            cut.append(("table_cap", "; ".join(net.limits)))
         for note in net.notes if net else ():
             warn(out, note)
     except _net.PeError as exc:

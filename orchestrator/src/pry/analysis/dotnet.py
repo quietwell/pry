@@ -7,17 +7,23 @@ Nothing from the file is ever run or loaded.
 
 Every byte is untrusted. Offsets are checked against the stream they point
 into, counts are capped, reference chains are followed to a fixed depth, and
-each image has a budget of work, so crafted input ends in :class:`PeError`
-instead of a long loop. A damaged structure raises. A single table row that
+each image has a budget of work, so crafted input ends early instead of in a
+long loop. A damaged structure raises :class:`PeError`. A single table row that
 points nowhere, or in a circle, does not take the other rows with it: a
 listing keeps the row, with the reason in its ``problem`` column, and counts
 it in ``bad_rows``.
+
+Memory is bounded too, because the process has other work. The source is never
+copied, a table that must be known before the first row is read to MAX_WHOLE
+rows, and a listing ends when source and results reach MAX_MEMORY.
 """
 
 from __future__ import annotations
 
 import hashlib
 import struct
+import sys
+from array import array
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
@@ -31,7 +37,10 @@ MAX_STREAMS = 64
 MAX_STREAM_NAME = 32         # the terminating zero included (II.24.2.2)
 MAX_VERSION = 256
 MAX_ROWS = 0xFFFFFF          # a token has 24 bits for the row
-MAX_LISTED = 1 << 19         # rows one listing returns
+MAX_LISTED = 1 << 19         # rows one listing returns; below MAX_WHOLE
+MAX_WHOLE = 1_000_000        # rows read of a table before the first answer;
+                             # the largest real file has 49,000 types
+MAX_MEMORY = 400 << 20       # source and results of one call, in bytes
 MAX_TEXT = 1024              # characters in one name, signature or string
 MAX_NESTING = 64             # Outer+Inner+...
 MAX_SIG_DEPTH = 32
@@ -43,6 +52,9 @@ MAX_MARKERS = 64
 # chain of enclosing types _STEP.
 _NODE = 8
 _STEP = 32
+# Memory, about: a row with its short texts, and a cached text besides itself.
+_ROW = 640
+_CACHED = 150
 
 # IMAGE_COR20_HEADER: cb, version, then RVA and size of the metadata, flags,
 # entry point, and six more directories
@@ -68,6 +80,8 @@ T_EVENTPTR, T_EVENT, T_PROPERTYPTR, T_PROPERTY = 0x13, 0x14, 0x16, 0x17
 T_MODULEREF, T_TYPESPEC, T_IMPLMAP = 0x1A, 0x1B, 0x1C
 T_ASSEMBLY, T_ASSEMBLYREF, T_FILE = 0x20, 0x23, 0x26
 T_EXPORTEDTYPE, T_RESOURCE, T_NESTED = 0x27, 0x28, 0x29
+_WHOLE_TABLES = {T_TYPEDEF: "types", T_METHOD: "methods",
+                 T_METHODPTR: "method pointers", T_NESTED: "nested types"}
 _TABLES = 0x2D               # tables 0x00 to 0x2C are known
 
 # coded index -> (tag bits, table for each tag; -1 = the tag is not used)
@@ -167,6 +181,14 @@ _CONVENTIONS = {0: "", 0x100: "winapi", 0x200: "cdecl", 0x300: "stdcall",
                 0x400: "thiscall", 0x500: "fastcall"}
 
 
+# What can be wrong with the type that encloses another one.
+(_ITSELF, _MISSING, _TWO, _DEEP, _UNREAD) = range(1, 6)
+_FAULTS = ("", "nested in itself", "nested in a type that does not exist",
+           "nested in two types", f"nested more than {MAX_NESTING} deep",
+           f"nested in a type that is not known, as only {MAX_WHOLE} rows "
+           "were read")
+
+
 # ---------------------------------------------------------------------------
 # What kind of file is it
 # ---------------------------------------------------------------------------
@@ -213,8 +235,8 @@ def _classify(img: PeImage) -> tuple[str, tuple[int, ...], int]:
     return ("single_file" if bundle else "apphost"), (), bundle
 
 
-def _slice(img: PeImage, rva: int, size: int, what: str) -> bytes:
-    """*size* bytes at *rva*, all of them present in the source."""
+def _offset(img: PeImage, rva: int, size: int, what: str) -> int:
+    """Where in the source *rva* is. All *size* bytes from there are."""
     off = img.rva_to_off(rva)
     end = len(img.data)
     if off is not None and img.layout == "file":
@@ -225,6 +247,11 @@ def _slice(img: PeImage, rva: int, size: int, what: str) -> bytes:
     if off is None or size > end - off:
         raise PeError("truncated", f"{what}: {size} bytes at RVA {rva:#x} are "
                                    "not in the image")
+    return off
+
+
+def _slice(img: PeImage, rva: int, size: int, what: str) -> bytes:
+    off = _offset(img, rva, size, what)
     return img.data[off:off + size]
 
 
@@ -267,10 +294,11 @@ class Listing:
     rows: list[dict[str, Any]]
     total: int               # entries in the image; more than rows when cut
     bad_rows: int = 0        # rows with a ``problem``
+    counted: bool = True     # False: there may be more entries than total
 
     @property
     def truncated(self) -> bool:
-        return self.total > len(self.rows)
+        return self.total > len(self.rows) or not self.counted
 
 
 @dataclass
@@ -289,6 +317,11 @@ class DotnetImage:
     def notes(self) -> list[str]:
         """What is odd about the metadata but does not hide anything."""
         return self.meta.notes if self.meta else []
+
+    @property
+    def limits(self) -> list[str]:
+        """Tables that were too long to read whole."""
+        return self.meta.limits if self.meta else []
 
     # ----------------------------------------------------------- summary --
     def summary(self) -> dict[str, Any]:
@@ -365,7 +398,7 @@ class DotnetImage:
             return {**out, "file": md.string(md.row(T_FILE, rid)[1])}
         if table != T_METHOD:
             raise PeError("bad_metadata", f"{out['token']} is not a method")
-        return {**out, "method": f"{md.type_name(md.method_owner(rid))}."
+        return {**out, "method": f"{md.owner_name(rid)}."
                                  f"{md.string(md.row(T_METHOD, rid)[3])}"}
 
     # ------------------------------------------------------------ listings --
@@ -420,7 +453,7 @@ class DotnetImage:
 
         def row(rid: int, r: tuple) -> dict[str, Any]:
             name = md.string(r[3])
-            return {"name": name, "type": md.type_name(md.method_owner(rid)),
+            return {"name": name, "type": md.owner_name(rid),
                     "signature": md.method_signature(name, r[4]),
                     "rva": r[0], "code": _method_code(r[0], r[1], r[2]),
                     "flags": _words(_MEMBER_ACCESS[r[2] & 7], r[2],
@@ -437,7 +470,7 @@ class DotnetImage:
                 raise PeError("bad_metadata", "the row is not for a method")
             return {"token": f"0x{T_METHOD:02x}{member:06x}",
                     "method": md.string(md.row(T_METHOD, member)[3]),
-                    "type": md.type_name(md.method_owner(member)),
+                    "type": md.owner_name(member),
                     "dll": md.string(md.row(T_MODULEREF, r[3])[0]),
                     "entry_point": md.string(r[2]),
                     "convention": _CONVENTIONS.get(r[0] & 0x700, "?"),
@@ -449,9 +482,9 @@ class DotnetImage:
     def _list_resources(self, md: "Metadata") -> Listing:
         base, limit = self.cor[7], self.cor[8]
         try:
-            stored = _slice(self.img, base, limit, "resources")
+            start = _offset(self.img, base, limit, "resources")
         except PeError:
-            stored = b""                  # every row then says it is outside
+            start = limit = 0             # every row then says it is outside
 
         def row(rid: int, r: tuple) -> dict[str, Any]:
             out: dict[str, Any] = {
@@ -466,11 +499,11 @@ class DotnetImage:
                     else (6, "assembly")
                 return {**out, "stored_in":
                         f"{kind} {md.string(md.row(table, at)[column])}"}
-            if r[0] + 4 > len(stored):
+            if r[0] + 4 > limit:
                 raise PeError("truncated", f"offset {r[0]:#x} is outside the "
                                            "resources directory")
-            size = struct.unpack_from("<I", stored, r[0])[0]
-            if size > len(stored) - r[0] - 4:
+            size = struct.unpack_from("<I", self.img.data, start + r[0])[0]
+            if size > limit - r[0] - 4:
                 raise PeError("truncated", f"{size} bytes do not fit into the "
                                            "resources directory")
             return {**out, "stored_in": "image", "rva": base + r[0] + 4,
@@ -499,11 +532,16 @@ class DotnetImage:
         if major >= 2:
             cur.unpack("<QQQQQ")          # deps.json, runtimeconfig, flags
         out = []
+        room = _room(self.img.data)
         for _ in range(count):
             offset, size = cur.unpack("<QQ")
             packed = cur.unpack("<Q")[0] if major >= 6 else 0
             kind = cur.unpack("<B")[0]
             name = cur.text()
+            room -= _ROW + sys.getsizeof(name)
+            if room < 0:
+                raise PeError("overflow", f"the list of {count} bundled files "
+                                          "takes more memory than one call may")
             if offset + (packed or size) > len(self.img.data):
                 raise PeError("truncated", f"bundled file {name[:80]!r} ends "
                                            "behind the end of the source")
@@ -543,7 +581,8 @@ def parse(img: PeImage) -> DotnetImage | None:
         return None
     out = DotnetImage(img=img, kind=kind, cor=cor, bundle_offset=bundle)
     if cor:
-        out.meta = Metadata(_slice(img, cor[3], cor[4], "metadata"))
+        out.meta = Metadata(img.data, _offset(img, cor[3], cor[4], "metadata"),
+                            cor[4])
     return out
 
 
@@ -554,6 +593,11 @@ def parse(img: PeImage) -> DotnetImage | None:
 def clip(text: str) -> str:
     """At most MAX_TEXT characters; a cut text ends in an ellipsis."""
     return text if len(text) <= MAX_TEXT else text[:MAX_TEXT - 1] + "\u2026"
+
+
+def _room(source: bytes) -> int:
+    """Bytes that results may take beside *source*."""
+    return max(MAX_MEMORY - len(source), MAX_MEMORY // 4)
 
 
 def _is_clipped(value: Any) -> bool:
@@ -595,29 +639,32 @@ class Metadata:
     """Metadata root, heaps and tables. Rows are numbered from 1, as in
     tokens. Every accessor raises PeError for a reference that is wrong."""
 
-    def __init__(self, md: bytes) -> None:
-        self.md = md
+    def __init__(self, data: bytes, start: int, size: int) -> None:
+        self.md = data                    # all of the source: a slice would
+        self.start, self.size = start, size       # be a second copy of it
         self.notes: list[str] = []
+        self.limits: list[str] = []
         self.refill()
-        self._strings: dict[int, str] = {}
-        self._names: dict[int, str] = {}          # TypeDef row -> full name
-        self._refs: dict[int, str] = {}           # TypeRef row -> full name
-        # TypeSpec row -> text, and the doubt that belongs to it
-        self._specs: dict[int, tuple[str, str]] = {}
-        self._nesting: dict[int, int] | None = None
-        self._broken: dict[int, tuple[int, str]] = {}
+        self._outer: array | None = None
         #: Set when a name was given that is not the whole name. Whoever asks
         #: for names clears it first.
         self.doubt = ""
-        self._starts: dict[int, list[int]] = {}
+        self._starts: dict[int, array] = {}
+        self._slots: array | None = None
         self._read_root()
         self._read_tables()
 
     # ------------------------------------------------------------- budget --
     def refill(self) -> None:
-        """A fresh budget. In 5600 real files no listing needed more than 27
-        million units, nor more than 6 per byte of metadata."""
-        self._budget = min(4_000_000 + 24 * len(self.md), 64_000_000)
+        """A fresh budget and empty caches. In 5600 real files no listing
+        needed more than 27 million units, nor more than 6 per byte."""
+        self._budget = min(4_000_000 + 24 * self.size, 64_000_000)
+        self._memory = _room(self.md)
+        self._strings: dict[int, str] = {}
+        self._names: dict[int, str] = {}          # TypeDef row -> full name
+        self._refs: dict[int, str] = {}           # TypeRef row -> full name
+        # TypeSpec row -> text, and the doubt that belongs to it
+        self._specs: dict[int, tuple[str, str]] = {}
 
     def spend(self, units: int) -> None:
         self._budget -= units
@@ -626,9 +673,29 @@ class Metadata:
                              "text than its size allows for; it was made to "
                              "be slow to read")
 
+    def keep(self, size: int, text: str = "") -> None:
+        """Charge memory that stays taken until the answer is out."""
+        self._memory -= size + sys.getsizeof(text)
+        if self._memory < 0:
+            raise _Exhausted("overflow", "the answer takes more memory than "
+                                         "one call may")
+
+    def _whole(self, table: int) -> int:
+        """How many rows of *table* to read before the first answer."""
+        rows = self.counts[table]
+        if rows > MAX_WHOLE:
+            text = (f"only the first {MAX_WHOLE} of {rows} rows of table "
+                    f"{table:#04x} ({_WHOLE_TABLES[table]}) were read: a type "
+                    "that is not known because of that is left out of the "
+                    "names, and `problem` says so")
+            if text not in self.limits:
+                self.limits.append(text)
+        return min(rows, MAX_WHOLE)
+
     # ---------------------------------------------------- root and streams --
     def _read_root(self) -> None:
-        md = self.md
+        # everything but the streams, with room to spare
+        md = self.md[self.start:self.start + min(self.size, 4096)]
         if md[:4] != b"BSJB":
             raise PeError("bad_metadata", "the metadata does not start with "
                                           "its signature BSJB")
@@ -667,7 +734,7 @@ class Metadata:
             raise PeError("bad_metadata", "two table streams, #~ and #-")
         last_end, last_name = 0, ""
         for name, (offset, size) in sorted(used.items(), key=lambda s: s[1]):
-            if size > len(md) or offset > len(md) - size:
+            if size > self.size or offset > self.size - size:
                 raise PeError("truncated",
                               f"stream {name} ends behind the metadata")
             if size and offset < last_end:
@@ -678,9 +745,9 @@ class Metadata:
         self._used = used
 
     def _heap(self, name: str) -> tuple[int, int]:
-        """Start and end of a heap in the metadata; (0, 0) when missing."""
+        """Start and end of a heap in the source; the same when missing."""
         offset, size = self._used.get(name, (0, 0))
-        return offset, offset + size
+        return self.start + offset, self.start + offset + size
 
     # -------------------------------------------------------------- tables --
     def _read_tables(self) -> None:
@@ -760,23 +827,30 @@ class Metadata:
     def collect(self, table: int,
                 build: Callable[[int, tuple], dict[str, Any]]) -> Listing:
         """One dict per row of *table*. A row *build* cannot resolve, or not
-        completely, stays in the list and says why."""
+        completely, stays in the list and says why. The list ends early when
+        the budget is used up."""
         out = Listing([], self.counts[table])
         for rid, r in enumerate(self.rows(table, MAX_LISTED), 1):
-            self.spend(_NODE)
             row: dict[str, Any] = {"token": f"0x{table:02x}{rid:06x}"}
             self.doubt = ""
             try:
-                row.update(build(rid, r))
-                if self.doubt:
-                    row["problem"] = self.doubt
-                if any(map(_is_clipped, row.values())):
-                    row["truncated"] = True
+                self.spend(_NODE)
+                self.keep(_ROW)
+                try:
+                    row.update(build(rid, r))
+                    if self.doubt:
+                        row["problem"] = self.doubt
+                    if any(map(_is_clipped, row.values())):
+                        row["truncated"] = True
+                except _Exhausted:
+                    raise
+                except PeError as exc:
+                    row["problem"] = str(exc)
+                if "problem" in row:
+                    self.keep(0, row["problem"])
+                    out.bad_rows += 1
             except _Exhausted:
-                raise
-            except PeError as exc:
-                row["problem"] = str(exc)
-            out.bad_rows += "problem" in row
+                break
             out.rows.append(row)
         return out
 
@@ -799,6 +873,7 @@ class Metadata:
             text = clip(self.md[pos:nul if nul >= 0 else stop].decode(
                 "utf-8", "replace"))
             self.spend(len(text) + 1)
+            self.keep(_CACHED, text)
             self._strings[index] = text
         return text
 
@@ -824,7 +899,7 @@ class Metadata:
         return value & (0x7F, 0x3FFF, 0, 0x1FFFFFFF)[size - 1], pos + size
 
     def _blob(self, index: int) -> tuple[int, int]:
-        """Start and end of an entry of #Blob in the metadata."""
+        """Start and end of an entry of #Blob in the source."""
         start, end = self._heap("#Blob")
         if not index:
             return start, start
@@ -849,17 +924,27 @@ class Metadata:
         return key.hex()
 
     def user_strings(self) -> Listing:
-        """#US: the string literals in the code."""
+        """#US: the string literals in the code. Only reading an entry tells
+        where the next one is, so counting them is work too: when the budget
+        is used up, the rows so far stay and the count is a lower limit."""
         start, end = self._heap("#US")
         out = Listing([], 0)
         pos = start + 1                   # entry 0 is empty
         while pos < end:
             at = pos - start
             try:
+                self.spend(_NODE)
                 size, pos = self._packed(pos, end)
                 if size > end - pos:
                     raise PeError("truncated", f"{size} bytes do not fit "
                                                "into #US")
+                if size:                  # else padding at the end
+                    if len(out.rows) < MAX_LISTED:
+                        out.rows.append(self._user_string(at, pos, size))
+                    out.total += 1
+            except _Exhausted:
+                out.counted = False
+                break
             except PeError as exc:        # where the next one starts is lost
                 out.rows.append({
                     "token": f"0x70{at:06x}",
@@ -867,80 +952,112 @@ class Metadata:
                 out.total += 1
                 out.bad_rows = 1
                 break
-            if size:                      # else padding at the end
-                out.total += 1
-            if size and len(out.rows) < MAX_LISTED:
-                # UTF-16, then one byte that says whether it needs care
-                text = self.md[pos:pos + min(size & ~1, MAX_TEXT * 2 + 2)]\
-                    .decode("utf-16-le", "replace")
-                self.spend(_NODE + len(text))
-                row = {"token": f"0x70{at:06x}", "value": clip(text),
-                       "length": size // 2}
-                if _is_clipped(row["value"]):
-                    row["truncated"] = True
-                out.rows.append(row)
             pos += size
         return out
 
+    def _user_string(self, at: int, pos: int, size: int) -> dict[str, Any]:
+        # UTF-16, then one byte that says whether it needs care
+        text = self.md[pos:pos + min(size & ~1, MAX_TEXT * 2 + 2)].decode(
+            "utf-16-le", "replace")
+        self.spend(len(text))
+        self.keep(_ROW // 2, text)
+        row = {"token": f"0x70{at:06x}", "value": clip(text),
+               "length": size // 2}
+        if _is_clipped(row["value"]):
+            row["truncated"] = True
+        return row
+
     # --------------------------------------------------------------- types --
-    def nesting(self) -> dict[int, int]:
-        """Nested TypeDef row -> enclosing TypeDef row, without the links
-        that cannot be true. A type that lost its link, and every type inside
-        it, is in ``_broken`` with the row it began with and what is wrong."""
-        if self._nesting is not None:
-            return self._nesting
+    def nesting(self) -> array:
+        """For each of the first MAX_WHOLE types the row of the type that
+        encloses it, 0 for none. A link that cannot be true is left out. The
+        type that lost it, and every type inside it, has an entry in _fault,
+        and in _origin the row it began with."""
+        if self._outer is not None:
+            return self._outer
         types = self.counts[T_TYPEDEF]
-        outer: dict[int, int] = {}
-        broken = self._broken
+        known = self._whole(T_TYPEDEF)
+        links = self._whole(T_NESTED)
+        self._unread = known < types or links < self.counts[T_NESTED]
+        # arrays: as dicts they would take ten times the memory
+        outer = self._outer = array("I", bytes(4 * (known + 1)))
+        origin = self._origin = array("I", bytes(4 * (known + 1)))
+        fault = self._fault = bytearray(known + 1)
         nobody = 0
-        for inner, enclosing in self.rows(T_NESTED):
+        for inner, enclosing in self.rows(T_NESTED, links):
             if not 0 < inner <= types:
                 nobody += 1
+            elif inner > known:
+                pass                      # _why_incomplete finds it
             elif not 0 < enclosing <= types:
-                broken[inner] = (inner, "nested in a type that does not exist")
-            elif outer.setdefault(inner, enclosing) != enclosing:
-                broken[inner] = (inner, "nested in two types")
+                fault[inner], origin[inner] = _MISSING, inner
+            elif outer[inner] and outer[inner] != enclosing:
+                fault[inner], origin[inner] = _TWO, inner
+            else:
+                outer[inner] = enclosing
         if nobody:
             self.notes.append(f"{nobody} NestedClass row(s) are for types "
                               "that do not exist")
-        for rid in broken:
-            outer.pop(rid, None)
-        depth: dict[int, int] = {}        # finished types: each is walked once
-        for rid in list(outer):
-            path: dict[int, None] = {}
+        for rid in range(1, known + 1):
+            if fault[rid]:
+                outer[rid] = 0
+        # How deep a type is nested. Each is walked once.
+        todo, on_path = 0xFF, 0xFE
+        depth = bytearray([todo]) * (known + 1)
+        for rid in range(1, known + 1):
+            path = array("I")
             at = rid
-            while at in outer and at not in depth and at not in path:
-                path[at] = None
+            while at <= known and outer[at] and depth[at] == todo:
+                depth[at] = on_path
+                path.append(at)
                 at = outer[at]
-            if at in path:                # the way back to it is the circle
-                why = (at, "nested in itself")
-                while at in outer:
-                    broken[at] = why
-                    at = outer.pop(at)
+            if at <= known and depth[at] == on_path:
+                first = at                # the way back to it is the circle
+                while outer[at]:
+                    fault[at], origin[at] = _ITSELF, first
+                    after = outer[at]
+                    outer[at] = 0
+                    at = after
             for at in reversed(path):
-                around = outer.get(at, 0)
-                level = depth.get(around, 0) + 1 if around else 0
-                if level >= MAX_NESTING:
-                    broken[at] = (at, f"nested more than {MAX_NESTING} deep")
-                    del outer[at]
-                    level = 0
-                elif around in broken:
-                    broken[at] = broken[around]
+                around, level = outer[at], 0
+                if around:
+                    level = 1
+                    if around <= known and depth[around] < on_path:
+                        level += depth[around]
+                    if level >= MAX_NESTING:
+                        fault[at], origin[at] = _DEEP, at
+                        outer[at] = level = 0
+                    else:
+                        fault[at], origin[at] = self._why_incomplete(around)
                 depth[at] = level
-        self._nesting = outer
         return outer
+
+    def _why_incomplete(self, rid: int) -> tuple[int, int]:
+        """What is wrong with the types around a type, and the row where it
+        begins; (0, 0) when its whole name is known."""
+        assert self._outer is not None
+        known = len(self._outer) - 1
+        if rid <= known and (self._fault[rid] or self._outer[rid]):
+            return self._fault[rid], self._origin[rid]
+        # Without a link, but its flags say that it is nested: in a table
+        # that was not read to its end, the link may be in the rest.
+        if self._unread and self.row(T_TYPEDEF, rid)[0] & 7 > 1:
+            return _UNREAD, rid
+        return 0, 0
 
     def type_name(self, rid: int) -> str:
         """``Namespace.Outer+Inner`` of a TypeDef row. For a type whose
         enclosing types are not known it begins where they are missing, and
         ``doubt`` says so."""
-        nesting = self.nesting()
-        if rid in self._broken and not self.doubt:
-            at, why = self._broken[rid]
-            self.doubt = (f"type 0x02{at:06x} is {why}: names leave out what "
-                          "encloses it")
-        return self._full_name(rid, self._names, lambda r: (
-            self.row(T_TYPEDEF, r)[1:3], nesting.get(r)))
+        outer = self.nesting()
+        name = self._full_name(rid, self._names, lambda r: (
+            self.row(T_TYPEDEF, r)[1:3],
+            outer[r] or None if r < len(outer) else None))
+        why, at = self._why_incomplete(rid)
+        if why and not self.doubt:
+            self.doubt = (f"type 0x02{at:06x} is {_FAULTS[why]}: names leave "
+                          "out what encloses it")
+        return name
 
     def _ref_name(self, rid: int) -> str:
         """The same for a TypeRef row."""
@@ -973,8 +1090,10 @@ class Metadata:
             chain.append((at, text))
             at = outer
         for r, text in reversed(chain):
-            prefix = cache[r] = clip(prefix + text)
+            prefix = clip(prefix + text)
             self.spend(len(prefix))
+            self.keep(_CACHED, prefix)
+            cache[r] = prefix
             prefix += "+"
         return cache[rid]
 
@@ -992,21 +1111,24 @@ class Metadata:
             before, self.doubt = self.doubt, ""
             pos, end = self._blob(self.row(T_TYPESPEC, rid)[0])
             known = self._type(pos, end, depth + 1)[0], self.doubt
+            self.keep(2 * _CACHED + sys.getsizeof(known[1]), known[0])
             self._specs[rid] = known
             self.doubt = before
         self.doubt = self.doubt or known[1]
         return known[0]
 
-    def starts(self, table: int) -> list[int]:
-        """First row of *table* (Method or Field) for every type, one more
-        entry at the end. Type n owns ``[starts[n - 1], starts[n])``."""
+    def starts(self, table: int) -> array:
+        """First row of *table* (Method or Field) for each of the first
+        MAX_WHOLE types, and one more entry: where the last of them ends.
+        Type n owns ``[starts[n - 1], starts[n])``."""
         out = self._starts.get(table)
         if out is None:
             column = 4 if table == T_FIELD else 5
             pointers = T_FIELDPTR if table == T_FIELD else T_METHODPTR
             end = (self.counts[pointers] or self.counts[table]) + 1
-            out, low = [], 1
-            for r in self.rows(T_TYPEDEF):
+            known = self._whole(T_TYPEDEF)
+            out, low = array("I"), 1
+            for r in self.rows(T_TYPEDEF, known + 1):
                 first = r[column]
                 # 0 and "one behind the last" are both written for "none"
                 if first > end or 0 < first < low:
@@ -1014,32 +1136,53 @@ class Metadata:
                                   "claims rows that belong to other types")
                 low = first or low
                 out.append(low)
-            out.append(end)
+            if len(out) == known:
+                out.append(end)
             self._starts[table] = out
         return out
 
-    def method_owner(self, rid: int) -> int:
-        """The TypeDef row a method belongs to."""
-        if self.counts[T_METHODPTR]:
-            rid = self._method_slots().get(rid, 0)
+    def owner_name(self, rid: int) -> str:
+        """The name of the type a method belongs to; "" and ``doubt`` when
+        the tables were not read that far."""
         starts = self.starts(T_METHOD)
-        owner = bisect_right(starts, rid, 0, len(starts) - 1)
+        types = len(starts) - 1
+        unread = types < self.counts[T_TYPEDEF] and rid >= starts[types]
+        if self.counts[T_METHODPTR]:
+            slots = self._method_slots()
+            slot = slots[rid] if rid < len(slots) else 0
+            unread = rid >= len(slots) \
+                or not slot and self.counts[T_METHODPTR] > MAX_WHOLE \
+                or types < self.counts[T_TYPEDEF] and slot >= starts[types]
+            rid = slot
+        if unread:
+            self.doubt = self.doubt or (
+                "the type of the method is not known, as only "
+                f"{MAX_WHOLE} rows were read")
+            return ""
+        owner = bisect_right(starts, rid, 0, types)
         if not owner or not rid:
             raise PeError("bad_metadata", "the method belongs to no type")
-        return owner
+        return self.type_name(owner)
 
-    def _method_slots(self) -> dict[int, int]:
-        """Method row -> row of the MethodPtr table (in a ``#-`` stream)."""
-        slots = getattr(self, "_slots", None)
-        if slots is None:
-            slots = self._slots = {
-                r[0]: i for i, r in enumerate(self.rows(T_METHODPTR), 1)}
-        return slots
+    def _method_slots(self) -> array:
+        """Method row -> row of the MethodPtr table (in a ``#-`` stream), for
+        the first MAX_WHOLE of both; 0 = in none."""
+        if self._slots is None:
+            known = self._whole(T_METHOD)
+            slots = self._slots = array("I", bytes(4 * (known + 1)))
+            for i, (rid,) in enumerate(
+                    self.rows(T_METHODPTR, self._whole(T_METHODPTR)), 1):
+                if rid <= known:
+                    slots[rid] = i
+            slots[0] = 0
+        return self._slots
 
     # ---------------------------------------------------------- signatures --
     def method_signature(self, name: str, index: int) -> str:
         pos, end = self._blob(index)
-        return self._method(name, pos, end, 0)[0]
+        text = self._method(name, pos, end, 0)[0]
+        self.keep(0, text)
+        return text
 
     def _method(self, name: str, pos: int, end: int,
                 depth: int) -> tuple[str, int]:
@@ -1058,11 +1201,12 @@ class Metadata:
                 out.append("...")         # the variable part starts here
                 pos += 1
             text, pos = self._type(pos, end, depth + 1)
-            out.append(text)
             self.spend(len(text))
-            length += len(text) + 2
-            if length > MAX_TEXT and not depth:
-                break                     # nothing after it would be shown
+            if length <= MAX_TEXT:        # nothing after it would be shown
+                out.append(text)
+                length += len(text) + 2
+            elif not depth:
+                break                     # nor is its end of interest
         if convention & 0x0F == 5:
             out.append("...")
         return clip(f"{returns} {name}({', '.join(out)})"), pos
@@ -1092,10 +1236,13 @@ class Metadata:
             text, pos = self._type(pos, end, depth + 1)
             count, pos = self._packed(pos, end)
             args: list[str] = []
+            length = 0
             for _ in range(count):
                 arg, pos = self._type(pos, end, depth + 1)
-                args.append(arg)
                 self.spend(len(arg))
+                if length <= MAX_TEXT:    # the rest would not be shown
+                    args.append(arg)
+                    length += len(arg)
             return clip(f"{text}<{', '.join(args)}>"), pos
         if kind == 0x14:                              # array with a shape
             text, pos = self._type(pos, end, depth + 1)
@@ -1125,15 +1272,12 @@ class Metadata:
     def target_framework(self) -> str | None:
         """The assembly's TargetFrameworkAttribute, None when it has none."""
         parent = 1 << 5 | _CODED["HasCustomAttribute"][1].index(T_ASSEMBLY)
-        checked: dict[int, bool] = {}
         for owner, constructor, value in self.rows(T_CUSTOMATTRIBUTE):
             if owner != parent:
                 continue
-            if constructor not in checked:
-                self.spend(_NODE)
-                checked[constructor] = self._attribute_name(constructor) == \
-                    "System.Runtime.Versioning.TargetFrameworkAttribute"
-            if checked[constructor]:
+            self.spend(4 * _STEP)         # an assembly has a few dozen
+            if self._attribute_name(constructor) == \
+                    "System.Runtime.Versioning.TargetFrameworkAttribute":
                 pos, end = self._blob(value)
                 if self.md[pos:min(end, pos + 2)] != b"\x01\x00":
                     raise PeError("bad_metadata", "damaged attribute value")
@@ -1147,7 +1291,7 @@ class Metadata:
     def _attribute_name(self, constructor: int) -> str:
         table, rid = self.decode("CustomAttributeType", constructor)
         if table == T_METHOD:
-            return self.type_name(self.method_owner(rid))
+            return self.owner_name(rid)
         table, rid = self.decode("MemberRefParent",
                                  self.row(T_MEMBERREF, rid)[0])
         if table == T_TYPEDEF:
@@ -1156,4 +1300,4 @@ class Metadata:
 
 
 class _Exhausted(PeError):
-    """The work budget is used up: ends a listing, not just one row."""
+    """The budget is used up: ends a listing, not just one row."""

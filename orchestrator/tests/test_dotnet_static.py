@@ -784,6 +784,172 @@ def test_long_nesting(count, link, marked):
         assert whole[-1]["name"] == "+".join(f"T{i}" for i in range(64))
 
 
+def _beyond(monkeypatch, limit: int, change=lambda m: None):
+    """The sample, read with a small limit for tables that are read whole."""
+    m = sample()
+    change(m)
+    monkeypatch.setattr(dotnet, "MAX_WHOLE", limit)
+    return load(dotnet_pe(m.build()))
+
+
+def test_types_behind_the_limit(monkeypatch):
+    """Of 8 types 3 are read. Inner, type 4, may be nested in anything: its
+    flags say that it is nested. The other types are not affected."""
+    assert dotnet.MAX_LISTED <= dotnet.MAX_WHOLE     # so all listed are read
+    net = _beyond(monkeypatch, 3)
+    got = []
+    for i in range(1, 9):
+        net.meta.doubt = ""
+        got.append((net.meta.type_name(i), "not known" in net.meta.doubt))
+    assert got == [
+        ("<Module>", False), ("App.Program", False), ("App.Outer", False),
+        ("Inner", True), ("App.Color", False), ("App.Point", False),
+        ("App.Done", False), ("App.IThing", False)]
+    assert "3 of 8 rows" in net.limits[0] and "types" in net.limits[0]
+    # method 5 belongs to type 3; whose the later ones are is not known
+    methods = net.listing("methods").rows
+    assert [r["type"] for r in methods] == ["App.Program"] * 4 + \
+        ["App.Outer"] + [""] * 4
+    assert ["problem" in r for r in methods] == \
+        [False] * 3 + [True, False] + [True] * 4       # 4 takes an Inner
+    assert methods[8]["signature"] == "System.Void Do()"
+    beep, = net.listing("pinvoke").rows
+    assert beep["type"] == "App.Program" and "problem" not in beep
+
+
+def test_nested_rows_behind_the_limit(monkeypatch):
+    """All 13 types are read, but only the first 13 of 36 links."""
+    def change(m: Meta) -> None:
+        for i in range(9, 13):           # types 9 to 12, in type 3
+            m.add(0x02, 2, m.s(f"N{i}"), 0, 0, 5, 10)
+            m.add(0x29, i, 3)
+        m.add(0x02, 2, m.s("Deep"), 0, 0, 5, 10)
+        m.rows[0x29].insert(0, (13, 12))
+
+    good = _beyond(monkeypatch, 1000, change)
+    want = good.listing("types").rows
+    assert want[12]["name"] == "App.Outer+N12+Deep" and not good.limits
+    m = sample()
+    change(m)
+    # The order is: Deep, Inner, Inner nine times more (the same row again is
+    # no conflict), types 9 and 10, and behind the limit types 11 and 12.
+    m.rows[0x29][2:2] = [(4, 3)] * 9
+    m.rows[0x29] += [(4, 3)] * 21
+    monkeypatch.setattr(dotnet, "MAX_WHOLE", 13)
+    net = load(dotnet_pe(m.build()))
+    rows = net.listing("types").rows
+    assert "nested types" in net.limits[0] and len(net.limits) == 1
+    assert rows[:10] == want[:10]        # up to N10 the links were read
+    assert [r["name"] for r in rows[10:]] == ["N11", "N12", "N12+Deep"]
+    assert all("not known" in r["problem"] for r in rows[10:])
+
+
+def test_method_pointers_behind_the_limit(monkeypatch):
+    def change(m: Meta) -> None:
+        m.tables_name = b"#-"
+        m.layout[0x05] = "H"
+        for i in range(9):
+            m.add(0x05, i + 1)
+
+    want = _beyond(monkeypatch, 9, change).listing("methods").rows
+    assert not any("problem" in r for r in want)
+    net = _beyond(monkeypatch, 8, change)
+    rows = net.listing("methods").rows
+    assert rows[:8] == want[:8]
+    assert rows[8]["type"] == "" and "not known" in rows[8]["problem"]
+    assert len(net.limits) == 2
+
+
+def _over_the_limit(circle: bool) -> bytes:
+    """1,200,000 types, each in the next one; the last two methods belong to
+    the last type."""
+    count = 1_200_000
+    m = sample()
+    m.wide = 7
+    m.layout.update({0x02: "IssIHH", 0x0A: "Isb", 0x0C: "IHb", 0x29: "II"})
+    first, name = len(m.rows[0x02]), m.s("T")
+    m.rows[0x02] += [(2, name, 0, 0, 5, 9)] * (count - first - 1) \
+        + [(2, name, 0, 0, 5, 9)]
+    m.rows[0x29] = [(i, i + 1) for i in range(first + 1, count)]
+    if circle:
+        m.rows[0x29].append((count, first + 1))
+    m.rows[0x02][7] = (*m.rows[0x02][7][:5], 9)
+    return dotnet_pe(m.build())
+
+
+async def test_tool_with_tables_over_the_limit(tmp_path, monkeypatch):
+    server = await _server(tmp_path, monkeypatch, {
+        "long.dll": _over_the_limit(True)})
+    good = load(dotnet_pe(sample().build()))
+    out = {}
+    for category in ("types", "methods", "pinvoke", "strings"):
+        began = time.perf_counter()
+        out[category] = answer = await _raw(
+            server, action="dotnet", path="long.dll", category=category)
+        assert time.perf_counter() - began < 20
+        assert answer["ok"] is True
+    for category in ("types", "methods", "pinvoke"):
+        assert out[category]["coverage"]["status"] == "partial"
+        assert "table_cap" in out[category]["coverage"]["limits"]
+        assert "only the first 1000000 of 1200000 rows" in \
+            " ".join(out[category]["warnings"])
+    # the rows in front of the circle are right, Inner has lost its link
+    rows = out["types"]["data"]["items"]
+    assert [r["name"] for r in rows[:3]] == names(good, "types")[:3]
+    assert "problem" not in rows[0] and rows[3]["name"] == "Inner"
+    assert all(r["problem"] for r in rows[8:])
+    rows = out["methods"]["data"]["items"]
+    assert rows[0]["type"] == "App.Program" and "problem" not in rows[0]
+    assert rows[8]["type"] == "" and "not known" in rows[8]["problem"]
+    assert out["pinvoke"]["data"]["items"][0]["type"] == "App.Program"
+    assert out["strings"]["coverage"]["status"] == "complete"
+
+
+@pytest.mark.parametrize("category", ["types", "methods", "pinvoke",
+                                      "resources", "assemblies", "strings"])
+def test_a_listing_stays_in_its_memory(monkeypatch, category):
+    """The measured peak against the limit. Texts are long or wide."""
+    import tracemalloc
+    m = sample()
+    wide = [m.s("\U0001F600" + "a" * (i % 300)) for i in range(400)]
+    many = range(30000)
+    m.wide = 1
+    if category == "types":
+        _many_types(m, [(0, wide[i % 400], wide[-i % 399], 0, 5, 10)
+                        for i in many])
+    elif category in ("methods", "pinvoke"):
+        m.layout.update({0x0C: "IIb", 0x1C: "HHsH", 0x0A: "Hsb"})
+        m.layout.update({0x0A: "Isb"})
+        m.rows[0x06] += [(0, 0, 0, wide[i % 400], 1, 1) for i in many]
+        if category == "pinvoke":
+            m.rows[0x1C] = [(0, 2 * (i % 30000) + 1, wide[i % 400], 1)
+                            for i in many]
+    elif category == "resources":
+        m.rows[0x28] += [(0, 1, wide[i % 400], 0) for i in many]
+        m.layout[0x0C] = "IHb"
+    elif category == "assemblies":
+        m.rows[0x23] += [(1, 2, 3, i % 9999, 0, 0, wide[i % 400], 0, 0)
+                         for i in many]
+        m.layout.update({0x0C: "IHb", 0x01: "Iss", 0x28: "IIsI"})
+    else:
+        for i in many:
+            m.literal("\u4e00" + "b" * (i % 60))
+    data = dotnet_pe(m.build())
+    room = 6 << 20
+    monkeypatch.setattr(dotnet, "MAX_MEMORY", len(data) + room)
+    net = load(data)
+    tracemalloc.start()
+    try:
+        found = net.listing(category)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert found.truncated and 1000 < len(found.rows) < 30000
+    assert found.counted is (category != "strings")
+    # not more than allowed, and what is charged is really used
+    assert room * 0.4 < peak < room * 1.2, (peak, len(found.rows))
+
+
 def test_a_type_specification_passes_the_doubt_on():
     """A generic base type that names a type with a bad enclosing type."""
     m = sample()
@@ -812,6 +978,32 @@ def test_a_damaged_string_heap_keeps_what_came_before():
     found = load(dotnet_pe(m.build())).listing("strings")
     assert [r.get("length") for r in found.rows] == [7, 3000, None]
     assert "not read" in found.rows[-1]["problem"] and found.bad_rows == 1
+
+
+def test_strings_end_with_the_work_budget(monkeypatch):
+    """What was read before stays, and the count says it is not the count."""
+    net = load(dotnet_pe(sample().build()))
+    whole = net.listing("strings")
+    assert (len(whole.rows), whole.total, whole.counted) == (2, 2, True)
+    for budget, kept in ((0, 0), (20, 1), (60, 1), (5000, 2)):
+        monkeypatch.setattr(net.meta, "refill",
+                            lambda b=budget: setattr(net.meta, "_budget", b))
+        found = net.listing("strings")
+        assert found.rows == whole.rows[:kept]
+        assert (found.total, found.counted) == (kept, kept == 2)
+        assert found.truncated is (kept < 2) and not found.bad_rows
+
+
+@pytest.mark.parametrize("entry", [b"\x01\x00", b"\x00"],
+                         ids=["empty strings", "padding"])
+def test_a_huge_string_heap_is_not_read_to_its_end(entry):
+    m = sample()
+    m.us += entry * 12_000_000
+    net = load(dotnet_pe(m.build()))
+    found = within(20, lambda: net.listing("strings"))
+    assert found.counted is False and found.truncated
+    assert found.rows[0]["value"] == "hello \u00e9"
+    assert len(found.rows) <= found.total < 12_000_000
 
 
 def test_the_last_of_two_streams_counts():
@@ -872,13 +1064,11 @@ def test_metadata_made_to_be_slow_ends(change, category, ends):
     m = sample()
     change(m)
     net = load(dotnet_pe(m.build()))
-    if ends:                             # the budget stops it
-        with pytest.raises(PeError, match="slow to read"):
-            within(20, lambda: net.listing(category))
-        assert net.summary()["counts"]   # that is another budget
-    else:
-        found = within(20, lambda: net.listing(category))
-        assert found.total == len(found.rows) > 40000
+    found = within(20, lambda: net.listing(category))
+    assert found.total > 40000 or category == "methods"
+    assert found.truncated is ends       # the budget stops it
+    assert len(found.rows) < found.total if ends else True
+    assert net.summary()["counts"]       # that is another budget
 
 
 def test_overlapping_sections_are_searched_once():
@@ -1051,6 +1241,77 @@ async def test_tool_finds_a_method_by_type_and_name(
     assert [r["token"] for r in out["data"]["items"]] == tokens
     assert out["summary"]["item_total"] == len(found)
     assert out["coverage"]["status"] == "complete"
+
+
+@pytest.mark.parametrize("category, spec, found", [
+    ("methods", {"type": "Program", "name": "Ma"}, 2),
+    ("methods", {"rva": 0x2050}, 1),
+    ("types", {"kind": "enum"}, 1),
+    ("types", {"kind": "enum", "name": "Program"}, 0),
+    ("pinvoke", {"dll": "USER32", "set_last_error": True}, 1),
+])
+async def test_tool_takes_a_filter_as_json_text(tmp_path, monkeypatch,
+                                                category, spec, found):
+    server = await _server(tmp_path, monkeypatch,
+                           {"app.dll": dotnet_pe(sample().build())})
+    answers = [await _raw(server, action="dotnet", path="app.dll",
+                          category=category, filter=f)
+               for f in (spec, json.dumps(spec), f"\n {json.dumps(spec)} ")]
+    for out in answers:
+        assert out["summary"]["item_total"] == found
+        assert out["data"] == answers[0]["data"]
+        assert out["coverage"]["status"] == "complete"
+
+
+async def test_tool_json_text_that_names_no_column(tmp_path, monkeypatch):
+    server = await _server(tmp_path, monkeypatch,
+                           {"app.dll": dotnet_pe(sample().build())})
+    out = await _raw(server, action="dotnet", path="app.dll",
+                     category="methods", filter='{"typ": "Program"}')
+    assert out["coverage"]["status"] == "unknown"
+    assert "typ" in out["warnings"][0]
+
+
+async def test_tool_text_that_only_looks_like_json(tmp_path, monkeypatch):
+    m = sample()
+    for text in ("{0} of {1}", "{}", '{"a', "[1, 2]", "{" * 5000):
+        m.literal(text)
+    server = await _server(tmp_path, monkeypatch,
+                           {"app.dll": dotnet_pe(m.build())})
+    for text, found in (("{0} of", 1), ("{}", 1), ('{"a', 1), ("[1, 2]", 1),
+                        ("{" * 100, 1)):
+        out = await _raw(server, action="dotnet", path="app.dll",
+                         category="strings", filter=text)
+        assert out["summary"]["item_total"] == found, text
+        assert out["coverage"]["status"] == "complete"
+
+
+async def test_tool_says_what_an_unfinished_count_means(tmp_path, monkeypatch):
+    m = sample()
+    for i in range(20):
+        m.literal(f"text {i}")
+    server = await _server(tmp_path, monkeypatch,
+                           {"app.dll": dotnet_pe(m.build())})
+    args = {"action": "dotnet", "path": "app.dll", "category": "strings"}
+    monkeypatch.setattr(dotnet, "MAX_LISTED", 5)
+    out = await _raw(server, **args)
+    assert out["summary"]["item_total"] == 5
+    assert out["coverage"]["limits"] == ["row_cap"]
+    assert "first 5 of 22 entries" in out["warnings"][0]
+
+    fill = dotnet.Metadata.refill
+
+    def small(self) -> None:
+        fill(self)
+        self._budget = 1200
+
+    monkeypatch.setattr(dotnet.Metadata, "refill", small)
+    out = await _raw(server, **args, filter="text 19")
+    assert out["summary"]["item_total"] == 0
+    assert out["coverage"]["status"] == "partial"
+    assert out["coverage"]["limits"] == ["work_budget"]
+    assert "first 5 of at least 1" in out["warnings"][0]
+    assert "not known" in out["warnings"][0]
 
 
 async def test_tool_pages_what_type_and_name_found(tmp_path, monkeypatch):
