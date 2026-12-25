@@ -16,7 +16,7 @@ namespace Pry.ClrHost.Ops;
 /// </summary>
 internal sealed unsafe class JitDac : IDisposable
 {
-    private const int MethodDescDataSlot = 17, MethodDescFromIPSlot = 18, CodeHeaderDataSlot = 23, JitManagerListSlot = 24;
+    private const int DomainDataSlot = 3, MethodDescDataSlot = 17, MethodDescFromIPSlot = 18, CodeHeaderDataSlot = 23, JitManagerListSlot = 24;
     private const int TieredVersionsSlot = 0;       // of ISOSDacInterface5
     private const int UnknownSlots = 3;             // those of IUnknown come first
 
@@ -95,6 +95,14 @@ internal sealed unsafe class JitDac : IDisposable
         return true;
     }
 
+    /// <summary>How far the life of an application domain of .NET Framework has gone; null when it cannot be read.</summary>
+    public DomainStage? StageOf(ulong domain)
+    {
+        DomainData data = default;
+        int result = ((delegate* unmanaged[Stdcall]<nint, ulong, DomainData*, int>)Slot(_sos, DomainDataSlot))(_sos, Out(domain), &data);
+        return result >= 0 ? data.Stage : null;
+    }
+
     /// <summary>The first entry of the runtime's list of code heaps; 0 when it cannot be had.</summary>
     public ulong FirstCodeHeap()
     {
@@ -126,6 +134,14 @@ internal sealed unsafe class JitDac : IDisposable
     private ulong In(ulong address) => _is32Bit ? (uint)address : address;
 
     // The structures of dacprivate.h. Their names there are Dacp...Data.
+    private struct DomainData
+    {
+        public ulong Address, SecurityDescriptor, LowFrequencyHeap, HighFrequencyHeap, StubHeap, LocalBlock, LocalModules;
+        public uint Id;
+        public int AssemblyCount, FailedAssemblyCount;
+        public DomainStage Stage;
+    }
+
     private struct CodeHeaderData
     {
         public ulong GCInfo;
@@ -175,6 +191,18 @@ internal sealed unsafe class JitDac : IDisposable
 
 /// <summary>One piece of machine code. A method can have several, and each can have a second, rarely used part.</summary>
 internal readonly record struct JitCode(ulong MethodDesc, ulong Start, uint Size, ulong ColdStart, uint ColdSize, bool IsPrecompiled);
+
+/// <summary>DacpAppDomainDataStage, only those that matter here.</summary>
+internal enum DomainStage
+{
+    Creating = 0,
+
+    /// <summary>No code runs in it any more; what comes next takes it apart.</summary>
+    Exited = 6,
+
+    /// <summary>The last one.</summary>
+    Closed = 12,
+}
 
 /// <param name="Token">0x06000000 for a method that was made at run time.</param>
 /// <param name="CurrentCode">Where the code starts that the method uses now.</param>

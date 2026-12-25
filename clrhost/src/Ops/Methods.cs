@@ -45,7 +45,7 @@ internal static class Methods
 
     /// <summary>The name alone, which may be known when the parameters are not.</summary>
     public static string? NameOf(Session s, ClrMethod method) =>
-        s.SignatureOf(method) is { Whole: null, Name: null } ? null : method.Name;
+        s.NameOf(method);
 
     public static string? ModuleOf(ClrMethod method) =>
         method.Type.Module?.Name is string name ? RuntimeNames.Leaf(name) : null;

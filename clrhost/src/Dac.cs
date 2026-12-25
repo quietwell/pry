@@ -42,6 +42,11 @@ internal sealed record WantedDac(string Name, Version Version, IReadOnlyList<Dac
 /// <param name="IsOwn">Timestamp and size are those of the DLL itself, not of the runtime.</param>
 internal sealed record DacKey(string Name, int TimeStamp, int Size, bool IsOwn);
 
+/// <summary>How long to wait for symbol servers.</summary>
+/// <param name="All">For all of them together.</param>
+/// <param name="Silence">For one that sends nothing at all.</param>
+internal sealed record DownloadLimits(TimeSpan All, TimeSpan Silence);
+
 /// <summary>A debugging DLL that passed every check: our own copy, which nobody else can change.</summary>
 internal sealed class DacFile(string path, string name, string origin, string sha256, FileStream lockOnIt) : IDisposable
 {
@@ -66,13 +71,14 @@ internal sealed class DacFile(string path, string name, string origin, string sh
 /// check on a copy of its own when it loads the file.
 /// </para>
 /// </summary>
-internal sealed partial class Dac(DacSources sources, string privateFolder, CancellationToken cancelled)
+internal sealed partial class Dac(DacSources sources, string privateFolder, CancellationToken cancelled, DownloadLimits? limits = null)
 {
     private const int MaxSize = 32 << 20;          // they are 1 to 2 MB
     private const int MaxCached = 1000;
 
-    private static readonly HttpClient s_http = new() { Timeout = TimeSpan.FromSeconds(30) };
+    private static readonly HttpClient s_http = new(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
 
+    private readonly DownloadLimits _limits = limits ?? new(TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(10));
     private readonly List<string> _reasons = [];
 
     /// <summary>A DLL for this runtime was there, but its signature is not good enough.</summary>
@@ -148,9 +154,16 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
             _reasons.Add("downloads are off (symbols.allow_download)");
             return null;
         }
+        // Nobody says how long the caller waits. So all of them together get a time that leaves some for other places,
+        // and one that stalls leaves its share of it to those behind it.
+        var watch = Stopwatch.StartNew();
+        int left = sources.Servers.Count;
         foreach (string server in sources.Servers)
         {
-            if (!Uri.TryCreate(server, UriKind.Absolute, out Uri? address) || address.Scheme is not ("https" or "http"))
+            using var share = CancellationTokenSource.CreateLinkedTokenSource(cancelled);
+            TimeSpan time = (_limits.All - watch.Elapsed) / left--;
+            share.CancelAfter(time > TimeSpan.Zero ? time : TimeSpan.Zero);
+            if (!Uri.TryCreate(server.TrimEnd('/') + "/", UriKind.Absolute, out Uri? address) || !IsWeb(address))
             {
                 _reasons.Add($"{server} is not a web address");
                 continue;
@@ -159,8 +172,9 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
             {
                 if (cancelled.IsCancellationRequested)
                     return null;
-                if (Download(server, key) is byte[] bytes
-                    && Check(bytes, key.Name, "symbol_server", wanted) is DacFile file)
+                if (!TryDownload(server, address, key, share.Token, out byte[]? bytes))
+                    break;              // it will not answer the next question either
+                if (bytes is not null && Check(bytes, key.Name, "symbol_server", wanted) is DacFile file)
                 {
                     Keep(bytes, file);
                     return file;
@@ -170,39 +184,86 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
         return null;
     }
 
-    private byte[]? Download(string server, DacKey key)
+    private static bool IsWeb(Uri address) => address.Scheme is "https" or "http";
+
+    /// <summary>False when the server is of no use. <paramref name="bytes"/> is null, too, when it does not have the file.</summary>
+    private bool TryDownload(string server, Uri address, DacKey key, CancellationToken share, out byte[]? bytes)
     {
-        string url = $"{server.TrimEnd('/')}/{key.Name}/{(uint)key.TimeStamp:X8}{(uint)key.Size:x}/{key.Name}";
+        bytes = null;
         try
         {
-            return Task.Run(async () =>
-            {
-                using HttpResponseMessage response =
-                    await s_http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancelled);
-                if (response.StatusCode == HttpStatusCode.NotFound)
-                {
-                    _reasons.Add($"{key.Name} is not on {server}");
-                    return null;
-                }
-                response.EnsureSuccessStatusCode();
-                using Stream body = await response.Content.ReadAsStreamAsync(cancelled);
-                using var bytes = new MemoryStream();
-                byte[] piece = new byte[0x10000];
-                for (int got; (got = await body.ReadAsync(piece, cancelled)) > 0;)
-                {
-                    bytes.Write(piece, 0, got);
-                    if (bytes.Length > MaxSize)
-                        throw new IOException("it is too large to be a debugging DLL");
-                }
-                return bytes.ToArray();
-            }).GetAwaiter().GetResult();
+            var file = new Uri(address, $"{key.Name}/{(uint)key.TimeStamp:X8}{(uint)key.Size:x}/{key.Name}");
+            bytes = Task.Run(() => Download(file, share)).GetAwaiter().GetResult();
+            if (bytes is null)
+                _reasons.Add($"{key.Name} is not on {server}");
+            return true;
         }
-        catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException)
+        catch (Exception e)
         {
-            _reasons.Add($"no {key.Name} from {server}: {e.Message}");
-            return null;
+            // Whatever a server does, there are other places to look. What it says is not repeated.
+            Log.Write($"{key.Name} from {server}", e);
+            _reasons.Add($"no {key.Name} from {server}: {WhyNoAnswer(e, share)}");
+            return e is HttpRequestException { StatusCode: not null };
         }
     }
+
+    /// <summary>Null when the server does not have it.</summary>
+    private async Task<byte[]?> Download(Uri file, CancellationToken share)
+    {
+        const int MaxRedirects = 5;
+        using var patience = CancellationTokenSource.CreateLinkedTokenSource(share);
+        for (int i = 0; ; i++)
+        {
+            patience.CancelAfter(_limits.Silence);
+            using HttpResponseMessage response = await s_http.GetAsync(file, HttpCompletionOption.ResponseHeadersRead, patience.Token);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return null;
+            if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308)
+            {
+                // Followed by hand: only from the web to the web, and never from https to http.
+                Uri? to = response.Headers.Location is Uri place ? new Uri(file, place) : null;
+                if (i == MaxRedirects || to is null || !IsWeb(to) || (file.Scheme == "https" && to.Scheme != "https"))
+                    throw new NoAnswerException("it sends us to a place where we do not go");
+                file = to;
+                continue;
+            }
+            if (!response.IsSuccessStatusCode)
+                throw new HttpRequestException(null, null, response.StatusCode);
+            using Stream body = await response.Content.ReadAsStreamAsync(patience.Token);
+            using var bytes = new MemoryStream();
+            byte[] piece = new byte[0x10000];
+            for (int got; (got = await body.ReadAsync(piece, patience.Token)) > 0; patience.CancelAfter(_limits.Silence))
+            {
+                bytes.Write(piece, 0, got);
+                if (bytes.Length > MaxSize)
+                    throw new NoAnswerException("it is too large to be a debugging DLL");
+            }
+            return bytes.ToArray();
+        }
+    }
+
+    private sealed class NoAnswerException(string why) : Exception(why);
+
+    /// <summary>What went wrong with a server, in our words: the text of the exception may be one of the server.</summary>
+    private string WhyNoAnswer(Exception e, CancellationToken share) => e switch
+    {
+        NoAnswerException => e.Message,
+        HttpRequestException { StatusCode: HttpStatusCode code } => $"it answered with status {(int)code}",
+        HttpRequestException web => web.HttpRequestError switch
+        {
+            HttpRequestError.NameResolutionError => "nobody knows its name",
+            HttpRequestError.ConnectionError => "it cannot be reached",
+            HttpRequestError.SecureConnectionError => "no secure connection to it",
+            HttpRequestError.ProxyTunnelError => "the proxy does not let us through",
+            HttpRequestError.InvalidResponse => "what it answered is no HTTP",
+            _ => "the connection broke",
+        },
+        OperationCanceledException when cancelled.IsCancellationRequested => "the time was used up",
+        OperationCanceledException when share.IsCancellationRequested => "it took too long",
+        OperationCanceledException => $"it said nothing for {_limits.Silence.TotalSeconds:0} s",
+        IOException => "the connection broke",
+        _ => "what it answered makes no sense",
+    };
 
     /// <summary>The checks. Whatever comes back may be loaded; nothing else ever is.</summary>
     private DacFile? Check(byte[] bytes, string name, string origin, WantedDac wanted)

@@ -197,6 +197,32 @@ public sealed class JitTests(RunningPrograms programs)
         Assert.True(harmed > 10 && partial > 5, $"only {harmed} answers were harmed and {partial} not complete: this tests nothing");
     }
 
+    /// <summary>All goes well up to some READ, and nothing new is given after it: a name begun before must not pass for a whole one.</summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void When_the_target_gives_no_more_from_some_moment_on_the_map_makes_no_false_claim(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        Map whole = WholeOf(program, memory);
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+        int harmed = 0;
+        for (int after = 0; ; after++)
+        {
+            memory.NothingNewAfter = int.MaxValue;
+            helper.Call("refresh", program.LiveArgs());
+            memory.Restart();
+            memory.NothingNewAfter = after;
+            Map map = Read(helper.Call("jit_map"));
+            AssertNoFalseClaim(map, whole, $"nothing new after {after} READs");
+            if (memory.Reads <= after)
+                break;
+            harmed += map.IsClean ? 0 : 1;
+        }
+        Assert.True(harmed > 10, $"only {harmed} answers were harmed: this tests nothing");
+    }
+
     [Variants]
     [MemberData(nameof(Variants))]
     public void After_a_stop_the_map_is_not_complete_and_the_next_one_is(string variant)

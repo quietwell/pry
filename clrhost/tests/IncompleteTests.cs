@@ -558,4 +558,72 @@ public sealed class IncompleteTests(RunningPrograms programs)
         }
         Assert.True(tried > 3);
     }
+
+    /// <summary>
+    /// The other tests refuse the same pages from the beginning to the end of a call. Here everything goes well up to
+    /// some READ, and nothing new is given after it: what ClrMD has made by then, and what it makes later, must
+    /// not be taken for each other.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void When_the_target_gives_no_more_from_some_moment_on_no_answer_is_wrong(string variant)
+    {
+        RunningProgram program = programs[variant];
+        (Dictionary<string, string> whole, _) = Whole(program);
+        var memory = new ProgramMemory(program);
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+        int harmed = 0;
+        foreach (string op in s_ops)
+        {
+            for (int after = 0; ; after++)
+            {
+                memory.NothingNewAfter = int.MaxValue;
+                helper.Call("refresh", program.LiveArgs());
+                memory.Restart();
+                memory.NothingNewAfter = after;
+                JsonElement answer = helper.Call(op, Args(program, op));
+                AssertNoFalseClaim(op, answer, whole[op], $"nothing new after {after} READs");
+                if (memory.Reads <= after)
+                    break;
+                harmed += Helper.IsComplete(answer) ? 0 : 1;
+            }
+        }
+        Assert.True(harmed > 50, $"only {harmed} answers were harmed: this tests nothing");
+    }
+
+    /// <summary>
+    /// A program can erase its own headers in memory, so that nobody can dump it. Nothing in there has a name
+    /// then, for good, but every object and frame is found as before.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Erased_file_headers_take_the_names_and_nothing_else(string variant)
+    {
+        RunningProgram program = programs[variant];
+        using var whole = new Helper(new ProgramMemory(program));
+        whole.Rows("open", program.LiveArgs(), "runtimes");
+        JsonElement module = whole.Rows("modules").Single(m => TextOf(m, "name") == program.Manifest.GetProperty("module").GetString());
+        ulong image = Convert.ToUInt64(TextOf(module, "base"), 16);
+        var memory = new ProgramMemory(program);
+        memory.Changed[image] = [.. new byte[0x200], .. program.Page(image)[0x200..]];
+        using var helper = new Helper(memory);
+        // not complete if it is the program itself: nobody can tell then whether that holds a runtime, too
+        JsonElement opened = helper.Call("open", program.LiveArgs());
+        Assert.Equal("ready", opened.GetProperty("data").GetProperty("runtimes").EnumerateArray().Single().GetProperty("status").GetString());
+
+        JsonElement heap = helper.Call("heap_stat"), stack = helper.Call("stack", new { max_frames = 200 });
+
+        foreach (JsonElement answer in (JsonElement[])[heap, stack])
+        {
+            JsonProperty gap = Assert.Single(answer.GetProperty("gaps").EnumerateObject());
+            Assert.Equal("metadata", gap.Name);
+        }
+        Assert.Contains(heap.GetProperty("data").GetProperty("rows").EnumerateArray(), r => TextOf(r, "type") is null);
+        JsonElement right = whole.Call("heap_stat").GetProperty("data");
+        foreach (string total in (string[])["objects", "bytes", "segments", "omitted_types"])
+            Assert.Equal(right.GetProperty(total).GetRawText(), heap.GetProperty("data").GetProperty(total).GetRawText());
+        Assert.Equal(whole.Rows("stack", new { max_frames = 200 }).Select(f => TextOf(f, "ip")),
+                     stack.GetProperty("data").GetProperty("rows").EnumerateArray().Select(f => TextOf(f, "ip")));
+    }
 }

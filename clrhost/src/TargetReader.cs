@@ -47,6 +47,7 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     private const ulong LowestAddress = 0x10000;            // Windows maps nothing below
     private const ulong HighestAddress = 0x7FFF_FFFF_0000;  // nor above, for a process
     private const ulong HighestAddress32 = 0xFFFF_0000;
+    private const ulong NoThreadBlock = 0x7FFF_FFFF_FFFF_0000;     // an address that no process has
     private const int MaxNoted = 1 << 20;
 
     private readonly HashSet<ulong> _refused = new();         // pages that somebody needed
@@ -414,11 +415,16 @@ internal abstract class TargetReader : IDataReader, IThreadReader
 
     public abstract IEnumerable<uint> EnumerateOSThreadIds();
 
-    /// <summary>ClrMD asks for the thread block (TEB) of a thread and then reads the bounds of its stack there.</summary>
+    /// <summary>
+    /// ClrMD asks for the thread block (TEB) of a thread and then reads the bounds of its stack there. When it gets
+    /// none it takes the one that the runtime has noted. Without an id there is no thread in Windows, either no longer
+    /// or not yet, and the .NET Framework has noted nothing for one that was never started: what was in that memory
+    /// before would be taken for an address.
+    /// </summary>
     public ulong GetThreadTeb(uint osThreadId)
     {
         _tebOf = osThreadId;
-        return FindTeb(osThreadId);
+        return osThreadId == 0 ? NoThreadBlock : FindTeb(osThreadId);
     }
 
     protected abstract ulong FindTeb(uint osThreadId);
@@ -434,8 +440,8 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     protected void ForgetThreads() => _ended.Clear();
 
     /// <summary>
-    /// Whether a refused read only shows that a thread has ended; that is no gap. ClrMD makes two of them:
-    /// for the upper bound of the stack, and then for the lower one.
+    /// Whether a refused read only shows that a thread has ended, or that there is none; that is no gap. ClrMD
+    /// makes two of them: for the upper bound of the stack, and then for the lower one.
     /// </summary>
     private bool IsOfEndedThread(uint? tebOf, ulong address, int size)
     {
@@ -443,6 +449,11 @@ internal abstract class TargetReader : IDataReader, IThreadReader
         _goneTeb = null;
         if (isSecond)
             return true;
+        if (tebOf == 0 && address == NoThreadBlock + (uint)PointerSize)
+        {
+            _goneTeb = address + (uint)PointerSize;
+            return true;
+        }
         if (tebOf is not uint thread || size != PointerSize || address % PageCache.PageSize != (uint)PointerSize
             || !EnumerateOSThreadIds().Any() || EnumerateOSThreadIds().Contains(thread))
             return false;

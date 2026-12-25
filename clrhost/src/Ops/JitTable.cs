@@ -144,7 +144,12 @@ internal sealed class JitTable(Session session)
         {
             // Nor has a method of an NGEN image a name while the program has not made its type.
             if (method.Kind != JitKind.Ngen && session.Reader.Failures == failures)
-                session.Reader.Miss();
+            {
+                if (found is null)
+                    session.Reader.Miss();
+                else
+                    session.MissName();
+            }
             return;
         }
 
@@ -157,7 +162,7 @@ internal sealed class JitTable(Session session)
         }
         else
         {
-            (type, name) = (session.NameOf(found!.Type), found.Name);
+            (type, name) = (session.NameOf(found!.Type), session.NameOf(found));
         }
         if (session.IsStopped)
             return;

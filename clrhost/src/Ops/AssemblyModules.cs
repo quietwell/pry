@@ -32,7 +32,7 @@ internal static class AssemblyModules
                 "pass the base address of one as module=: " + string.Join(", ", found.Take(MaxNamed).Select(m =>
                     m.ImageBase == 0 ? "(one without, built at run time)" : Text.Hex(m.ImageBase))));
         }
-        int built = all.Count(m => m.IsDynamic && m.Name is null);
+        int built = all.Count(m => m.IsDynamic && m.Name is null && s.IsUnloaded(m) == false);
         string[] near = Near.To(wanted, all.Select(NameOf).OfType<string>().Distinct(), MaxNamed, Path.GetFileNameWithoutExtension);
         throw new OpException("module_not_found", $"no module {Text.Quote(wanted)} is loaded"
             + (s.Reader.Incomplete ? ", or the target does not give its name" : "")

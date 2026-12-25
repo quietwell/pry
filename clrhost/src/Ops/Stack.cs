@@ -112,8 +112,8 @@ internal sealed class Stack : IOp
     private static string NameOf(Session s, ClrStackFrame frame)
     {
         string name = $"[{frame.FrameName}]";
-        return frame.Method is not null && Methods.NameOf(s, frame.Method) is not null && s.NameOf(frame.Method.Type) is string type
-            ? $"{name} ({type}.{frame.Method.Name})" : name;
+        return frame.Method is not null && Methods.NameOf(s, frame.Method) is string method && s.NameOf(frame.Method.Type) is string type
+            ? $"{name} ({type}.{method})" : name;
     }
 
     /// <summary>

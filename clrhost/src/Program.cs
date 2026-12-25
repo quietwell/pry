@@ -15,7 +15,7 @@ namespace Pry.ClrHost;
 internal static class Program
 {
     private const int ProtocolError = 2;
-    private const int CallStack = 16 << 20;       // the debugging DLL walks structures of the target recursively
+    private const int CallStack = 16 << 20;       // the most a call may use: structures of the target are walked recursively
     private const int LeaveMs = 1000;             // pry waits 2 s before it ends the process
 
     private static int Main()
@@ -36,7 +36,7 @@ internal static class Program
 
         using Stream input = Console.OpenStandardInput();
         var channel = new Channel(input, output);
-        var worker = new Thread(() => Serve(channel), CallStack) { IsBackground = true, Name = "calls" };
+        var worker = new Thread(() => Serve(channel), StackWatch.Reserve) { IsBackground = true, Name = "calls" };
         worker.Start();
         try
         {
@@ -60,10 +60,11 @@ internal static class Program
 
         using var session = new Session(channel, folder);
         var calls = new Calls(session);
+        using var watch = new StackWatch("calls", CallStack);
         try
         {
             while (channel.NextCall() is Frame call)
-                channel.Answer(call.Id, calls.Answer(call.Payload, channel.Cancelled));
+                channel.Answer(call.Id, watch.During(() => calls.Answer(call.Payload, channel.Cancelled)));
         }
         catch (IOException e)
         {

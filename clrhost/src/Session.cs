@@ -143,10 +143,21 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
             FindDac(entry, dacs);
     }
 
+    /// <remarks>
+    /// ClrMD must not keep names: it uses them itself, long before somebody here asks for one, for example in
+    /// <see cref="ClrMethod.Name"/> or <see cref="ClrType.ElementType"/>. If a read is refused then, it makes up
+    /// another name and stays with it, and nobody could tell later that it is not the right one.
+    /// </remarks>
     private DataTargetOptions Options() => new()
     {
         FileLocator = new NoHostFiles(folder.EmptyImage, OnMissingFile),
         Limits = TargetReader.Limits,
+        CacheOptions = new CacheOptions
+        {
+            CacheTypeNames = StringCaching.None,
+            CacheMethodNames = StringCaching.None,
+            CacheFieldNames = StringCaching.None,
+        },
     };
 
     private void OnMissingFile(string name)
@@ -348,15 +359,41 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         long failures = Reader.Failures;
         name = type.Name;
         if (Reader.Failures != failures || IsStopped)
-            name = null;
+            name = null;        // or ClrMD has made up another one
         else if (name is null && (type.MetadataToken & 0xFFFFFF) == 0)
             _nameless[type] = "dynamic";
         else if (name is null && mayBeUnloaded)
             _nameless[type] = "unloaded";
         else if (name is null)
-            Reader.Miss();
+            MissName();
         // ClrMD takes the star of a one-dimensional array with a lower bound for a type argument.
         return _names[type] = name?.Replace("<*>", "[*]", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Notes that something has no name although no read was refused. Names are in the metadata, and a program can
+    /// destroy that, or the headers that lead to it, so that nobody can dump it. The thing itself was found, so
+    /// nothing else is missing.
+    /// </summary>
+    public void MissName() => Reader.Miss(Gap.Metadata);
+
+    /// <summary>
+    /// The name of a method without its type; null when the target does not give it. ClrMethod.Name reads the
+    /// signature and the name of the type again to find out where one ends and the other begins; here both are
+    /// known already, except for types with arguments, whose name looks different in the signature.
+    /// </summary>
+    public string? NameOf(ClrMethod method)
+    {
+        (string? whole, string? known) = SignatureOf(method);
+        if (known is null)
+            return null;
+        if (NameOf(method.Type) is string type && known.StartsWith(type + ".", StringComparison.Ordinal))
+            return known[(type.Length + 1)..];
+        if (whole is null)
+            return null;
+        long failures = Reader.Failures;
+        string? name = method.Name;
+        return Reader.Failures == failures && !IsStopped ? name : null;
     }
 
     /// <summary>
@@ -409,7 +446,8 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         }
         else
         {
-            Reader.MissUnlessExplained(failures);
+            if (Reader.Failures == failures)
+                MissName();
             // Type arguments are read separately, like parameters, and may be missing or wrong as well.
             if (end > 0 && !IsStopped && !text.AsSpan(0, end).ContainsAny('[', '<', '`'))
                 known = (null, text![..end]);
@@ -425,16 +463,22 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     public string? WhyNameless(ClrType type) => NameOf(type) is null ? _nameless.GetValueOrDefault(type) : null;
 
     /// <summary>
-    /// Whether nothing is left of a module but the runtime's record of it: its AppDomain is unloaded, but not
-    /// collected yet. The record looks like that of a module made at run time; only its types tell.
+    /// Whether a module of .NET Framework is only what is left of one: its application domain was unloaded, but its
+    /// memory is not collected yet. Its record looks like that of a module made at run time then, and the debugging DLL
+    /// takes it for one. Null when nobody knows, and so not either whether it was a file.
     /// </summary>
-    public bool IsUnloaded(ClrModule module)
+    public bool? IsUnloaded(ClrModule module)
     {
-        if (!MayBeUnloaded(module))
+        const int FirstDomain = 1;          // it lives as long as the process
+        if (module is not { IsDynamic: true, ImageBase: 0, MetadataAddress: 0 }
+            || module.AppDomain.Runtime.ClrInfo.Flavor != ClrFlavor.Desktop || module.AppDomain.Id == FirstDomain)
             return false;
-        ClrHeap heap = module.AppDomain.Runtime.Heap;
-        ulong first = module.EnumerateTypeDefToMethodTableMap().FirstOrDefault().MethodTable;
-        return first != 0 && heap.GetTypeByMethodTable(first) is ClrType type && WhyNameless(type) == "unloaded";
+        long failures = Reader.Failures;
+        using var dac = new Ops.JitDac(module.AppDomain.Runtime);
+        if (dac.StageOf(module.AppDomain.Address) is Ops.DomainStage stage and >= Ops.DomainStage.Creating and <= Ops.DomainStage.Closed)
+            return stage >= Ops.DomainStage.Exited;
+        Reader.MissUnlessExplained(failures);
+        return null;
     }
 
     /// <summary>

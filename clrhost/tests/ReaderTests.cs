@@ -41,6 +41,25 @@ public class ReaderTests
         Assert.True(reader.Incomplete);
     }
 
+    /// <summary>
+    /// ClrMD asks for the thread block, and when there is none it takes the one that the runtime has noted. For a
+    /// thread that was never started that is whatever was in this memory before.
+    /// </summary>
+    [Fact]
+    public void A_thread_without_an_id_has_no_stack_and_that_is_no_gap()
+    {
+        RemoteReader reader = Readers.Open(new FakeMemory());
+        uint pointer = (uint)reader.PointerSize;
+
+        ulong block = reader.GetThreadTeb(0);
+
+        Assert.NotEqual(0u, block);
+        Assert.Equal((0u, 0u), (reader.ReadPointer(block + pointer), reader.ReadPointer(block + 2 * pointer)));
+        Assert.Equal((0, false), (reader.Holes, reader.HasEnded(0)));
+        reader.ReadPointer(Base + pointer);
+        Assert.Equal(1, reader.Holes);              // only those two
+    }
+
     [Fact]
     public void A_short_page_is_served_as_far_as_it_goes()
     {

@@ -69,8 +69,10 @@ internal sealed class Modules : IOp
             .Set("metadata_size", module.MetadataAddress != 0 ? module.MetadataLength : null)
             .Text("app_domain", domain is { Length: > 0 } ? domain : null)
             .Text("pdb", pdb);
-        // The debugging DLL takes every module without a file for one that was made at run time.
-        return s.IsUnloaded(module) ? row.Set("dynamic", null).Set("in_memory", null).Set("kind", "unloaded") : row;
+        bool? isUnloaded = s.IsUnloaded(module);
+        if (isUnloaded != false)
+            row.Set("dynamic", null).Set("in_memory", null);        // it may have been a file
+        return isUnloaded == true ? row.Set("kind", "unloaded") : row;
     }
 
     /// <summary>

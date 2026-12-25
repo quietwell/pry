@@ -16,12 +16,13 @@ namespace Pry.ClrHost.Tests;
 /// <summary>
 /// Windows PowerShell with things in it that the test programs of clrhost/fixture lack: .NET threads that run
 /// native code only, an exception without a text, an array with a lower bound, what is left of an unloaded
-/// AppDomain, and a thread that Windows has ended without the runtime. It has the bitness of this process, and runs on .NET Framework.
+/// AppDomain, a module without types that was made at run time in another one, a thread that Windows has ended
+/// without the runtime, and one that was never started. It has the bitness of this process, and runs on .NET Framework.
 /// </summary>
 public sealed class OddProgram : IDisposable
 {
     private const string Source = """
-        using System; using System.Runtime.InteropServices; using System.Threading;
+        using System; using System.Reflection; using System.Reflection.Emit; using System.Runtime.InteropServices; using System.Threading;
         public class Odd : MarshalByRefObject {
             static object[] kept = new object[600];
             [DllImport("kernel32")] static extern IntPtr GetCurrentThread();
@@ -32,6 +33,9 @@ public sealed class OddProgram : IDisposable
             [ThreadStatic] public static string PerThreadText;
             static void End() { PerThread = 9; Ended = GetCurrentThreadId(); TerminateThread(GetCurrentThread(), 0); }
             public void Fill() { for (int i = 0; i < 500; i++) kept[i] = new LeftBehind(); }
+            public void Emit() {
+                kept[0] = AppDomain.CurrentDomain.DefineDynamicAssembly(new AssemblyName("Emitted"), AssemblyBuilderAccess.Run).DefineDynamicModule("Emitted");
+            }
             public static void Wait(object text) {
                 PerThread = 5;
                 try { if (text == null) throw new OddError(); throw new OddError((string)text); }
@@ -43,9 +47,11 @@ public sealed class OddProgram : IDisposable
                 foreach (string text in new string[] { null, "", "a text" }) {
                     Thread t = new Thread(Wait); t.IsBackground = true; t.Start(text);
                 }
+                kept[2] = new Thread(Wait);
                 AppDomain gone = AppDomain.CreateDomain("gone");
                 ((Odd)gone.CreateInstanceFromAndUnwrap(file, "Odd")).Fill();
                 AppDomain.Unload(gone);
+                ((Odd)AppDomain.CreateDomain("second").CreateInstanceFromAndUnwrap(file, "Odd")).Emit();
                 Thread ended = new Thread(End); ended.IsBackground = true; ended.Start();
                 Thread.Sleep(500);
             }
@@ -83,6 +89,14 @@ public sealed class OddProgram : IDisposable
         })!;
         EndedThread = uint.Parse(Process.StandardOutput.ReadLine() ?? "", CultureInfo.InvariantCulture);
     }
+
+    /// <summary>
+    /// The process with a picture of its memory. Unlike the test programs it has a frame in a nested type of the
+    /// framework: "System.IO.TextReader+SyncTextReader".
+    /// </summary>
+    internal RunningProgram Live => _live ??= new RunningProgram(Programs.X86 ? "net48-x86" : "net48-x64", Process, _ => "{}");
+
+    private RunningProgram? _live;
 
     /// <summary>The thread that is gone from Windows, but not from the runtime's list.</summary>
     public uint EndedThread { get; }
@@ -231,14 +245,121 @@ public sealed class OddTests(OddProgram program) : IClassFixture<OddProgram>, ID
         using Helper helper = Open();
 
         JsonElement[] threads = helper.Rows("threads");
-        JsonElement ended = threads.Single(t => t.GetProperty("tid").GetUInt32() == program.EndedThread);
+        // one that was never started, and those of which the runtime knows that they have ended
+        JsonElement[] others = threads.Where(t => t.GetProperty("tid").GetUInt32() == 0).ToArray();
+        Assert.NotEmpty(others);
+        Assert.All(others, t => Assert.False(t.GetProperty("alive").GetBoolean() || t.TryGetProperty("kind", out _), t.ToString()));
+        JsonElement[] ended = threads.Where(t => t.TryGetProperty("kind", out JsonElement kind) && kind.GetString() == "ended").ToArray();
+        uint[] tids = ended.Select(t => t.GetProperty("tid").GetUInt32()).ToArray();
         JsonElement stack = helper.Call("stack");
 
-        Assert.Equal(("ended", false), (ended.GetProperty("kind").GetString(), ended.GetProperty("alive").GetBoolean()));
+        Assert.Contains(program.EndedThread, tids);
+        Assert.All(ended, t => Assert.False(t.GetProperty("alive").GetBoolean()));
         Assert.True(threads.Count(t => t.GetProperty("alive").GetBoolean()) > 4);
         Assert.True(Helper.IsComplete(stack), stack.GetProperty("gaps").ToString());
-        // PowerShell can have ended one of its own, too
-        Assert.Contains(program.EndedThread, stack.GetProperty("data").GetProperty("ended_tids").EnumerateArray().Select(t => t.GetUInt32()));
+        Assert.Equal(tids.Order(), stack.GetProperty("data").GetProperty("ended_tids").EnumerateArray().Select(t => t.GetUInt32()).Order());
         Assert.Empty(helper.Rows("stack", new { tids = new[] { program.EndedThread } }));
+    }
+
+    // ------------------------------------------- what is left of an assembly ----
+
+    private static (int Dynamic, int InMemory, int Unloaded) Kinds(JsonElement answer)
+    {
+        JsonElement[] rows = answer.GetProperty("data").GetProperty("rows").EnumerateArray().ToArray();
+        int Count(string field) => rows.Count(r => r.GetProperty(field).ValueKind == JsonValueKind.True);
+        return (Count("dynamic"), Count("in_memory"), rows.Count(r => r.TryGetProperty("kind", out _)));
+    }
+
+    /// <summary>
+    /// The debugging DLL takes it for an assembly that was made at run time. "In memory" is what one looks for in
+    /// malware, so without the types that tell better it must not be said.
+    /// </summary>
+    [Fact]
+    public void An_unloaded_assembly_is_never_called_dynamic_or_in_memory()
+    {
+        (int Dynamic, int InMemory, int Unloaded) right;
+        using (Helper whole = Open())
+        {
+            JsonElement[] rows = whole.Rows("modules");
+            right = Kinds(whole.Call("modules"));
+            Assert.Equal((right.Dynamic, 1), (right.InMemory, right.Unloaded));
+            Assert.All(rows.Where(r => r.GetProperty("app_domain").GetString() == "second" && r.GetProperty("base").ValueKind == JsonValueKind.Null),
+                       r => Assert.True(r.GetProperty("dynamic").GetBoolean()));
+            Assert.Contains(rows, r => r.GetProperty("app_domain").GetString() == "second" && r.GetProperty("dynamic").ValueKind == JsonValueKind.True);
+        }
+
+        // a small dump lacks its types, but not what the runtime knows of the domain
+        Dumps.Write(program.Process, _path, Dumps.Small);
+        using (var helper = new Helper())
+        {
+            helper.Call("open", Dumps.Args(_path, "net48-x64"));
+            Assert.Equal(right, Kinds(helper.Call("modules")));
+        }
+
+        // and in the process any page may be refused
+        var memory = new ProgramMemory(program.Live);
+        using var live = new Helper(memory);
+        live.Call("open", program.Live.LiveArgs());
+        live.Call("refresh", program.Live.LiveArgs());
+        memory.Restart();
+        right = Kinds(live.Call("modules"));
+        foreach (ulong page in memory.Served.ToArray())
+        {
+            memory.Refused.Clear();
+            memory.Refused.Add(page);
+            live.Call("refresh", program.Live.LiveArgs());
+            JsonElement answer = live.Call("modules");
+            if (!answer.GetProperty("ok").GetBoolean())
+                continue;
+            (int isDynamic, int inMemory, _) = Kinds(answer);
+            Assert.True(isDynamic <= right.Dynamic && inMemory <= right.InMemory, $"{page:x}: {answer}");
+        }
+    }
+
+    // ----------------------------------------------- names, and when they are made ----
+
+    /// <summary>
+    /// ClrMD needs the names of types itself, for example to find the name of a method in its signature. If a page is
+    /// refused right then, it puts together another name from the metadata, for a nested type the wrong way round, and
+    /// would stay with it: nothing is refused any more when somebody here asks for the name.
+    /// </summary>
+    [Fact]
+    public void A_name_that_was_made_while_a_page_was_refused_is_not_kept()
+    {
+        const string Nested = "System.IO.TextReader+SyncTextReader";
+        JsonElement args = JsonSerializer.SerializeToElement(program.Live.LiveArgs()), none = JsonSerializer.SerializeToElement(new { });
+        var memory = new ProgramMemory(program.Live);
+        using var helper = new Helper(memory);
+        helper.Call("open", args);
+        ulong ip = Convert.ToUInt64(helper.Rows("stack", new { max_frames = 200 })
+            .First(f => f.GetProperty("method").GetString()?.StartsWith(Nested + ".", StringComparison.Ordinal) == true).GetProperty("ip").GetString(), 16);
+        // the reader remembers what was refused, as long as one look at the target lasts
+        void Forget() => ((RemoteReader)helper.Session.Reader).Refresh(program.Live.Modules(), []);
+        ClrType Fresh()
+        {
+            helper.Session.Refresh(args);
+            helper.Session.Begin(default);
+            ClrType type = helper.Session.Runtime(none).GetMethodByInstructionPointer(ip)!.Type;
+            Forget();
+            return type;
+        }
+        ClrType whole = Fresh();
+        memory.Restart();
+        Assert.Equal(Nested, whole.Name);
+
+        int harmed = 0;
+        foreach (ulong page in memory.Served.Where((_, i) => i % 5 == 0).ToArray())
+        {
+            ClrType type = Fresh();
+            memory.Refused.Add(page);
+            harmed += type.Name == Nested ? 0 : 1;
+            memory.Refused.Clear();
+            Forget();
+            helper.Session.Begin(default);
+
+            Assert.Equal(Nested, helper.Session.NameOf(type));
+            Assert.Equal(0, helper.Session.Holes);
+        }
+        Assert.True(harmed > 10, "no name was harmed: this tests nothing");
     }
 }

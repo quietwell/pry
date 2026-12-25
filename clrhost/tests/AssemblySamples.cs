@@ -79,10 +79,13 @@ internal sealed class AssemblySample
 internal sealed class HelperProcess : IDisposable
 {
     private readonly Process _process;
+    private readonly IMemorySource? _memory;
     private uint _calls;
 
-    public HelperProcess()
+    /// <param name="memory">What its READs are answered from.</param>
+    public HelperProcess(IMemorySource? memory = null)
     {
+        _memory = memory;
         _process = Process.Start(new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "pry-clrhost.exe"))
         {
             RedirectStandardInput = true,
@@ -109,7 +112,8 @@ internal sealed class HelperProcess : IDisposable
         {
             try
             {
-                answer = Frames.Read(_process.StandardOutput.BaseStream);
+                while ((answer = Frames.Read(_process.StandardOutput.BaseStream)) is { Type: FrameType.Read } read)
+                    Frames.Write(_process.StandardInput.BaseStream, FrameType.Data, read.Id, DataFor(read.Payload));
             }
             catch (Exception e) when (e is IOException or FrameException or InvalidOperationException)
             {
@@ -126,6 +130,16 @@ internal sealed class HelperProcess : IDisposable
     }
 
     public bool IsLate { get; private set; }
+
+    private byte[] DataFor(byte[] read)
+    {
+        var wanted = new Chunk[BitConverter.ToInt32(read, 4)];
+        for (int i = 0; i < wanted.Length; i++)
+            wanted[i] = new Chunk(BitConverter.ToUInt64(read, 8 + i * 12), BitConverter.ToInt32(read, 16 + i * 12));
+        var got = new ArraySegment<byte>[wanted.Length];
+        StopReason stop = _memory!.Read(wanted, got);
+        return [(byte)stop, 0, 0, 0, .. BitConverter.GetBytes(wanted.Length), .. got.SelectMany(g => (byte[])[.. BitConverter.GetBytes(g.Count), .. g])];
+    }
 
     public void Dispose()
     {

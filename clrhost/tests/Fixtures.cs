@@ -118,15 +118,23 @@ internal sealed unsafe class RunningProgram : IDisposable
     private static extern bool CloseHandle(nint handle);
 
     public RunningProgram(string variant)
-    {
-        Variant = variant;
-        _process = Process.Start(new ProcessStartInfo(Programs.Exe(variant))
+        : this(variant, Process.Start(new ProcessStartInfo(Programs.Exe(variant))
         {
             RedirectStandardInput = true,         // the program ends when this closes, even if we are killed
             RedirectStandardOutput = true,
             CreateNoWindow = true,
-        })!;
-        Manifest = JsonDocument.Parse(_process.StandardOutput.ReadLine() ?? "{}").RootElement;
+        })!, p => p.StandardOutput.ReadLine() ?? "{}")
+    {
+    }
+
+    /// <param name="variant">Tells which debugging DLL belongs to it.</param>
+    /// <param name="process">Any program with the same runtime; it ends with this object.</param>
+    /// <param name="wait">Waits until it is ready, and gives its manifest.</param>
+    public RunningProgram(string variant, Process process, Func<Process, string> wait)
+    {
+        Variant = variant;
+        _process = process;
+        Manifest = JsonDocument.Parse(wait(process)).RootElement;
         Settle();
         _modules = _process.Modules.Cast<ProcessModule>()
             .Select(m => new { name = m.ModuleName, @base = $"0x{(nuint)m.BaseAddress:x}" }).ToArray<object>();
@@ -170,6 +178,9 @@ internal sealed unsafe class RunningProgram : IDisposable
         threads = _threads,
         dac = new { path = dac ?? Programs.Dac(Variant), allow_download = false, servers = Array.Empty<string>(), cache_dir = "" },
     };
+
+    public TargetModule[] Modules() => JsonSerializer.SerializeToElement(_modules).EnumerateArray()
+        .Select(m => new TargetModule(Convert.ToUInt64(m.GetProperty("base").GetString(), 16), m.GetProperty("name").GetString()!)).ToArray();
 
     /// <summary>A page as it was when it was first read; shorter when the rest is refused.</summary>
     public byte[] Page(ulong page)
@@ -225,6 +236,9 @@ internal sealed class ProgramMemory(RunningProgram program) : IMemorySource
 {
     public HashSet<ulong> Refused { get; init; } = [];
 
+    /// <summary>After so many READs, only pages are served that were served before.</summary>
+    public int NothingNewAfter { get; set; } = int.MaxValue;
+
     /// <summary>Pages with other contents than those of the program.</summary>
     public Dictionary<ulong, byte[]> Changed { get; } = new();
 
@@ -235,6 +249,13 @@ internal sealed class ProgramMemory(RunningProgram program) : IMemorySource
     public int Budget { get; set; } = int.MaxValue;
 
     public int Reads { get; private set; }
+
+    /// <summary>Starts to count READs, and what was served, from the beginning.</summary>
+    public void Restart()
+    {
+        Reads = 0;
+        Served.Clear();
+    }
 
     /// <summary>The bytes of all answers, which are not the helper's to save.</summary>
     public long Allocated { get; private set; }
@@ -252,7 +273,7 @@ internal sealed class ProgramMemory(RunningProgram program) : IMemorySource
             while (length < bytes.Length)
             {
                 ulong page = wanted[i].Address + (uint)length;
-                byte[] content = Refused.Contains(page) ? [] : Changed.GetValueOrDefault(page) ?? program.Page(page);
+                byte[] content = Refused.Contains(page) || (Reads > NothingNewAfter && !Served.Contains(page)) ? [] : Changed.GetValueOrDefault(page) ?? program.Page(page);
                 if (content.Length == 0)
                     break;
                 Served.Add(page);
@@ -272,6 +293,8 @@ internal sealed class Helper : IDisposable
     private readonly Session _session;
     private readonly Calls _calls;
 
+    public Session Session => _session;
+
     public Helper(IMemorySource? memory = null)
     {
         _session = new Session(memory ?? new FakeMemory(), _folder);
@@ -288,7 +311,8 @@ internal sealed class Helper : IDisposable
     public JsonElement[] Rows(string op, object? args = null, string list = "rows")
     {
         JsonElement answer = Call(op, args);
-        Assert.True(IsComplete(answer), answer.ToString()[..Math.Min(500, answer.ToString().Length)]);
+        string text = answer.ToString();        // what is missing is at its end
+        Assert.True(IsComplete(answer), text.Length <= 1000 ? text : $"{text[^300..]} is the end of {text[..500]}");
         return answer.GetProperty("data").GetProperty(list).EnumerateArray().ToArray();
     }
 

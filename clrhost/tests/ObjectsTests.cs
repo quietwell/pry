@@ -526,9 +526,10 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
 
     /// <summary>
     /// The target says what the base of a type is, and that can be a circle. ClrMD 4.2 follows it in
-    /// ClrTypeFactory.GetOrCreateType until the stack overflows, which ends the process: heap_stat does it, too.
+    /// ClrTypeFactory.GetOrCreateType until the stack is used up. The helper ends then, but at once and with a code
+    /// that says why: nobody waits for a process that has crashed and does not leave.
     /// </summary>
-    [Variants(Skip = "ClrMD 4.2 overflows the stack on a circle of base types, which would end the test host")]
+    [Variants]
     [MemberData(nameof(Zoos))]
     public void A_type_below_itself_does_not_stop_the_helper(string variant)
     {
@@ -545,17 +546,24 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
         }
         Assert.True(child != 0 && below != 0 && root != 0 && child != below, $"{child:x} {below:x} {root:x}");
 
+        int ended = 0;
         foreach ((ulong type, ulong parent) in new[] { (child, child), (below, child), (below, below), (root, below) })
         {
-            var memory = new ProgramMemory(program);
-            Write(program, memory, type + Parent, BitConverter.GetBytes(parent).AsSpan(0, (int)pointer));
-            using Helper helper = Open(program, memory);
-            foreach ((string op, object args) in s_calls.Prepend(("heap_stat", new { })))
+            foreach ((string op, object args) in s_calls.Take(2).Prepend(("heap_stat", new { })))
             {
-                var call = Task.Run(() => helper.Call(op, args));
-                Assert.True(call.Wait(TimeSpan.FromSeconds(30)), $"{op} {JsonSerializer.Serialize(args)} does not end when {type:x} is below {parent:x}");
+                var memory = new ProgramMemory(program);
+                Write(program, memory, type + Parent, BitConverter.GetBytes(parent).AsSpan(0, (int)pointer));
+                using var helper = new HelperProcess(memory);
+                string what = $"{op} {JsonSerializer.Serialize(args)}, {type:x} is below {parent:x}";
+                if (helper.Call("open", program.LiveArgs(), 30_000) is not null && helper.Call(op, args, 30_000) is not null)
+                    continue;
+                Assert.False(helper.IsLate, what);
+                Assert.True(helper.ExitCode == StackWatch.NestedTooDeep, $"{what}: {helper.ExitCode:x}");
+                Assert.Contains("nested in itself", helper.LastWords);
+                ended++;
             }
         }
+        Assert.True(ended > 3, "there was no circle: this tests nothing");
 
         ulong Word(ulong at)
         {

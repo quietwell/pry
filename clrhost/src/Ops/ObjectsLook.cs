@@ -372,7 +372,7 @@ internal sealed class ObjectsLook
         ulong next = (address + size + unit - 1) & ~(unit - 1);
         if (size > segment.End - address || !IsBorder(segment, next))
         {
-            why = $"it looks like {(type.Name is string name ? Text.Quote(name) : "an object")}, but no other object follows where that would end";
+            why = $"it looks like {(Session.NameOf(type) is string name ? Text.Quote(name) : "an object")}, but no other object follows where that would end";
             return null;
         }
         return type;
