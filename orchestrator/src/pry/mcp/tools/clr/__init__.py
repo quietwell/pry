@@ -54,7 +54,8 @@ def register(mcp, ctx: Context) -> None:
         with runtimes. Every answer says consistency: 'dump' (one moment) or
         'live' (the process ran on while it was read; `stable` tells whether a
         thread stood still). Look at coverage before you conclude that
-        something is not there. For a .NET file on disk use
+        something is not there. A row with truncated=true has a text that was
+        cut at 1024 characters. For a .NET file on disk use
         bin_manage(action='dotnet'). Per-verb help:
         clr_manage(action='actions', verb='<verb>')."""
         args = {"action": action, "pid": pid, "path": path or sha256, "name": name,

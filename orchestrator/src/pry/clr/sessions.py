@@ -102,6 +102,7 @@ class ClrSession:
         self._host: ClrHost | None = None
         self._starting: asyncio.Task[None] | None = None
         self._loaded: set[tuple[int, str]] = set()    # the runtimes' modules at the open
+        self._refused: set[tuple[Any, Any]] = set()   # runtimes whose own DAC is untrusted
 
     async def call(self, op: str, args: dict[str, Any], *, timeout_s: float,
                    threads: bool = False, max_bytes: int = MAX_BYTES) -> dict[str, Any]:
@@ -138,6 +139,8 @@ class ClrSession:
                                                timeout_s=_left(end, _WORKING))
                 if threads:
                     _mark_stable(result, before, await self._threads_again(end))
+                # what stays missing for good is counted in both
+                result["holes"] = max(result["holes"], fresh["holes"])
                 if not complete:
                     result["holes"] += 1
                 return result
@@ -235,6 +238,8 @@ class ClrSession:
                     for copy in copies:
                         copy.discard()
                     raise
+                self._refused |= {_which(row) for row in result["data"]["runtimes"]
+                                  if row.get("status") == "dac_untrusted"}
         runtimes = result["data"]["runtimes"]
         for copy in copies:
             if not _claim(copy, runtimes):
@@ -292,11 +297,14 @@ class ClrSession:
 
     async def _dacs_from_target(self, modules: list[_Module],
                                 result: dict[str, Any]) -> list[dac.Copy]:
-        """The target's own debugging DLLs for the runtimes that lack one."""
+        """The target's own debugging DLLs for the runtimes that lack one, or have
+        only one that was refused. The helper checks them just as strictly."""
         copies = []
         paths = {module.base: module.path for module in modules}
         for row in result["data"]["runtimes"]:
-            if row.get("status") != "dac_missing":
+            status = row.get("status")
+            if status != "dac_missing" and (status != "dac_untrusted"
+                                            or _which(row) in self._refused):
                 continue
             folder = str(PureWindowsPath(paths.get(_int(row.get("base")), "")).parent)
             if folder != ".":
@@ -500,6 +508,11 @@ def _int(value: Any) -> int:
         return int(str(value), 0)
     except ValueError:
         return 0
+
+
+def _which(runtime: dict[str, Any]) -> tuple[Any, Any]:
+    """What tells a runtime from another one that is loaded in its place later."""
+    return runtime.get("base"), runtime.get("version")
 
 
 def _leaf(name: Any) -> str:

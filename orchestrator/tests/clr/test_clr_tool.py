@@ -465,6 +465,12 @@ async def test_two_runtimes(rig):
     assert body["data"]["runtime"]["flavor"] == "framework"
     assert rig.asked("threads")["runtime"] == 1
     assert "no runtime 2" in (await rig.refused("bad_arg", "threads", pid=7, runtime=2))["error"]
+    rig.configure(runtimes=[{**CORE, "version": None}, {**FRAMEWORK, "index": 1}])
+    await rig.call("close", pid=7)
+    hint = (await rig.refused("bad_arg", "threads", pid=7))["hint"]
+    assert "0: core of unknown version (coreclr.dll, ready)" in hint and "None" not in hint
+    rig.configure(runtimes=[CORE, {**FRAMEWORK, "index": 1}])
+    await rig.call("close", pid=7)
     body = await rig.ok("method_at", runtime=0)
     assert "not in runtime 0" in body["warnings"][0]
 
@@ -728,6 +734,21 @@ async def test_error_kinds(rig, kind, cls):
     if kind == "dac_missing":
         assert "symbols.allow_download" in error["hint"]
     assert kind == "no_clr" or error["hint"]
+
+
+async def test_a_runtime_that_is_still_starting(rig):
+    """Its row says ready, and only the hint tells it from a hopeless one."""
+    hint = "the runtime may still be starting: call again"
+    rig.configure(errors={"stack": ["clr_unsupported", "stack: not initialized", hint]})
+    assert (await rig.refused("clr_unsupported", "stack", pid=7))["hint"] == hint
+    assert "starting" in CLR_ACTION_HELP["runtimes"]["one_liner"]
+
+
+async def test_a_text_that_was_cut_says_so(rig):
+    rows = [{"type": "A" * 1024, "count": 1, "bytes": 24, "truncated": True}]
+    rig.configure(results={"heap_stat": {**RESULTS["heap_stat"], "rows": rows}})
+    body = await rig.ok("heap_stat")
+    assert items(body) == rows and body["summary"]["truncated"] is False
 
 
 async def test_errors_of_the_agent(rig):

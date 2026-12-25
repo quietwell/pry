@@ -363,13 +363,15 @@ Debug, emulate, and binary analysis:
   (objects and bytes per type).
   `consistency: "live"` means the process ran on while it was read: a stack
   is right where `stable` is true, and counts are of no single moment. For
-  exact answers inspect a dump. `in_memory: null` means that it cannot be told,
-  and with coverage `partial` any null may be a value that could not be read.
-  `exception` of `threads` is the last one thrown on .NET Framework, but only
+  exact answers inspect a dump. `in_memory: null` means that it cannot be told
+  (so for all assemblies of a single-file program), and with coverage
+  `partial` any null may be a value that could not be read. `exception` of `threads` is the last one thrown on .NET Framework, but only
   one being handled now on .NET 10. In a live process `threads` and `stack`
   suspend each thread for a moment; the other verbs only read.
   `dac_missing` and `dac_untrusted` are about Microsoft's debugging DLL for
-  that .NET build, not about the target's program.
+  that .NET build, not about the target's program. `clr_unsupported` with the
+  hint to call again means that the program is still starting. `truncated:
+  true` in a row: a text was cut at 1,024 characters.
 - `module_manage(action='coherency')` — in-memory image vs on-disk
   file. The response carries a `per_section` rollup (mismatched bytes
   and range count per section, worst first). The per-section ratio is

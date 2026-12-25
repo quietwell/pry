@@ -487,6 +487,28 @@ async def test_an_untrusted_dac_is_not_kept(rig):
     assert not [path for path in (rig.artifacts / "clr" / "dac").rglob("*") if path.is_file()]
 
 
+@pytest.mark.parametrize("there, status", [
+    (GOOD_DAC, "ready"), (b"MZ evil too", "dac_untrusted"), (None, "dac_untrusted")])
+async def test_the_target_is_asked_after_an_untrusted_dac_too(rig, tmp_path, there, status):
+    """It is the third source for both; the helper checks that copy as strictly."""
+    refused = tmp_path / "refused.dll"
+    refused.write_bytes(b"MZ evil")
+    rig.manager(dac_path=str(refused))
+    rig.configure(needs_dac=True)
+    if there:
+        rig.client.files[DOTNET + "\\mscordaccore.dll"] = there
+    session = await rig.live()
+    assert session.runtimes[0]["status"] == status
+    assert (session.runtimes[0]["dac"]["origin"] == "target") is (status == "ready")
+    assert len(rig.client.downloads) == 1
+    kept = [path for path in (rig.artifacts / "clr" / "dac").rglob("*") if path.is_file()]
+    assert len(kept) == (status == "ready")
+    # a copy that was refused once is refused again, so it is not fetched for every call
+    assert await rig.live() is session and session.runtimes[0]["status"] == status
+    assert len(rig.client.downloads) == (2 if there is None else 1)
+    assert len(rig.running()) == 1
+
+
 @pytest.mark.parametrize("name", [
     "..\\..\\evil.dll", "kernel32.dll", "mscordaccore.dll\\..\\x.dll",
     "mscordaccore.dll:stream", "C:\\mscordaccore.dll", "mscordac/core.dll"])
@@ -556,6 +578,37 @@ async def test_a_cut_thread_list_is_not_complete(rig):
     rig.client.truncated = True
     result = await (await rig.live()).call("stack", {}, timeout_s=10, threads=True)
     assert result["holes"] == 1
+
+
+@pytest.mark.parametrize("refresh, call, holes", [(2, 0, 2), (0, 3, 3), (1, 1, 1), (0, 0, 0)])
+async def test_what_a_refresh_missed_is_missing_in_the_answer(rig, monkeypatch, refresh, call,
+                                                              holes):
+    """The helper counts what is missing for good in both, which is one hole."""
+    original = host_module.ClrHost.call
+
+    async def counted(host, op, args, **kw):
+        result = await original(host, op, args, **kw)
+        return {**result, "holes": {"refresh": refresh, "echo": call}.get(op, 0)}
+
+    monkeypatch.setattr(host_module.ClrHost, "call", counted)
+    session = await rig.live()
+    assert (await session.call("echo", {}, timeout_s=10))["holes"] == holes
+
+
+@pytest.mark.parametrize("stop, kind", [
+    ("read_budget", "bad_arg"), ("timeout", "deadline_exceeded"),
+    ("channel", "channel_unavailable")])
+async def test_no_answer_after_a_refresh_that_was_cut_short(rig, monkeypatch, stop, kind):
+    original = host_module.ClrHost.call
+
+    async def cut(host, op, args, **kw):
+        result = await original(host, op, args, **kw)
+        return {**result, "stop": stop} if op == "refresh" else result
+
+    monkeypatch.setattr(host_module.ClrHost, "call", cut)
+    session = await rig.live()
+    await _fails(session.call("echo", {}, timeout_s=10), kind)
+    assert not rig.calls("echo")
 
 
 async def test_read_budget_of_a_call(rig):

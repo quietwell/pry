@@ -90,6 +90,18 @@ class Tool:
         res = await self.server.call_tool(tool, {"action": action, "name": "user", **args})
         return res.structured_content
 
+    async def whole(self, action: str, **args) -> dict:
+        """A complete answer. A running program may need a second look, as the
+        warning says: .NET 10 ends a thread of its own about 4 s after the start,
+        and the stack that is being read goes with it."""
+        body = await self.call(action, **args)
+        if "pid" in args and body["ok"] and body["coverage"]["limits"] == ["unreadable_memory"]:
+            assert "call again" in body["warnings"][-1]
+            body = await self.call(action, **args)
+        assert body["ok"], body
+        assert body["coverage"]["status"] == "complete", body
+        return body
+
     async def __aenter__(self) -> Tool:
         return self
 
@@ -123,9 +135,7 @@ async def look(request, target, store):
         "path": request.getfixturevalue("dump")}
     async with Tool(store, target.client) as tool:
         async def ask(action: str, **args) -> tuple[list[dict], dict]:
-            body = await tool.call(action, limit=256, **where, **args)
-            assert body["ok"], body
-            assert body["coverage"]["status"] == "complete", body
+            body = await tool.whole(action, limit=256, **where, **args)
             assert body["data"]["consistency"] == request.param
             assert body["summary"]["truncated"] is False
             return body["data"]["items"], body
@@ -155,7 +165,7 @@ async def test_modules(target, look):
     main, = [row for row in rows if row["name"] == target.manifest["module"]]
     hidden, = [row for row in rows if row["name"].startswith(target.manifest["memory_assembly"])]
     if "single" in target.variant:           # its own assemblies look the same as hidden ones
-        assert main["in_memory"] is None and hidden["in_memory"] is None
+        assert {row["in_memory"] for row in rows if not row["dynamic"]} == {None}
     else:
         assert main["in_memory"] is False and hidden["in_memory"] is True
     assert int(hidden["metadata_va"], 16) and hidden["metadata_size"] > 0
@@ -171,6 +181,8 @@ async def test_threads(target, look):
         assert row["exception"] == thread.get("exception"), thread
         assert row["stable"] is True, "it is parked"
     assert sum(row["finalizer"] for row in rows) == 1
+    if target.manifest["runtime"] == "core":
+        assert {row["lock_count"] for row in rows} == {None}
 
 
 async def test_stacks(target, look):
@@ -262,7 +274,8 @@ async def test_a_tiny_budget(target, store):
             elif tiny["coverage"]["status"] == "complete":
                 assert tiny["summary"]["item_total"] == whole["summary"]["item_total"]
             else:
-                assert "read_budget" in tiny["coverage"]["limits"] and tiny["warnings"]
+                assert {"read_budget", "unreadable_memory"} & set(tiny["coverage"]["limits"])
+                assert tiny["warnings"]
                 assert not any(row.get("status") == "not_managed"
                                for row in tiny["data"]["items"])
 
@@ -308,7 +321,7 @@ async def test_out_of_time(start_target, store):
             body["coverage"]["status"] != "complete" and "timeout" in body["coverage"]["limits"]
             and list(body["next"]) == ["dump", "download", "heap_stat"]), body
         made.client.delay_s = 0.0
-        assert (await tool.call("heap_stat", pid=made.pid))["coverage"]["status"] == "complete"
+        await tool.whole("heap_stat", pid=made.pid)
 
 
 @pytest.mark.parametrize("action", LOOKS)
@@ -359,7 +372,7 @@ async def test_the_helper_ends_in_the_middle(start_target, store):
         made.client.mem_read = killing
         body = await tool.call("heap_stat", pid=made.pid)
         assert body["error"]["kind"] == "clr_helper_failed", body
-        assert (await tool.call("heap_stat", pid=made.pid))["coverage"]["status"] == "complete"
+        await tool.whole("heap_stat", pid=made.pid)
 
 
 # ---------------------------------------------------- other programs --------
@@ -394,6 +407,35 @@ async def test_a_closed_dump_can_be_deleted(start_target, store):
         body = await tool.call("close", path="dumps/delete-me.dmp")
         assert body["data"] == {"dump": "delete-me.dmp", "closed": 1}
         file.unlink()
+
+
+@pytest.mark.parametrize("variant, name", [("net48-x64", "mscordacwks.dll"),
+                                           ("net10-x86", "mscordaccore.dll")])
+async def test_the_targets_own_debugging_dll(start_target, tmp_path, variant, name):
+    """The last source, also when an earlier one had a DLL that Microsoft did not
+    sign. The same check decides about both."""
+    made = start_target(variant)
+    unsigned = tmp_path / name
+    unsigned.write_bytes((HELPERS / "win-x64" / "pry-clrhost.dll").read_bytes())
+    download = made.client.file_download
+
+    async def replaced(remote, local, **kw):
+        return await download(str(unsigned), local, **kw)
+
+    for own_is_good in (False, True):
+        async with Tool(tmp_path / f"store-{own_is_good}", made.client) as tool:
+            tool.ctx.cfg.clr.dac_path = str(unsigned)
+            tool.ctx.cfg.symbols.allow_download = False
+            made.client.file_download = download if own_is_good else replaced
+            body = await tool.call("runtimes", pid=made.pid)
+            row, = body["data"]["items"]
+            if own_is_good:
+                assert (row["status"], row["dac"]["origin"]) == ("ready", "target"), body
+                await tool.whole("threads", pid=made.pid)
+            else:
+                assert row["status"] == "dac_untrusted" and row["reason"], body
+                body = await tool.call("threads", pid=made.pid)
+                assert body["error"]["kind"] == "dac_untrusted", body
 
 
 async def test_a_program_without_net(store):

@@ -14,14 +14,15 @@ CLR_ACTION_HELP: dict[str, dict] = {
         "one_liner": "the .NET runtimes in a process or dump; start here. status says whether "
                      "one can be inspected: ready; dac_missing (Microsoft's debugging DLL of "
                      "exactly this build was not found; symbols.allow_download fetches it); "
-                     "dac_untrusted (it lacks the signature that is asked for: old .NET "
-                     "Framework builds such as 4.8.9032); unsupported (NativeAOT, .NET "
+                     "dac_untrusted (every one found lacks the signature that is asked for: "
+                     "old .NET Framework builds such as 4.8.9032); unsupported (NativeAOT, .NET "
                      "Framework before 4, and a 32-bit program in a dump that dump_manage "
-                     "wrote). The warnings say why. version is that of the runtime's "
-                     "file: 10.0.1626.57010 is .NET 10.0.16. A program can have several "
-                     "runtimes: pass the row's index as runtime= to the other verbs. The "
-                     "first call on a process takes longest: it may have to download the "
-                     "debugging DLL",
+                     "wrote); reason says why. While a program is still starting, the "
+                     "other verbs can answer clr_unsupported for a runtime that is ready, "
+                     "with the hint to call again. version is that of the runtime's file: "
+                     "10.0.1626.57010 is .NET 10.0.16. A program can have several runtimes: "
+                     "pass the row's index as runtime= to the other verbs. The first call on "
+                     "a process takes longest: it may have to download the debugging DLL",
         "key_args": _WHERE + ", timeout_s, options, name",
         "options": MAX_READ,
         "example": "clr_manage(action='runtimes', pid=4321)"},
@@ -29,8 +30,9 @@ CLR_ACTION_HELP: dict[str, dict] = {
         "one_liner": "the assemblies a runtime has loaded, also those that never were a file "
                      "(in_memory: loaded from bytes; dynamic: built at run time) and those "
                      "that no list of Windows modules shows. in_memory is null when it cannot "
-                     "be told. For types and methods of one pass its base and size to "
-                     "bin_manage(action='dotnet', pid=4321, address='0x7ff9a1b20000', "
+                     "be told, as for the assemblies of a single-file program, which look the "
+                     "same as hidden ones. For types and methods of one pass its base and "
+                     "size to bin_manage(action='dotnet', pid=4321, address='0x7ff9a1b20000', "
                      "size=40960); that works unless layout is 'flat' or in_memory is true",
         "key_args": _WHERE + ", runtime, filter, limit",
         "options": MAX_READ,
@@ -47,7 +49,7 @@ CLR_ACTION_HELP: dict[str, dict] = {
                    "addresses=['0x7ff9a1b2c3d4', '0x7ff9a1b2d000'])"},
     "threads": {
         "one_liner": "the .NET threads: Windows thread id, managed id, whether alive, locks "
-                     "held (null on .NET 10), current exception. exception differs by "
+                     "held (always null on .NET 10), current exception. exception differs by "
                      "runtime: on .NET Framework it is the last one the thread threw, even "
                      "if handled long ago; on .NET 10 it is there only while its catch "
                      "block runs. stable=false: the thread ran on meanwhile. Rows with "
