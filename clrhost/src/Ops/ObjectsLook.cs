@@ -1,0 +1,368 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Text.Json;
+using Microsoft.Diagnostics.Runtime;
+
+namespace Pry.ClrHost.Ops;
+
+/// <summary>The type of a value that is to be read, and how to read it.</summary>
+/// <param name="Name">Null when the target does not give it.</param>
+/// <param name="Type">Has the fields of a struct; null when it is not needed, or not known.</param>
+/// <param name="Arguments">Of a generic type; the ones that the runtime has in <paramref name="Type"/> may be less exact.</param>
+internal sealed record Shape(ShapeKind Kind, string? Name, ClrElementType Element, ClrType? Type, string[] Arguments)
+{
+    /// <summary>Why it is not known how to read it.</summary>
+    public string Problem { get; init; } = "";
+}
+
+/// <summary>One look at the objects of a runtime: what the four ops about objects share.</summary>
+internal sealed class ObjectsLook
+{
+    private const int UsualChars = 1024, MostChars = 1 << 16;
+
+    private readonly Dictionary<ulong, ObjectsMetadata?> _metadata = new();
+    private readonly Dictionary<ulong, ClrType?> _types = new();
+    private readonly Dictionary<ClrType, bool> _isWhole = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<(ulong, int), Shape> _shapes = new();
+    private readonly Dictionary<string, ClrType?> _closed = new();
+    private readonly Dictionary<string, ShapeKind> _kinds = new();
+    private readonly ulong _core;
+
+    public ObjectsLook(Session session, JsonElement args)
+    {
+        Session = session;
+        Runtime = session.Runtime(args);
+        if (Reader is not RemoteReader)
+        {
+            // ClrMD keeps what it could not read of a dump, and a later call would not notice that it is missing.
+            Runtime.FlushCachedData();
+            Runtime = session.Runtime(args);
+        }
+        Heap = Runtime.Heap;
+        _core = Heap.ObjectType.Module?.Address ?? 0;
+        Seen = new ObjectsSeen(Reader, Heap);
+        Types = new ObjectsTypes(this);
+        MaxChars = Math.Clamp(Args.Number(args, "max_chars", UsualChars), 1, MostChars);
+        FirstChar = Math.Max(0, Args.Number(args, "from_char", 0));
+        First = Math.Max(0, Args.Number(args, "first", 0));
+        Count = Math.Clamp(Args.Number(args, "count", 64), 0, 4096);
+    }
+
+    public Session Session { get; }
+
+    public TargetReader Reader => Session.Reader;
+
+    public ClrRuntime Runtime { get; }
+
+    public ClrHeap Heap { get; }
+
+    public ObjectsSeen Seen { get; }
+
+    public ObjectsTypes Types { get; }
+
+    /// <summary>How much of a text is shown, and from where.</summary>
+    public int MaxChars { get; set; }
+
+    public int FirstChar { get; set; }
+
+    /// <summary>Which items of an array or a list are shown.</summary>
+    public int First { get; }
+
+    public int Count { get; }
+
+    public uint PointerSize => (uint)Reader.PointerSize;
+
+    public bool IsFramework => Runtime.ClrInfo.Flavor == ClrFlavor.Desktop;
+
+    /// <summary>Whether everything that was asked for so far was there. Without that nobody can say that something does not exist.</summary>
+    public bool IsWhole => !Reader.Incomplete;
+
+    /// <summary>Whether nothing was missing since the reader had this many failures.</summary>
+    public bool IsWholeSince(long failures) => Reader.Failures == failures && !Session.IsStopped;
+
+    /// <summary>ClrMD has an empty name for a domain when it cannot read the real one.</summary>
+    public static string? NameOf(ClrAppDomain domain) => string.IsNullOrEmpty(domain.Name) ? null : domain.Name;
+
+    // --------------------------------------------------------------- types ----
+
+    public ObjectsMetadata? MetadataOf(ClrModule? module)
+    {
+        if (module is null)
+            return null;
+        if (!_metadata.TryGetValue(module.Address, out ObjectsMetadata? found))
+            _metadata[module.Address] = found = ObjectsMetadata.Read(Session, module);
+        return found;
+    }
+
+    /// <summary>Whether a type is the one of this name in .NET itself; a program can have its own System.DateTime.</summary>
+    public bool IsCore(ClrType? type, string name) =>
+        type?.Module is ClrModule module && module.Address == _core && type.Name is string own
+        && (own == name || (own.StartsWith(name, StringComparison.Ordinal) && own.Length > name.Length && own[name.Length] == '<' && own[^1] == '>'));
+
+    /// <summary>The type of an object by the first field of it; null when it is none.</summary>
+    public ClrType? TypeOf(ulong methodTable)
+    {
+        methodTable &= ~(ulong)(PointerSize - 1);       // the garbage collector's marks
+        if (_types.TryGetValue(methodTable, out ClrType? type))
+            return type;
+        // Types lie outside of the garbage-collected heap, so a pointer into it is certainly none.
+        type = !Reader.CanExist(methodTable) || SegmentOf(methodTable) is not null ? null : Whole(Heap.GetTypeByMethodTable(methodTable));
+        return _types[methodTable] = type;
+    }
+
+    /// <summary>
+    /// The type if ClrMD could read all that says what it is. If not, it has the usual answers in those places: a
+    /// boxed number would pass for some object, and a struct for one without fields. It does not try twice, so the
+    /// verdict of the first time stays.
+    /// </summary>
+    private ClrType? Whole(ClrType? type)
+    {
+        if (type is null)
+            return null;
+        if (!_isWhole.TryGetValue(type, out bool isWhole))
+            _isWhole[type] = isWhole = IsWholeNow(type);
+        return isWhole ? type : null;
+    }
+
+    private bool IsWholeNow(ClrType type)
+    {
+        long failures = Reader.Failures;
+        bool isKnown = Session.NameOf(type) is not null;
+        ClrType last = type;
+        for (ClrType? level = type; level is not null && isKnown; level = level.BaseType)
+        {
+            last = level;
+            isKnown = level.Name is not null;
+        }
+        // A base that could not be read when ClrMD made the type is simply not there: no failure from now on tells of
+        // it. Without its base an enum passes for a class.
+        isKnown = isKnown && (last.MethodTable == Heap.ObjectType.MethodTable || type.TypeAttributes.HasFlag(TypeAttributes.Interface) || type.IsPointer
+                              || type.ElementType is ClrElementType.Pointer or ClrElementType.FunctionPointer);
+        _ = (type.IsValueType, type.IsEnum, type.IsArray, type.IsString, type.IsPrimitive, type.Fields.Length);
+        return isKnown && IsWholeSince(failures);
+    }
+
+    private ClrSegment? SegmentOf(ulong address) => Heap.Segments.FirstOrDefault(s => address >= s.Start && address < s.End);
+
+    /// <summary>
+    /// Whether a type still has parameters without a type, like KeyValuePair&lt;T, Int32&gt;. The runtime makes such
+    /// ones for itself; no object has one, and the fields are where they would be if each parameter were a reference.
+    /// </summary>
+    public bool IsOpen(ClrType type)
+    {
+        const uint HasVariables = 0x20000000;
+        return (FlagsOf(type) & HasVariables) != 0;
+    }
+
+    /// <summary>Whether this is the generic type itself, all of whose arguments are parameters.</summary>
+    private bool IsDefinition(ClrType type)
+    {
+        const uint GenericsMask = 0x30;
+        return IsOpen(type) && (FlagsOf(type) & GenericsMask) == GenericsMask;
+    }
+
+    /// <summary>What the runtime has in the first word of a type; 0 for arrays and strings, where it means something else.</summary>
+    private uint FlagsOf(ClrType type)
+    {
+        const uint HasComponentSize = 0x80000000;
+        return Reader.Read(type.MethodTable, out uint flags) && (flags & HasComponentSize) == 0 ? flags : 0;
+    }
+
+    /// <summary>The type of a field, instance or static, of a type with these arguments.</summary>
+    public Shape ShapeOf(ClrField field, string[]? arguments = null)
+    {
+        ClrType owner = field.ContainingType;
+        if (arguments is not null)
+            return Resolve(field, arguments);
+        if (_shapes.TryGetValue((owner.MethodTable, field.Token), out Shape? known))
+            return known;
+        return _shapes[(owner.MethodTable, field.Token)] = Resolve(field, ObjectsNames.ArgumentsOf(Session.NameOf(owner)));
+    }
+
+    private Shape Resolve(ClrField field, string[] arguments)
+    {
+        ClrModule? module = field.ContainingType.Module;
+        Signature? signature = MetadataOf(module)?.TypeOf(field.Token, arguments);
+        if (signature is null)
+        {
+            // Only a module that was made at run time has no metadata; there is no better source then.
+            if (module?.IsDynamic != true)
+                return Unknown(null, "the metadata that says what it is could not be read");
+            return field.Type is { MethodTable: not 0 } type && field.Size > 0 ? ShapeOf(type) : Unknown(null, "the runtime does not say what it is");
+        }
+        switch (signature.Kind)
+        {
+            case ShapeKind.Primitive or ShapeKind.Reference or ShapeKind.Pointer:
+                return new Shape(signature.Kind, signature.Name, signature.Element, null, signature.Arguments);
+            case ShapeKind.Struct:
+                return StructShape(field.Type, signature.Name, signature.Arguments);
+            default:
+                return signature.IsArgument ? ShapeOf(signature.Name, field.Type) : Unknown(signature.Name, "values of this type are not read");
+        }
+    }
+
+    /// <summary>A type of which only the name is sure; <paramref name="type"/> is what ClrMD takes it for.</summary>
+    private Shape ShapeOf(string name, ClrType? type)
+    {
+        string[] arguments = ObjectsNames.ArgumentsOf(name);
+        return KindOf(name) switch
+        {
+            ShapeKind.Reference => new Shape(ShapeKind.Reference, name, ClrElementType.Class, null, arguments),
+            ShapeKind.Pointer => new Shape(ShapeKind.Pointer, name, ClrElementType.Pointer, null, arguments),
+            ShapeKind.Primitive => new Shape(ShapeKind.Primitive, name, ObjectsNames.Primitives[name], null, arguments),
+            ShapeKind.Struct => StructShape(type, name, arguments),
+            _ => Unknown(name, "it could not be told whether it is a class or a struct"),
+        };
+    }
+
+    /// <summary>What a type is, by its name and the metadata of the module that has it.</summary>
+    public ShapeKind KindOf(string name)
+    {
+        if (name == ObjectsNames.Canon || name.EndsWith(']'))
+            return ShapeKind.Reference;
+        if (name.EndsWith('*') || name.EndsWith('&'))
+            return ShapeKind.Pointer;
+        if (_kinds.TryGetValue(name, out ShapeKind known))
+            return known;
+        ShapeKind[] found = Types.Find(new HashSet<string> { ObjectsNames.OpenKey(ObjectsNames.Key(name)) }).Select(KindOf).Distinct().ToArray();
+        return _kinds[name] = found.Length == 1 ? found[0] : ShapeKind.Unknown;
+    }
+
+    private ShapeKind KindOf(NamedType type)
+    {
+        string? kind = MetadataOf(type.Module) is ObjectsMetadata metadata ? metadata.ValueKind(type.Token)
+            : type.Type is null ? null : type.Type.IsValueType ? "struct" : "";
+        return kind switch
+        {
+            null => ShapeKind.Unknown,
+            "" => ShapeKind.Reference,
+            "struct" when type.Module.Address == _core && ObjectsNames.Primitives.ContainsKey(type.Name) => ShapeKind.Primitive,
+            _ => ShapeKind.Struct,
+        };
+    }
+
+    /// <summary>Whether the runtime's name of a type means this one.</summary>
+    public bool AreEqual(string? runtimes, string? name) => ObjectsNames.AreEqual(runtimes, name, n => KindOf(n) == ShapeKind.Reference);
+
+    private Shape StructShape(ClrType? type, string name, string[] arguments)
+    {
+        // For a type with parameters ClrMD may give the generic type itself, or one with other arguments.
+        if (type is { MethodTable: not 0, IsValueType: true } && type.Name is not null)
+        {
+            if (IsOpen(type) ? IsDefinition(type) && ObjectsNames.OpenKey(ObjectsNames.Key(name)) == KeyOf(type)
+                               && arguments.All(a => KindOf(a) == ShapeKind.Reference)
+                : AreEqual(type.Name, name))
+                return ShapeOf(type) with { Name = name, Arguments = arguments };
+        }
+        if (!_closed.TryGetValue(name, out ClrType? closed))
+            _closed[name] = closed = Types.FindLayout(name);
+        return closed is not null ? ShapeOf(closed) with { Name = name, Arguments = arguments }
+            : !IsWhole ? Unknown(name, "what is known of its type could not be read")
+            : Unknown(name, "where its fields are depends on the type arguments, and no such type was found in the runtime"
+                + (IsFramework ? "; .NET Framework may have it in a native image, made in advance, and those are not searched" : ""));
+    }
+
+    /// <summary>The name of a generic type itself as the metadata has it; ClrMD names its parameters in its own way.</summary>
+    private string? KeyOf(ClrType open) => MetadataOf(open.Module)?.NameOf(open.MetadataToken)?.Replace('+', '.');
+
+    /// <summary>For the contents of a boxed value or the items of an array: the runtime knows these types exactly.</summary>
+    public Shape ShapeOf(ClrType? type)
+    {
+        string? name = type is null ? null : Session.NameOf(type);
+        if (type is null || name is null)
+            return Unknown(null, "its type could not be read");
+        if (Whole(type) is null)            // even whether it is a struct cannot be told then
+            return Unknown(name, "what is known of its type could not be read");
+        string[] arguments = ObjectsNames.ArgumentsOf(name);
+        if (type.IsEnum)
+            return new Shape(ShapeKind.Struct, name, ClrElementType.Struct, type, arguments);
+        if (type.IsPointer || type.ElementType is ClrElementType.Pointer or ClrElementType.FunctionPointer)
+            return new Shape(ShapeKind.Pointer, name, ClrElementType.Pointer, null, arguments);
+        if (type.IsPrimitive && ObjectsValues.SizeOf(type.ElementType, PointerSize) != 0)
+            return new Shape(ShapeKind.Primitive, name, type.ElementType, null, arguments);
+        if (type.IsValueType)
+            return new Shape(ShapeKind.Struct, name, ClrElementType.Struct, type, arguments);
+        return new Shape(ShapeKind.Reference, name, type.ElementType, null, arguments);
+    }
+
+    private static Shape Unknown(string? name, string problem) =>
+        new(ShapeKind.Unknown, name, ClrElementType.Unknown, null, []) { Problem = problem };
+
+    // ------------------------------------------------------------- objects ----
+
+    public ulong SizeOf(ulong address, ClrType type)
+    {
+        ulong size = (uint)type.StaticSize;
+        if (type.ComponentSize != 0)
+        {
+            Reader.Read(address + PointerSize, out uint length);
+            size += (uint)type.ComponentSize * (type.IsString ? length + 1UL : length);
+        }
+        return Math.Max(size, 3 * PointerSize);
+    }
+
+    /// <summary>
+    /// The type of the object at an address that somebody gave. An address from an earlier answer may lead
+    /// anywhere by now, so everything that must be true of an object is looked at. Null with the reason.
+    /// </summary>
+    public ClrType? ObjectAt(ulong address, out string why)
+    {
+        why = "";
+        if (!Reader.CanExist(address) || address % PointerSize != 0)
+        {
+            why = "no object can be at this address";
+            return null;
+        }
+        Session.CheckCount(Heap.Segments.Length, int.MaxValue);
+        if (SegmentOf(address) is not ClrSegment segment)
+        {
+            why = "it is outside of the garbage-collected heap as it is now";
+            return null;
+        }
+        foreach (MemoryRange unused in Heap.EnumerateAllocationContexts())
+        {
+            if (address >= unused.Start && address < unused.End)
+            {
+                why = "this part of the heap is free";
+                return null;
+            }
+        }
+        if (!Seen.ReadPointer(address, out ulong methodTable))
+        {
+            why = "it could not be read";
+            return null;
+        }
+        // The garbage collector marks objects in the low bits, but only while it runs.
+        if (methodTable % PointerSize != 0 || TypeOf(methodTable) is not ClrType type || IsOpen(type))
+        {
+            why = "no object starts there";
+            return null;
+        }
+        if (type.IsFree)
+        {
+            why = "this part of the heap is free: what was there is gone, or has moved";
+            return null;
+        }
+        bool isLarge = segment.Kind is GCSegmentKind.Large or GCSegmentKind.Pinned;
+        ulong unit = isLarge ? 8 : PointerSize, size = SizeOf(address, type);
+        ulong next = (address + size + unit - 1) & ~(unit - 1);
+        if (size > segment.End - address || !IsBorder(segment, next))
+        {
+            why = $"it looks like {Text.Cut(type.Name ?? "an object")}, but no other object follows where that would end";
+            return null;
+        }
+        return type;
+    }
+
+    /// <summary>Whether an object can end here: another follows, or free room, or nothing any more.</summary>
+    private bool IsBorder(ClrSegment segment, ulong at) => at >= segment.End
+        || Heap.EnumerateAllocationContexts().Any(c => c.Start == at)
+        || (Reader.ReadPointer(at, out ulong methodTable) && TypeOf(methodTable) is not null);
+
+    // ---------------------------------------------------------- the answer ----
+
+    /// <summary>What every answer has besides its rows.</summary>
+    public string? Token => Seen.Keep(Session);
+}

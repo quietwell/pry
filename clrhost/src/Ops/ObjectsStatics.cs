@@ -1,0 +1,126 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using Microsoft.Diagnostics.Runtime;
+
+namespace Pry.ClrHost.Ops;
+
+/// <summary>Reads static fields. Each application domain has its own, and those marked [ThreadStatic] each thread.</summary>
+internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
+{
+    private const string NotUsedYet = "the runtime has made no room for it: the program has not used this type yet, so it has no value";
+
+    /// <summary>A static field, by its name or that of its auto-property, of a type or one of its base classes.</summary>
+    public ClrField? Find(ClrType type, string name, out bool isProperty)
+    {
+        isProperty = false;
+        for (ClrType? level = type; level is not null; level = level.BaseType)
+        {
+            IEnumerable<ClrField> own = level.StaticFields.Concat<ClrField>(level.ThreadStaticFields);
+            ClrField? field = own.FirstOrDefault(f => f.Name == name);
+            if (field is null && (field = own.FirstOrDefault(f => ObjectsValues.PropertyOf(f.Name) == name)) is not null)
+                isProperty = true;
+            if (field is not null)
+                return field;
+        }
+        return null;
+    }
+
+    /// <summary>The value in each domain that has one; a single row that says so when none has.</summary>
+    public List<(ClrAppDomain Domain, Found Value)> Read(ClrStaticField field)
+    {
+        var found = new List<(ClrAppDomain, Found)>();
+        var places = new HashSet<ulong>();
+        ClrAppDomain own = field.ContainingType.Module.AppDomain;
+        if (look.Session.IsStopped)
+            return [(own, Fail(field, "the call ended before it was read"))];
+        foreach (ClrAppDomain domain in look.Runtime.AppDomains.OrderBy(d => d.Address != own.Address))
+        {
+            ulong place = PlaceOf(field, domain, out Found? problem);
+            if (problem is not null)
+                return [(domain, problem)];
+            if (place != 0 && places.Add(place))
+                found.Add((domain, ReadAt(field, place)));
+        }
+        return found.Count != 0 ? found
+            : [(own, new Found { Kind = Found.Uninitialized, Type = look.ShapeOf(field).Name, Note = NotUsedYet })];
+    }
+
+    /// <summary>The value in each thread that has one.</summary>
+    public List<(ClrThread Thread, Found Value)> Read(ClrThreadStaticField field)
+    {
+        var found = new List<(ClrThread, Found)>();
+        Shape shape = look.ShapeOf(field);
+        long failures = look.Reader.Failures;
+        if (look.IsFramework && field.ContainingType.Name?.Contains('<') == true)
+        {
+            // ClrMD says that no thread has it, whether that is so or not.
+            return look.Session.ThreadsOf(look.Runtime).Where(t => t.IsAlive).Take(1)
+                .Select(t => (t, Fail(field, "where .NET Framework keeps the thread's own fields of a generic type is not known here"))).ToList();
+        }
+        foreach (ClrThread thread in look.Session.ThreadsOf(look.Runtime))
+        {
+            if (look.Session.IsStopped)
+                break;
+            if (!thread.IsAlive || !field.IsInitialized(thread))
+                continue;
+            ulong place = field.GetAddress(thread);
+            if (place != 0)
+                found.Add((thread, ReadPlace(field, place, shape)));
+        }
+        if (found.Count == 0 && !look.IsWholeSince(failures) && field.ContainingType.Module.AppDomain is not null)
+            throw new ObjectsRefusal("read_failed", $"which threads have a value for {Text.Cut(field.Name ?? "?")} could not be read");
+        return found;
+    }
+
+    /// <summary>Where a static field is in a domain; 0 when it has no place there.</summary>
+    private ulong PlaceOf(ClrStaticField field, ClrAppDomain domain, out Found? problem)
+    {
+        problem = null;
+        long failures = look.Reader.Failures;
+        if ((field.Attributes & FieldAttributes.HasFieldRVA) != 0)
+        {
+            problem = Fail(field, "it is data inside of the module's file, and no value that a program changes");
+            return 0;
+        }
+        bool isReady = field.IsInitialized(domain);
+        ulong place = isReady ? field.GetAddress(domain) : 0;
+        if (place == 0 && !look.IsWholeSince(failures))
+            problem = Fail(field, "where it is could not be read");
+        else if (place == 0 && look.IsFramework && field.ContainingType.Name?.Contains('<') == true)
+            place = new ObjectsFrameworkStatics(look).PlaceOf(field, domain, out problem);
+        return place;
+    }
+
+    private Found ReadAt(ClrStaticField field, ulong place) => ReadPlace(field, place, look.ShapeOf(field));
+
+    private Found ReadPlace(ClrField field, ulong place, Shape shape)
+    {
+        if (field.ElementType != ClrElementType.Struct || shape.Kind is ShapeKind.Reference or ShapeKind.Pointer or ShapeKind.Primitive)
+        {
+            // Such a place never moves, so a number that has changed there is a newer value and nothing else.
+            look.Seen.IsFixed = true;
+            Found found = values.Read(place, shape);
+            look.Seen.IsFixed = false;
+            return found;
+        }
+        // A struct lies in an object of its own, which also says what type it is.
+        if (!look.Seen.ReadPointer(place, out ulong box))
+            return Fail(field, "its memory could not be read");
+        if (box == 0)
+            return new Found { Kind = Found.Uninitialized, Type = shape.Name, Note = NotUsedYet };
+        if (!look.Seen.ReadPointer(box, out ulong methodTable) || look.TypeOf(methodTable) is not { IsValueType: true } type)
+            return Fail(field, $"there is no struct at {Text.Hex(box)}");
+        Shape exact = look.ShapeOf(type);
+        if (shape.Name is not null && !look.AreEqual(exact.Name, shape.Name))
+            return Fail(field, $"there is a {Text.Cut(exact.Name ?? "?")} at {Text.Hex(box)}");
+        return values.Read(box + look.PointerSize, exact with { Name = shape.Name ?? exact.Name, Arguments = ObjectsNames.ArgumentsOf(shape.Name ?? exact.Name) });
+    }
+
+    private Found Fail(ClrField field, string why)
+    {
+        look.Reader.Miss();
+        return ObjectsValues.Missing(look.ShapeOf(field).Name, why);
+    }
+}

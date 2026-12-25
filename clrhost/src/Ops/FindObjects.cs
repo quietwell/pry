@@ -1,0 +1,290 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text.Json;
+using Microsoft.Diagnostics.Runtime;
+
+namespace Pry.ClrHost.Ops;
+
+/// <summary>The objects of a type, on request only those whose fields have certain values.</summary>
+internal sealed class FindObjects : IOp
+{
+    private const int MaxObjects = 2_000_000, MaxConditions = 16;
+
+    public string Name => "find_objects";
+
+    public object Run(Session s, JsonElement args)
+    {
+        string name = Args.Text(args, "type").Trim();
+        if (name.Length is 0 or > 4096)
+            throw new OpException("bad_arg", "'type' has to be the full name of a type", "heap_stat lists the types that have objects");
+        bool derived = Args.Flag(args, "derived");
+        List<Condition> where = Condition.Of(args);
+        var search = new Search(s, name, derived, where);
+        s.Attempt(() => search.Run(args));
+        return new
+        {
+            rows = search.Rows,
+            objects = search.Scanned, of_type = search.OfType, matches = search.Matches, undecided = search.Undecided,
+            whole = search.IsWhole, in_windows = search.InWindows, similar = search.Similar, refusal = search.Refusal, calm = search.IsCalm, token = search.Token,
+        };
+    }
+
+    /// <summary>A path from the object, and what has to be there.</summary>
+    private sealed record Condition(ObjectsPath Path, JsonElement Wanted)
+    {
+        public static List<Condition> Of(JsonElement args)
+        {
+            var all = new List<Condition>();
+            if (!args.TryGetProperty("where", out JsonElement where) || where.ValueKind == JsonValueKind.Null)
+                return all;
+            if (where.ValueKind != JsonValueKind.Object)
+                throw new OpException("bad_arg", "'where' has to be an object of field: value");
+            foreach (JsonProperty condition in where.EnumerateObject())
+            {
+                if (condition.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                    throw new OpException("bad_arg", $"the value for {Text.Cut(condition.Name)} has to be a text, a number, true, false or null");
+                all.Add(new Condition(ObjectsPath.ParseRelative(condition.Name), condition.Value.Clone()));
+            }
+            return all.Count <= MaxConditions ? all : throw new OpException("bad_arg", $"at most {MaxConditions} conditions");
+        }
+
+        /// <summary>Null when it cannot be told.</summary>
+        public bool? Fits(Found found)
+        {
+            switch (Wanted.ValueKind)
+            {
+                case JsonValueKind.Null:
+                    return found.IsMissing || found.Kind == Found.InWindow ? null : found.Kind == Found.Null;
+                case var _ when found.IsMissing || found.Kind == Found.InWindow:
+                    return null;
+                case JsonValueKind.True or JsonValueKind.False:
+                    return found.Value is bool flag && flag == Wanted.GetBoolean();
+                case JsonValueKind.Number:
+                    return FitsNumber(found.Value, found.Kind == "decimal");
+                default:
+                    string text = Wanted.GetString()!;
+                    return found.Kind switch
+                    {
+                        Found.Text => found.More.First(m => m.Key == "length").Value is int length && length == text.Length && (string)found.Value! == text,
+                        "enum" => found.More.First(m => m.Key == "label").Value is string label && label == text,
+                        "number" or "bool" => false,
+                        _ => found.Value is string value && value.Equals(text, StringComparison.OrdinalIgnoreCase),
+                    };
+            }
+        }
+
+        private bool FitsNumber(object? value, bool isDecimal) => value switch
+        {
+            float single => single == (float)Wanted.GetDouble(),
+            double number => number == Wanted.GetDouble(),
+            string text when isDecimal => Wanted.TryGetDecimal(out decimal wanted) && decimal.Parse(text, CultureInfo.InvariantCulture) == wanted,
+            null or string or bool => false,
+            _ => Wanted.TryGetDecimal(out decimal whole) && Convert.ToDecimal(value, CultureInfo.InvariantCulture) == whole,
+        };
+    }
+
+    private sealed class Search(Session s, string name, bool derived, List<Condition> where)
+    {
+        private readonly string _key = ObjectsNames.Key(name);
+        private readonly Dictionary<ulong, bool> _wanted = new();
+        private readonly Dictionary<ulong, ObjectsRefusal> _lacking = new();
+        private ObjectsLook _look = null!;
+        private ObjectsValues _values = null!;
+        private ObjectsWalk _walk = null!;
+
+        public RowList Rows { get; } = new(s.Reader);
+
+        /// <summary>How many objects of any type were looked at; null when the heap was not walked.</summary>
+        public long? Scanned { get; private set; }
+
+        public long? OfType { get; private set; }
+
+        public long? Matches { get; private set; }
+
+        /// <summary>Objects of which a condition could not be read.</summary>
+        public int Undecided { get; private set; }
+
+        /// <summary>Whether all objects were seen and compared; what is missing after that is only in the previews.</summary>
+        public bool IsWhole { get; private set; }
+
+        /// <summary>Controls whose text only Windows knows.</summary>
+        public int InWindows { get; private set; }
+
+        public string[] Similar { get; private set; } = [];
+
+        public object? Refusal { get; private set; }
+
+        public string? Token { get; private set; }
+
+        public bool IsCalm { get; private set; }
+
+        public void Run(JsonElement args)
+        {
+            _look = new ObjectsLook(s, args);
+            _values = new ObjectsValues(_look);
+            _walk = new ObjectsWalk(_look, _values) { IsQuiet = true };
+            try
+            {
+                Look();
+            }
+            catch (ObjectsRefusal e)
+            {
+                Refusal = e.ToAnswer();
+            }
+            Token = _look.Token;
+            IsCalm = _look.Heap.CanWalkHeap;
+        }
+
+        private void Look()
+        {
+            var found = new List<(ulong Address, ulong Size, ClrType Type)>();
+            long all = 0;
+            var others = new Dictionary<ulong, ClrType>();
+            var walk = new HeapWalk(s, _look.Heap)
+            {
+                OnObject = (type, address, size) =>
+                {
+                    if (!IsWanted(type))
+                    {
+                        others.TryAdd(type.MethodTable, type);
+                        return;
+                    }
+                    all++;
+                    if (found.Count < MaxObjects)
+                        found.Add((address, size, type));
+                },
+            };
+            walk.Run();
+            Scanned = walk.Objects;
+            OfType = all;
+            if (all > found.Count)
+                s.Reader.Miss();
+            if (all == 0)
+                Similar = Like(others.Values);
+
+            List<(ulong Address, ulong Size, ClrType Type)> matching = where.Count == 0 ? found : Filter(found);
+            Matches = where.Count == 0 ? all : matching.Count;
+            IsWhole = _look.IsWhole;
+            foreach ((ulong address, ulong size, ClrType type) in matching.Skip(_look.First).Take(_look.Count))
+            {
+                if (s.IsStopped || Rows.IsFull)
+                    break;
+                _look.Seen.Row = Rows.Count;
+                if (!s.AttemptOne(() => Rows.Add(Describe(address, size, type))))
+                    Rows.Add(new Row().Address("address", address).Text("type", s.NameOf(type)).Set("size", size).Set("preview", null));
+            }
+            _look.Seen.Row = -1;
+        }
+
+        private bool IsWanted(ClrType type)
+        {
+            if (_wanted.TryGetValue(type.MethodTable, out bool known))
+                return known;
+            bool isWanted = false;
+            for (ClrType? level = type.IsFree ? null : type; level is not null && !isWanted; level = derived ? level.BaseType : null)
+            {
+                if (s.NameOf(level) is not string own)
+                    continue;
+                string key = ObjectsNames.Key(own);
+                isWanted = key == _key || (_key.Contains('`') && ObjectsNames.OpenKey(key) == _key);
+            }
+            return _wanted[type.MethodTable] = isWanted;
+        }
+
+        private string[] Like(IEnumerable<ClrType> types)
+        {
+            string open = ObjectsNames.OpenKey(_key), last = open[(open.LastIndexOf('.') + 1)..].Split('`')[0];
+            return last.Length < 3 ? [] : types.Select(s.NameOf).OfType<string>()
+                .Where(n => n.Contains(last, StringComparison.OrdinalIgnoreCase)).OrderBy(n => n.Length).Select(Text.Cut).Distinct().Take(8).ToArray();
+        }
+
+        private List<(ulong, ulong, ClrType)> Filter(List<(ulong Address, ulong Size, ClrType Type)> found)
+        {
+            var matching = new List<(ulong, ulong, ClrType)>();
+            int usual = _look.MaxChars;
+            int most = where.Max(c => c.Wanted.ValueKind == JsonValueKind.String ? c.Wanted.GetString()!.Length : 0);
+            _look.MaxChars = Math.Max(1, most);
+            _look.Seen.IsOff = true;            // the few that end up in the answer are looked at once more
+            foreach ((ulong address, ulong size, ClrType type) in found)
+            {
+                if (s.IsStopped)
+                    break;
+                switch (Fits(address, type))
+                {
+                    case true:
+                        matching.Add((address, size, type));
+                        break;
+                    case null:
+                        Undecided++;
+                        break;
+                }
+            }
+            _look.Seen.IsOff = false;
+            _look.MaxChars = usual;
+            if (_lacking.Count != 0 && _lacking.Count == found.Select(f => f.Type.MethodTable).Distinct().Count())
+                throw _lacking.Values.First();
+            return matching;
+        }
+
+        /// <summary>Null when it cannot be told.</summary>
+        private bool? Fits(ulong address, ClrType type)
+        {
+            if (_lacking.ContainsKey(type.MethodTable))
+                return false;
+            Found start = _values.ReadObject(address, type);
+            bool isKnown = true;
+            foreach (Condition condition in where)
+            {
+                Found value;
+                try
+                {
+                    value = _walk.Follow(condition.Path, start);
+                }
+                catch (ObjectsRefusal e) when (e.Kind is "offset_out_of_range" or "not_found")
+                {
+                    return false;
+                }
+                catch (ObjectsRefusal e) when (e.Kind == "member_not_found")
+                {
+                    _lacking[type.MethodTable] = e;
+                    return false;
+                }
+                catch (ObjectsRefusal e) when (e.Kind == "read_failed")
+                {
+                    isKnown = false;
+                    continue;
+                }
+                if (ReferenceEquals(value, ObjectsWalk.Nothing))
+                    return false;
+                if (value.Kind == Found.InWindow)
+                    InWindows++;
+                switch (condition.Fits(value))
+                {
+                    case false:
+                        return false;
+                    case null:
+                        isKnown = false;
+                        break;
+                }
+            }
+            return isKnown ? true : null;
+        }
+
+        private Row Describe(ulong address, ulong size, ClrType type)
+        {
+            _look.Seen.ReadPointer(address, out _);
+            if (where.Count != 0)
+                Fits(address, type);
+            Found found = _values.ReadObject(address, type);
+            Row row = new Row().Address("address", address).Text("type", s.NameOf(type)).Set("size", size)
+                .Set("generation", ObjectInfo.GenerationOf(_look, address));
+            row.Set("preview", found.HasParts && found.Kind is Found.Object or Found.Struct && found.More.All(m => m.Key != "count")
+                ? _values.Words(found) : _values.Preview(found));
+            if (ObjectsControls.IsControl(type) && new ObjectsControls(_look, _values).Describe(found) is Row control)
+                row.Set("control", control);
+            return row;
+        }
+    }
+}

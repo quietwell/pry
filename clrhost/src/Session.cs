@@ -496,7 +496,11 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     private void Flush()
     {
         foreach (RuntimeEntry entry in _runtimes)
+        {
             entry.Runtime?.FlushCachedData();
+            if (entry.Runtime is not null)
+                Ops.ObjectsFresh.ForgetHeap(entry.Runtime);
+        }
         _isStale = false;
     }
 

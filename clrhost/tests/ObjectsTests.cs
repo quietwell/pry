@@ -1,0 +1,569 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Pry.ClrHost.Ops;
+using Xunit;
+
+namespace Pry.ClrHost.Tests;
+
+/// <summary>
+/// Programs of their own, after all other tests. The picture of a program's memory is made page by page, when
+/// somebody first wants one: tests that go on for minutes in between would leave the others one of two times.
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class OnObjectPrograms : ICollectionFixture<RunningPrograms>
+{
+    public const string Name = "running programs with objects";
+}
+
+/// <summary>
+/// The ops about objects: whatever memory is missing, whenever a call is stopped and whatever the target has
+/// written into its memory, nothing that they say may be wrong. The right answers are those to the same calls on
+/// the same memory with nothing missing; tests/clr/test_objects_*.py compare these with what .NET says.
+/// </summary>
+[Collection(OnObjectPrograms.Name)]
+public sealed class ObjectsTests(RunningPrograms programs)
+{
+    private const string Z = "Pry.Zoo.";
+
+    private static readonly (string Op, object Args)[] s_calls =
+    [
+        ("statics", new { type = Z + "Kinds" }),
+        ("statics", new { type = Z + "Cache<int>" }),
+        ("read_path", new { value = Z + "Program.OfText" }),
+        ("read_path", new { value = Z + "Program.OfPair.Listed[0].Inside.Name" }),
+        ("read_path", new { value = Z + "Maps.Ages[\"anna\"]" }),
+        ("read_path", new { value = Z + "Maps.Removed[*]" }),
+        ("read_path", new { value = Z + "Program.Child.Nope" }),
+        ("read_path", new { value = Z + "Maps.Ages[\"bert\"]" }),
+        ("read_path", new { value = Z + "Calls.Several" }),
+        ("find_objects", new { type = Z + "Counted", where = new { Text = "counted 1" }, derived = true, count = 50 }),
+    ];
+
+    /// <summary>The zoo has to be built by orchestrator/tests/clr/test_objects_programs.py.</summary>
+    public static TheoryData<string> Zoos => [.. AllZoos];
+
+    public static TheoryData<string> ZoosToHarm => [.. AllZoos.Where(z => s_harm != "" || (z.StartsWith("net10", StringComparison.Ordinal) && !z.Contains("single")))];
+
+    private static readonly string s_harm = Environment.GetEnvironmentVariable("PRY_CLR_HARM") ?? "";
+
+    private static IEnumerable<string> AllZoos => Programs.Variants.Select(v => v + "-objects").Where(v => File.Exists(Programs.Exe(v)));
+
+    private static readonly JsonSerializerOptions s_plain = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    private static JsonElement DataOf(JsonElement answer) => answer.GetProperty("data");
+
+    private static string? TextOf(JsonElement row, string column) =>
+        row.TryGetProperty(column, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    /// <summary>The answer without what is new each time.</summary>
+    private static string Lasting(JsonElement answer) => JsonSerializer.Serialize(DataOf(answer).EnumerateObject()
+        .Where(p => p.Name != "token").ToDictionary(p => p.Name, p => p.Value), s_plain);
+
+    private static Helper Open(RunningProgram program, IMemorySource memory)
+    {
+        var helper = new Helper(memory);
+        helper.Call("open", program.LiveArgs());
+        return helper;
+    }
+
+    private static (string[] Answers, ulong[] Pages) Whole(RunningProgram program)
+    {
+        var memory = new ProgramMemory(program);
+        using Helper helper = Open(program, memory);
+        var answers = new List<string>();
+        foreach ((string op, object args) in s_calls)
+        {
+            JsonElement answer = helper.Call(op, args);
+            // KeyValuePair<string, int> is in a native image of .NET Framework, which is not searched
+            bool isKnownGap = op == "read_path" && JsonSerializer.Serialize(args).Contains("OfText") && program.Variant.StartsWith("net48", StringComparison.Ordinal);
+            Assert.True(Helper.IsComplete(answer) || isKnownGap, $"{op} {JsonSerializer.Serialize(args)}: {answer.GetRawText()[..Math.Min(1500, answer.GetRawText().Length)]}");
+            answers.Add(Lasting(answer));
+        }
+        return (answers.ToArray(), memory.Served.Order().ToArray());
+    }
+
+    // ---------------------------------------------------------- the judge ----
+
+    /// <summary>What even an incomplete answer must not claim.</summary>
+    private static void AssertNoFalseClaim(int call, JsonElement answer, string whole, string where)
+    {
+        (string op, object args) = s_calls[call];
+        where = $"{where}: {op} {JsonSerializer.Serialize(args)}";
+        if (!answer.GetProperty("ok").GetBoolean())
+        {
+            Assert.NotEqual("", answer.GetProperty("error").GetString());
+            return;
+        }
+        if (Helper.IsComplete(answer))
+        {
+            Assert.True(whole == Lasting(answer), $"{where} claims to be complete and is not:\n{Lasting(answer)}\nis\n{whole}");
+            return;
+        }
+        JsonElement right = JsonDocument.Parse(whole).RootElement, data = DataOf(answer);
+        // A refusal says why; one that comes with holes is not passed on as a fact.
+        if (data.GetProperty("refusal").ValueKind == JsonValueKind.Object)
+            return;
+        JsonElement[] expected = right.GetProperty("rows").EnumerateArray().ToArray();
+        foreach (JsonElement row in data.GetProperty("rows").EnumerateArray())
+            Assert.True(expected.Any(r => KeyOf(op, r) == KeyOf(op, row) && SaysNoMore(row, r)), $"{where}: something is wrong in\n{row}\nis\n{string.Join("\n", expected.Where(r => KeyOf(op, r) == KeyOf(op, row)))}");
+        if (op == "find_objects" && data.GetProperty("whole").GetBoolean())
+            Assert.Equal(right.GetProperty("matches").GetRawText(), data.GetProperty("matches").GetRawText());
+    }
+
+    private static string KeyOf(string op, JsonElement row) => op == "find_objects" ? TextOf(row, "address")!
+        : $"{TextOf(row, "name")} {TextOf(row, "path")} {(row.TryGetProperty("index", out JsonElement index) ? index : null)}";
+
+    /// <summary>Whether each part is the same, or is said to be unknown.</summary>
+    private static bool SaysNoMore(JsonElement value, JsonElement right)
+    {
+        if (value.ValueKind == JsonValueKind.Object && right.ValueKind == JsonValueKind.Object)
+        {
+            string? kind = TextOf(value, "kind"), known = TextOf(right, "kind");
+            if (kind == "unreadable")
+                return value.GetProperty("value").ValueKind == JsonValueKind.Null && value.GetProperty("note").GetString() != "";
+            if (kind == "string" && kind == known && TextOf(value, "note")?.Contains("could not be read", StringComparison.Ordinal) == true)
+                return right.GetProperty("value").GetString()!.StartsWith(value.GetProperty("value").GetString()!, StringComparison.Ordinal);
+            if (kind != known)
+                return false;
+            foreach (JsonProperty part in value.EnumerateObject())
+            {
+                if (part.Name == "fields" && value.TryGetProperty("more_fields", out _))
+                {
+                    if (!part.Value.EnumerateArray().Zip(right.GetProperty("fields").EnumerateArray()).All(p => SaysNoMore(p.First, p.Second)))
+                        return false;
+                    continue;
+                }
+                bool isExtra = part.Name is "note" or "call_note" or "code" or "preview" or "label" or "count" or "type" or "generation" or "method" or "more_fields";
+                if (!right.TryGetProperty(part.Name, out JsonElement same))
+                {
+                    if (!isExtra)
+                        return false;
+                }
+                else if (!SaysNoMore(part.Value, same) && !(isExtra && part.Name == "preview" && PreviewsAgree(part.Value.GetString()!, same.GetString()!)))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (value.ValueKind == JsonValueKind.Array && right.ValueKind == JsonValueKind.Array)
+            return value.GetArrayLength() == right.GetArrayLength() && value.EnumerateArray().Zip(right.EnumerateArray()).All(p => SaysNoMore(p.First, p.Second));
+        return value.ValueKind == JsonValueKind.Null || (value.ValueKind == JsonValueKind.String && right.ValueKind == JsonValueKind.String
+            ? value.GetString() == right.GetString() : value.GetRawText() == right.GetRawText());
+    }
+
+    /// <summary>In a preview "unreadable" can stand for any value.</summary>
+    private static bool PreviewsAgree(string preview, string right)
+    {
+        string[] parts = preview.TrimEnd('…').Split("unreadable");
+        int at = 0;
+        foreach (string part in parts)
+        {
+            int found = right.IndexOf(part, at, StringComparison.Ordinal);
+            if (found < 0)
+                return false;
+            at = found + part.Length;
+        }
+        return parts.Length > 1;
+    }
+
+    // --------------------------------------------------- memory that lacks ----
+
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void With_refused_pages_no_answer_about_objects_is_wrong(string variant)
+    {
+        RunningProgram program = programs[variant];
+        (string[] whole, ulong[] pages) = Whole(program);
+        var random = new Random(20261225);
+        int harmed = 0;
+        for (int trial = 0; trial < 60; trial++)
+        {
+            int count = trial % 3 == 0 ? 1 : trial % 3 == 1 ? 5 : pages.Length / 12;
+            var memory = new ProgramMemory(program)
+            {
+                Refused = Enumerable.Range(0, count).Select(_ => pages[random.Next(pages.Length)]).ToHashSet(),
+            };
+            using Helper helper = Open(program, memory);
+            for (int i = 0; i < s_calls.Length; i++)
+            {
+                JsonElement answer = helper.Call(s_calls[i].Op, s_calls[i].Args);
+                AssertNoFalseClaim(i, answer, whole[i], $"trial {trial}, {count} pages refused");
+                harmed += Helper.IsComplete(answer) ? 0 : 1;
+            }
+        }
+        Assert.True(harmed > 60, $"only {harmed} answers were harmed: this tests nothing");
+    }
+
+    /// <summary>
+    /// Every page that a call needs is refused alone: chance finds a gap that matters only now and then, and a second
+    /// gap can hide what the first one does. Most pages come only because their neighbours do, so groups that make no
+    /// difference are left at that. This is for the call with values of every kind, on one program, for it takes
+    /// minutes: PRY_CLR_HARM="0,2,5" takes these calls and all programs.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(ZoosToHarm))]
+    public void Whatever_page_is_missing_no_answer_about_objects_is_wrong(string variant)
+    {
+        RunningProgram program = programs[variant];
+        (string[] whole, _) = Whole(program);
+        foreach (int i in (s_harm != "" ? s_harm : "0").Split(',').Select(int.Parse))
+        {
+            var all = new ProgramMemory(program);
+            using (Helper helper = Open(program, all))
+            {
+                all.Served.Clear();
+                helper.Call(s_calls[i].Op, s_calls[i].Args);
+            }
+            int needed = 0;
+            foreach (ulong[] group in all.Served.Order().Chunk(8))
+            {
+                if (IsAnsweredWithout(group))
+                    continue;
+                foreach (ulong page in group)
+                    needed += IsAnsweredWithout(page) ? 0 : 1;
+            }
+            Assert.True(needed > 20, $"only {needed} pages were needed: this tests nothing");
+
+            bool IsAnsweredWithout(params ulong[] pages)
+            {
+                using Helper helper = Open(program, new ProgramMemory(program) { Refused = pages.ToHashSet() });
+                JsonElement answer = helper.Call(s_calls[i].Op, s_calls[i].Args);
+                AssertNoFalseClaim(i, answer, whole[i], $"without {pages.Length} page(s) from {pages[0]:x}");
+                return Helper.IsComplete(answer);
+            }
+        }
+    }
+
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void After_a_stop_no_answer_about_objects_is_wrong_and_the_next_one_is_whole(string variant)
+    {
+        RunningProgram program = programs[variant];
+        (string[] whole, _) = Whole(program);
+        for (int i = 0; i < s_calls.Length; i++)
+        {
+            (string op, object args) = s_calls[i];
+            for (int budget = 0; ; budget = budget * 3 / 2 + 1)
+            {
+                var memory = new ProgramMemory(program);
+                using Helper helper = Open(program, memory);
+                helper.Call("refresh", program.LiveArgs());
+                memory.Budget = budget;
+                JsonElement answer = helper.Call(op, args);
+                bool stopped = memory.Budget < 0;
+                AssertNoFalseClaim(i, answer, whole[i], $"after {budget} reads");
+                Assert.Equal(stopped ? "read_budget" : "", answer.GetProperty("stop").GetString());
+
+                memory.Budget = int.MaxValue;
+                helper.Call("refresh", program.LiveArgs());
+                Assert.True(whole[i] == Lasting(helper.Call(op, args)), $"{op}: wrong after a call that stopped after {budget} reads");
+                if (!stopped)
+                    break;
+            }
+        }
+    }
+
+    // --------------------------------------------- is it still the same? ----
+
+    private static ulong Address(JsonElement row) => Convert.ToUInt64(TextOf(row, "address"), 16);
+
+    private static void Write(RunningProgram program, ProgramMemory memory, ulong address, params ReadOnlySpan<byte> bytes)
+    {
+        ulong page = PageCache.PageOf(address);
+        byte[] content = memory.Changed.GetValueOrDefault(page) ?? program.Page(page).ToArray();
+        bytes.CopyTo(content.AsSpan((int)(address - page)));
+        memory.Changed[page] = content;
+    }
+
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void What_has_changed_since_is_noticed(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        using Helper helper = Open(program, memory);
+        uint pointer = Programs.X86 ? 4u : 8u;
+
+        (string Token, JsonElement Row) Ask(string path)
+        {
+            helper.Call("refresh", program.LiveArgs());
+            JsonElement data = DataOf(helper.Call("read_path", new { value = Z + path }));
+            return (data.GetProperty("token").GetString()!, data.GetProperty("rows")[0]);
+        }
+
+        JsonElement Still(string token)
+        {
+            Assert.True(helper.Call("refresh", program.LiveArgs()).GetProperty("ok").GetBoolean());
+            JsonElement data = DataOf(helper.Call("objects_still", new { token }));
+            memory.Changed.Clear();
+            return data;
+        }
+
+        (string token, JsonElement row) = Ask("Program.OfText");
+        JsonElement still = Still(token);
+        Assert.True(still.GetProperty("known").GetBoolean() && still.GetProperty("calm").GetBoolean());
+        Assert.False(still.GetProperty("moved").GetBoolean());
+        Assert.Equal(0, still.GetProperty("changed").GetArrayLength());
+
+        // another object behind the reference
+        Write(program, memory, Address(row), 0, 0, 0, 0);
+        Assert.NotEqual(0, Still(token).GetProperty("changed").GetArrayLength());
+
+        // a text that is another one now
+        (token, row) = Ask("Program.OfText.Plain");
+        Write(program, memory, Address(row) + pointer + 4, "X"u8);
+        Assert.NotEqual(0, Still(token).GetProperty("changed").GetArrayLength());
+
+        // an item of an array that is a single row of the answer
+        (token, row) = Ask("Lists.Mixed");
+        ulong item = Address(row.GetProperty("items")[1]);
+        Write(program, memory, item + pointer + 4, "X"u8);
+        still = Still(token);
+        Assert.Equal(-1, still.GetProperty("changed")[0].GetInt32());
+
+        // a number is newer, but not wrong, as long as nothing has moved
+        (token, row) = Ask("Program.OfInt");
+        JsonElement text = row.GetProperty("fields").EnumerateArray().First(f => TextOf(f, "name") == "Plain");
+        Assert.Equal(5, text.GetProperty("value").GetInt32());
+        byte[] five = BitConverter.GetBytes(5);
+        byte[] page = program.Page(PageCache.PageOf(Address(row)));
+        int start = (int)(Address(row) % PageCache.PageSize), at = -1;
+        for (int i = start + (int)pointer; i < Math.Min(start + 200, page.Length - 4) && at < 0; i += 4)
+            at = page.AsSpan(i, 4).SequenceEqual(five) ? i : -1;
+        if (at >= 0)            // the object can go over the end of its page
+        {
+            Write(program, memory, PageCache.PageOf(Address(row)) + (uint)at, 6, 0, 0, 0);
+            Assert.Equal(0, Still(token).GetProperty("changed").GetArrayLength());
+        }
+
+        still = Still("0123456789abcdef");
+        Assert.False(still.GetProperty("known").GetBoolean());
+        Assert.Equal(-1, still.GetProperty("changed")[0].GetInt32());
+    }
+
+    // ----------------------------------------------------- hostile memory ----
+
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void Impossible_lengths_and_counts_do_no_harm(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        using Helper helper = Open(program, memory);
+        uint pointer = Programs.X86 ? 4u : 8u;
+
+        JsonElement Ask(string path, object? more = null)
+        {
+            helper.Call("refresh", program.LiveArgs());
+            return helper.Call("read_path", more ?? new { value = Z + path });
+        }
+
+        ulong Of(string path) => Address(DataOf(Ask(path)).GetProperty("rows")[0]);
+
+        ulong text = Of("Kinds.Long"), array = Of("Lists.Big"), list = Of("Lists.Numbers"), map = Of("Maps.Ages");
+
+        // a text of 2 GB
+        Write(program, memory, text + pointer, BitConverter.GetBytes(int.MaxValue));
+        JsonElement answer = Ask("Kinds.Long");
+        JsonElement row = DataOf(answer).GetProperty("rows")[0];
+        Assert.Equal((1024, int.MaxValue, true), (row.GetProperty("value").GetString()!.Length, row.GetProperty("length").GetInt32(), row.GetProperty("truncated").GetBoolean()));
+        answer = Ask("", new { value = Z + "Kinds.Long", from_char = int.MaxValue - 5, max_chars = int.MaxValue });
+        Assert.False(Helper.IsComplete(answer));
+        memory.Changed.Clear();
+
+        // a length below zero is none
+        Write(program, memory, text + pointer, BitConverter.GetBytes(-1));
+        row = DataOf(answer = Ask("Kinds.Long")).GetProperty("rows")[0];
+        Assert.Equal("unreadable", TextOf(row, "kind"));
+        Assert.False(Helper.IsComplete(answer));
+        memory.Changed.Clear();
+
+        // an array that would go through all of the memory
+        Write(program, memory, array + pointer, BitConverter.GetBytes(int.MaxValue));
+        Assert.False(Helper.IsComplete(Ask("Lists.Big[2147483646]")));
+        Assert.False(Helper.IsComplete(Ask("", new { value = Z + "Lists.Big[*]", first = int.MaxValue - 10, count = 4096 })));
+        memory.Changed.Clear();
+
+        // a list and a dictionary that claim to have more than they have room for
+        byte[] many = BitConverter.GetBytes(1 << 30);
+        for (uint at = pointer; at < 12 * pointer; at += 4)
+        {
+            Write(program, memory, list + at, many);
+            _ = Ask("Lists.Numbers[3]");
+            _ = Ask("Lists.Numbers[*]");
+            memory.Changed.Clear();
+            Write(program, memory, map + at, many);
+            _ = Ask("Maps.Ages[\"anna\"]");
+            _ = Ask("Maps.Ages[*]");
+            memory.Changed.Clear();
+        }
+        Assert.Equal(30, DataOf(Ask("Maps.Ages[\"anna\"]")).GetProperty("rows")[0].GetProperty("value").GetInt32());
+    }
+
+    /// <summary>
+    /// The target says what the base of a type is, and that can be a circle. ClrMD 4.2 follows it in
+    /// ClrTypeFactory.GetOrCreateType until the stack overflows, which ends the process: heap_stat does it, too.
+    /// </summary>
+    [Variants(Skip = "ClrMD 4.2 overflows the stack on a circle of base types, which would end the test host")]
+    [MemberData(nameof(Zoos))]
+    public void A_type_below_itself_does_not_stop_the_helper(string variant)
+    {
+        const uint Parent = 0x10;           // in a method table, at both pointer sizes
+        RunningProgram program = programs[variant];
+        uint pointer = Programs.X86 ? 4u : 8u;
+        ulong child, below, root;
+        using (Helper helper = Open(program, new ProgramMemory(program)))
+        {
+            ulong at = Address(DataOf(helper.Call("read_path", new { value = Z + "Program.Child" })).GetProperty("rows")[0]);
+            child = Word(at);
+            below = Word(child + Parent);
+            root = Word(below + Parent);
+        }
+        Assert.True(child != 0 && below != 0 && root != 0 && child != below, $"{child:x} {below:x} {root:x}");
+
+        foreach ((ulong type, ulong parent) in new[] { (child, child), (below, child), (below, below), (root, below) })
+        {
+            var memory = new ProgramMemory(program);
+            Write(program, memory, type + Parent, BitConverter.GetBytes(parent).AsSpan(0, (int)pointer));
+            using Helper helper = Open(program, memory);
+            foreach ((string op, object args) in s_calls.Prepend(("heap_stat", new { })))
+            {
+                var call = Task.Run(() => helper.Call(op, args));
+                Assert.True(call.Wait(TimeSpan.FromSeconds(30)), $"{op} {JsonSerializer.Serialize(args)} does not end when {type:x} is below {parent:x}");
+            }
+        }
+
+        ulong Word(ulong at)
+        {
+            byte[] page = program.Page(PageCache.PageOf(at));
+            int offset = (int)(at - PageCache.PageOf(at));
+            return pointer == 4 ? BitConverter.ToUInt32(page, offset) : BitConverter.ToUInt64(page, offset);
+        }
+    }
+
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void Damaged_memory_never_ends_in_a_crash(string variant)
+    {
+        RunningProgram program = programs[variant];
+        (_, ulong[] pages) = Whole(program);
+        JsonElement module;
+        using (Helper helper = Open(program, new ProgramMemory(program)))
+            module = helper.Rows("modules").First(m => TextOf(m, "name") == program.Manifest.GetProperty("module").GetString());
+        ulong metadata = Convert.ToUInt64(TextOf(module, "metadata_va"), 16), size = module.GetProperty("metadata_size").GetUInt64();
+        var random = new Random(7);
+        for (int trial = 0; trial < 60; trial++)
+        {
+            var memory = new ProgramMemory(program);
+            for (int i = 0; i < 40; i++)
+            {
+                ulong at = trial % 2 == 0 ? metadata + (ulong)random.NextInt64((long)size) : pages[random.Next(pages.Length)] + (uint)random.Next(PageCache.PageSize);
+                if (program.Page(PageCache.PageOf(at)).Length == PageCache.PageSize)
+                    Write(program, memory, at, (byte)random.Next(256));
+            }
+            using Helper helper = Open(program, memory);
+            foreach ((string op, object args) in s_calls)
+            {
+                JsonElement answer = helper.Call(op, args);
+                Assert.True(answer.GetProperty("ok").GetBoolean() || answer.GetProperty("error").GetString() != "", answer.ToString());
+            }
+        }
+    }
+}
+
+/// <summary>What people write, and how types are called; no target is needed for this.</summary>
+public sealed class ObjectsNamesTests
+{
+    [Theory]
+    [InlineData("App.Main._x.Items[3].Name", "App|Main|_x|Items|[3]|Name")]
+    [InlineData("A.B<System.Collections.Generic.List<int>, string>.C", "A|B<System.Collections.Generic.List<int>, string>|C")]
+    [InlineData("A.Box`1[[System.Int32, mscorlib, Version=4.0.0.0]].Value[0]", "A|Box`1[[System.Int32, mscorlib, Version=4.0.0.0]]|Value|[0]")]
+    [InlineData("A.<Title>k__BackingField", "A|<Title>k__BackingField")]
+    [InlineData("A.<>c.<>9", "A|<>c|<>9")]
+    [InlineData("A[ 1 , -2 ][0x10][\"a.b]\\\"c\"]['x']", "A|[1,-2]|[16]|\"a.b]\"c\"|\"x\"")]
+    [InlineData("A.B[*]", "A|B|*")]
+    public void A_path_is_taken_apart(string text, string steps) => Assert.Equal(steps, string.Join("|", ObjectsPath.Parse(text).Steps
+        .Select(s => s.Kind switch
+        {
+            StepKind.Name => s.Name, StepKind.Quoted => $"\"{s.Name}\"", StepKind.All => "*", _ => $"[{string.Join(",", s.Numbers)}]",
+        })));
+
+    [Fact]
+    public void A_path_can_begin_at_an_object_or_name_a_module()
+    {
+        ObjectsPath path = ObjectsPath.Parse("@0x1A2b.Next[2]");
+        Assert.Equal((0x1A2bUL, ".Next", "@0x1a2b.Next"), (path.Address, path.Steps[0].Text, path.UpTo(1)));
+        path = ObjectsPath.Parse("My App.exe!A.B");
+        Assert.Equal(("My App.exe", "A", "My App.exe!A.B"), (path.Module, path.Steps[0].Name, path.UpTo(2)));
+        Assert.Equal("", ObjectsPath.Parse("A.B[\"x!y\"]").Module);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData(".")]
+    [InlineData("A.")]
+    [InlineData("A..B")]
+    [InlineData("A[")]
+    [InlineData("A[]")]
+    [InlineData("A[x]")]
+    [InlineData("A[\"x]")]
+    [InlineData("A[*].B")]
+    [InlineData("A.B<int")]
+    [InlineData("A.B`1[[x")]
+    [InlineData("[0]")]
+    [InlineData("@")]
+    [InlineData("@0x")]
+    [InlineData("@0x0")]
+    [InlineData("@12")]
+    [InlineData("@0x1x.A")]
+    public void A_path_that_makes_no_sense_is_refused(string text) => Assert.Equal("bad_arg", Assert.Throws<OpException>(() => ObjectsPath.Parse(text)).Kind);
+
+    [Fact]
+    public void An_endless_path_is_refused()
+    {
+        Assert.Throws<OpException>(() => ObjectsPath.Parse(new string('a', 5000)));
+        Assert.Throws<OpException>(() => ObjectsPath.Parse("A" + new string('.', 1) + string.Join('.', Enumerable.Repeat("b", 400))));
+        Assert.Throws<OpException>(() => ObjectsPath.Parse("A" + new string('<', 4000)));
+    }
+
+    [Theory]
+    [InlineData("Outer<System.Int32>+Nested<System.String>", "Outer<System.Int32>.Nested<System.String>", "Outer`1.Nested`1")]
+    [InlineData("A.Box<int>", "A.Box<System.Int32>", "A.Box`1")]
+    [InlineData("A.Pair<int[], List<string>>", "A.Pair<System.Int32[],List<System.String>>", "A.Pair`2")]
+    [InlineData("A.Box`1[[System.Int32, mscorlib, Version=4.0.0.0]]", "A.Box<System.Int32>", "A.Box`1")]
+    [InlineData("A.Two`2[[System.Int32, mscorlib],[B.Box`1[[System.String, mscorlib]], b]]", "A.Two<System.Int32,B.Box<System.String>>", "A.Two`2")]
+    [InlineData("A+<>c__DisplayClass1_0", "A.<>c__DisplayClass1_0", "A.<>c__DisplayClass1_0")]
+    [InlineData("A.Printer", "A.Printer", "A.Printer")]            // no 'int' in the middle of a word
+    public void Names_have_one_form(string name, string key, string open)
+    {
+        Assert.Equal(key, ObjectsNames.Key(name));
+        Assert.Equal(open, ObjectsNames.OpenKey(ObjectsNames.Key(name)));
+    }
+
+    [Theory]
+    [InlineData("P<System.__Canon, System.Int32>", "P<System.String, System.Int32>", true)]
+    [InlineData("P<System.__Canon, System.__Canon>", "P<System.String, System.Int32>", false)]      // its fields are elsewhere
+    [InlineData("P<System.String, System.String>", "P<System.String, System.Int32>", false)]
+    [InlineData("P<Q<System.__Canon>, System.Int32>", "P<Q<System.String>, System.Int32>", true)]
+    [InlineData("P<System.__Canon>", "Q<System.String>", false)]
+    [InlineData("P<System.String>", "P<System.__Canon>", false)]
+    [InlineData(null, "P", false)]
+    public void A_shared_type_stands_for_references_only(string? runtimes, string name, bool isSame) =>
+        Assert.Equal(isSame, ObjectsNames.AreEqual(runtimes, name, n => n != "System.Int32"));
+
+    [Fact]
+    public void Arguments_go_into_the_types_around_them()
+    {
+        Assert.Equal("Outer<A>+Nested<B, C>", ObjectsNames.Close("Outer`1+Nested`2", ["A", "B", "C"]));
+        Assert.Equal(["A", "B<C, D>"], ObjectsNames.ArgumentsOf("X<A>+Y<B<C, D>>"));
+        Assert.Empty(ObjectsNames.ArgumentsOf("X<A>[]"));
+        Assert.Empty(ObjectsNames.ArgumentsOf("X+<>c"));
+    }
+}

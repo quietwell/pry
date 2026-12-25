@@ -95,6 +95,9 @@ internal sealed class HeapWalk(Session session, ClrHeap heap)
     /// <summary>How many segments were looked at.</summary>
     public int Segments { get; private set; }
 
+    /// <summary>Gets every object: its type, address and size.</summary>
+    public Action<ClrType, ulong, ulong>? OnObject { get; init; }
+
     public void Run()
     {
         _isMoving = !heap.CanWalkHeap;
@@ -149,6 +152,7 @@ internal sealed class HeapWalk(Session session, ClrHeap heap)
             kind.Bytes += size;
             Objects++;
             Bytes += size;
+            OnObject?.Invoke(kind.Type, at, size);
             at += Align(size, unit);
         }
         return true;
