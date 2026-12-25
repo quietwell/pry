@@ -19,22 +19,20 @@ internal static class Methods
         else if (s.WhyNameless(method.Type) is string why)
             row.Set("kind", why);
 
-        // .NET compiles a busy method again. ClrMD describes the newest code only; about an address in an
-        // older version it would tell the numbers of the wrong one.
-        HotColdRegions code = method.HotColdInfo;
-        bool hot = Contains(code.HotStart, code.HotSize, address);
+        // Not method.HotColdInfo: ClrMD describes only the code that the method uses now. .NET compiles a busy method
+        // again, and the address may be in an older version; and of some methods that were compiled in advance
+        // the runtime notes no code at all. The debugging DLL knows the code at every address.
+        using var dac = new JitDac(method.Type.Heap.Runtime);
+        if (!dac.TryGetCode(address, out JitCode code))
+            return;                             // a stub that leads to the method, or a refused read, which is counted
+        bool hot = Contains(code.Start, code.Size, address);
         if (!hot && !Contains(code.ColdStart, code.ColdSize, address))
             return;
         row.Set("il_offset", ILOffset(method, address))
-           .Address("native_start", code.HotStart)
-           .Set("native_size", code.HotSize)
-           .Set("offset", hot ? address - code.HotStart : null)
-           .Set("compilation", method.CompilationType switch
-           {
-               MethodCompilationType.Jit => "jit",
-               MethodCompilationType.Ngen => "ngen",
-               _ => null,
-           });
+           .Address("native_start", code.Start)
+           .Set("native_size", code.Size)
+           .Set("offset", hot ? address - code.Start : null)
+           .Set("compilation", code.IsPrecompiled ? "ngen" : "jit");
     }
 
     /// <summary>

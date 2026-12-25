@@ -467,15 +467,21 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     /// memory is not collected yet. Its record looks like that of a module made at run time then, and the debugging DLL
     /// takes it for one. Null when nobody knows, and so not either whether it was a file.
     /// </summary>
-    public bool? IsUnloaded(ClrModule module)
+    public bool? IsUnloaded(ClrModule module) =>
+        module is { IsDynamic: true, ImageBase: 0, MetadataAddress: 0 } ? IsUnloaded(module.AppDomain) : false;
+
+    /// <summary>
+    /// Whether an application domain was unloaded and is only not collected yet. Null when nobody knows; that is
+    /// counted as missing.
+    /// </summary>
+    public bool? IsUnloaded(ClrAppDomain domain)
     {
         const int FirstDomain = 1;          // it lives as long as the process
-        if (module is not { IsDynamic: true, ImageBase: 0, MetadataAddress: 0 }
-            || module.AppDomain.Runtime.ClrInfo.Flavor != ClrFlavor.Desktop || module.AppDomain.Id == FirstDomain)
+        if (domain.Runtime.ClrInfo.Flavor != ClrFlavor.Desktop || domain.Id == FirstDomain)
             return false;
         long failures = Reader.Failures;
-        using var dac = new Ops.JitDac(module.AppDomain.Runtime);
-        if (dac.StageOf(module.AppDomain.Address) is Ops.DomainStage stage and >= Ops.DomainStage.Creating and <= Ops.DomainStage.Closed)
+        using var dac = new Ops.JitDac(domain.Runtime);
+        if (dac.StageOf(domain.Address) is Ops.DomainStage stage and >= Ops.DomainStage.Creating and <= Ops.DomainStage.Closed)
             return stage >= Ops.DomainStage.Exited;
         Reader.MissUnlessExplained(failures);
         return null;

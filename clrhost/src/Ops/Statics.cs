@@ -56,16 +56,16 @@ internal sealed class Statics : IOp
                     look.Seen.Row = rows.Count;
                     if (field is ClrThreadStaticField perThread)
                     {
-                        List<(ClrThread? Thread, Found Value)> all = statics.Read(perThread);
-                        foreach ((ClrThread? thread, Found value) in all)
-                        {
-                            look.Seen.Row = rows.Count;
-                            Add(value, field, r => r.Set("managed_id", thread?.ManagedThreadId).Set("tid", thread?.OSThreadId));
-                        }
+                        List<(ClrThread? Thread, ClrAppDomain? Domain, Found Value)> all = statics.Read(perThread);
                         if (all.Count == 0)
                         {
-                            Add(new Found { Kind = Found.Uninitialized, Type = look.ShapeOf(field).Name,
-                                Note = "each thread has its own value, and none has used the type so far" }, field, r => r.Set("managed_id", null).Set("tid", null));
+                            all.Add((null, type.Module.AppDomain, new Found { Kind = Found.Uninitialized, Type = look.ShapeOf(field).Name,
+                                Note = "each thread has its own value, and none has used the type so far" }));
+                        }
+                        foreach ((ClrThread? thread, ClrAppDomain? domain, Found value) in all)
+                        {
+                            look.Seen.Row = rows.Count;
+                            Add(value, field, r => InDomain(r, domain).Set("managed_id", thread?.ManagedThreadId).Set("tid", thread?.OSThreadId));
                         }
                     }
                     else if (field is ClrStaticField own)
@@ -73,11 +73,14 @@ internal sealed class Statics : IOp
                         foreach ((ClrAppDomain domain, Found value) in statics.Read(own))
                         {
                             look.Seen.Row = rows.Count;
-                            Add(value, field, r => _ = hasDomains ? r.Text("app_domain", ObjectsLook.NameOf(domain)) : r);
+                            Add(value, field, r => InDomain(r, domain));
                         }
                     }
                 });
             }
+
+            Row InDomain(Row row, ClrAppDomain? domain) =>
+                hasDomains ? row.Text("app_domain", domain is null ? null : ObjectsLook.NameOf(domain)) : row;
 
             void Add(Found value, ClrField field, Action<Row> more)
             {

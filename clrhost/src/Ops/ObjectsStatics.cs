@@ -47,16 +47,21 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
             : [(own, new Found { Kind = Found.Uninitialized, Type = look.ShapeOf(field).Name, Note = NotUsedYet })];
     }
 
-    /// <summary>The value in each thread that has one. Without a thread: why that is not known.</summary>
-    public List<(ClrThread? Thread, Found Value)> Read(ClrThreadStaticField field)
+    /// <summary>
+    /// The value in each thread that has one. Without a thread: why that is not known. A thread has a value of its own
+    /// in each application domain where it has been; the domain is that of the value.
+    /// </summary>
+    public List<(ClrThread? Thread, ClrAppDomain? Domain, Found Value)> Read(ClrThreadStaticField field)
     {
-        var found = new List<(ClrThread?, Found)>();
+        var found = new List<(ClrThread?, ClrAppDomain?, Found)>();
+        var threads = new List<ClrThread>();
+        ClrAppDomain? own = field.ContainingType.Module.AppDomain;
         Shape shape = look.ShapeOf(field);
         long failures = look.Reader.Failures;
         if (look.IsFramework && field.ContainingType.Name?.Contains('<') == true)
         {
             // ClrMD says that no thread has it, whether that is so or not.
-            found.Add((null, Fail(field, "where .NET Framework keeps the thread's own fields of a generic type is not known here", Gap.Unsupported)));
+            found.Add((null, own, Fail(field, "where .NET Framework keeps the thread's own fields of a generic type is not known here", Gap.Unsupported)));
             return found;
         }
         foreach (ClrThread thread in look.Session.ThreadsOf(look.Runtime))
@@ -64,13 +69,16 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
             if (look.Session.IsStopped)
                 break;
             // The runtime can take some time to notice that a thread has ended, and its values with it.
-            if (!thread.IsAlive || look.Reader.HasEnded(thread.OSThreadId) || !field.IsInitialized(thread))
+            if (!thread.IsAlive || look.Reader.HasEnded(thread.OSThreadId))
+                continue;
+            threads.Add(thread);
+            if (!field.IsInitialized(thread))
                 continue;
             ulong place = field.GetAddress(thread);
             if (place != 0)
-                found.Add((thread, ReadPlace(field, place, shape)));
+                found.Add((thread, look.IsFramework ? thread.CurrentAppDomain : own, ReadPlace(field, place, shape)));
         }
-        if (found.Count == 0 && !look.IsWholeSince(failures) && field.ContainingType.Module.AppDomain is not null)
+        if (found.Count == 0 && !look.IsWholeSince(failures) && own is not null)
             throw new ObjectsRefusal("read_failed", $"which threads have a value for {Text.Quote(field.Name)} could not be read");
         // Microsoft's debugging DLL for .NET Framework fails for every thread when no field like this in the whole
         // module holds an object, and ClrMD turns that into "has none". A field with an object shows that it is not so.
@@ -78,10 +86,29 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
             or ClrElementType.Class or ClrElementType.String or ClrElementType.SZArray or ClrElementType.Array or ClrElementType.Struct);
         if (found.Count == 0 && look.IsFramework && !hasObject)
         {
-            found.Add((null, Fail(field, "Microsoft's debugging DLL for .NET Framework does not tell where the threads keep it, "
+            found.Add((null, own, Fail(field, "Microsoft's debugging DLL for .NET Framework does not tell where the threads keep it, "
                 + "or no thread has used it yet", Gap.Unsupported)));
+            return found;
+        }
+        foreach (ClrAppDomain home in HomesOf(field.ContainingType.Module))
+        {
+            int elsewhere = threads.Count(t => t.CurrentAppDomain?.Address != home.Address);
+            if (elsewhere != 0 && !look.Session.IsStopped)
+            {
+                found.Add((null, home, Fail(field, $"{elsewhere} thread(s) run in another application domain now, and may have a value in this "
+                    + "one, too: Microsoft's debugging DLL for .NET Framework tells only what a thread has in the domain where it is", Gap.Unsupported)));
+            }
         }
         return found;
+    }
+
+    /// <summary>The application domains that have loaded a module, if a thread can have been in more than one at all.</summary>
+    private ClrAppDomain[] HomesOf(ClrModule module)
+    {
+        if (!look.IsFramework || look.Runtime.AppDomains.Length < 2)
+            return [];
+        ClrAppDomain[] domains = look.Runtime.AppDomains.Where(d => look.Session.IsUnloaded(d) != true).ToArray();
+        return domains.Length < 2 ? [] : domains.Where(d => d.Modules.Any(m => m.Address == module.Address)).ToArray();
     }
 
     /// <summary>Where a static field is in a domain; 0 when it has no place there.</summary>

@@ -7,6 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using Microsoft.Diagnostics.Runtime;
 using Microsoft.Win32.SafeHandles;
 using Xunit;
@@ -16,8 +17,8 @@ namespace Pry.ClrHost.Tests;
 /// <summary>
 /// Windows PowerShell with things in it that the test programs of clrhost/fixture lack: .NET threads that run
 /// native code only, an exception without a text, an array with a lower bound, what is left of an unloaded
-/// AppDomain, a module without types that was made at run time in another one, a thread that Windows has ended
-/// without the runtime, and one that was never started. It has the bitness of this process, and runs on .NET Framework.
+/// AppDomain, a module without types that was made at run time in another one, threads that have been in both of
+/// them, a thread that Windows has ended without the runtime, and one that was never started. It has the bitness of this process, and runs on .NET Framework.
 /// </summary>
 public sealed class OddProgram : IDisposable
 {
@@ -31,9 +32,16 @@ public sealed class OddProgram : IDisposable
             public static uint Ended;
             [ThreadStatic] public static int PerThread;
             [ThreadStatic] public static string PerThreadText;
-            static void End() { PerThread = 9; Ended = GetCurrentThreadId(); TerminateThread(GetCurrentThread(), 0); }
+            static void End(object file) {
+                PerThread = 9; Ended = GetCurrentThreadId();
+                while (!System.IO.File.Exists((string)file)) Thread.Sleep(200);
+                TerminateThread(GetCurrentThread(), 0);
+            }
             public void Fill() { for (int i = 0; i < 500; i++) kept[i] = new LeftBehind(); }
+            public void Stay() { PerThread = 8; PerThreadText = "visitor in second"; Thread.Sleep(Timeout.Infinite); }
+            static void Visit(object there) { PerThread = 6; PerThreadText = "visitor at home"; ((Odd)there).Stay(); }
             public void Emit() {
+                PerThread = 7; PerThreadText = "main in second";
                 kept[0] = AppDomain.CurrentDomain.DefineDynamicAssembly(new AssemblyName("Emitted"), AssemblyBuilderAccess.Run).DefineDynamicModule("Emitted");
             }
             public static void Wait(object text) {
@@ -51,9 +59,11 @@ public sealed class OddProgram : IDisposable
                 AppDomain gone = AppDomain.CreateDomain("gone");
                 ((Odd)gone.CreateInstanceFromAndUnwrap(file, "Odd")).Fill();
                 AppDomain.Unload(gone);
-                ((Odd)AppDomain.CreateDomain("second").CreateInstanceFromAndUnwrap(file, "Odd")).Emit();
-                Thread ended = new Thread(End); ended.IsBackground = true; ended.Start();
-                Thread.Sleep(500);
+                Odd there = (Odd)AppDomain.CreateDomain("second").CreateInstanceFromAndUnwrap(file, "Odd");
+                there.Emit();
+                Thread visitor = new Thread(Visit); visitor.IsBackground = true; visitor.Start(there);
+                Thread ended = new Thread(End); ended.IsBackground = true; ended.Start(file + ".end");
+                while (Ended == 0) Thread.Sleep(20);
             }
         }
         public class LeftBehind { public int Number = 7; }
@@ -88,6 +98,20 @@ public sealed class OddProgram : IDisposable
             CreateNoWindow = true,
         })!;
         EndedThread = uint.Parse(Process.StandardOutput.ReadLine() ?? "", CultureInfo.InvariantCulture);
+        // The next garbage collection after that thread has ended never comes back, and the program stands still wherever
+        // it is. So it ends when all others are where they stay.
+        for (int quiet = 0; quiet < 10; Thread.Sleep(100))
+        {
+            TimeSpan before = Process.TotalProcessorTime;
+            Process.Refresh();
+            quiet = Process.TotalProcessorTime == before ? quiet + 1 : 0;
+        }
+        File.WriteAllText(file + ".end", "");
+        while (Process.Threads.Cast<ProcessThread>().Any(t => t.Id == EndedThread))
+        {
+            Thread.Sleep(20);
+            Process.Refresh();
+        }
     }
 
     /// <summary>
@@ -199,13 +223,48 @@ public sealed class OddTests(OddProgram program) : IClassFixture<OddProgram>, ID
     {
         using Helper helper = Open();
 
-        JsonElement answer = helper.Call("statics", new { type = "Odd" });
-        JsonElement[] rows = answer.GetProperty("data").GetProperty("rows").EnumerateArray().Where(r => r.GetProperty("name").GetString() == "PerThread").ToArray();
+        JsonElement[] rows = PerThread(helper.Call("statics", new { type = "Odd" })).Where(r => r.GetProperty("app_domain").GetString() == "DefaultDomain"
+            && r.GetProperty("kind").GetString() != "unreadable").ToArray();
 
-        Assert.True(Helper.IsComplete(answer), answer.ToString());
         Assert.True(rows.Length == 3 && rows.All(r => r.GetProperty("value").ToString() == "5"), string.Join("\n", rows));
         Assert.DoesNotContain(rows, r => r.GetProperty("tid").GetUInt32() == program.EndedThread);
         Assert.All(rows, r => Assert.True(r.GetProperty("managed_id").GetInt32() > 0));
+    }
+
+    private static JsonElement[] PerThread(JsonElement answer) => answer.GetProperty("data").GetProperty("rows").EnumerateArray()
+        .Where(r => r.GetProperty("name").GetString() == "PerThread").ToArray();
+
+    /// <summary>
+    /// A thread has a value of its own in each application domain, and the debugging DLL tells only the one of the
+    /// domain where the thread is. Here the main thread has set 7 in the second one and is back, and the visitor
+    /// has set 6 at home before it left. Nothing may say that there are no such values.
+    /// </summary>
+    [Fact]
+    public void What_a_thread_has_in_another_application_domain_is_not_denied()
+    {
+        using Helper helper = Open();
+
+        JsonElement answer = helper.Call("statics", new { type = "Odd" });
+        ILookup<string?, JsonElement> rows = PerThread(answer).ToLookup(r => r.GetProperty("app_domain").GetString());
+
+        Assert.Equal(["DefaultDomain", "second"], rows.Select(d => d.Key).Order());
+        foreach (IGrouping<string?, JsonElement> domain in rows)
+        {
+            Assert.Equal(domain.Key == "second" ? ["8"] : (string[])["5", "5", "5"],
+                         domain.Where(r => r.GetProperty("kind").GetString() == "number").Select(r => r.GetProperty("value").ToString()));
+            JsonElement others = Assert.Single(domain, r => r.GetProperty("kind").GetString() != "number");
+            Assert.Equal(("unreadable", JsonValueKind.Null), (others.GetProperty("kind").GetString(), others.GetProperty("managed_id").ValueKind));
+            int threads = helper.Rows("threads").Count(t => t.GetProperty("alive").GetBoolean());
+            Assert.StartsWith(domain.Key == "second" ? $"{threads - 1} thread(s) run in another" : "1 thread(s) run in another", others.GetProperty("note").GetString());
+        }
+        Assert.Equal("""{"unsupported":4}""", answer.GetProperty("gaps").GetRawText());         // two fields in two domains
+
+        // a module that both share
+        JsonElement shared = helper.Call("statics", new { type = "System.Threading.Thread" });
+        JsonElement[] all = shared.GetProperty("data").GetProperty("rows").EnumerateArray().Where(r => r.TryGetProperty("managed_id", out _)).ToArray();
+        Assert.NotEmpty(all);
+        Assert.All(all.GroupBy(r => r.GetProperty("name").GetString()), field => Assert.Equal(["DefaultDomain", "second"],
+            field.Where(r => r.GetProperty("kind").GetString() == "unreadable").Select(r => r.GetProperty("app_domain").GetString()).Order()));
     }
 
     /// <summary>The program has set it. Microsoft's debugging DLL fails for a module like this one, and ClrMD calls that "not used".</summary>
@@ -282,18 +341,26 @@ public sealed class OddTests(OddProgram program) : IClassFixture<OddProgram>, ID
         {
             JsonElement[] rows = whole.Rows("modules");
             right = Kinds(whole.Call("modules"));
-            Assert.Equal((right.Dynamic, 1), (right.InMemory, right.Unloaded));
+            Assert.Equal(1, right.Unloaded);
+            // Of what never was a file, one was not made at run time either: NoObjects was compiled, and loaded from bytes.
+            JsonElement[] inMemory = rows.Where(r => r.GetProperty("in_memory").ValueKind == JsonValueKind.True).ToArray();
+            Assert.Equal(right.Dynamic, inMemory.Count(r => r.GetProperty("dynamic").GetBoolean()));
+            JsonElement loaded = Assert.Single(inMemory, r => !r.GetProperty("dynamic").GetBoolean());
+            ClrRuntime runtime = whole.Session.Runtime(JsonSerializer.SerializeToElement(new { }));
+            ClrModule module = runtime.EnumerateModules().Single(m => Text.Hex(m.ImageBase) == loaded.GetProperty("base").GetString());
+            Assert.Contains("NoObjects", module.EnumerateTypeDefToMethodTableMap().Select(t => runtime.GetTypeByMethodTable(t.MethodTable)?.Name));
             Assert.All(rows.Where(r => r.GetProperty("app_domain").GetString() == "second" && r.GetProperty("base").ValueKind == JsonValueKind.Null),
                        r => Assert.True(r.GetProperty("dynamic").GetBoolean()));
             Assert.Contains(rows, r => r.GetProperty("app_domain").GetString() == "second" && r.GetProperty("dynamic").ValueKind == JsonValueKind.True);
         }
 
-        // a small dump lacks its types, but not what the runtime knows of the domain
+        // A small dump lacks its types, but not what the runtime knows of the domain. It does lack the names, so for
+        // the one that was loaded from bytes nobody can tell whether it is a file.
         Dumps.Write(program.Process, _path, Dumps.Small);
         using (var helper = new Helper())
         {
             helper.Call("open", Dumps.Args(_path, "net48-x64"));
-            Assert.Equal(right, Kinds(helper.Call("modules")));
+            Assert.Equal((right.Dynamic, right.Dynamic, right.Unloaded), Kinds(helper.Call("modules")));
         }
 
         // and in the process any page may be refused

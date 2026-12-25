@@ -610,8 +610,8 @@ async def test_a_busy_program(start_target, store, variant):
 
 
 async def test_an_address_in_replaced_code(start_target, store):
-    """.NET 10 compiles a busy method again. The method is still found, but the
-    numbers of its new code do not belong to an address in the old one."""
+    """.NET 10 compiles a busy method again. The numbers of its new code do not belong to an
+    address in the old one: that has those of the old code, which is still there."""
     made = start_target("net10-x64")
     old = made.command(made.manifest["on_demand"]["compile"])
     new = made.command(made.manifest["on_demand"]["heat"])
@@ -622,5 +622,8 @@ async def test_an_address_in_replaced_code(start_target, store):
         assert old["code_address"] != new["code_address"]
         for row in (before, after):
             assert f"{row['type']}.{row['method']}" == made.manifest["on_demand"]["method"]
-        assert before["offset"] is None and before["il_offset"] is None
-        assert after["offset"] is not None
+        assert before["il_offset"] is None
+        for row, made_at in ((before, old), (after, new)):
+            assert int(row["native_start"], 16) + row["offset"] == int(made_at["code_address"], 16)
+            assert 0 < row["offset"] < row["native_size"]
+        assert before["native_start"] != after["native_start"]

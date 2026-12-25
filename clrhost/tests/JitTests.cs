@@ -165,6 +165,30 @@ public sealed class JitTests(RunningPrograms programs)
         Assert.Contains(map.Names.Values, n => n is not null && n.Contains(made, StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// Both tell the same facts. ClrMD knows only the code that a method uses now, and of some that were compiled in
+    /// advance not even that: nobody would learn that something is missing.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Method_at_knows_every_code_that_is_in_the_map(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        Map map = WholeOf(program, memory);
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+        foreach (Body[] some in map.Bodies.Values.Chunk(1000))
+        {
+            JsonElement[] rows = helper.Rows("method_at", new { addresses = some.Select(b => Text.Hex(Convert.ToUInt64(b.Start, 16) + b.Size - 1)).ToArray() });
+            foreach ((Body body, JsonElement row) in some.Zip(rows))
+            {
+                Assert.True(row.GetProperty("native_start").GetString() == body.Start, $"{row} instead of {body}, {map.Names[body.Start]}");
+                Assert.Equal((body.Size, body.Size - 1), (row.GetProperty("native_size").GetUInt32(), row.GetProperty("offset").GetUInt32()));
+            }
+        }
+    }
+
     [Variants]
     [MemberData(nameof(Variants))]
     public void With_refused_pages_the_map_makes_no_false_claim(string variant)

@@ -253,8 +253,8 @@ async def test_the_heap_as_sos_counts_it(start_target, store, variant):
 
 @pytest.mark.parametrize("variant", VARIANTS)
 async def test_code_that_was_compiled_again(start_target, store, variant):
-    """.NET 10 moves a busy method. ClrMD describes its newest code only, so
-    about an address in the old one there is a name and no made-up number."""
+    """.NET 10 moves a busy method. ClrMD describes its newest code only; an address in
+    the old one is still in the old one, and has the same numbers as before."""
     made = start_target(variant)
     method = made.manifest["on_demand"]["method"]
     first = made.command(made.manifest["on_demand"]["compile"])["code_address"]
@@ -267,9 +267,10 @@ async def test_code_that_was_compiled_again(start_target, store, variant):
     assert f"{new['type']}.{new['method']}" == method
     assert int(new["native_start"], 16) + new["offset"] == int(heated["code_address"], 16)
     if heated["moved"]:
+        assert new["native_start"] != row["native_start"]
         assert old["status"] in ("method", "not_managed")       # the old code may be gone
-        for key in ("native_start", "native_size", "offset", "il_offset", "compilation"):
-            assert old[key] is None, old
+        if old["status"] == "method":
+            assert old == {**row, "il_offset": None}            # that map is the newest one's
     else:
         assert old == new
 
