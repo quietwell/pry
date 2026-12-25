@@ -32,6 +32,9 @@ _PIPE_LIMIT = 1 << 20
 BUILD_HINT = "build it with scripts/build_clrhost.ps1"
 REPORT_HINT = ("the next call starts a new helper, but the same call on the same data ends the "
                "same way: report this text. On a running process another moment may do")
+CLOSED_HINT = ("the user view cannot read what the program has closed, and the kernel view not what "
+               "is paged out: try the other view, or a dump")
+LACKS_HINT = "the dump lacks memory: take a full one"
 KERNEL_HINT = "a protected process is closed to the user view: use the kernel view"
 
 _STOPS = ("", "read_budget", "timeout", "channel", "cancelled")

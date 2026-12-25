@@ -12,6 +12,8 @@ Every call it gets is a line in ``folder/calls.jsonl``; :func:`calls` reads them
 Options:
     start           how to begin, see ``_greet``
     runtimes        what ``open`` finds; one ready .NET 10 without it
+    needs_module    ``open`` finds only those that are in the list it gets, by
+                    base and name, as the real helper does
     open            fields that replace those of the RESULT of ``open``
     open_reads      spans that ``open`` reads first
     slow_open       seconds it takes
@@ -259,6 +261,9 @@ class Helper:
         for span in self.options.get("open_reads", ()):
             self.read([span])
         runtimes = self.options.get("runtimes", [CORE])
+        if self.options.get("needs_module"):
+            there = {(module["base"], module["name"]) for module in args["modules"]}
+            runtimes = [row for row in runtimes if (row["base"], row["module"]) in there]
         good = self.options.get("needs_dac")
         if good:
             path = args["dac"]["path"]

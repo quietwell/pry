@@ -2,8 +2,9 @@
 
 Rows and keyword arguments are those of ``pry.agent_client``. Reads come from
 ``RpmClient``; threads and processes come from NtQuerySystemInformation, as in
-the agent, and registers are taken the way ``SnapThreadContext`` in
-agent/src/grpc/services_memory.cpp takes them.
+the agent, registers are taken the way ``SnapThreadContext`` in
+agent/src/grpc/services_memory.cpp takes them, and regions the way
+``WalkRegions`` in comm/region_query.hpp finds them.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import hashlib
 import os
 import struct
 import time
+from collections.abc import Iterator
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -34,6 +36,14 @@ X86_REGS = {
     "eip": (0xB8, "<I"), "esp": (0xC4, "<I"), "ebp": (0xB4, "<I"), "eax": (0xB0, "<I"),
     "ebx": (0xA4, "<I"), "ecx": (0xAC, "<I"), "edx": (0xA8, "<I"), "esi": (0xA0, "<I"),
     "edi": (0x9C, "<I"), "eflags": (0xC0, "<I"), "segcs": (0xBC, "<I"), "segss": (0xC8, "<I")}
+
+
+class _Region(ctypes.Structure):
+    """MEMORY_BASIC_INFORMATION64"""
+    _fields_ = [("base", ctypes.c_uint64), ("allocation_base", ctypes.c_uint64),
+                ("allocation_protect", ctypes.c_uint32), ("_1", ctypes.c_uint32),
+                ("size", ctypes.c_uint64), ("state", ctypes.c_uint32),
+                ("protect", ctypes.c_uint32), ("type", ctypes.c_uint32), ("_2", ctypes.c_uint32)]
 
 
 def system_processes() -> list[dict[str, Any]]:
@@ -89,6 +99,11 @@ class LocalClient(RpmClient):
         k.IsWow64Process.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
         k.IsWow64Process(self._handle, ctypes.byref(wow64))
         self.wow64 = bool(wow64)
+        k.VirtualQueryEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                     ctypes.c_size_t]
+        k.VirtualQueryEx.restype = ctypes.c_size_t
+        k.K32GetMappedFileNameW.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_wchar_p,
+                                            wintypes.DWORD]
 
     async def mem_read(self, pid: int, address: int, size: int, space: str = "user",
                        timeout: float | None = None, **kw: Any) -> bytes:
@@ -96,6 +111,29 @@ class LocalClient(RpmClient):
             # not asyncio.sleep: the event loop's clock has steps of about 15 ms
             await asyncio.to_thread(time.sleep, self.delay_s)
         return await super().mem_read(pid, address, size, space, timeout, **kw)
+
+    async def query_regions(self, pid: int, *, want_names: bool = False,
+                            **_kw: Any) -> dict[str, Any]:
+        """The committed ones."""
+        assert pid == self.pid
+        rows = await asyncio.to_thread(lambda: list(self._regions(want_names)))
+        return {"regions": rows, "source": "virtualquery", "source_reason": "",
+                "total": len(rows)}
+
+    def _regions(self, want_names: bool) -> Iterator[dict[str, Any]]:
+        region, name, at = _Region(), ctypes.create_unicode_buffer(520), 0
+        while self._k.VirtualQueryEx(self._handle, at, ctypes.byref(region),
+                                     ctypes.sizeof(region)):
+            at = region.base + region.size
+            if region.state != 0x1000:                         # MEM_COMMIT
+                continue
+            named = want_names and region.type != 0x20000 and self._k.K32GetMappedFileNameW(
+                self._handle, region.base, name, len(name))    # MEM_PRIVATE
+            yield {"base": region.base, "size": region.size,
+                   "allocation_base": region.allocation_base,
+                   "allocation_protect": region.allocation_protect, "protect": region.protect,
+                   "state": region.state, "type": region.type,
+                   "mapped_file": name.value if named else ""}
 
     async def mem_processes(self, *, limit: int = 0, offset: int = 0,
                             with_cmdline: bool = False, full: bool = False) -> Any:

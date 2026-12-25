@@ -36,6 +36,19 @@ FRAMEWORK = {**CORE, "index": 0, "flavor": "framework", "version": "4.8.9363.0",
 LOST = AgentRpcError("unavailable", "gone", code=grpc.StatusCode.UNAVAILABLE)
 
 
+def image(name: str = "", *symbols: str, x86: bool = False) -> bytes:
+    """The header of a program file that calls itself so and exports these."""
+    head = bytearray(0x1000)
+    head[:2], head[0x3C:0x40], head[0x80:0x84] = b"MZ", struct.pack("<I", 0x80), b"PE\0\0"
+    struct.pack_into("<H", head, 0x98, 0x10B if x86 else 0x20B)
+    if name:
+        text = b"\0".join(part.encode() for part in (name, *symbols)) + b"\0"
+        struct.pack_into("<II", head, 0x98 + (96 if x86 else 112), 0x200, 40 + len(text))
+        struct.pack_into("<I", head, 0x200 + 12, 0x200 + 40)
+        head[0x200 + 40:0x200 + 40 + len(text)] = text
+    return bytes(head)
+
+
 class Client:
     """The agent calls that sessions make, of made-up processes."""
 
@@ -50,6 +63,10 @@ class Client:
              "base": 0x7FF800000000, "size": 0x500000, "kernel": False}]
         self.threads = {101: {"rip": 0x7FF800001000, "rsp": 0x1000, "rax": 2**64 - 1},
                         102: {"rip": 0x7FF800002000, "rsp": 0x2000}}
+        self.files_in_memory: dict[int, dict] | None = None    # None: those of the list
+        self.headers: dict[int, bytes] = {}                   # by base, if not image()
+        self.regions_error: Exception | None = None
+        self.region_queries = 0
         self.moving: set[int] = set()
         self.truncated = False
         self.files: dict[str, bytes] = {}
@@ -79,6 +96,37 @@ class Client:
             raise self.error
         return self.modules
 
+    def hide(self, name: str, *, listed_as: str = "", on_disk: str = "") -> dict:
+        """The module list has it no more, or by another name. Windows knows its
+        file, which may have been renamed as well."""
+        module = next(row for row in self.modules if row["name"] == name)
+        if self.files_in_memory is None:
+            self.files_in_memory = {row["base"]: dict(row) for row in self.modules}
+        if on_disk:
+            self.files_in_memory[module["base"]]["path"] = f"C:\\app\\{on_disk}"
+        self.modules = [
+            {**row, "name": listed_as, "path": f"C:\\x\\{listed_as}"} if row is module else row
+            for row in self.modules if row is not module or listed_as]
+        return module
+
+    async def query_regions(self, pid: int, *, want_names: bool = False) -> dict:
+        self.region_queries += 1
+        if self.regions_error is not None:
+            raise self.regions_error
+        files = self.files_in_memory
+        if files is None:
+            files = {row["base"]: row for row in self.modules if row["base"]}
+        rows = [{"base": 0x10000, "size": 0x5000000, "allocation_base": 0x10000,
+                 "type": 0x20000, "mapped_file": ""}]
+        for base, file in files.items():                      # in two pieces, as usual
+            path = "\\Device\\HarddiskVolume3" + file["path"][2:] if want_names else ""
+            rows += [{"base": base, "size": 0x1000, "allocation_base": base,
+                      "type": 0x1000000, "mapped_file": path},
+                     {"base": base + 0x1000, "size": file["size"] - 0x1000,
+                      "allocation_base": base, "type": 0x1000000, "mapped_file": path}]
+        return {"regions": rows, "source": "virtualquery", "source_reason": "",
+                "total": len(rows)}
+
     async def thread_list(self, pid: int = 0, kernel: bool = False,
                           with_context: bool = False) -> dict:
         assert with_context
@@ -93,7 +141,12 @@ class Client:
         assert space == "user" and timeout is not None
         if self.refuse_reads:
             raise RuntimeError("ReadProcessMemory gle=299")
-        return bytes(size)
+        data = bytearray(size)
+        for base in {row["base"] for row in self.modules} | {*(self.files_in_memory or ())}:
+            start = max(address, base)
+            part = self.headers.get(base, _PLAIN)[start - base:max(0, address + size - base)]
+            data[start - address:start - address + len(part)] = part
+        return bytes(data)
 
     async def file_download(self, remote_path: str, local_path: str, offset: int = 0,
                             length: int = 0) -> dict:
@@ -111,6 +164,9 @@ class Client:
         self.sent.append(len(data))
         await asyncio.to_thread(Path(local_path).write_bytes, data)
         return {}
+
+
+_PLAIN = image()
 
 
 def config(helper_dir: Path, **clr) -> SimpleNamespace:
@@ -365,6 +421,180 @@ async def test_no_runtime(rig):
     await _fails(rig.live(), "no_clr")
     await rig.sessions.close_all()
     assert not rig.running()
+
+
+# a runtime that the module list does not show
+
+HIDING = [{}, {"listed_as": "helper.dll"}, {"on_disk": "helper.dll"},
+          {"listed_as": "helper.dll", "on_disk": "helper.dll"}]
+
+
+@pytest.mark.parametrize("how", HIDING, ids=str)
+async def test_a_runtime_that_the_program_hides_is_found(rig, how):
+    """The program keeps that list, so it can take the runtime out or call it
+    something else. Windows knows the file, and the file its own first name."""
+    base = rig.client.hide("coreclr.dll", **how)["base"]
+    rig.client.headers[base] = image("coreclr.dll")
+    rig.configure(needs_module=True)
+    session = await rig.live()
+    assert session.runtimes == [{**CORE, "listed_as": how.get("listed_as", "")}]
+    # later calls tell the helper of it, too, and ask Windows no more
+    assert (await session.call("echo", {}, timeout_s=10))["ok"]
+    assert await rig.live() is session
+    assert (await session.call("echo", {}, timeout_s=10))["ok"]
+    assert len(rig.pids()) == 2 and rig.client.region_queries == 1
+    for call in rig.calls("refresh"):
+        there = [module["name"] for module in call["args"]["modules"]
+                 if module["base"] == hex(base)]
+        assert there == ["coreclr.dll"] and len(call["args"]["modules"]) == 3
+    rig.client.load("plugin.dll", 0x7FFB00000000)
+    assert (await session.call("echo", {}, timeout_s=10))["ok"] and len(rig.pids()) == 2
+
+
+async def test_a_runtime_that_is_hidden_later(rig):
+    rig.configure(needs_module=True)
+    session = await rig.live()
+    assert session.runtimes == [CORE] and not rig.client.region_queries
+    rig.client.hide("coreclr.dll")
+    result = await session.call("echo", {"runtime": 0}, timeout_s=10)
+    assert result["ok"] and session.runtimes == [{**CORE, "listed_as": ""}]
+
+
+@pytest.mark.parametrize("name", ["app.exe", "app.scr"])
+async def test_a_single_file_app_that_hides(rig, name):
+    """The runtime is in the program itself, which the helper knows by its .exe."""
+    rig.client.load(name, 0x140000000)
+    rig.client.headers[0x140000000] = image("singlefilehost.exe", "x", "DotNetRuntimeInfo")
+    rig.client.hide(name, listed_as="helper.dll")
+    known = name if name == "app.exe" else "app.scr.exe"
+    row = {**CORE, "base": "0x140000000", "module": known, "single_file": True}
+    rig.configure(needs_module=True, runtimes=[row])
+    assert (await rig.live()).runtimes == [{**row, "module": name, "listed_as": "helper.dll"}]
+
+
+async def test_a_single_file_app_with_another_ending(rig):
+    """The helper takes it for a DLL, but nobody hides anything."""
+    rig.client.load("app.scr", 0x140000000)
+    rig.client.headers[0x140000000] = image("singlefilehost.exe", "x", "DotNetRuntimeInfo")
+    row = {**CORE, "base": "0x140000000", "module": "app.scr.exe", "single_file": True}
+    rig.configure(needs_module=True, runtimes=[row])
+    session = await rig.live()
+    assert session.runtimes == [{**row, "module": "app.scr"}]
+    assert (await session.call("echo", {"runtime": 0}, timeout_s=10))["ok"]
+    assert await rig.live() is session and len(rig.pids()) == 2
+
+
+async def test_a_hidden_runtime_in_the_rows_of_the_driver(rig, monkeypatch):
+    """Those have no names and say nothing of the type but that of the VAD."""
+    base = rig.client.hide("coreclr.dll")["base"]
+    rig.client.headers[base] = image("CoreCLR.dll")
+
+    async def query_regions(pid, *, want_names=False):
+        return {"source": "vad", "regions": [
+            {"base": at, "size": 0x500000, "allocation_base": at, "type": 0, "vad_type": kind,
+             "mapped_file": ""} for at, kind in ((0x10000, 0), (base, 2))]}
+
+    monkeypatch.setattr(rig.client, "query_regions", query_regions)
+    rig.configure(needs_module=True, runtimes=[{**CORE, "module": "CoreCLR.dll"}])
+    assert (await rig.live()).runtimes[0]["listed_as"] == ""
+
+
+async def test_the_targets_dac_for_a_hidden_runtime(rig):
+    """Its folder is where Windows says, not where the list does."""
+    rig.client.hide("coreclr.dll", listed_as="helper.dll")
+    rig.configure(needs_module=True, needs_dac=True)
+    where = "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3" + DOTNET[2:] + "\\mscordaccore.dll"
+    rig.client.files[where] = GOOD_DAC
+    row, = (await rig.live()).runtimes
+    assert (row["status"], row["dac"]["origin"], row["listed_as"]) == (
+        "ready", "target", "helper.dll")
+
+
+def _by_hand(rig: Rig) -> None:
+    """A runtime that Windows did not load is no file in memory for it."""
+    base = rig.client.hide("coreclr.dll")["base"]
+    del rig.client.files_in_memory[base]
+
+
+def _unknown_header(rig: Rig) -> None:
+    rig.client.headers[rig.client.hide("coreclr.dll", on_disk="x.dll")["base"]] = bytes(4096)
+
+
+def _no_regions(rig: Rig) -> None:
+    rig.client.hide("coreclr.dll")
+    rig.client.regions_error = RuntimeError("OpenProcess gle=5")
+
+
+def _old_agent(rig: Rig) -> None:
+    rig.client.hide("coreclr.dll")
+    rig.client.regions_error = AgentRpcError("not_implemented", "?",
+                                             code=grpc.StatusCode.UNIMPLEMENTED)
+
+
+@pytest.mark.parametrize("hide, loaded, says", [
+    (_by_hand, "clrjit.dll", "clrjit.dll is loaded, which only a .NET program has"),
+    (_by_hand, "System.Private.CoreLib.dll", "system.private.corelib.dll is loaded"),
+    (_no_regions, "mscorlib.ni.dll", "mscorlib.ni.dll is loaded"),
+    (_no_regions, "mscoree.dll", "mscoree.dll is loaded, which starts .NET"),
+    (_old_agent, "hostpolicy.dll", "hostpolicy.dll is loaded, which starts .NET"),
+    (_unknown_header, "", "1 of the program files in its memory have no readable header")])
+async def test_what_points_to_net_is_not_no_net(rig, hide, loaded, says):
+    """The runtime itself cannot be found, but something says that there is one."""
+    if loaded:
+        rig.client.load(loaded, 0x7FFB00000000)
+    hide(rig)
+    rig.configure(needs_module=True)
+    with pytest.raises(ClrError) as caught:
+        await rig.live()
+    assert caught.value.kind == "read_failed" and says in str(caught.value)
+    assert caught.value.hint and "call again" not in caught.value.hint
+
+
+async def test_how_sure_it_is_that_there_is_no_net(rig):
+    """The module list alone is the word of the program."""
+    rig.client.unload("coreclr.dll")
+    rig.configure(needs_module=True)
+    text = await _fails(rig.live(), "no_clr")
+    assert "none is in its module list or among the program files in its memory" in text
+    rig.client.load("mscoree.dll", 0x7FFB00000000)        # programs without .NET have it, too
+    with pytest.raises(ClrError) as caught:
+        await rig.live()
+    assert caught.value.kind == "no_clr" and "mscoree.dll" in caught.value.hint
+    rig.client.unload("mscoree.dll")
+    rig.client.regions_error = RuntimeError("OpenProcess gle=5")
+    with pytest.raises(ClrError) as caught:
+        await rig.live()
+    assert str(caught.value) == "pid 7 has no .NET runtime in its module list"
+    assert caught.value.kind == "no_clr" and "can change its module list" in caught.value.hint
+
+
+async def test_the_closer_look_has_the_limits_of_the_call(rig):
+    rig.client.unload("coreclr.dll")
+    rig.configure(needs_module=True)
+    await _fails(rig.sessions.live(rig.client, view="lab.user", pid=7, timeout_s=10,
+                                   max_bytes=0x1000), "bad_arg")
+    rig.client.regions_error = LOST
+    with pytest.raises(AgentRpcError):
+        await rig.live()
+
+
+async def test_an_ordinary_open_asks_for_no_regions(rig):
+    session = await rig.live()
+    await session.call("echo", {}, timeout_s=10)
+    assert not rig.client.region_queries
+
+
+@pytest.mark.parametrize("head", [
+    b"", b"MZ", image("coreclr.dll")[:0x90], image("coreclr.dll")[:0x3C] + b"\xff" * 100,
+    image("coreclr.dll").replace(b"PE\0\0", b"XX\0\0")])
+async def test_a_header_that_is_none(head):
+    from pry.clr import hidden
+
+    async def read(spans):
+        return [head if at == 0x10000 else b"" for at, _ in spans]
+
+    images = [hidden.Image(0x10000, 5 << 20, "")]
+    assert await hidden.find(images, {}, read) == ([], 1)
 
 
 NTDLL = {"name": "ntdll.dll", "path": "", "base": 0x7FFF00000000, "size": 0x1000}
@@ -672,6 +902,83 @@ async def test_each_refused_dac_is_named_with_its_own_origin(rig, tmp_path):
             "downloads are off", "mine.dll (config) is not signed by Microsoft",
             "mscordaccore.dll (cache) is not signed by Microsoft",
             "mscordaccore.dll (target) is not signed by Microsoft"]
+
+
+@pytest.mark.parametrize("mine, theirs, status", [
+    (None, b"MZ evil", "dac_untrusted"), (b"MZ evil", b"MZ evil", "dac_untrusted"),
+    (b"MZ evil", GOOD_DAC + b" other", "dac_untrusted"), (b"MZ evil", None, "dac_untrusted"),
+    (None, GOOD_DAC + b" other", "dac_missing"), (None, None, "dac_missing")])
+async def test_a_refused_dac_is_the_same_news_every_time(rig, tmp_path, mine, theirs, status):
+    """Only the first open fetches the target's DLL, so the helper of a later one
+    does not know of it; and it is asked with another path than the config's."""
+    if mine:
+        (tmp_path / "mine.dll").write_bytes(mine)
+        rig.manager(dac_path=str(tmp_path / "mine.dll"))
+    if theirs:
+        rig.client.files[DOTNET + "\\mscordaccore.dll"] = theirs
+    # what the real helper says of a call depends on what it saw itself
+    rig.configure(needs_dac="{base}", errors={"stack": ["dac_missing", "nothing found", ""]})
+    seen = []
+    for _ in range(4):
+        session = await rig.live()
+        seen.append(session.runtimes)
+        with pytest.raises(ClrError) as caught:
+            await session.call("stack", {"runtime": 0}, timeout_s=10)
+        assert caught.value.kind == status, caught.value
+        assert status == "dac_missing" or session.runtimes[0]["reason"] in str(caught.value)
+    assert seen[0][0]["status"] == status and seen == [seen[0]] * 4
+    # and when something changed, that is news
+    _cached(rig, GOOD_DAC + CORE["base"].encode())
+    session = await rig.live()
+    assert session.runtimes[0]["status"] == "ready"
+    assert (await session.call("echo", {"runtime": 0}, timeout_s=10))["ok"]
+
+
+UNKNOWN = {**CORE, "version": None, "status": "dac_missing", "dac": {"name": "mscordaccore.dll"},
+           "reason": "a part of its module could not be read"}
+
+
+@pytest.mark.parametrize("where", ["live", "dump"])
+async def test_a_runtime_that_is_partly_unreadable(rig, tmp_path, where):
+    """Nothing tells which DLL it needs, so nobody is asked for one, nobody is
+    blamed, and the hint says what to do instead of the same call."""
+    rig.client.files[DOTNET + "\\mscordaccore.dll"] = GOOD_DAC
+    rig.configure(runtimes=[UNKNOWN], open={"holes": 1},
+                  errors={"stack": ["dac_missing", "none", "Microsoft did not give it"]})
+
+    async def opened():
+        return await (rig.live() if where == "live" else
+                      rig.sessions.dump(_dump(tmp_path / "app.dmp"), timeout_s=10))
+
+    session = await opened()
+    assert session.runtimes == [{**UNKNOWN, "status": "unreadable"}]
+    assert session.opened["gaps"] == {"refused": 1} and not rig.client.downloads
+    with pytest.raises(ClrError) as caught:
+        await session.call("stack", {"runtime": 0}, timeout_s=10)
+    assert caught.value.kind == "read_failed" and UNKNOWN["reason"] in str(caught.value)
+    assert classify(caught.value.kind) == ("failed", False)
+    assert "Microsoft" not in caught.value.hint and "call again" not in caught.value.hint
+    assert ("full" if where == "dump" else "other view") in caught.value.hint
+    # it is not remembered: the next open looks again
+    rig.configure()
+    assert (await opened()).runtimes == [CORE]
+
+
+@pytest.mark.parametrize("kind", ["dac_missing", "dac_untrusted"])
+async def test_the_helper_refuses_a_runtime_that_was_ready(rig, kind):
+    """What it says of a DLL that went bad since is news, and stays as it is."""
+    rig.configure(errors={"stack": [kind, "it changed", "do this"]})
+    session = await rig.live()
+    with pytest.raises(ClrError) as caught:
+        await session.call("stack", {"runtime": 0}, timeout_s=10)
+    assert (caught.value.kind, str(caught.value), caught.value.hint) == (
+        kind, "it changed", "do this")
+
+
+async def test_a_runtime_without_a_version_is_not_unreadable(rig):
+    """Somebody's own build can be without one."""
+    rig.configure(runtimes=[UNKNOWN])
+    assert (await rig.live()).runtimes[0]["status"] == "dac_missing"
 
 
 async def _with_two_folders(rig: Rig) -> tuple[dict, dict]:
@@ -1144,6 +1451,16 @@ async def _open_all_over(rig: Rig):
     return lambda: rig.live(timeout_s=30)
 
 
+async def _open_hidden(rig: Rig):
+    """The first helper finds nothing, and the second is told where to look."""
+    rig.client.modules = Client({}).modules
+    rig.client.files_in_memory = None
+    rig.client.hide("coreclr.dll")
+    rig.manager()
+    rig.configure(needs_module=True)
+    return lambda: rig.live(timeout_s=30)
+
+
 async def _call(rig: Rig):
     session = await rig.live()
     return lambda: session.call("read", {"reads": [[[0x10000, 64]]] * 2}, timeout_s=30,
@@ -1162,7 +1479,8 @@ async def _close(rig: Rig):
 
 
 @pytest.mark.parametrize("stubborn", [False, True], ids=["once", "again and again"])
-@pytest.mark.parametrize("scene", [_open_all_over, _call, _evict, _close])
+@pytest.mark.parametrize("scene", [_open_all_over, _open_hidden, _call, _evict,
+                                   _close])
 async def test_a_cancellation_at_any_moment_loses_nothing(rig, scene, stubborn):
     """No helper, no folder of one, no place, no file of the target; and at no
     time are there more helpers than allowed."""
@@ -1309,6 +1627,65 @@ async def test_no_runtime_in_a_dump_without_modules(rig, tmp_path):
     for options in ({"streams": (3, 7)}, {"names": ()}, {"names": ("app.exe",)}):
         path = _dump(tmp_path / "app.dmp", **options)
         await _fails(rig.sessions.dump(path, timeout_s=10), "read_failed")
+
+
+def _full_dump(path: Path, names: tuple[str, ...], images: dict[int, bytes],
+               **odd) -> Path:
+    """The same with memory: 5 MB of images, of which the first page is there."""
+    _dump(path, streams=(3, 4, 7, 9, 16), names=names)
+    data = bytearray(path.read_bytes())
+    memory_at = len(data)
+    runs = b"".join(struct.pack("<QQ", base, len(head)) for base, head in images.items())
+    regions = b"".join(
+        struct.pack("<QQIIQIIII", base + at, base, 0x80, 0, size, 0x1000, 0x20, 0x1000000, 0)
+        for base in images for at, size in ((0, 0x1000), (0x1000, 0x500000)))
+    data += struct.pack("<QQ", odd.get("runs", len(images)),
+                        odd.get("place", memory_at + 16 + len(runs) + 16 + len(regions))) + runs
+    regions_at = len(data)
+    data += struct.pack("<IIQ", 16, odd.get("each", 48), odd.get("regions", 2 * len(images)))
+    data += regions + b"".join(images.values())
+    for n, (size, at) in enumerate([(16 + len(runs), memory_at),
+                                    (16 + len(regions), regions_at)]):
+        struct.pack_into("<II", data, 32 + 12 * (3 + n) + 4, size, at)
+    path.write_bytes(data)
+    return path
+
+
+async def test_a_dump_whose_module_list_hides_the_runtime(rig, tmp_path):
+    """The helper opens only what that list has, but the dump holds the file."""
+    rig.configure(runtimes=[])
+    images = {0x10000: image(), 0x7FF800000000: image("coreclr.dll")}
+    path = _full_dump(tmp_path / "app.dmp", ("app.exe", "ntdll.dll"), images)
+    with pytest.raises(ClrError) as caught:
+        await rig.sessions.dump(path, timeout_s=10)
+    assert caught.value.kind == "read_failed" and "pid=" in caught.value.hint
+    assert '"coreclr.dll" is in its memory at 0x7ff800000000' in str(caught.value)
+    # without it there is none, and that much is known
+    path = _full_dump(tmp_path / "app.dmp", ("app.exe", "ntdll.dll"), {0x10000: image()})
+    assert "program files in its memory" in await _fails(
+        rig.sessions.dump(path, timeout_s=10), "no_clr")
+
+
+async def test_a_small_dump_knows_the_module_list_only(rig, tmp_path):
+    rig.configure(runtimes=[])
+    with pytest.raises(ClrError) as caught:
+        await rig.sessions.dump(_dump(tmp_path / "a.dmp"), timeout_s=10)
+    assert caught.value.kind == "no_clr" and "a full one does" in caught.value.hint
+    path = _dump(tmp_path / "b.dmp", names=("app.exe", "ntdll.dll", "clrjit.dll"))
+    assert "clrjit.dll is loaded" in await _fails(
+        rig.sessions.dump(path, timeout_s=10), "read_failed")
+
+
+@pytest.mark.parametrize("odd", [
+    {"runs": 2**64 - 1}, {"place": 2**64 - 1}, {"place": 2**63}, {"each": 0}, {"each": 47},
+    {"regions": 2**64 - 1}, {"runs": 0}, {"regions": 0}], ids=str)
+async def test_a_dump_with_false_numbers(rig, tmp_path, odd):
+    rig.configure(runtimes=[])
+    path = _full_dump(tmp_path / "app.dmp", ("app.exe", "ntdll.dll"),
+                      {0x7FF800000000: image("clr.dll")}, **odd)
+    with pytest.raises(ClrError) as caught:
+        await rig.sessions.dump(path, timeout_s=10)
+    assert caught.value.kind in ("no_clr", "read_failed")
 
 
 @pytest.mark.parametrize("machine, arch", [(9, "win-x64"), (0, "win-x86")])
