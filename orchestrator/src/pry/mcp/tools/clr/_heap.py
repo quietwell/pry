@@ -2,26 +2,46 @@
 from __future__ import annotations
 
 from ._common import Look, Page
+from ._pages import Seen
 
 MAX_TYPES = 20_000         # what the helper lists at most
-OMITTED = "omitted_types"  # how many types the helper's list lacks because of that
 
 
 async def heap_stat(look: Look, page: Page, *, runtime: int) -> str:
+    async def see() -> Seen:
+        return await _heap_stat(look, runtime)
+
+    seen = await look.seen(page, see, runtime=runtime)
+    min_count = look.options.get("min_count", 0)
+    if min_count > 1 and seen.hidden != 0:
+        which = f"{'the' if seen.hidden is None else seen.hidden} type(s) with fewer than " \
+                f"{min_count} objects"
+        if page.filter:            # what is not found may be one of those
+            look.limits["min_count"] = (f"options.min_count left out {which}, and filter= did "
+                                        "not search them: ask without min_count")
+            look.steps["all_types"] = look.repeat(options={
+                key: value for key, value in look.options.items() if key != "min_count"})
+        else:
+            look.warnings.append(f"options.min_count left out {which}; the totals count them")
+    return look.answer(seen, page)
+
+
+async def _heap_stat(look: Look, runtime: int) -> Seen:
     # every type comes back, so that filter= searches them all
-    found = await look.ask("heap_stat", {"top": 0, "min_count": look.options.get("min_count", 0)},
-                           runtime=runtime)
-    omitted = found.data.get(OMITTED)
-    if not isinstance(omitted, int):       # not told: a full list may be a cut one
-        omitted = 0 if len(found.rows) < MAX_TYPES else "some"
-    if omitted:
-        look.limits["row_cap"] = (f"{omitted} type(s) with fewer bytes than these are not "
-                                  "listed, and filter= did not search them: pass "
-                                  "options={'min_count': ...}")
-    cut = set(look.limits) == {"row_cap"}   # every object was counted all the same
+    min_count = look.options.get("min_count", 0)
+    found = await look.ask("heap_stat", {"top": 0, "min_count": min_count}, runtime=runtime)
+    cut = found.data.get("omitted_types")
+    if not isinstance(cut, int):           # an older helper: a full list may be a cut one
+        cut = 0 if len(found.rows) < MAX_TYPES else "some"
+    if cut or "row_cap" in look.limits:
+        look.limits["row_cap"] = (
+            f"the answer is full: {cut or 'some'} type(s) with fewer bytes than these are not "
+            "listed, and filter= does not search them. options={'min_count': ...} makes room for "
+            "them by leaving out rare types")
+        look.steps["fewer_types"] = look.repeat(options={
+            **look.options, "min_count": max(2, 2 * min_count)})
     totals = {key: found.data.get(key) for key in ("objects", "bytes", "segments")}
-    return look.answer(found.rows, page, learned=bool(found.rows or totals["objects"]),
-                       session=found.session, runtime=found.runtime, scope="heap-info",
-                       totals=totals,
-                       lacks="types are missing from the list; the totals are right" if cut else "",
-                       follow_up=look.by_dump(found.runtime) if look.limits and not cut else None)
+    hidden = found.data.get("types_below_min_count")
+    return Seen(found.rows, found.runtime, "heap-info", totals,
+                learned=bool(found.rows or totals["objects"]),
+                hidden=hidden if isinstance(hidden, int) else None)

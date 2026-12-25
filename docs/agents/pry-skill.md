@@ -364,9 +364,13 @@ Debug, emulate, and binary analysis:
   is right where `stable` is true, and counts are of no single moment. For
   exact answers inspect a dump. `in_memory: null` means that it cannot be told
   (so for all assemblies of a single-file program), and with coverage
-  `partial` any null may be a value that could not be read. `exception` of `threads` is the last one thrown on .NET Framework, but only
-  one being handled now on .NET 10. In a live process `threads` and `stack`
-  suspend each thread for a moment; the other verbs only read.
+  `partial` any null may be a value that could not be read. `exception` of
+  `threads` is the last one thrown on .NET Framework, but only one being
+  handled now on .NET 10. In a live process `threads` and `stack` suspend
+  each thread for a moment; the other verbs only read. A `partial` answer
+  says why, and `next` has the call for each reason. The pages of one list
+  come from one look, kept for two minutes. `min_count` of `heap_stat` hides
+  rare types: leave it out when you look for one.
   `dac_missing` and `dac_untrusted` are about Microsoft's debugging DLL for
   that .NET build, not about the target's program. `clr_unsupported` with the
   hint to call again means that the program is still starting. `truncated:

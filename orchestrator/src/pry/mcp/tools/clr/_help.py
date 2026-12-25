@@ -66,7 +66,8 @@ CLR_ACTION_HELP: dict[str, dict] = {
                      "stack is right; with stable=false frames may be missing or from another "
                      "moment. To read its registers, each thread of the process is suspended "
                      "for a moment, twice per call. In a dump stable is always true. During "
-                     "exception handling the frames of the throw can still be listed",
+                     "exception handling the frames of the throw can still be listed. A "
+                     "page has 256 rows at most; the pages of one list belong together",
         "key_args": _WHERE + ", tid, max_frames, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='stack', pid=4321, tid=5678)"},
@@ -74,12 +75,13 @@ CLR_ACTION_HELP: dict[str, dict] = {
         "one_liner": "how many objects of each type are on the .NET heap and their bytes, most "
                      "bytes first; totals are in summary. Garbage that was not collected yet "
                      "counts too. In a live process objects come and go during the count: for "
-                     "exact numbers use a dump (next names the calls when a count is cut "
-                     "short). Every page is a new count: raise limit instead of paging",
-        "key_args": _WHERE + ", options, filter, limit, runtime",
+                     "numbers of one moment use a dump (next names the calls when a count is "
+                     "cut short). A page has 256 rows at most; the pages of one count belong "
+                     "together. options.min_count hides rare types: leave it out when you look "
+                     "for one with filter=",
+        "key_args": _WHERE + ", filter, options, limit, runtime",
         "options": OPTIONS["heap_stat"],
-        "example": "clr_manage(action='heap_stat', path='dumps/app.dmp', filter='MyApp.', "
-                   "options={'min_count': 10})"},
+        "example": "clr_manage(action='heap_stat', path='dumps/app.dmp', filter='MyApp.')"},
     "close": {
         "one_liner": "end the helper of one process (pid=) or dump (path= | sha256=), or of all "
                      "processes of this view. Needed only to delete or replace a dump file: "

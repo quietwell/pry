@@ -23,8 +23,8 @@ from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
     BUILD,
     VARIANTS,
     Target,
-    debugger,
     in_job,
+    start_debugger,
     start_target,
     target,
 )
@@ -59,13 +59,7 @@ def write_dump(pid: int, path: Path) -> None:
 
 def write_dump_32(pid: int, path: Path) -> None:
     """From a 32-bit program, the only kind that writes a usable dump of one."""
-    cdb = debugger("x86")
-    if cdb is None:
-        pytest.skip("no x86 cdb.exe (Windows SDK debuggers) to write a 32-bit dump")
-    proc = subprocess.Popen([str(cdb), "-pv", "-p", str(pid), "-c", f".dump /ma {path};q"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, creationflags=0x08000000)
-    in_job(proc)
+    proc = start_debugger("x86", pid, "-c", f".dump /ma {path};q", stdin=subprocess.DEVNULL)
     out, _ = proc.communicate(timeout=120)
     assert path.is_file(), out
 
@@ -95,9 +89,11 @@ class Tool:
         warning says: .NET 10 ends a thread of its own about 4 s after the start,
         and the stack that is being read goes with it."""
         body = await self.call(action, **args)
-        if "pid" in args and body["ok"] and body["coverage"]["limits"] == ["unreadable_memory"]:
+        if "again" in body.get("next", {}):
             assert "call again" in body["warnings"][-1]
-            body = await self.call(action, **args)
+            again = body["next"]["again"]["args"]
+            assert (again["action"], again["pid"]) == (action, args["pid"])
+            body = await self.call(**again)
         assert body["ok"], body
         assert body["coverage"]["status"] == "complete", body
         return body
@@ -274,9 +270,11 @@ async def test_a_tiny_budget(target, store):
             elif tiny["coverage"]["status"] == "complete":
                 assert tiny["summary"]["item_total"] == whole["summary"]["item_total"]
             else:
-                assert {"read_budget", "unreadable_memory"} & set(tiny["coverage"]["limits"])
                 assert tiny["warnings"]
+                assert {"more_memory", "again"} & set(tiny["next"])
+                # each address is judged by itself, and rightly
                 assert not any(row.get("status") == "not_managed"
+                               and row["address"] != "0x7ff600000000"
                                for row in tiny["data"]["items"])
 
 
@@ -301,12 +299,17 @@ async def test_refused_metadata_is_not_taken_from_this_pc(start_target, store, v
         body = await tool.call("heap_stat", pid=made.pid, filter="Pry.Fixture.Widget")
         assert body["ok"], body
         assert body["coverage"]["status"] == "partial"
-        assert "unreadable_memory" in body["coverage"]["limits"]
+        assert "unreadable_metadata" in body["coverage"]["limits"]
+        assert "take one with full memory" not in body["warnings"][-1]
         assert body["data"]["items"] == []
         body = await tool.call("method_at", pid=made.pid,
                                address=made.thread("plain")["code_address"])
         assert body["data"]["items"][0]["status"] != "not_managed"
         assert body["coverage"]["status"] != "complete"
+        # "call again" is true: what was refused once is not remembered
+        made.client.mem_read = read
+        body = await tool.whole("heap_stat", pid=made.pid, filter="Pry.Fixture.Widget")
+        assert body["data"]["items"][0]["count"] == 1234
 
 
 async def test_out_of_time(start_target, store):
@@ -319,7 +322,7 @@ async def test_out_of_time(start_target, store):
         assert time.monotonic() - started < 5
         assert body["ok"] is False and body["error"]["kind"] == "deadline_exceeded" or (
             body["coverage"]["status"] != "complete" and "timeout" in body["coverage"]["limits"]
-            and list(body["next"]) == ["dump", "download", "heap_stat"]), body
+            and list(body["next"]) == ["more_time", "dump", "download", "heap_stat"]), body
         made.client.delay_s = 0.0
         await tool.whole("heap_stat", pid=made.pid)
 
@@ -371,7 +374,8 @@ async def test_the_helper_ends_in_the_middle(start_target, store):
 
         made.client.mem_read = killing
         body = await tool.call("heap_stat", pid=made.pid)
-        assert body["error"]["kind"] == "clr_helper_failed", body
+        assert body["error"]["kind"] == "clr_helper_lost", body
+        assert body["error"]["retryable"] is True and "call again" in body["error"]["hint"]
         await tool.whole("heap_stat", pid=made.pid)
 
 
@@ -394,7 +398,7 @@ async def test_a_dump_of_32_bit_code_by_a_64_bit_program(start_target, store, va
             assert body["ok"] is False and body["error"]["kind"] == "clr_unsupported", body
         body = await tool.call("heap_stat", pid=made.pid, options={"max_read_mb": 1},
                                timeout_s=0.01)
-        assert "next" not in body
+        assert "dump" not in body.get("next", {})
 
 
 async def test_a_closed_dump_can_be_deleted(start_target, store):
@@ -407,6 +411,78 @@ async def test_a_closed_dump_can_be_deleted(start_target, store):
         body = await tool.call("close", path="dumps/delete-me.dmp")
         assert body["data"] == {"dump": "delete-me.dmp", "closed": 1}
         file.unlink()
+
+
+async def test_a_budget_that_is_used_up_is_no_unreadable_memory(target, store):
+    async with Tool(store, target.client) as tool:
+        for budget in (1, 2, 4):
+            body = await tool.call("heap_stat", pid=target.pid, options={"max_read_mb": budget})
+            if body["coverage"]["status"] != "complete":
+                assert "read_budget" in body["coverage"]["limits"], body
+                assert "unreadable_memory" not in body["coverage"]["limits"], body
+                assert "could not be read" not in body["warnings"][-1]
+                assert body["next"]["more_memory"]["args"]["options"] == {
+                    "max_read_mb": 4 * budget}
+
+
+async def test_pages_that_belong_together(start_target, store):
+    """.NET 10 ends a thread of its own about 4 s after the start. No frame of
+    another thread may be lost between two pages because of that."""
+    made = start_target("net10-x64")
+    async with Tool(store, made.client) as tool:
+        body = await tool.call("stack", pid=made.pid, limit=2)
+        rows, total = body["data"]["items"], body["summary"]["item_total"]
+        await asyncio.sleep(5)
+        while cursor := body["summary"].get("next_cursor"):
+            body = await tool.call("stack", pid=made.pid, limit=2, cursor=cursor)
+            assert body["data"]["look_age_s"] >= 5
+            rows += body["data"]["items"]
+        assert len(rows) == total
+        frames: dict[int, list[int]] = {}
+        for row in rows:
+            frames.setdefault(row["tid"], []).append(row["frame"])
+        assert all(seen == list(range(len(seen))) for seen in frames.values()), frames
+
+
+async def test_each_address_is_judged_by_itself(target, store):
+    """Also next to those of a P/Invoke stub, which has no type."""
+    async with Tool(store, target.client) as tool:
+        rows = (await tool.whole("stack", pid=target.pid, limit=256))["data"]["items"]
+        native = next(module["base"] for module in await target.client.mem_modules(target.pid)
+                      if module["name"].lower() == "kernel32.dll") + 0x1000
+        ips = sorted({row["ip"] for row in rows if row["ip"]})
+        body = await tool.whole("method_at", pid=target.pid, addresses=[*ips, hex(native)])
+        assert body["data"]["items"][-1]["status"] == "not_managed"
+
+
+async def test_a_rare_type_behind_min_count(target, store):
+    async with Tool(store, target.client) as tool:
+        body = await tool.call("heap_stat", pid=target.pid, filter="Pry.Fixture.",
+                               options={"min_count": 100_000})
+        assert body["data"]["items"] == [] and "min_count" in body["coverage"]["limits"]
+        again = body["next"]["all_types"]["args"]
+        body = await tool.call(**again)
+        assert "Pry.Fixture.Widget" in [row["type"] for row in body["data"]["items"]]
+
+
+@pytest.mark.parametrize("variant, framework", [("net10-x64-single", False), ("net48-x86", True)])
+async def test_the_hint_about_an_unsigned_dac_path(start_target, tmp_path, variant, framework):
+    """Only the setting is wrong, so only that is said."""
+    made = start_target(variant)
+    unsigned = tmp_path / ("mscordacwks.dll" if framework else "mscordaccore.dll")
+    unsigned.write_bytes((HELPERS / "win-x64" / "pry-clrhost.dll").read_bytes())
+    async with Tool(tmp_path / "store", made.client) as tool:
+        tool.ctx.cfg.clr.dac_path = str(unsigned)
+        tool.ctx.cfg.symbols.allow_download = False
+
+        async def none(remote, local, **kw):
+            raise RuntimeError("No such file")
+
+        made.client.file_download = none
+        error = (await tool.call("heap_stat", pid=made.pid))["error"]
+        assert error["kind"] == "dac_untrusted" and "(config)" in error["error"], error
+        assert "clr.dac_path" in error["hint"] and "allow_download" in error["hint"]
+        assert "update .NET" not in error["hint"], error
 
 
 @pytest.mark.parametrize("variant, name", [("net48-x64", "mscordacwks.dll"),
@@ -433,7 +509,9 @@ async def test_the_targets_own_debugging_dll(start_target, tmp_path, variant, na
                 assert (row["status"], row["dac"]["origin"]) == ("ready", "target"), body
                 await tool.whole("threads", pid=made.pid)
             else:
-                assert row["status"] == "dac_untrusted" and row["reason"], body
+                assert row["status"] == "dac_untrusted", body
+                assert "(config) is not signed" in row["reason"]
+                assert "(target) is not signed" in row["reason"]
                 body = await tool.call("threads", pid=made.pid)
                 assert body["error"]["kind"] == "dac_untrusted", body
 

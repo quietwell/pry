@@ -14,10 +14,11 @@ from ..common import *  # noqa: F401,F403 — closures rely on module-scope help
 from ..context import Context
 from ..mem.heap_open import Refused
 from ._code import method_at
-from ._common import TIMEOUT_S, Look, Page
+from ._common import TIMEOUT_S, Look, Page, row_filter
 from ._heap import heap_stat
 from ._help import CLR_ACTION_HELP
 from ._inventory import close, modules, runtimes
+from ._pages import Pages
 from ._threads import stack, threads
 
 CLR_ACTIONS = ["runtimes", "modules", "method_at", "threads", "stack", "heap_stat",
@@ -26,6 +27,7 @@ CLR_ACTIONS = ["runtimes", "modules", "method_at", "threads", "stack", "heap_sta
 
 def register(mcp, ctx: Context) -> None:
     """Register the ``clr_manage`` tool on *mcp*."""
+    pages = Pages()
 
     @mcp.tool(annotations=READONLY_FALSE, output_schema=None)
     async def clr_manage(
@@ -54,7 +56,8 @@ def register(mcp, ctx: Context) -> None:
         with runtimes. Every answer says consistency: 'dump' (one moment) or
         'live' (the process ran on while it was read; `stable` tells whether a
         thread stood still). Look at coverage before you conclude that
-        something is not there. A row with truncated=true has a text that was
+        something is not there. The pages of one list come from one look, which
+        is kept for two minutes. A row with truncated=true has a text that was
         cut at 1024 characters. For a .NET file on disk use
         bin_manage(action='dotnet'). Per-verb help:
         clr_manage(action='actions', verb='<verb>')."""
@@ -71,10 +74,11 @@ def register(mcp, ctx: Context) -> None:
                 if action == "close":
                     return await close(ctx, name=name, pid=pid, path=path,
                                        sha256=sha256)
+                page = Page(limit=limit, offset=offset, fields=fields,
+                            filter=row_filter(action, filter), summary=summary)
                 look = await Look.at(ctx, action, pid=pid, path=path, sha256=sha256,
-                                     name=name, timeout_s=timeout_s, options=options)
-                page = Page(limit=limit, offset=offset, fields=fields, filter=filter,
-                            summary=summary)
+                                     name=name, timeout_s=timeout_s, options=options,
+                                     page=page, pages=pages)
                 if action == "runtimes":
                     return await runtimes(look, page)
                 if action == "modules":
