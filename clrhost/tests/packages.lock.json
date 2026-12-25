@@ -51,6 +51,11 @@
           "Azure.Core": "1.53.0"
         }
       },
+      "ICSharpCode.Decompiler": {
+        "type": "Transitive",
+        "resolved": "11.2.0.10050",
+        "contentHash": "H8cD1Sast2Zkex1RxdUiZvCmc1ZZ8Fkf+Mfs9WYzlPq74zW6xqMmZgip9l0rt5z9akh1fnSUg72hIGtClEI4zw=="
+      },
       "Microsoft.Bcl.AsyncInterfaces": {
         "type": "Transitive",
         "resolved": "10.0.3",
@@ -247,6 +252,7 @@
       "pry-clrhost": {
         "type": "Project",
         "dependencies": {
+          "ICSharpCode.Decompiler": "[11.2.0.10050, 11.2.0.10050]",
           "Microsoft.Diagnostics.Runtime": "[4.2.751201, 4.2.751201]"
         }
       }

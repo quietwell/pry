@@ -1,0 +1,141 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection.Metadata;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading;
+using Microsoft.Diagnostics.Runtime;
+
+namespace Pry.ClrHost.Ops;
+
+/// <summary>
+/// A type or member of an assembly as C#. The assembly is a module of the target, or a file of pry's store, for which no
+/// target has to be open.
+/// </summary>
+internal sealed class Decompile : IOp
+{
+    // of one answer: written as JSON, a character takes up to six bytes, and all of it has to fit into 16 MiB
+    private const int MaxChars = 3 << 19;
+    private const int MaxMembers = 500;
+    private const int MaxReferences = 200;
+    private const int MaxReferenceName = 200;
+
+    private Result? _last;
+
+    public string Name => "decompile";
+
+    public object Run(Session s, JsonElement args)
+    {
+        string type = Args.Text(args, "type").Trim();
+        int token = Args.Number(args, "token", 0);
+        if (type.Length != 0 == (token != 0))
+            throw new OpException("bad_arg", "pass one of 'type' and 'token'");
+        using var limit = new CancellationTokenSource();
+        if (Args.Number(args, "max_ms", 0) is var time and > 0)
+            limit.CancelAfter(time);
+
+        AssemblyImage? image = null;
+        AssemblyReferences references = AssemblyReferences.None();
+        var row = new Row();
+        if (Args.Text(args, "file") is { Length: > 0 } path)
+        {
+            image = AssemblyImage.FromFile(path);
+        }
+        else
+        {
+            s.Attempt(() =>
+            {
+                ClrRuntime runtime = s.Runtime(args);
+                ClrModule module = AssemblyModules.Find(s, runtime, args);
+                references = AssemblyReferences.Of(s, runtime);
+                image = AssemblyImage.FromTarget(s, module);
+                row.Text("module", AssemblyModules.NameOf(module)).Address("base", module.ImageBase);
+            });
+        }
+        if (image is null)
+            return new { };
+        if (image.Kind == "none")
+        {
+            throw new OpException("pe_parse", "this is no .NET assembly: it has no .NET header",
+                "a single-file program holds its assemblies inside: dump_assembly saves them from the running process");
+        }
+        if (image.Lacks(image.Metadata))
+            throw new OpException("read_failed", "a part of the metadata of this module could not be read, so its names would be wrong");
+
+        // The same text is asked for in several parts, and making it takes longest.
+        string key = $"{Convert.ToHexString(SHA256.HashData(image.Bytes))} {token} {type}";
+        Result result = _last?.Key == key ? _last : Make(s, image, references, type, token, limit);
+        _last = result.Text is null || s.IsStopped || s.Holes != 0 ? null : result with { Key = key };
+        return Describe(row, image, result, args);
+    }
+
+    private static Result Make(Session s, AssemblyImage image, AssemblyReferences references, string type, int token,
+                               CancellationTokenSource limit)
+    {
+        using var code = new AssemblyCode(image);
+        Member? what = null;
+        string? owner = null, text = null;
+        bool isFull = false;
+        List<Member> members = [];
+        try
+        {
+            var types = new AssemblyTypes(code.Metadata, limit.Token);
+            EntityHandle handle = type.Length != 0 ? types.Find(type) : types.Resolve(token);
+            what = new Member(handle, AssemblyTypes.KindOf(handle), types.MemberName(handle));
+            owner = types.OwnerOf(handle) is { IsNil: false } o ? types.NameOf(o) : null;
+            if (what.Kind == "type" && owner is null)
+                throw new OpException("pe_parse", "this type has no name that could be read, or is nested in itself");
+            members = code.Look(types, handle, limit.Token);
+            AssemblyText written = code.Decompile(s, types, handle, references, limit);
+            (text, isFull) = (written.ToString(), written.IsFull);
+        }
+        catch (OperationCanceledException)
+        {
+            // what is known by now is the answer
+        }
+        catch (BadImageFormatException e)
+        {
+            throw new OpException("pe_parse", $"its metadata is damaged: {e.Message}");
+        }
+        return new Result("", what, owner, text, isFull, members, code.Problems, code.ProblemCount,
+                          references.Used.ToArray(), references.Missing.ToArray());
+    }
+
+    private static object Describe(Row row, AssemblyImage image, Result result, JsonElement args)
+    {
+        if (result.What is Member what)
+        {
+            row.Set("token", AssemblyTypes.TokenOf(what.Handle)).Set("kind", what.Kind).Text("name", what.Name);
+            if (what.Kind != "type")
+                row.Text("type", result.Owner);
+        }
+        row.Set("image", image.Kind)
+           .Set("references_used", Names(result.Used)).Set("references_missing", Names(result.Missing))
+           .Set("problems", result.Problems.Select(p => p.ToRow())).Set("problem_count", result.ProblemCount);
+
+        Excerpt? part = result.Text is null ? null : Excerpt.Of(result.Text, Math.Max(0, Args.Number(args, "first_line", 0)),
+            Math.Max(1, Args.Number(args, "max_lines", int.MaxValue)), Math.Clamp(Args.Number(args, "max_chars", MaxChars), 100, MaxChars));
+        return new
+        {
+            row,
+            text = part?.Text,
+            first_line = part?.FirstLine,
+            lines = part?.Lines,
+            all_lines = part?.AllLines,
+            all_chars = result.Text?.Length,
+            is_line_cut = part?.IsLineCut,
+            is_full = result.IsFull,
+            out_of_time = result.Text is null,
+            members = result.Members.Take(MaxMembers).Select(m => m.ToRow()),
+            member_count = result.Members.Count,
+        };
+    }
+
+    private static string[] Names(string[] all) =>
+        all.Take(MaxReferences).Select(n => n.Length > MaxReferenceName ? n[..MaxReferenceName] : n).ToArray();
+
+    /// <summary>What is <c>Text</c> null for: there was no time to make it.</summary>
+    private sealed record Result(string Key, Member? What, string? Owner, string? Text, bool IsFull, List<Member> Members,
+                                 List<Member> Problems, int ProblemCount, string[] Used, string[] Missing);
+}
