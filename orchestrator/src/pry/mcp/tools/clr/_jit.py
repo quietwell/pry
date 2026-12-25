@@ -32,7 +32,8 @@ from typing import Any, NamedTuple
 from ....clr.errors import quoted
 from ..._artifacts import flush_index, note_artifact
 from ..._envelope import _filter_rows
-from ..._envelope.paging import unknown_filter_warning
+from ..._envelope.paging import _looks_hex, unknown_filter_warning
+from .._runtime.response import _j
 from ..context import Context
 from ..mem.heap_open import Refused
 from ._common import MAX_READ, TOOL, Look, Page, _step
@@ -50,6 +51,9 @@ _SAME_TIERS = 4
 _WHERE = "pid | path | sha256"
 # Limits that are only about names and tiers once all code is listed.
 _OF_NAMES = {"unreadable_memory", "unreadable_metadata", "inconsistent_data"}
+_INLINED = ("small methods are often inlined into their caller and then have no code of their own, "
+            "so such a method may have run all the same: use bin_manage(action='dotnet') or "
+            "decompile to see that it exists")
 
 HELP: dict[str, dict] = {
     "jit_snapshot": {
@@ -64,6 +68,8 @@ HELP: dict[str, dict] = {
                      "Framework) contains all its methods, used or not: such images are "
                      "left out and counted in ngen_not_listed; ngen= adds them. Methods that "
                      "the runtime implements in C++ are not compiled code and not listed. "
+                     "A method that is not listed may have run all the same: small ones are "
+                     "often inlined into their caller and then have no code of their own. "
                      "The next pages of a list are read from its snapshot. The newest 32 are "
                      "kept, 256 MB at most",
         "key_args": _WHERE + ", ngen, filter, limit, runtime",
@@ -81,6 +87,8 @@ HELP: dict[str, dict] = {
                      "module that was unloaded is gone, and new if the module comes back; one "
                      "that comes back at exactly the same addresses cannot be told from one "
                      "that stayed. "
+                     "No row for a method does not prove that it did not run: it may have had "
+                     "its code before, or be inlined into its caller, as small ones often are. "
                      "A method made at run time has no lasting identity: compiled "
                      "again, it is gone and new. Only one process can be compared with "
                      "itself: a pid that Windows gave to another process is refused. "
@@ -456,8 +464,28 @@ async def jit_snapshot(look: Look, page: Page, *, runtime: int, ngen: Any = None
     async def see() -> Seen:
         return await _jit_snapshot(look, runtime, parts)
 
-    return await look.answer(await look.seen(page, see, runtime=runtime, ngen=parts), page,
-                             default_limit=32)
+    return await _answer(look, await look.seen(page, see, runtime=runtime, ngen=parts), page,
+                         default_limit=32)
+
+
+async def _answer(look: Look, seen: Seen, page: Page, *, default_limit: int = 64) -> str:
+    """With a word of warning when the filter names a method that has no row: that reads
+    like "it never ran"."""
+    env = await look.envelope(seen, page, default_limit=default_limit)
+    if not env["summary"]["item_total"] and env["coverage"]["status"] != "unknown" \
+            and _names_code(page.filter):
+        env["warnings"] = [*env.get("warnings", ()), (
+            "no change matches the filter. The method may have had its code before: jit_snapshot "
+            "shows that. Also, " if look.action == "jit_diff" else
+            "no compiled method matches the filter, but ") + _INLINED]
+    return _j(env)
+
+
+def _names_code(wanted: Any) -> bool:
+    """Whether this filter= asks for a type or method, and not for a module or an address."""
+    if isinstance(wanted, dict):
+        return not wanted.keys().isdisjoint(("type", "method", "signature", "token"))
+    return bool(wanted) and not _looks_hex(str(wanted).lower())
 
 
 async def _jit_snapshot(look: Look, runtime: int, parts: list[str]) -> Seen:
@@ -504,8 +532,8 @@ async def jit_diff(look: Look, page: Page, *, runtime: int, before: str = "",
     async def see() -> Seen:
         return await _jit_diff(look, runtime, str(before), str(after))
 
-    return await look.answer(await look.seen(page, see, in_files=bool(after), runtime=runtime,
-                                             before=str(before), after=str(after)), page)
+    return await _answer(look, await look.seen(page, see, in_files=bool(after), runtime=runtime,
+                                               before=str(before), after=str(after)), page)
 
 
 async def _jit_diff(look: Look, runtime: int, before: str, after: str) -> Seen:
@@ -749,7 +777,8 @@ async def _export_symbols(look: Look, wanted: Any, runtime: int, parts: list[str
                       "choose with filter=, e.g. filter={'module': 'app.dll'}")
     if not chosen and not look.limits:
         raise Refused(look.action, "not_found", "no compiled method matches the filter",
-                      "clr_manage(action='jit_snapshot', filter=...) shows what there is")
+                      "clr_manage(action='jit_snapshot', filter=...) shows what there is"
+                      + (f"; {_INLINED}" if _names_code(wanted) else ""))
     code = await _read_code(look, found, chosen)
     for limit in _OF_NAMES - known.keys():     # what could not be read since is told by the count
         look.limits.pop(limit, None)

@@ -270,6 +270,7 @@ clr_manage(action='jit_diff', pid=22988, before='jit-22988-20261225-092054-1cda'
 - `summary` counts all changes, also those that `filter` left out. Here the other eight are methods of .NET's own library, used for the first time.
 - `change` is `new`, `moved` (calls go to other code now), `added` (one more version of the code), `gone`, `module_loaded` or `module_unloaded`. `maybe_new`, `maybe_added` and `maybe_gone` mean that one of the two snapshots was not complete, so this proves nothing.
 - The process as it is now is stored as well (`after`). With both ids, `jit_diff(before=..., after=...)` needs no process and no connection. The newest 32 snapshots are kept, 256 MB at most.
+- **A method that is missing may have run all the same.** .NET often inlines small methods: it puts their code into the caller, and they have none of their own. Then neither `jit_snapshot` nor `jit_diff` lists them. When a `filter` for a type or method finds nothing, the answer reminds you. (In a `jit_diff` there is a second reason: the method had its code before.) `decompile` or `bin_manage(action='dotnet', category='methods')` shows that the method exists; look for its caller in the snapshot.
 - Only one process can be compared with itself. pry knows by the start time when Windows has given its pid to another one.
 - **.NET Framework's NGEN images are left out unless you ask.** Such an image holds all its methods compiled, tens of thousands, used or not. So a snapshot of a .NET Framework program is `partial` with `ngen_not_listed`. `ngen=['System.Windows.Forms']` adds some by name, `ngen=['*']` all.
 
@@ -505,6 +506,7 @@ This does not work for assemblies with `in_memory: true` or `layout: "flat"`, be
 - **Dumps above 512 MB** are not transferred, unless you raise `security.max_transfer_mb`.
 - **One call takes 55 seconds at most**, because MCP clients give up after about a minute. If a large heap needs more, use a dump of it.
 - **Long lists are cut:** 256 rows per page, 1000 frames per thread, 20,000 types, 1024 characters per text (the row then has `truncated: true`).
+- **`jit_snapshot` and `jit_diff`** cannot show methods that were inlined into their caller. That one is not listed does not prove that it never ran.
 - **`jit_snapshot`** leaves out the methods of NGEN images unless you ask for them, and cannot list the code of composite images.
 - **Ghidra:** pry's own way to open an export is not proven, and it needs a second call for functions.
 

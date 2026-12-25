@@ -388,6 +388,36 @@ async def test_new_moved_added_and_gone(rig):
     assert (await rig.ok("jit_diff", pid=7, before=after))["summary"]["same"] == 5
 
 
+async def test_a_method_without_code_may_have_run(rig):
+    """Inlined into its caller it has no code. The answer says so, where the filter asks
+    for a type or method and there is nothing."""
+    before = await rig.take(method("Run", 0x10000))
+
+    async def said(action: str, wanted: Any, **args: Any) -> bool:
+        body = await rig.ok(action, filter=wanted, **args)
+        told = [text for text in body.get("warnings", ()) if "inlined" in text]
+        assert not (told and items(body)) and len(told) < 2
+        # in a diff the usual reason is another one
+        assert all(("had its code before" in text) is (action == "jit_diff") for text in told)
+        return bool(told)
+
+    named = ("Secret.Twice", {"method": "Twice"}, {"type": "Secret", "module": "app"},
+             '{"signature": "Twice("}', {"token": "0x06000009"})
+    assert await said("jit_diff", {"method": "Run"}, pid=7, before=before)
+    for wanted in named:
+        assert await said("jit_snapshot", wanted, pid=7), wanted
+        assert await said("jit_diff", wanted, pid=7, before=before), wanted
+        assert await said("jit_diff", wanted, before=before, after=before), wanted
+    for wanted in ("", "App.Main", {"method": "Run"}):
+        assert not await said("jit_snapshot", wanted, pid=7), wanted
+    for wanted in ("", {"module": "other.dll"}, {"change": "gone"}, "0x7ff612340000"):
+        assert not await said("jit_diff", wanted, pid=7, before=before), wanted
+    # nothing was read at all: then that is the reason, and not this
+    rig.map, rig.stop = code_map(complete=False), "timeout"
+    body = await rig.ok("jit_snapshot", pid=7, filter="Secret.Twice")
+    assert body["coverage"]["status"] == "unknown" and "inlined" not in str(body)
+
+
 async def test_which_one_is_the_later_one(rig):
     """A dump shows the moment when it was written, not when it was looked at."""
     one = await rig.take(method("Run", 0x10000))
@@ -657,7 +687,9 @@ async def test_the_filter_chooses_the_methods(rig):
     assert [row["symbol"] for row in exported(rig, body)[1]] == ["App.Main.Do"]
     assert rig.asked[-1] == ("jit_read", {"runtime": 0, "bodies": [["0x20000", "0x5020"]]})
     assert "available" in await rig.refused("bad_arg", "export_symbols", pid=7, filter={"nme": "x"})
-    await rig.refused("not_found", "export_symbols", pid=7, filter="nothing like this")
+    for wanted, told in ("nothing like this", True), ({"module": "other"}, False):
+        error = (await rig.call("export_symbols", pid=7, filter=wanted))["error"]
+        assert error["kind"] == "not_found" and ("inlined" in error["hint"]) is told
     rig.map = code_map(method("Run", 0x10000, size=200 << 20))
     await rig.refused("too_wide", "export_symbols", pid=7)
     assert all(map(is_known_kind, ("bad_arg", "not_found", "too_wide", "artifact_missing")))

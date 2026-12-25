@@ -307,6 +307,22 @@ async def test_sos_says_the_same(start_target, verbs, variant):
         assert judged and listed == {name for name, is_there in judged.items() if is_there}, text
 
 
+@pytest.mark.parametrize("variant", ["net48-x64", "net48-x86"])
+async def test_an_inlined_method_has_no_code_although_it_ran(start_target, verbs, variant):
+    """There are Node objects, so their constructor ran, and with it these two."""
+    made = start_target(variant)
+    one = verbs(made.client)
+    heap = await one.ok("heap_stat", pid=made.pid, filter="Pry.Fixture.Node")
+    assert any(row["type"] == "Pry.Fixture.Node" and row["count"] for row in items(heap)), heap
+    inlined = {"Pry.Fixture.NodeBase": ".ctor", "Pry.Fixture.Node": "set_Title"}
+    said = ask_debugger(made, *(f"!name2ee {made.manifest['module']} {type_}.{name}"
+                                for type_, name in inlined.items()))
+    for (type_, name), text in zip(inlined.items(), said):
+        assert "Not JITTED yet" in text, text
+        body = await one.ok("jit_snapshot", pid=made.pid, filter=f"{type_}.{name}")
+        assert items(body) == [] and "inlined" in body["warnings"][-1], body
+
+
 # ------------------------------------------------------------------- the export ----
 
 async def test_the_exported_code_is_that_of_the_process(target, verbs, store):
