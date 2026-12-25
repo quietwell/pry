@@ -85,3 +85,7 @@ docs/read_sid.cpp
 orchestrator/artifacts/
 docs/plans/
 docs/specs/
+
+# .NET inspection helper: compiler output (the published helper goes to build/)
+clrhost/**/bin/
+clrhost/**/obj/
