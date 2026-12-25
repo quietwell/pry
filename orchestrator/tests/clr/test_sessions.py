@@ -1,0 +1,714 @@
+"""Sessions of :mod:`pry.clr`: who shares a helper, when it goes, and that none
+is ever left behind. The helper is ``_fake_host.py``, the agent ``Client``."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import grpc
+import pytest
+
+from clr import _fake_host
+from clr._fake_host import CORE, GOOD_DAC, gone, is_running
+from pry.agent_client._errors import AgentRpcError
+from pry.agent_client.files import RemoteFileError
+from pry.clr import ClrError, ClrSessions
+from pry.clr import host as host_module
+
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="the helper runs on Windows only")
+
+TESTS = Path(__file__).resolve().parents[1]
+DOTNET = "C:\\Program Files\\dotnet\\shared\\Microsoft.NETCore.App\\10.0.12"
+LOST = AgentRpcError("unavailable", "gone", code=grpc.StatusCode.UNAVAILABLE)
+
+
+class Client:
+    """The agent calls that sessions make, of made-up processes."""
+
+    def __init__(self, processes: dict[int, int]) -> None:
+        self.processes = processes          # pid -> start time
+        self.modules = [
+            {"name": "app.exe", "path": "C:\\app\\app.exe", "base": 0x7FF600000000,
+             "size": 0x20000, "kernel": False},
+            {"name": "coreclr.dll", "path": DOTNET + "\\coreclr.dll",
+             "base": 0x7FF800000000, "size": 0x500000, "kernel": False}]
+        self.threads = {101: {"rip": 0x7FF800001000, "rsp": 0x1000, "rax": 2**64 - 1},
+                        102: {"rip": 0x7FF800002000, "rsp": 0x2000}}
+        self.moving: set[int] = set()
+        self.truncated = False
+        self.files: dict[str, bytes] = {}
+        self.downloads: list[str] = []
+        self.refuse_reads = False
+        self.error: Exception | None = None         # of the module list
+        self.file_error: Exception | None = None
+
+    async def mem_processes(self) -> list[dict]:
+        return [{"pid": pid, "image_name": "app.exe", "create_time_100ns": started}
+                for pid, started in self.processes.items()]
+
+    async def mem_modules(self, pid: int) -> list[dict]:
+        if self.error is not None:
+            raise self.error
+        return self.modules
+
+    async def thread_list(self, pid: int = 0, kernel: bool = False,
+                          with_context: bool = False) -> dict:
+        assert with_context
+        for tid in self.moving:
+            self.threads[tid] = {**self.threads[tid], "rip": self.threads[tid]["rip"] + 4}
+        return {"ok": True, "error": "", "truncated": self.truncated, "threads": [
+            {"tid": tid, "pid": pid, "teb": 0x7FFDE000 + tid, "context_regs": dict(regs)}
+            for tid, regs in self.threads.items()]}
+
+    async def mem_read(self, pid: int, address: int, size: int, space: str = "user",
+                       timeout: float | None = None) -> bytes:
+        assert space == "user" and timeout is not None
+        if self.refuse_reads:
+            raise RuntimeError("ReadProcessMemory gle=299")
+        return bytes(size)
+
+    async def file_download(self, remote_path: str, local_path: str, offset: int = 0,
+                            length: int = 0) -> dict:
+        self.downloads.append(remote_path)
+        if self.file_error is not None:
+            raise self.file_error
+        if remote_path not in self.files:
+            raise RemoteFileError("cannot open (2)")
+        Path(local_path).write_bytes(self.files[remote_path][:length or None])
+        return {}
+
+
+def config(helper_dir: Path, **clr) -> SimpleNamespace:
+    defaults = {"enabled": True, "max_helpers": 4, "idle_close_s": 600, "dac_path": ""}
+    return SimpleNamespace(
+        clr=SimpleNamespace(helper_dir=str(helper_dir), **{**defaults, **clr}),
+        symbols=SimpleNamespace(allow_download=True, servers=["https://symbols.example"]))
+
+
+class Rig:
+    def __init__(self, folder: Path, artifacts: Path) -> None:
+        self.folder, self.artifacts = folder, artifacts
+        self.client = Client({7: 70, 8: 80, 9: 90, 10: 100, 11: 110})
+        self.managers: list[ClrSessions] = []
+        self.sessions = self.manager()
+
+    def manager(self, **clr) -> ClrSessions:
+        self.sessions = ClrSessions(config(self.folder, **clr), self.artifacts)
+        self.managers.append(self.sessions)
+        return self.sessions
+
+    async def live(self, pid: int = 7, *, view: str = "lab.user", timeout_s: float = 10):
+        return await self.sessions.live(self.client, view=view, pid=pid, timeout_s=timeout_s)
+
+    def configure(self, **options) -> None:
+        _fake_host.configure(self.folder, **options)
+
+    def pids(self) -> list[int]:
+        return _fake_host.pids(self.folder)
+
+    def running(self) -> list[int]:
+        return [pid for pid in self.pids() if is_running(pid)]
+
+    def calls(self, op: str = "") -> list[dict]:
+        return _fake_host.calls(self.folder, op)
+
+    async def reached(self, op: str) -> None:
+        async with asyncio.timeout(10):
+            while not self.calls(op):
+                await asyncio.sleep(0.01)
+
+
+@pytest.fixture
+async def rig(monkeypatch, tmp_path):
+    rig = Rig(_fake_host.install(monkeypatch, tmp_path), tmp_path / "artifacts")
+    yield rig
+    for manager in rig.managers:
+        await manager.close_all()
+    assert not rig.running()
+
+
+async def _fails(awaitable, kind: str) -> str:
+    with pytest.raises(ClrError) as caught:
+        await awaitable
+    assert caught.value.kind == kind, caught.value
+    return str(caught.value)
+
+
+# ----------------------------------------------------------- what is sent ----
+
+async def test_open(rig):
+    session = await rig.live()
+    assert session.source == "live"
+    assert session.runtimes == [CORE]
+    call, = rig.calls()
+    assert call["op"] == "open"
+    assert call["args"] == {
+        "source": "live", "pid": 7, "arch": "x64", "threads": [],
+        "modules": [{"base": "0x7ff600000000", "size": 0x20000, "name": "app.exe"},
+                    {"base": "0x7ff800000000", "size": 0x500000, "name": "coreclr.dll"}],
+        "dac": {"path": "", "allow_download": True, "servers": ["https://symbols.example"],
+                "cache_dir": str(rig.artifacts.absolute() / "clr" / "dac")}}
+    assert (rig.artifacts / "clr" / "dac").is_dir()
+
+
+async def test_no_path_of_the_target_reaches_the_helper(rig):
+    """ClrMD would open a file of that name on this PC."""
+    rig.client.modules[0]["name"] = "C:\\Windows\\System32\\ntdll.dll"
+    await (await rig.live()).call("echo", {}, timeout_s=10)
+    assert "\\\\" not in json.dumps([call["args"].get("modules") for call in rig.calls()])
+
+
+async def test_refresh_goes_before_every_call(rig):
+    session = await rig.live()
+    rig.client.modules = rig.client.modules[1:]
+    result = await session.call("echo", {"runtime": 0}, timeout_s=10)
+    assert result["data"]["args"] == {"runtime": 0}
+    await session.call("echo", {}, timeout_s=10, threads=True)
+    assert [call["op"] for call in rig.calls()] == [
+        "open", "refresh", "echo", "refresh", "echo"]
+    first, second = (call["args"] for call in rig.calls("refresh"))
+    assert [module["name"] for module in first["modules"]] == ["coreclr.dll"]
+    assert first["threads"] == []
+    assert second["threads"][0] == {
+        "tid": 101, "teb": hex(0x7FFDE000 + 101),
+        "regs": {"rip": 0x7FF800001000, "rsp": 0x1000, "rax": 2**64 - 1}}
+
+
+async def test_32_bit_target(rig):
+    rig.client.modules.append({"name": "wow64.dll", "path": "C:\\Windows\\System32\\wow64.dll",
+                               "base": 0x7FFA00000000, "size": 0x1000})
+    session = await rig.live()
+    assert rig.calls("open")[0]["args"]["arch"] == "x86"
+    env = (await session.call("env", {}, timeout_s=10))["data"]
+    assert Path(env["cwd"]).name == "win-x86"
+
+
+async def test_missing_helper(rig):
+    (rig.folder / "win-x64" / "pry-clrhost.exe").unlink()
+    assert "x64" in await _fails(rig.live(), "clr_helper_missing")
+
+
+async def test_disabled(rig):
+    rig.manager(enabled=False)
+    await _fails(rig.live(), "feature_disabled")
+
+
+async def test_defaults_without_a_config_section(rig, monkeypatch):
+    from pry.config import PryConfig, _project_root
+    cfg = PryConfig()
+    if hasattr(cfg, "clr"):
+        monkeypatch.delattr(cfg, "clr")
+    settings = ClrSessions(cfg, rig.artifacts)._settings
+    assert settings.helper_dir == _project_root() / "build" / "clrhost"
+    assert (settings.enabled, settings.max_helpers, settings.idle_close_s,
+            settings.dac_path) == (True, 4, 600, "")
+
+
+# --------------------------------------------------------------- identity ----
+
+async def test_one_process_one_helper(rig):
+    first = await rig.live()
+    assert await rig.live() is first
+    assert await rig.live(view="lab.kernel") is not first
+    assert len(rig.pids()) == 2
+
+
+async def test_a_new_client_is_used(rig):
+    """After a reconnect the old one is dead."""
+    session = await rig.live()
+    old, rig.client = rig.client, Client({7: 70})
+    old.error = LOST
+    assert await rig.live() is session
+    assert (await session.call("echo", {}, timeout_s=10))["ok"]
+
+
+async def test_same_pid_other_process(rig):
+    first = await rig.live()
+    rig.client.processes[7] = 71
+    second = await rig.live()
+    assert second is not first and first.closed
+    await _fails(first.call("echo", {}, timeout_s=10), "clr_helper_failed")
+    assert (await second.call("echo", {}, timeout_s=10))["ok"]
+    assert len(rig.pids()) == 2 and len(rig.running()) == 1
+
+
+async def test_unknown_start_time_is_never_shared(rig):
+    rig.client.processes[7] = 0
+    assert await rig.live() is not await rig.live()
+    assert len(rig.running()) == 1
+
+
+async def test_process_gone(rig):
+    await rig.live()
+    del rig.client.processes[7]
+    assert "pid 7" in await _fails(rig.live(), "process_gone")
+    assert not rig.running()
+
+
+async def test_agent_errors_come_through(rig):
+    session = await rig.live()
+    rig.client.error = LOST
+    with pytest.raises(AgentRpcError):
+        await session.call("echo", {}, timeout_s=10)
+    rig.client.error = RuntimeError("OpenProcess gle=5")
+    with pytest.raises(RuntimeError, match="gle=5"):
+        await rig.live(8)
+    rig.client.error = None
+    assert (await session.call("echo", {}, timeout_s=10))["ok"]
+
+
+# ------------------------------------------------------------- the runtimes ----
+
+async def test_no_runtime(rig):
+    rig.configure(runtimes=[])
+    await _fails(rig.live(), "no_clr")
+    await rig.sessions.close_all()
+    assert not rig.running()
+
+
+@pytest.mark.parametrize("stop, kind", [
+    ("read_budget", "bad_arg"), ("timeout", "deadline_exceeded"),
+    ("channel", "channel_unavailable")])
+async def test_no_runtime_so_far(rig, stop, kind):
+    rig.configure(runtimes=[], open={"stop": stop})
+    await _fails(rig.live(), kind)
+
+
+async def test_no_runtime_that_could_be_seen(rig):
+    rig.client.refuse_reads = True
+    rig.configure(runtimes=[], open_reads=[[0x7FF800000000, 0x1000]])
+    await _fails(rig.live(), "read_failed")
+
+
+async def test_open_with_a_small_budget(rig):
+    rig.configure(runtimes=[], open_reads=[[0x10000, 0x1000], [0x20000, 0x2000]])
+    await _fails(rig.sessions.live(rig.client, view="lab.user", pid=7, timeout_s=10,
+                                   max_bytes=0x1000), "bad_arg")
+
+
+async def test_a_runtime_that_starts_late_is_found(rig):
+    rig.configure(runtimes=[])
+    await _fails(rig.live(), "no_clr")
+    rig.configure()
+    assert (await rig.live()).runtimes
+
+
+async def test_an_incomplete_open_is_done_again(rig):
+    rig.configure(open={"stop": "read_budget"})
+    first = await rig.live()
+    assert first.opened["stop"] == "read_budget"       # usable, and it shows
+    rig.configure()
+    assert await rig.live() is first
+    assert first.opened["stop"] == "" and len(rig.pids()) == 2
+
+
+async def test_helper_without_runtimes_list(rig):
+    rig.configure(open={"data": {}})
+    await _fails(rig.live(), "clr_helper_failed")
+
+
+# ----------------------------------------------------------- debugging DLL ----
+
+async def test_dac_from_the_target(rig):
+    rig.configure(needs_dac=True)
+    rig.client.files[DOTNET + "\\mscordaccore.dll"] = GOOD_DAC
+    session = await rig.live()
+    digest = hashlib.sha256(GOOD_DAC).hexdigest()
+    row, = session.runtimes
+    assert row["status"] == "ready"
+    assert row["dac"] == {"name": "mscordaccore.dll", "origin": "target", "sha256": digest}
+    copy = rig.artifacts / "clr" / "dac" / digest / "mscordaccore.dll"
+    assert copy.read_bytes() == GOOD_DAC
+    assert [call["args"]["dac"]["path"] for call in rig.calls("open")] == ["", str(copy)]
+    assert len(rig.running()) == 1
+    assert await rig.live() is session and len(rig.client.downloads) == 1
+    assert not list((rig.artifacts / "clr" / "dac").glob("*.partial"))
+
+
+async def test_the_configured_dac_goes_first(rig, tmp_path):
+    mine = tmp_path / "mine.dll"
+    mine.write_bytes(GOOD_DAC)
+    rig.manager(dac_path=str(mine))
+    rig.configure(needs_dac=True)
+    assert (await rig.live()).runtimes[0]["dac"]["origin"] == "config"
+    assert not rig.client.downloads
+
+
+async def test_an_untrusted_dac_is_not_kept(rig):
+    rig.configure(needs_dac=True)
+    rig.client.files[DOTNET + "\\mscordaccore.dll"] = b"MZ evil"
+    session = await rig.live()
+    assert session.runtimes[0]["status"] == "dac_untrusted"
+    assert not [path for path in (rig.artifacts / "clr" / "dac").rglob("*") if path.is_file()]
+
+
+@pytest.mark.parametrize("name", [
+    "..\\..\\evil.dll", "kernel32.dll", "mscordaccore.dll\\..\\x.dll",
+    "mscordaccore.dll:stream", "C:\\mscordaccore.dll", "mscordac/core.dll"])
+async def test_a_hostile_dac_name_becomes_no_path(rig, name):
+    rig.configure(needs_dac=True, runtimes=[{**CORE, "dac": {"name": name}}])
+    await rig.live()
+    assert rig.client.downloads == [DOTNET + "\\mscordaccore.dll"]
+
+
+async def test_the_exact_dac_name_is_tried_first(rig):
+    name = "mscordaccore_amd64_amd64_10.0.1226.1.dll"
+    rig.configure(needs_dac=True, runtimes=[{**CORE, "dac": {"name": name}}])
+    await rig.live()
+    assert rig.client.downloads == [f"{DOTNET}\\{name}", f"{DOTNET}\\mscordaccore.dll"]
+
+
+async def test_no_dac_anywhere_is_tried_again_next_time(rig):
+    rig.configure(needs_dac=True)
+    session = await rig.live()
+    assert session.runtimes[0]["status"] == "dac_missing"
+    rig.client.files[DOTNET + "\\mscordaccore.dll"] = GOOD_DAC
+    assert (await rig.live()).runtimes[0]["status"] == "ready"
+
+
+async def test_a_dac_that_breaks_the_helper_is_not_kept(rig):
+    """It works through the first open and dies with the DLL."""
+    rig.configure(needs_dac=True, dies_with_dac=True)
+    rig.client.files[DOTNET + "\\mscordaccore.dll"] = GOOD_DAC
+    await _fails(rig.live(), "clr_helper_failed")
+    assert not [path for path in (rig.artifacts / "clr" / "dac").rglob("*") if path.is_file()]
+
+
+async def test_an_oversized_dac_is_refused(rig, monkeypatch):
+    from pry.clr import dac
+    monkeypatch.setattr(dac, "MAX_BYTES", 1000)
+    rig.configure(needs_dac=True)
+    rig.client.files[DOTNET + "\\mscordaccore.dll"] = GOOD_DAC + bytes(5000)
+    assert (await rig.live()).runtimes[0]["status"] == "dac_missing"
+    assert not [path for path in (rig.artifacts / "clr" / "dac").rglob("*") if path.is_file()]
+
+
+async def test_a_lost_channel_is_not_a_missing_dac(rig):
+    rig.configure(needs_dac=True)
+    rig.client.file_error = LOST
+    with pytest.raises(AgentRpcError):
+        await rig.live()
+    rig.client.file_error = AgentRpcError("not_supported", "no such RPC",
+                                          code=grpc.StatusCode.UNIMPLEMENTED)
+    assert (await rig.live()).runtimes[0]["status"] == "dac_missing"
+
+
+# ----------------------------------------------------------- live evidence ----
+
+async def test_stable(rig):
+    rows = [{"tid": tid, "frame": 0} for tid in (101, 102, 103, 999)] + [{"note": "no tid"}]
+    rig.configure(results={"stack": {"rows": rows}})
+    rig.client.threads[103] = {}               # it would not open
+    rig.client.moving = {102}
+    session = await rig.live()
+    result = await session.call("stack", {}, timeout_s=10, threads=True)
+    assert [row.get("stable") for row in result["data"]["rows"]] == [
+        True, False, False, False, None]
+    assert result["holes"] == 0
+
+
+async def test_a_cut_thread_list_is_not_complete(rig):
+    rig.client.truncated = True
+    result = await (await rig.live()).call("stack", {}, timeout_s=10, threads=True)
+    assert result["holes"] == 1
+
+
+async def test_read_budget_of_a_call(rig):
+    session = await rig.live()
+    result = await session.call("walk", {}, timeout_s=10, max_bytes=0x3000)
+    assert result["stop"] == "read_budget" and result["data"]["pages"] == 3
+
+
+async def test_the_helper_gets_time_to_answer(rig):
+    """A walk without end comes back within timeout_s, with what it has."""
+    session = await rig.live()
+    began = time.monotonic()
+    result = await session.call("walk", {}, timeout_s=1)
+    assert time.monotonic() - began < 1
+    assert result["stop"] == "timeout" and result["data"]["pages"] > 0
+
+
+# ---------------------------------------------------- sharing and cancelling ----
+
+async def test_calls_take_turns(rig):
+    session = await rig.live()
+    await asyncio.gather(session.call("think", {"s": 0.2, "n": 1}, timeout_s=10),
+                         session.call("echo", {"n": 2}, timeout_s=10))
+    assert [call["op"] for call in rig.calls()] == [
+        "open", "refresh", "think", "refresh", "echo"]
+
+
+async def test_waiting_for_a_turn_counts(rig):
+    session = await rig.live()
+    first = asyncio.create_task(session.call("think", {"s": 1}, timeout_s=10))
+    await rig.reached("think")
+    await _fails(session.call("echo", {}, timeout_s=0.2), "deadline_exceeded")
+    assert (await first)["stop"] == ""
+
+
+async def test_cancelling_the_first_does_not_break_the_second(rig):
+    session = await rig.live()
+    first = asyncio.create_task(session.call("walk", {}, timeout_s=30))
+    await rig.reached("walk")
+    second = asyncio.create_task(session.call("echo", {"n": 2}, timeout_s=10))
+    await asyncio.sleep(0.05)
+    first.cancel()
+    assert (await second)["data"]["args"] == {"n": 2}
+    assert first.cancelled() and len(rig.pids()) == 1
+
+
+async def test_nor_when_the_helper_has_to_be_killed(rig, monkeypatch):
+    monkeypatch.setattr(host_module, "CANCEL_S", 0.3)
+    session = await rig.live()
+    first = asyncio.create_task(session.call("hang", {}, timeout_s=30))
+    await rig.reached("hang")
+    second = asyncio.create_task(session.call("echo", {"n": 2}, timeout_s=10))
+    await asyncio.sleep(0.05)
+    first.cancel()
+    assert (await second)["data"]["args"] == {"n": 2}
+    assert len(rig.pids()) == 2 and len(rig.running()) == 1
+
+
+async def test_a_dead_helper_is_replaced(rig):
+    session = await rig.live()
+    await _fails(session.call("die", {}, timeout_s=10), "clr_helper_failed")
+    assert (await session.call("echo", {}, timeout_s=10))["ok"]
+    await _fails(session.call("die", {}, timeout_s=10), "clr_helper_failed")
+    assert await rig.live() is session
+    assert len(rig.pids()) == 3 and len(rig.running()) == 1
+
+
+async def test_a_helper_whose_target_is_not_open_gets_no_calls(rig):
+    session = await rig.live()
+    await _fails(session.call("die", {}, timeout_s=10), "clr_helper_failed")
+    rig.configure(runtimes=[])                   # the restart finds nothing
+    await _fails(session.call("echo", {}, timeout_s=10), "no_clr")
+    await _fails(session.call("echo", {}, timeout_s=10), "no_clr")
+    assert not rig.calls("echo") and len(rig.running()) == 1
+
+
+async def test_two_open_at_once(rig):
+    rig.configure(slow_open=0.2)
+    first, second = await asyncio.gather(rig.live(), rig.live())
+    assert first is second and len(rig.pids()) == 1
+
+
+async def test_cancelled_open(rig):
+    """The next one opens for itself; the cancelled helper goes."""
+    rig.configure(slow_open=0.5)
+    first = asyncio.create_task(rig.live())
+    await rig.reached("open")
+    second = asyncio.create_task(rig.live())
+    await asyncio.sleep(0.05)
+    first.cancel()
+    session = await second
+    assert first.cancelled() and session.runtimes
+    await rig.sessions.close_all()
+    assert not rig.running()
+
+
+async def test_failed_open_leaves_nothing(rig):
+    rig.configure(errors={"open": ["clr_unsupported", "too old", ""]})
+    for _ in range(5):                           # more than there are places
+        await _fails(rig.live(), "clr_unsupported")
+    await rig.sessions.close_all()
+    assert len(rig.pids()) == 5 and not rig.running()
+
+
+# ---------------------------------------------------------------- closing ----
+
+async def test_idle_close(rig):
+    rig.manager(idle_close_s=0.3)
+    session = await rig.live()
+    await session.call("think", {"s": 0.6}, timeout_s=10)      # longer than that: busy
+    assert not session.closed
+    await gone(*rig.pids())
+    assert session.closed
+    assert await rig.live() is not session
+
+
+async def test_the_fifth_closes_the_oldest(rig):
+    opened = {pid: await rig.live(pid) for pid in (7, 8, 9, 10)}
+    await opened[7].call("echo", {}, timeout_s=10)             # so 8 is the oldest
+    await rig.live(11)
+    assert [pid for pid, session in opened.items() if session.closed] == [8]
+    assert len(rig.running()) == 4
+
+
+async def test_busy_helpers_are_waited_for(rig):
+    rig.manager(max_helpers=1)
+    session = await rig.live(7)
+    call = asyncio.create_task(session.call("think", {"s": 0.5}, timeout_s=10))
+    await rig.reached("think")
+    await _fails(rig.live(8, timeout_s=0.1), "deadline_exceeded")
+    other = await rig.live(8)
+    assert (await call)["stop"] == ""                          # it was let finish
+    assert session.closed and not other.closed and len(rig.running()) == 1
+
+
+async def test_never_more_helpers_than_allowed(rig):
+    rig.manager(max_helpers=2)
+
+    async def use(pid: int) -> int:
+        session = await rig.live(pid, timeout_s=30)
+        assert len(rig.running()) <= 2
+        return session.pid
+
+    assert sorted(await asyncio.gather(*map(use, (7, 8, 9, 10, 11)))) == [7, 8, 9, 10, 11]
+
+
+async def test_close_what_matches(rig):
+    rig.manager(max_helpers=5)
+    for pid, view in ((7, "a.user"), (8, "a.user"), (7, "a.kernel"), (9, "b.user")):
+        await rig.live(pid, view=view)
+    assert await rig.sessions.close(view="a.user", pid=7) == 1
+    assert await rig.sessions.close(view="a.user", pid=7) == 0
+    assert await rig.sessions.close(view="a.user") == 1
+    assert len(rig.running()) == 2
+    assert await rig.sessions.close() == 2
+    assert not rig.running()
+
+
+async def test_close_during_a_call(rig):
+    session = await rig.live()
+    call = asyncio.create_task(session.call("hang", {}, timeout_s=30))
+    await rig.reached("hang")
+    assert await rig.sessions.close(view="lab.user") == 1
+    assert "was closed" in await _fails(call, "clr_helper_failed")
+    await _fails(session.call("echo", {}, timeout_s=10), "clr_helper_failed")
+
+
+async def test_close_all_during_a_start(rig):
+    rig.configure(start="silent")
+    opening = asyncio.create_task(rig.live())
+    async with asyncio.timeout(10):
+        while not rig.pids():
+            await asyncio.sleep(0.01)
+    await rig.sessions.close_all()
+    assert not rig.running()
+    await _fails(opening, "clr_helper_failed")
+    assert len(rig.pids()) == 1
+
+
+async def test_close_all_during_an_open(rig):
+    rig.configure(slow_open=5)
+    opening = asyncio.create_task(rig.live())
+    await rig.reached("open")
+    await rig.sessions.close_all()
+    assert not rig.running()
+    await _fails(opening, "clr_helper_failed")
+    assert len(rig.pids()) == 1
+
+
+# ------------------------------------------------------------------- dumps ----
+
+def _dump(path: Path, machine: int = 9, streams: tuple[int, ...] = (3, 7)) -> Path:
+    table = b"".join(struct.pack("<III", kind, 56, 0x100) for kind in streams)
+    head = struct.pack("<4sIII", b"MDMP", 0xA793, len(streams), 32).ljust(32, b"\0")
+    path.write_bytes((head + table).ljust(0x100, b"\0")
+                     + struct.pack("<H", machine).ljust(56, b"\0"))
+    return path
+
+
+@pytest.mark.parametrize("machine, arch", [(9, "win-x64"), (0, "win-x86")])
+async def test_dump(rig, tmp_path, machine, arch):
+    path = _dump(tmp_path / "app.dmp", machine)
+    session = await rig.sessions.dump(path, timeout_s=10)
+    assert session.source == "dump" and session.runtimes
+    args = rig.calls("open")[0]["args"]
+    assert (args["source"], args["path"]) == ("dump", str(path.resolve()))
+    assert "modules" not in args
+    rig.configure(results={"stack": {"rows": [{"tid": 1}]}})
+    assert Path((await session.call("env", {}, timeout_s=10))["data"]["cwd"]).name == arch
+    assert not rig.calls("refresh")
+    assert await rig.sessions.dump(path, timeout_s=10) is session
+
+
+async def test_dump_threads_are_stable(rig, tmp_path):
+    rig.configure(results={"stack": {"rows": [{"tid": 1}]}})
+    session = await rig.sessions.dump(_dump(tmp_path / "app.dmp"), timeout_s=10)
+    result = await session.call("stack", {}, timeout_s=10, threads=True)
+    assert result["data"]["rows"] == [{"tid": 1, "stable": True}]
+
+
+async def test_a_changed_dump_is_another_dump(rig, tmp_path):
+    path = _dump(tmp_path / "app.dmp")
+    first = await rig.sessions.dump(path, timeout_s=10)
+    path.write_bytes(path.read_bytes() + b"more")
+    assert await rig.sessions.dump(path, timeout_s=10) is not first
+
+
+async def test_dump_dac_is_not_fetched_from_a_target(rig, tmp_path):
+    rig.configure(needs_dac=True)
+    session = await rig.sessions.dump(_dump(tmp_path / "app.dmp"), timeout_s=10)
+    assert session.runtimes[0]["status"] == "dac_missing" and len(rig.pids()) == 1
+
+
+async def test_not_a_dump(rig, tmp_path):
+    bad = tmp_path / "bad.dmp"
+    for data in (b"", b"MDMP", b"PAGEDU64" + bytes(100),
+                 struct.pack("<4sIII", b"MDMP", 0, 0xFFFFFFFF, 0xFFFFFFF0)):
+        bad.write_bytes(data)
+        await _fails(rig.sessions.dump(bad, timeout_s=10), "bad_arg")
+    await _fails(rig.sessions.dump(_dump(bad, streams=(3, 4)), timeout_s=10), "bad_arg")
+    await _fails(rig.sessions.dump(_dump(bad, machine=12), timeout_s=10), "clr_unsupported")
+    await _fails(rig.sessions.dump(tmp_path / "none.dmp", timeout_s=10), "file_not_found")
+    assert not rig.pids()
+
+
+# ------------------------------------------------- an orchestrator that dies ----
+
+def orchestrate(helper_dir: str, artifacts: str, job: str) -> None:
+    """The orchestrator to be killed, in a process of its own: it opens two
+    sessions, leaves one in the middle of a call, says so and waits."""
+    async def main() -> None:
+        host_module._command = _fake_host.command
+        if not job:
+            host_module.JobObject.assign = lambda self, pid: False
+        folder = Path(helper_dir)
+        sessions = ClrSessions(config(folder), Path(artifacts))
+        client = Client({7: 70, 8: 80})
+        await sessions.live(client, view="lab.user", pid=7, timeout_s=30)
+        busy = await sessions.live(client, view="lab.user", pid=8, timeout_s=30)
+        call = asyncio.create_task(busy.call("hang", {}, timeout_s=600))
+        while not _fake_host.calls(folder, "hang"):
+            await asyncio.sleep(0.01)
+        print(json.dumps({"pid": os.getpid()}), flush=True)
+        await call
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("job, immortal", [(True, True), (True, False), (False, False)],
+                         ids=["job only", "both", "stdin only"])
+async def test_no_helper_outlives_a_killed_orchestrator(tmp_path, job, immortal):
+    """A real one, killed without a chance to clean up. The job object ends even
+    a helper that ignores its closed stdin; without a job, stdin is enough."""
+    folder = _fake_host.make_folder(tmp_path, immortal=immortal)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.path[:0] = sys.argv[1:3]; "
+         "from clr.test_sessions import orchestrate; orchestrate(*sys.argv[3:])",
+         str(TESTS), str(TESTS.parent / "src"), str(folder), str(tmp_path / "artifacts"),
+         "job" if job else ""], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    helpers: list[int] = []
+    try:
+        line = await asyncio.wait_for(asyncio.to_thread(child.stdout.readline), 60)
+        orchestrator = json.loads(line)["pid"]       # child.pid may be the venv's launcher
+        helpers = _fake_host.pids(folder)
+        assert len(helpers) == 2 and all(map(is_running, helpers))
+        os.kill(orchestrator, 9)
+        await gone(orchestrator, *helpers)
+    finally:
+        child.kill()
+        child.wait()
+        child.stdout.close()
+        for pid in filter(is_running, helpers):
+            os.kill(pid, 9)
