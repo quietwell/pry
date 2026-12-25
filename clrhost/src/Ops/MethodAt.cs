@@ -33,11 +33,21 @@ internal sealed class MethodAt : IOp
             return InOrder(row.Set("status", "not_managed"), address);
         if (runtime is not null && !s.IsStopped)
         {
-            long failures = s.Reader.Failures;
-            bool ok = s.AttemptOne(() => Find(s, row, runtime, address));
             // "Not managed" is a claim about everything that the runtime has compiled: ClrMD finds nothing,
-            // too, when a list that leads to the method cannot be read.
-            if (ok && !s.IsStopped && (row.ContainsKey("status") || s.Reader.Failures == failures))
+            // too, when a list that leads to the method cannot be read. But the debugging DLL also takes the
+            // bytes at the address for pointers and follows them; where no method can be, that says nothing.
+            bool isWhole = false;
+            s.Reader.Trial(() =>
+            {
+                long failures = s.Reader.Failures;
+                bool ok = s.AttemptOne(() => Find(s, row, runtime, address));
+                bool isFound = row.ContainsKey("status");
+                isWhole = ok && (isFound || s.Reader.Failures == failures);
+                bool isStray = !isWhole && !isFound && !s.IsStopped && s.CannotBeManaged(runtime, address);
+                isWhole |= isStray;
+                return !isStray;
+            });
+            if (isWhole && !s.IsStopped)
             {
                 row.TryAdd("status", "not_managed");
                 return InOrder(row, address);
@@ -65,8 +75,11 @@ internal sealed class MethodAt : IOp
         foreach (string key in (string[])["status", "method", "signature", "type", "module", "token", "il_offset",
                                           "native_start", "native_size", "offset", "compilation"])
             ordered.Set(key, row.GetValueOrDefault(key));
-        if (row.ContainsKey("truncated"))
-            ordered.Set("truncated", true);
+        foreach (string key in (string[])["kind", "truncated"])
+        {
+            if (row.TryGetValue(key, out object? value))
+                ordered.Set(key, value);
+        }
         return ordered;
     }
 }

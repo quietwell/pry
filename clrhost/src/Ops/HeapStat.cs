@@ -20,13 +20,14 @@ internal sealed class HeapStat : IOp
         int minCount = Args.Number(args, "min_count", 0);
         var rows = new RowList(s.Reader);
         HeapWalk? walk = null;
-        int types = 0;
+        int types = 0, below = 0;
         s.Attempt(() =>
         {
             walk = new HeapWalk(s, s.Runtime(args).Heap);
             walk.Run();
             HeapKind[] kinds = walk.Kinds.Where(k => k.Count >= minCount).OrderByDescending(k => k.Bytes).ToArray();
             types = kinds.Length;
+            below = walk.Kinds.Count(k => k.Count < minCount);
             foreach (HeapKind kind in kinds.Take(top is > 0 and < MaxRows ? top : MaxRows))
             {
                 if (!rows.Add(Describe(s, kind)))
@@ -42,15 +43,20 @@ internal sealed class HeapStat : IOp
             bytes = isKnown ? walk!.Bytes : (ulong?)null,
             segments = isKnown ? walk!.Segments : (int?)null,
             omitted_types = types - rows.Count,         // by top, or because the answer is full
+            types_below_min_count = below,
         };
     }
 
-    private static Row Describe(Session s, HeapKind kind) => new Row()
-        .Text("type", s.NameOf(kind.Type))
-        .Text("module", kind.Type.Module?.Name is string name ? RuntimeNames.Leaf(name) : null)
-        .Address("method_table", kind.Type.MethodTable)
-        .Set("count", kind.Count)
-        .Set("bytes", kind.Bytes);
+    private static Row Describe(Session s, HeapKind kind)
+    {
+        Row row = new Row()
+            .Text("type", s.NameOf(kind.Type))
+            .Text("module", kind.Type.Module?.Name is string name ? RuntimeNames.Leaf(name) : null)
+            .Address("method_table", kind.Type.MethodTable)
+            .Set("count", kind.Count)
+            .Set("bytes", kind.Bytes);
+        return s.WhyNameless(kind.Type) is string why ? row.Set("kind", why) : row;
+    }
 }
 
 /// <summary>The objects of one type.</summary>
@@ -75,6 +81,8 @@ internal sealed class HeapWalk(Session session, ClrHeap heap)
     private readonly Dictionary<ulong, HeapKind> _kinds = new();
     private readonly Dictionary<ulong, ulong> _buffers = new();
     private readonly byte[] _window = new byte[0x10000];
+    private bool _isMoving;             // a garbage collection is running
+    private bool _isExplained;          // why the walk through a segment ended
     private ulong _windowStart;
     private int _windowSize;
 
@@ -89,8 +97,9 @@ internal sealed class HeapWalk(Session session, ClrHeap heap)
 
     public void Run()
     {
-        if (!heap.CanWalkHeap)
-            _reader.Miss();             // a garbage collection is moving the objects right now
+        _isMoving = !heap.CanWalkHeap;
+        if (_isMoving)
+            _reader.Miss(Gap.Gc);
         session.CheckCount(heap.Segments.Length, int.MaxValue);
         foreach (MemoryRange range in heap.EnumerateAllocationContexts())
             _buffers[range.Start] = range.End;
@@ -98,11 +107,13 @@ internal sealed class HeapWalk(Session session, ClrHeap heap)
 
         foreach (ClrSegment segment in heap.Segments)
         {
+            long failures = _reader.Failures;
+            _isExplained = _isMoving;
             bool complete = Walk(segment);
             if (session.IsStopped)
                 return;
-            if (!complete)
-                _reader.Miss();
+            if (!complete && !_isExplained)
+                _reader.MissUnlessExplained(failures);
             Segments++;
         }
     }
@@ -148,8 +159,23 @@ internal sealed class HeapWalk(Session session, ClrHeap heap)
         methodTable &= ~1UL;            // the garbage collector's mark
         if (_kinds.TryGetValue(methodTable, out HeapKind? kind))
             return kind;
-        ClrType? type = methodTable == 0 ? null : heap.GetTypeByMethodTable(methodTable);
-        return type is null || session.IsStopped ? null : _kinds[methodTable] = new HeapKind(type);
+        ClrType? type = null;
+        _reader.Trial(() =>
+        {
+            type = methodTable == 0 ? null : heap.GetTypeByMethodTable(methodTable);
+            return type is not null || !_isMoving;      // what is no type leads anywhere while objects are moved
+        });
+        if (type is null || session.IsStopped)
+            return null;
+        // ClrMD has stand-ins without a method table and a size for the types that it needs itself, such as
+        // System.String, when it cannot read them. Nobody knows where the next object is then.
+        if (type.MethodTable != methodTable || type.StaticSize <= 2 * _pointer)
+        {
+            _reader.MissUnlessExplained(0);
+            _isExplained = true;
+            return null;
+        }
+        return _kinds[methodTable] = new HeapKind(type);
     }
 
     /// <summary>The first two fields of an object; the second one is a length only if the type has one.</summary>

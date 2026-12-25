@@ -37,6 +37,7 @@ internal sealed class RemoteReader(IMemorySource source, Architecture architectu
     public void Refresh(IEnumerable<TargetModule> modules, IEnumerable<TargetThread> threads)
     {
         _cache.Clear();
+        ForgetThreads();
         _modules = modules.ToArray();
         _threads = new Dictionary<uint, TargetThread>();
         foreach (TargetThread thread in threads)
@@ -45,7 +46,7 @@ internal sealed class RemoteReader(IMemorySource source, Architecture architectu
 
     public override IEnumerable<uint> EnumerateOSThreadIds() => _threads.Keys;
 
-    public override ulong GetThreadTeb(uint osThreadId) =>
+    protected override ulong FindTeb(uint osThreadId) =>
         _threads.TryGetValue(osThreadId, out TargetThread thread) ? thread.Teb : 0;
 
     protected override IEnumerable<TargetModule> ListModules() => _modules;

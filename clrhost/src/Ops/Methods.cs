@@ -8,11 +8,16 @@ internal static class Methods
     public static void Describe(Session s, Row row, ClrMethod method, ulong address)
     {
         string? signature = SignatureOf(s, method);
-        row.Text("method", signature is null ? null : method.Name)
+        row.Text("method", NameOf(s, method))
            .Text("signature", signature)
            .Text("type", s.NameOf(method.Type))
            .Text("module", ModuleOf(method))
-           .Set("token", (method.MetadataToken & 0xFFFFFF) != 0 ? $"0x{method.MetadataToken:x8}" : null);     // none if made at run time
+           .Set("token", (method.MetadataToken & 0xFFFFFF) != 0 ? $"0x{method.MetadataToken:x8}" : null);
+
+        if ((method.MetadataToken & 0xFFFFFF) == 0)
+            row.Set("kind", "dynamic");         // made at run time, or a stub: it is in no assembly
+        else if (s.WhyNameless(method.Type) is string why)
+            row.Set("kind", why);
 
         // .NET compiles a busy method again. ClrMD describes the newest code only; about an address in an
         // older version it would tell the numbers of the wrong one.
@@ -33,16 +38,14 @@ internal static class Methods
     }
 
     /// <summary>
-    /// Null when the target does not give it. The debugging DLL says "program.exe!Unknown" then, and ClrMD
-    /// calls the method "{error}".
+    /// The full name with the parameters; null when the target does not give all of it. The debugging DLL says
+    /// "program.exe!Unknown" then, or leaves out the parameters: "Type.Method()".
     /// </summary>
-    public static string? SignatureOf(Session s, ClrMethod method)
-    {
-        if (method.Signature is string signature && signature.Contains('('))
-            return signature;
-        s.Reader.Miss();
-        return null;
-    }
+    public static string? SignatureOf(Session s, ClrMethod method) => s.SignatureOf(method).Whole;
+
+    /// <summary>The name alone, which may be known when the parameters are not.</summary>
+    public static string? NameOf(Session s, ClrMethod method) =>
+        s.SignatureOf(method) is { Whole: null, Name: null } ? null : method.Name;
 
     public static string? ModuleOf(ClrMethod method) =>
         method.Type.Module?.Name is string name ? RuntimeNames.Leaf(name) : null;

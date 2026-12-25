@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -10,6 +11,25 @@ namespace Pry.ClrHost;
 
 /// <summary>A range of the target's memory that somebody is going to read from start to end.</summary>
 internal readonly record struct Extent(ulong Start, ulong End);
+
+/// <summary>Why something is missing in an answer (contract C3).</summary>
+internal enum Gap
+{
+    /// <summary>The target or the dump does not give this memory, or the registers of a thread.</summary>
+    Refused,
+
+    /// <summary>The same for the metadata of a module: without it nothing in there has a name.</summary>
+    Metadata,
+
+    /// <summary>A garbage collection is running, so the heap cannot be followed.</summary>
+    Gc,
+
+    /// <summary>What was read does not add up: it changed meanwhile, or it is damaged.</summary>
+    Inconsistent,
+
+    /// <summary>It was found, but did not fit into the answer.</summary>
+    Cut,
+}
 
 /// <summary>
 /// The target as ClrMD sees it, and the honest account of what could not be read.
@@ -27,7 +47,14 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     private const int MaxNoted = 1 << 20;
 
     private readonly HashSet<ulong> _refused = new();         // pages that somebody needed
-    private int _missing;
+    private readonly HashSet<ulong> _metadata = new();        // pages that belong to the metadata of a module
+    private readonly int[] _gaps = new int[Enum.GetValues<Gap>().Length];     // those that are not a refused page
+    private List<ulong>? _onTrial;                            // the pages that Trial has added to _refused
+    private ulong? _lastRefused;
+    private readonly HashSet<uint> _ended = new();
+    private uint? _tebOf;                                     // the thread whose thread block is read next
+    private ulong? _goneTeb;                                  // what is read next of one that is gone
+    private ulong? _decoy;                                    // the page of an address that this program made up
     private StopReason _stop;
     private CancellationToken _cancelled;
     private ModuleInfo[]? _modules;
@@ -74,7 +101,24 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     }
 
     /// <summary>In how many places something is missing in this call.</summary>
-    public int Holes => _refused.Count + _missing;
+    public int Holes => _refused.Count + _gaps.Sum();
+
+    /// <summary>The same by reason; reasons that did not occur are left out.</summary>
+    public IReadOnlyDictionary<string, int> Gaps
+    {
+        get
+        {
+            int metadata = _refused.Count(_metadata.Contains);
+            var gaps = new Dictionary<string, int>();
+            foreach (Gap gap in Enum.GetValues<Gap>())
+            {
+                int pages = gap switch { Gap.Refused => _refused.Count - metadata, Gap.Metadata => metadata, _ => 0 };
+                if (pages + _gaps[(int)gap] is > 0 and int count)
+                    gaps[gap.ToString().ToLowerInvariant()] = count;
+            }
+            return gaps;
+        }
+    }
 
     /// <summary>
     /// How often something was missing in this call, the same thing twice counted twice. A step was complete
@@ -93,8 +137,9 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     public void Begin(CancellationToken cancelled)
     {
         _refused.Clear();
-        _missing = 0;
+        Array.Clear(_gaps);
         Failures = 0;
+        _lastRefused = null;
         _stop = StopReason.None;
         _cancelled = cancelled;
         _bases = null;
@@ -111,22 +156,127 @@ internal abstract class TargetReader : IDataReader, IThreadReader
         (_bases ??= ListModules().Select(m => m.Base).ToHashSet()).Contains(address);
 
     /// <summary>
-    /// Does a step that may read an address which this program made up itself. That it is refused says
-    /// nothing about the target, so it is no hole.
+    /// Does a step in which ClrMD may use what an earlier user left in a buffer from the shared pool. All such
+    /// buffers of this thread are filled with <paramref name="address"/>, all bits set, also after every
+    /// read: some readers borrow the same buffers for a moment. That the address is refused, if somebody
+    /// follows it, says nothing about the target, so it is no hole.
     /// </summary>
     public void WithDecoy(ulong address, Action step)
     {
-        bool wasRefused = _refused.Contains(PageCache.PageOf(address));
-        step();
-        if (!wasRefused)
-            _refused.Remove(PageCache.PageOf(address));
+        _decoy = PageCache.PageOf(address);
+        try
+        {
+            PlaceDecoy();
+            step();
+        }
+        finally
+        {
+            _decoy = null;
+        }
     }
 
-    /// <summary>Notes that something is missing that no refused read tells of.</summary>
-    public void Miss()
+    /// <summary>
+    /// Does a step on trial: if it returns false, nothing counts that was missing in it. This is for a look
+    /// that can fail without a meaning. What stopped the reading stays.
+    /// </summary>
+    public bool Trial(Func<bool> step)
     {
-        _missing++;
+        List<ulong>? outer = _onTrial;
+        ulong? lastRefused = _lastRefused;
+        long failures = Failures;
+        int[] gaps = (int[])_gaps.Clone();
+        _onTrial = [];
+        bool counts = true;
+        try
+        {
+            return counts = step();
+        }
+        finally
+        {
+            if (counts)
+            {
+                outer?.AddRange(_onTrial);
+            }
+            else
+            {
+                _refused.ExceptWith(_onTrial);
+                gaps.CopyTo(_gaps, 0);
+                Failures = failures;
+                _lastRefused = lastRefused;
+            }
+            _onTrial = outer;
+        }
+    }
+
+    /// <summary>
+    /// Notes that something is missing that no refused read tells of. After a stop it is only counted as a
+    /// failure: what is missing then was not read, which is no gap.
+    /// </summary>
+    public void Miss(Gap gap = Gap.Inconsistent)
+    {
         Failures++;
+        if (Stop == StopReason.None)
+            _gaps[(int)gap]++;
+    }
+
+    /// <summary>
+    /// Notes that something does not add up, unless something was missing since <paramref name="failures"/>
+    /// was read: that explains it.
+    /// </summary>
+    public void MissUnlessExplained(long failures)
+    {
+        if (Failures == failures)
+            Miss();
+    }
+
+    /// <summary>
+    /// Notes that the read which was refused last was for the metadata of a module, and remembers the page:
+    /// ClrMD asks for a file only once, but reads the memory again in every call. False when there was no such
+    /// read: then no later call will tell that the metadata is missing.
+    /// </summary>
+    public bool MissMetadata()
+    {
+        if (_lastRefused is ulong page && _refused.Contains(page))
+        {
+            _metadata.Add(page);
+            return true;
+        }
+        Miss(Gap.Metadata);
+        return false;
+    }
+
+    /// <summary>
+    /// Whether the address lies in a loaded module that has nothing to do with .NET (true), in another module
+    /// (false), or in none (null). It is false, too, when that cannot be read.
+    /// </summary>
+    public bool? IsInNativeModule(ulong address)
+    {
+        TargetModule module = ListModules().Where(m => m.Base <= address).OrderByDescending(m => m.Base).FirstOrDefault();
+        if (module.Base == 0)
+            return null;
+        bool? isNative = false;
+        Trial(() =>
+        {
+            if (!Read(module.Base + 0x3C, out uint header) || !Read(module.Base + header + 24 + 56, out uint size))
+                return false;
+            if (address - module.Base >= size)
+                isNative = null;
+            else if (!RuntimeNames.IsRuntime(module.Name) && !RuntimeNames.IsProgram(module.Name))
+                isNative = IsNative(module, header);
+            return false;
+        });
+        return isNative;
+    }
+
+    private bool IsNative(TargetModule module, uint header)
+    {
+        const int ComDescriptor = 14;       // the directory that every .NET module has
+        if (!Read(module.Base + header + 24, out ushort magic))
+            return false;
+        ulong directories = module.Base + header + 24 + (magic == 0x20B ? 112u : 96u);
+        return Read(directories - 4, out uint count)
+            && (count <= ComDescriptor || (Read(directories + ComDescriptor * 8, out ulong found) && found == 0))
+            && ModuleInfo.TryCreate(this, module.Base, module.Name, Limits)?.GetExportSymbolAddress("RTR_HEADER") == 0;
     }
 
     /// <summary>Announces a walk through these ranges, so that their memory can come in larger pieces.</summary>
@@ -150,18 +300,25 @@ internal abstract class TargetReader : IDataReader, IThreadReader
             if (PointerSize == 4 && address >> 32 == uint.MaxValue)
                 address = (uint)address;            // sign-extended by the debugging DLL
 
+            uint? tebOf = _tebOf;
+            _tebOf = null;
             int got = ReadPrefix(address, buffer);
             if (Stop != StopReason.None)
                 return 0;
-            if (got < buffer.Length)
+            if (got < buffer.Length && !IsOfEndedThread(tebOf, address, buffer.Length))
                 Refuse(address + (uint)got);
             return got;
         }
         catch (Exception e)
         {
-            Log.Write($"a read at 0x{address:x} failed: {e.Message}");
-            Miss();
+            Log.Write($"a read at 0x{address:x} failed: {e.GetType().Name}");
+            Miss(Gap.Refused);
             return 0;
+        }
+        finally
+        {
+            if (_decoy is not null)
+                PlaceDecoy();
         }
     }
 
@@ -194,6 +351,9 @@ internal abstract class TargetReader : IDataReader, IThreadReader
         return value;
     }
 
+    /// <summary>What the target calls the module at an address.</summary>
+    public string? NameOfModule(ulong imageBase) => ListModules().FirstOrDefault(m => m.Base == imageBase).Name;
+
     /// <summary>
     /// The modules in which a .NET runtime may be, and no others: nobody asks for the rest, and every
     /// further module header is one more thing that a hostile target may have prepared.
@@ -202,15 +362,21 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     {
         if (_modules is not null)
             return _modules;
-        TargetModule[] places = ListModules().Where(m => RuntimeNames.MayHoldRuntime(m.Name)).ToArray();
+        TargetModule[] all = ListModules().ToArray();
+        if (all.Length == 0)
+            Miss();                 // every process has modules
+        foreach (TargetModule nameless in all.Where(m => m.Name.Length == 0))
+            Miss(Gap.Refused);      // any of them may be the one with the runtime
+        TargetModule[] places = all.Where(m => RuntimeNames.MayHoldRuntime(m.Name)).ToArray();
         Prefetch(places.Select(m => new Extent(m.Base, m.Base + PageCache.PageSize)));
         var found = new List<ModuleInfo>();
         foreach (TargetModule place in places)
         {
-            if (ModuleInfo.TryCreate(this, place.Base, place.Name, Limits) is ModuleInfo module)
+            long failures = Failures;
+            if (ModuleInfo.TryCreate(this, place.Base, RuntimeNames.ForClrMD(place.Name), Limits) is ModuleInfo module)
                 found.Add(module);
             else
-                Miss();             // it is loaded, so it has a header, but not one that can be used
+                MissUnlessExplained(failures);      // it is loaded, so it has a header, but not one that can be used
         }
         return _modules = found.ToArray();
     }
@@ -226,15 +392,55 @@ internal abstract class TargetReader : IDataReader, IThreadReader
         }
         catch (Exception e)
         {
-            Log.Write($"no registers of thread {threadID}: {e.Message}");
+            Log.Write($"no registers of thread {threadID}: {e.GetType().Name}");
         }
-        Miss();                     // without registers its stack looks empty
+        finally
+        {
+            if (_decoy is not null)
+                PlaceDecoy();
+        }
+        Miss(Gap.Refused);          // without registers its stack looks empty
         return false;
     }
 
     public abstract IEnumerable<uint> EnumerateOSThreadIds();
 
-    public abstract ulong GetThreadTeb(uint osThreadId);
+    /// <summary>ClrMD asks for the thread block (TEB) of a thread and then reads the bounds of its stack there.</summary>
+    public ulong GetThreadTeb(uint osThreadId)
+    {
+        _tebOf = osThreadId;
+        return FindTeb(osThreadId);
+    }
+
+    protected abstract ulong FindTeb(uint osThreadId);
+
+    /// <summary>
+    /// Whether a thread that the runtime lists is gone from Windows: it is not in the list of threads, and not
+    /// even its thread block is left. That happens for a moment whenever a thread ends, and for good when
+    /// somebody has terminated it. A thread that is only too new for the list has a thread block.
+    /// </summary>
+    public bool HasEnded(uint osThreadId) => _ended.Contains(osThreadId);
+
+    /// <summary>To be called when the target is looked at anew.</summary>
+    protected void ForgetThreads() => _ended.Clear();
+
+    /// <summary>
+    /// Whether a refused read only shows that a thread has ended; that is no gap. ClrMD makes two of them:
+    /// for the upper bound of the stack, and then for the lower one.
+    /// </summary>
+    private bool IsOfEndedThread(uint? tebOf, ulong address, int size)
+    {
+        bool isSecond = address == _goneTeb;
+        _goneTeb = null;
+        if (isSecond)
+            return true;
+        if (tebOf is not uint thread || size != PointerSize || address % PageCache.PageSize != (uint)PointerSize
+            || !EnumerateOSThreadIds().Any() || EnumerateOSThreadIds().Contains(thread))
+            return false;
+        _ended.Add(thread);
+        _goneTeb = address + (uint)PointerSize;
+        return true;
+    }
 
     /// <summary>Nothing to do: <see cref="RemoteReader.Refresh"/> has already dropped what was cached.</summary>
     public void FlushCachedData()
@@ -273,8 +479,20 @@ internal abstract class TargetReader : IDataReader, IThreadReader
 
     private void Refuse(ulong address)
     {
+        ulong page = PageCache.PageOf(address);
+        if (page == _decoy)
+            return;
         Failures++;
-        if (_refused.Count < MaxNoted)
-            _refused.Add(PageCache.PageOf(address));
+        _lastRefused = page;
+        if (_refused.Count < MaxNoted && _refused.Add(page))
+            _onTrial?.Add(page);
+    }
+
+    /// <summary>The next buffer for a CONTEXT that this thread gets from the pool is the one that came back last.</summary>
+    private void PlaceDecoy()
+    {
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(Contexts.SizeOf(Architecture));
+        Array.Fill(buffer, byte.MaxValue);
+        ArrayPool<byte>.Shared.Return(buffer);
     }
 }

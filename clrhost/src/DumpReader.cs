@@ -22,7 +22,7 @@ internal sealed class DumpReader(IDataReader dump) : TargetReader
     public override IEnumerable<uint> EnumerateOSThreadIds() =>
         (dump as IThreadReader)?.EnumerateOSThreadIds() ?? [];
 
-    public override ulong GetThreadTeb(uint osThreadId) => (dump as IThreadReader)?.GetThreadTeb(osThreadId) ?? 0;
+    protected override ulong FindTeb(uint osThreadId) => (dump as IThreadReader)?.GetThreadTeb(osThreadId) ?? 0;
 
     protected override IEnumerable<TargetModule> ListModules() =>
         dump.EnumerateModules().Select(m => new TargetModule(m.ImageBase, RuntimeNames.Leaf(m.FileName)));

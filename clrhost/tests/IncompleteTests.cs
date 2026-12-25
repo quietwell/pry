@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
+using Microsoft.Diagnostics.Runtime;
 using Xunit;
 
 namespace Pry.ClrHost.Tests;
@@ -41,6 +42,27 @@ public sealed class IncompleteTests(RunningPrograms programs)
     private static string[] CodeOf(RunningProgram program) => program.Manifest.GetProperty("threads").EnumerateArray()
         .Select(t => t.GetProperty("code_address").GetString()!).ToArray();
 
+    private static ulong BaseOf(RunningProgram program, string module) => Convert.ToUInt64(JsonSerializer.SerializeToElement(program.LiveArgs())
+        .GetProperty("modules").EnumerateArray().Single(m => m.GetProperty("name").GetString() == module).GetProperty("base").GetString(), 16);
+
+    /// <summary>The pages with the metadata of the test program itself.</summary>
+    private static HashSet<ulong> MetadataOf(RunningProgram program, Helper helper)
+    {
+        JsonElement module = helper.Rows("modules").Single(m => TextOf(m, "name") == program.Manifest.GetProperty("module").GetString());
+        ulong metadata = Convert.ToUInt64(TextOf(module, "metadata_va"), 16);
+        var pages = new HashSet<ulong>();
+        for (ulong page = PageCache.PageOf(metadata); page < metadata + module.GetProperty("metadata_size").GetUInt64(); page += PageCache.PageSize)
+            pages.Add(page);
+        return pages;
+    }
+
+    private static ulong PointerAt(RunningProgram program, ulong address)
+    {
+        byte[] page = program.Page(PageCache.PageOf(address));
+        int at = (int)(address - PageCache.PageOf(address));
+        return at + nint.Size > page.Length ? 0 : nint.Size == 8 ? BitConverter.ToUInt64(page, at) : BitConverter.ToUInt32(page, at);
+    }
+
     private static string DataOf(JsonElement answer) => answer.GetProperty("data").GetRawText();
 
     private static (Dictionary<string, string> Answers, ulong[] Pages) Whole(RunningProgram program)
@@ -76,6 +98,8 @@ public sealed class IncompleteTests(RunningPrograms programs)
         ILookup<string, JsonElement> known = expected.ToLookup(r => KeyOf(op, r));
         foreach (JsonElement row in rows)
         {
+            // A row for objects whose type could not be read would have a size that nobody measured.
+            Assert.False(op == "heap_stat" && TextOf(row, "method_table") is null, $"{where}: {row}");
             if (known.Contains(KeyOf(op, row)))
                 Assert.True(known[KeyOf(op, row)].Any(right => SaysNoMore(row, right)), $"{where}: something is wrong in {row}");
             else
@@ -102,8 +126,9 @@ public sealed class IncompleteTests(RunningPrograms programs)
 
     private static bool HasNoKey(string op, JsonElement row) => s_keys[op].All(k => row.GetProperty(k).ValueKind == JsonValueKind.Null);
 
-    /// <summary>A frame of the runtime may lack the method that follows its name.</summary>
+    /// <summary>A frame of the runtime may lack the method that follows its name, and a method its parameters.</summary>
     private static bool IsKnown(string? name, HashSet<string?> known) => name is null || known.Contains(name)
+        || (!name.Contains('(') && known.Any(k => k is not null && k.StartsWith(name + "(", StringComparison.Ordinal)))
         || (name[0] == '[' && known.Any(k => k is not null && k.StartsWith(name + " (", StringComparison.Ordinal)));
 
     /// <summary>Whether every field is either missing or the same.</summary>
@@ -205,19 +230,34 @@ public sealed class IncompleteTests(RunningPrograms programs)
     public void Every_address_is_judged_by_itself(string variant)
     {
         RunningProgram program = programs[variant];
-        ulong[] code = CodeOf(program).Select(a => Convert.ToUInt64(a, 16)).ToArray();
-        ulong native = Convert.ToUInt64(JsonSerializer.SerializeToElement(program.LiveArgs()).GetProperty("modules").EnumerateArray()
-            .Single(m => m.GetProperty("name").GetString() == "ntdll.dll").GetProperty("base").GetString(), 16) + 0x1800;
-        var memory = new ProgramMemory(program) { Refused = [PageCache.PageOf(native + 0x2000), PageCache.PageOf(native + 0x4000)] };
+        ulong[] code = [Convert.ToUInt64(CodeOf(program)[0], 16), 0];
+        using (var whole = new Helper(new ProgramMemory(program)))
+        {
+            // a method of the framework, far away from those of the program
+            whole.Rows("open", program.LiveArgs(), "runtimes");
+            code[1] = Convert.ToUInt64(TextOf(whole.Rows("stack").First(f => TextOf(f, "kind") == "managed"
+                && TextOf(f, "module") is "mscorlib.dll" or "System.Private.CoreLib.dll"), "ip"), 16);
+        }
+        ulong native = BaseOf(program, "ntdll.dll") + 0x1800;
+        var memory = new ProgramMemory(program);
         using var helper = new Helper(memory);
         helper.Rows("open", program.LiveArgs(), "runtimes");
-        string[] asked = new[] { native + 0x2000, native, native + 0x4000, code[0], native + 0x2008, 0x10UL, code[1] }.Select(Text.Hex).ToArray();
+        string[] asked = new[] { native + 0x2000, code[0], 0x10UL, code[1] }.Select(Text.Hex).ToArray();
+        // what leads to the second method, but not to the first
+        helper.Rows("method_at", new { addresses = asked[..3] });
+        HashSet<ulong> first = [.. memory.Served];
+        helper.Rows("method_at", new { addresses = asked[3..] });
+        memory.Refused.UnionWith(memory.Served.Except(first));
+        Assert.NotEmpty(memory.Refused);
+        helper.Call("refresh", program.LiveArgs());
 
         JsonElement answer = helper.Call("method_at", new { addresses = asked });
 
-        Assert.Equal(["unknown", "not_managed", "unknown", "method", "unknown", "not_managed", "method"],
-                     answer.GetProperty("data").GetProperty("rows").EnumerateArray().Select(r => TextOf(r, "status")!));
-        Assert.Equal(("", 2), (answer.GetProperty("stop").GetString(), answer.GetProperty("holes").GetInt32()));
+        JsonElement[] rows = answer.GetProperty("data").GetProperty("rows").EnumerateArray().ToArray();
+        Assert.Equal(["not_managed", "method", "not_managed"], rows[..3].Select(r => TextOf(r, "status")!));
+        Assert.True(rows[3].GetProperty("status").GetString() == "unknown" || TextOf(rows[3], "signature") is null, rows[3].ToString());
+        Assert.Equal("", answer.GetProperty("stop").GetString());
+        Assert.NotEqual(0, answer.GetProperty("holes").GetInt32());
 
         // after a stop nothing more is looked up
         helper.Call("refresh", program.LiveArgs());
@@ -241,6 +281,8 @@ public sealed class IncompleteTests(RunningPrograms programs)
         Assert.Equal(0, all.GetProperty("omitted_types").GetInt32());
         Assert.Equal(5, few.GetProperty("rows").GetArrayLength());
         Assert.Equal(rows.Count(r => r.GetProperty("count").GetInt32() >= 2) - 5, few.GetProperty("omitted_types").GetInt32());
+        Assert.Equal((0, rows.Count(r => r.GetProperty("count").GetInt32() < 2)),
+                     (all.GetProperty("types_below_min_count").GetInt32(), few.GetProperty("types_below_min_count").GetInt32()));
         foreach (string total in (string[])["objects", "bytes", "segments"])
             Assert.Equal(all.GetProperty(total).GetRawText(), few.GetProperty(total).GetRawText());
 
@@ -260,12 +302,8 @@ public sealed class IncompleteTests(RunningPrograms programs)
         RunningProgram program = programs[variant];
         using var whole = new Helper(new ProgramMemory(program));
         whole.Rows("open", program.LiveArgs(), "runtimes");
-        JsonElement module = whole.Rows("modules").Single(m => m.GetProperty("name").GetString() == program.Manifest.GetProperty("module").GetString());
         JsonElement widget = whole.Rows("heap_stat").Single(r => TextOf(r, "type") == "Pry.Fixture.Widget");
-        ulong metadata = Convert.ToUInt64(TextOf(module, "metadata_va"), 16);
-        var memory = new ProgramMemory(program);
-        for (ulong page = PageCache.PageOf(metadata); page < metadata + module.GetProperty("metadata_size").GetUInt64(); page += PageCache.PageSize)
-            memory.Refused.Add(page);
+        var memory = new ProgramMemory(program) { Refused = MetadataOf(program, whole) };
         using var helper = new Helper(memory);
         helper.Call("open", program.LiveArgs());
 
@@ -308,5 +346,216 @@ public sealed class IncompleteTests(RunningPrograms programs)
 
         Assert.True(answer.GetProperty("ok").GetBoolean());
         Assert.True(answer.GetProperty("holes").GetInt32() >= 3, answer.ToString());
+    }
+
+    /// <summary>"Call again" has to be true: what was refused once is asked for again after a refresh.</summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Refused_metadata_is_a_gap_of_its_own_and_a_refresh_forgets_it(string variant)
+    {
+        RunningProgram program = programs[variant];
+        using var whole = new Helper(new ProgramMemory(program));
+        whole.Rows("open", program.LiveArgs(), "runtimes");
+        HashSet<ulong> metadata = MetadataOf(program, whole);
+        var memory = new ProgramMemory(program) { Refused = [.. metadata] };
+        using var helper = new Helper(memory);
+        helper.Call("open", program.LiveArgs());
+        foreach (string op in (string[])["heap_stat", "stack"])
+        {
+            memory.Refused.UnionWith(metadata);
+            helper.Call("refresh", program.LiveArgs());
+            JsonElement answer = helper.Call(op, Args(program, op));
+            Assert.True(answer.GetProperty("gaps").TryGetProperty("metadata", out JsonElement count) && count.GetInt32() > 0, $"{op}: {answer.GetProperty("gaps")}");
+            Assert.NotEqual(DataOf(whole.Call(op, Args(program, op))), DataOf(answer));
+
+            memory.Refused.Clear();
+            Assert.True(Helper.IsComplete(helper.Call("refresh", program.LiveArgs())));
+            answer = helper.Call(op, Args(program, op));
+            Assert.True(Helper.IsComplete(answer), $"{op}: {answer.GetProperty("gaps")}");
+            Assert.Equal(DataOf(whole.Call(op, Args(program, op))), DataOf(answer));
+        }
+    }
+
+    /// <summary>
+    /// The debugging DLL takes the bytes at an address for pointers and follows them. Where no method can be,
+    /// it says nothing that such an address is refused, and calling again would never help.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void An_address_outside_of_all_managed_memory_is_not_managed_whatever_is_there(string variant)
+    {
+        RunningProgram program = programs[variant];
+        ulong native = BaseOf(program, "ntdll.dll") + 0x1000;
+        var memory = new ProgramMemory(program) { Refused = [PageCache.PageOf(native + 0x3000)] };
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+
+        // plain code, a page of it that is refused, and places where there is nothing at all
+        ulong[] asked = [.. Enumerable.Range(0, 900).Select(i => native + (ulong)i * 0x11), native + 0x3008, 0x10, 0x7F00_0000, 0x1_0000_0000];
+        JsonElement[] rows = helper.Rows("method_at", new { addresses = asked.Select(Text.Hex) });
+
+        Assert.All(rows, r => Assert.Equal("not_managed", TextOf(r, "status")));
+    }
+
+    /// <summary>A method made at run time has no type and is in no assembly. That is known, and nothing is missing.</summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void A_dynamic_method_has_no_type_and_says_why(string variant)
+    {
+        RunningProgram program = programs[variant];
+        using var helper = new Helper(new ProgramMemory(program));
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+        string ip = TextOf(helper.Rows("stack", new { max_frames = 200 })
+            .First(f => TextOf(f, "method")?.StartsWith("DynamicClass.PryFixtureDynamic(", StringComparison.Ordinal) == true), "ip")!;
+
+        JsonElement row = helper.Rows("method_at", new { addresses = new[] { ip } }).Single();
+
+        Assert.Equal(("method", "dynamic"), (TextOf(row, "status"), TextOf(row, "kind")));
+        Assert.Equal("DynamicClass.PryFixtureDynamic(Pry.Fixture.Parked)", TextOf(row, "signature"));
+        Assert.True(TextOf(row, "type") is null or "(dynamicClass)", row.ToString());
+        // a method from an assembly has no such mark
+        row = helper.Rows("method_at", new { addresses = CodeOf(program)[..1] }).Single();
+        Assert.False(row.TryGetProperty("kind", out _), row.ToString());
+    }
+
+    /// <summary>The sum of the reasons is the number of holes, whatever is missing.</summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Every_hole_has_a_reason(string variant)
+    {
+        RunningProgram program = programs[variant];
+        (_, ulong[] pages) = Whole(program);
+        var random = new Random(7);
+        string[] reasons = Enum.GetNames<Gap>().Select(g => g.ToLowerInvariant()).ToArray();
+        for (int trial = 0; trial < 20; trial++)
+        {
+            var memory = new ProgramMemory(program) { Refused = random.GetItems(pages, 1 + trial * 5).ToHashSet(), Budget = trial % 4 == 3 ? 40 : int.MaxValue };
+            using var helper = new Helper(memory);
+            foreach ((string op, object args) in s_ops.Select(op => (op, Args(program, op))).Prepend(("open", program.LiveArgs())))
+            {
+                JsonElement answer = helper.Call(op, args);
+                if (!answer.GetProperty("ok").GetBoolean())
+                    continue;
+                JsonProperty[] gaps = answer.GetProperty("gaps").EnumerateObject().ToArray();
+                Assert.Equal(answer.GetProperty("holes").GetInt32(), gaps.Sum(g => g.Value.GetInt32()));
+                Assert.All(gaps, g => Assert.True(reasons.Contains(g.Name) && g.Value.GetInt32() > 0, g.ToString()));
+            }
+        }
+    }
+
+    /// <summary>Passes everything on and notes where a number was read that is zero.</summary>
+    private sealed class NotingReader(RemoteReader reader) : TargetReader
+    {
+        public HashSet<ulong> Zeros { get; } = [];
+
+        public override string DisplayName => reader.DisplayName;
+
+        public override System.Runtime.InteropServices.Architecture Architecture => reader.Architecture;
+
+        public override int ProcessId => reader.ProcessId;
+
+        public override IEnumerable<uint> EnumerateOSThreadIds() => reader.EnumerateOSThreadIds();
+
+        protected override ulong FindTeb(uint osThreadId) => reader.GetThreadTeb(osThreadId);
+
+        protected override IEnumerable<TargetModule> ListModules() => reader.EnumerateModules().Select(m => new TargetModule(m.ImageBase, m.FileName));
+
+        protected override bool TryGetContext(uint threadId, Span<byte> context) => reader.GetThreadContext(threadId, 0, context);
+
+        protected override int ReadPrefix(ulong address, Span<byte> buffer)
+        {
+            int got = reader.Read(address, buffer);
+            if (buffer.Length == 4 && got == 4 && !buffer.ContainsAnyExcept((byte)0))
+                Zeros.Add(address);
+            return got;
+        }
+    }
+
+    private static bool CanWalkHeap(ProgramMemory memory, RunningProgram program, HashSet<ulong>? zeros)
+    {
+        JsonElement args = JsonSerializer.SerializeToElement(program.LiveArgs());
+        TargetModule[] modules = args.GetProperty("modules").EnumerateArray()
+            .Select(m => new TargetModule(Convert.ToUInt64(m.GetProperty("base").GetString(), 16), m.GetProperty("name").GetString()!)).ToArray();
+        var reader = new NotingReader(Readers.Open(memory, modules));
+        using var target = new DataTarget(reader, new DataTargetOptions { Limits = TargetReader.Limits });
+        using ClrRuntime runtime = target.ClrVersions.Single().CreateRuntime(Programs.Dac(program.Variant));
+        reader.Zeros.Clear();
+        bool can = runtime.Heap.CanWalkHeap;
+        zeros?.UnionWith(reader.Zeros);
+        return can;
+    }
+
+    /// <summary>
+    /// The runtime counts who is changing the heap right now. The test looks for that number among all that are
+    /// read to answer the question, and sets it.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void A_running_garbage_collection_is_the_reason_and_the_only_one(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var zeros = new HashSet<ulong>();
+        Assert.True(CanWalkHeap(new ProgramMemory(program), program, zeros));
+        ProgramMemory? collecting = null;
+        foreach (ulong address in zeros)
+        {
+            var memory = new ProgramMemory(program);
+            ulong page = PageCache.PageOf(address);
+            memory.Changed[page] = (byte[])program.Page(page).Clone();
+            memory.Changed[page][address - page] = 1;
+            if (!CanWalkHeap(memory, program, null))
+            {
+                collecting = memory;
+                break;
+            }
+        }
+        Assert.True(collecting is not null, $"none of {zeros.Count} numbers tells of a collection");
+        using var helper = new Helper(collecting);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+
+        JsonElement answer = helper.Call("heap_stat");
+
+        Assert.Equal("""{"gc":1}""", answer.GetProperty("gaps").GetRawText());
+        helper.Rows("modules");         // which has nothing to do with it
+    }
+
+    /// <summary>
+    /// ClrMD has a stand-in for each type that it needs itself and cannot read. The stand-in has no size, and
+    /// objects that were counted with the least possible one would look measured.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Objects_whose_type_cannot_be_read_get_no_made_up_size(string variant)
+    {
+        RunningProgram program = programs[variant];
+        using var whole = new Helper(new ProgramMemory(program));
+        whole.Rows("open", program.LiveArgs(), "runtimes");
+        Dictionary<string, JsonElement> right = whole.Rows("heap_stat").ToDictionary(r => TextOf(r, "method_table")!);
+        ulong[] tables = right.Values.Where(r => TextOf(r, "type") is "System.String" or "Free" or "System.Object" or "System.Exception")
+            .Select(r => Convert.ToUInt64(TextOf(r, "method_table"), 16)).ToArray();
+        // the tables themselves, and what they point to
+        IEnumerable<ulong> pages = tables.Concat(tables.SelectMany(t => Enumerable.Range(0, 16).Select(i => PointerAt(program, t + (ulong)(i * nint.Size)))));
+        int tried = 0;
+        foreach (ulong page in pages.Where(a => a >= 0x10000).Select(PageCache.PageOf).Distinct())
+        {
+            using var helper = new Helper(new ProgramMemory(program) { Refused = [page] });
+            if (!helper.Call("open", program.LiveArgs()).GetProperty("ok").GetBoolean())
+                continue;
+            tried++;
+            JsonElement answer = helper.Call("heap_stat");
+            if (!answer.GetProperty("ok").GetBoolean())
+                continue;
+            foreach (JsonElement row in answer.GetProperty("data").GetProperty("rows").EnumerateArray())
+            {
+                Assert.True(TextOf(row, "method_table") is string table && right.ContainsKey(table), $"{page:x}: {row}");
+                // no more than there are, and of a type with one size not a byte less for each
+                (long count, long bytes) = (row.GetProperty("count").GetInt64(), row.GetProperty("bytes").GetInt64());
+                JsonElement known = right[TextOf(row, "method_table")!];
+                Assert.True(count <= known.GetProperty("count").GetInt64() && bytes <= known.GetProperty("bytes").GetInt64(), $"{page:x}: {row}");
+                if (count == known.GetProperty("count").GetInt64())
+                    Assert.Equal(known.GetProperty("bytes").GetInt64(), bytes);
+            }
+        }
+        Assert.True(tried > 3);
     }
 }

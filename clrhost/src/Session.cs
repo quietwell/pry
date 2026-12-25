@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using Microsoft.Diagnostics.Runtime;
+using Microsoft.Diagnostics.Runtime.DataReaders.Implementation;
 
 namespace Pry.ClrHost;
 
@@ -52,13 +53,17 @@ internal sealed class RuntimeEntry
 internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDisposable
 {
     private readonly List<RuntimeEntry> _runtimes = [];
-    private readonly Dictionary<ClrType, string?> _names = new();       // of this call
+    private readonly Dictionary<ClrType, string?> _names = new();       // of this call, like the next
+    private readonly Dictionary<ClrType, string> _nameless = new();
+    private readonly Dictionary<ClrRuntime, MemoryRange[]?> _managed = new();
+    private readonly Dictionary<ulong, (string? Whole, string? Name)> _signatures = new();
     private TargetReader? _reader;
     private DataTarget? _target;
     private DataTarget? _dump;
     private CancellationToken _cancelled;
-    private bool _lacksMetadata;
     private bool _isStale;            // ClrMD may remember something from an earlier call
+    private bool _mayDownload;
+    private bool _lacksMetadata;      // of a module, and no read will tell
 
     public static string Architecture { get; } = RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X86 ? "x86" : "x64";
 
@@ -75,15 +80,20 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
 
     public int Holes => _reader?.Holes ?? 0;
 
+    /// <summary>The holes by reason, see <see cref="Gap"/>.</summary>
+    public IReadOnlyDictionary<string, int> Gaps => _reader?.Gaps ?? new Dictionary<string, int>();
+
     /// <summary>Starts a new call.</summary>
     public void Begin(CancellationToken cancelled)
     {
         _cancelled = cancelled;
         _names.Clear();
+        _nameless.Clear();
+        _managed.Clear();
+        _signatures.Clear();
         _reader?.Begin(cancelled);
-        // ClrMD asks for a missing file once and remembers the answer, so later calls lack it silently.
         if (_lacksMetadata)
-            _reader?.Miss();
+            _reader?.Miss(Gap.Metadata);
     }
 
     // ---------------------------------------------------------------- opening ----
@@ -100,15 +110,21 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
 
     public void OpenDump(string path, DacSources dacs)
     {
+        DataTarget? dump = null;
         try
         {
-            _dump = DataTarget.LoadDump(path, Options());
+            dump = DataTarget.LoadDump(path, Options());
+            // ClrMD reads the threads on the side and tells of damage only when somebody asks for them.
+            _ = (dump.DataReader as IThreadReader)?.EnumerateOSThreadIds().Count();
         }
-        catch (Exception e) when (e is IOException or InvalidDataException or NotSupportedException
+        catch (Exception e) when (e.GetBaseException() is IOException or InvalidDataException or NotSupportedException
                                     or UnauthorizedAccessException or ArgumentException or OverflowException)
         {
-            throw new OpException("bad_arg", $"cannot read the dump: {e.Message}");
+            dump?.Dispose();
+            Log.Write("open", e);
+            throw new OpException("bad_arg", $"cannot read the dump: it is damaged, or no dump at all ({e.GetBaseException().GetType().Name})");
         }
+        _dump = dump;
         if (_dump.DataReader.Architecture != RuntimeInformation.ProcessArchitecture)
         {
             throw new OpException("clr_unsupported", $"the dump is from {_dump.DataReader.Architecture} code; "
@@ -135,11 +151,13 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
 
     private void OnMissingFile(string name)
     {
-        Log.Write($"the target does not give the metadata or code of {Text.Cut(name)}");
-        _reader?.Miss();
-        // For a runtime module it is only memory, which is asked for again. After a stop the same is true of
-        // the others: the target did not refuse anything, and the next call reads it.
-        _lacksMetadata |= !IsStopped && !RuntimeNames.IsRuntime(name);
+        if (IsStopped)
+            return;                 // the target did not refuse anything; the next call reads it
+        Log.Write($"the target does not give the metadata or code of {Text.Quote(name)}");
+        if (RuntimeNames.IsRuntime(name))
+            _reader?.MissUnlessExplained(0);        // only memory, whose refusal is counted as such
+        else
+            _lacksMetadata |= _reader?.MissMetadata() == false;
     }
 
     private static IEnumerable<RuntimeEntry> FindRuntimes(DataTarget target, TargetReader reader)
@@ -151,7 +169,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
             yield return new RuntimeEntry
             {
                 Flavor = info.Flavor == ClrFlavor.Desktop ? "framework" : "core",
-                Module = info.ModuleInfo.FileName,
+                Module = reader.NameOfModule(info.ModuleInfo.ImageBase) ?? info.ModuleInfo.FileName,
                 Base = info.ModuleInfo.ImageBase,
                 Version = info.Version.Major == 0 ? null : info.Version.ToString(),
                 SingleFile = info.IsSingleFile,
@@ -181,7 +199,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
                 yield return new RuntimeEntry
                 {
                     Flavor = "nativeaot",
-                    Module = module.FileName,
+                    Module = reader.NameOfModule(module.ImageBase) ?? module.FileName,
                     Base = module.ImageBase,
                     Arch = ArchOf(module, reader),
                     Reason = "it was compiled to native code (NativeAOT); there is no runtime that could be asked",
@@ -209,6 +227,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     {
         WantedDac wanted = WantedDac.For(entry.Info!);
         entry.DacName = wanted.Name;
+        _mayDownload = dacs.AllowDownload && dacs.Servers.Count != 0;
         var search = new Dac(dacs, folder.Path, _cancelled);
         entry.Dac = search.Find(wanted);
         entry.Status = entry.Dac is not null ? RuntimeEntry.Ready
@@ -219,7 +238,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         if (entry.Dac is null && entry.Reason.Length == 0)
             entry.Reason = "there is no place to look for its debugging DLL";
         if (entry.Reason.Length != 0)
-            Log.Write($"{entry.Module} {entry.Version}: {entry.Reason}");
+            Log.Write($"{Text.Quote(entry.Module)} {entry.Version}: {entry.Reason}");
         if (entry.Dac is null)
             return;
         try
@@ -229,7 +248,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         catch (Exception e)
         {
             // Memory was missing, or the runtime is still starting. The next call tries again.
-            Log.Write($"{entry.Module}: {e.Message}");
+            Log.Write(Text.Quote(entry.Module), e);
         }
     }
 
@@ -261,11 +280,11 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
             index = 0;
         if (index < 0 || index >= _runtimes.Count)
         {
-            string all = string.Join(", ", _runtimes.Select((r, i) => $"{i}: {r.Module} {r.Version}"));
+            string all = string.Join(", ", _runtimes.Take(16).Select((r, i) => $"{i}: {Text.Quote(r.Module)} {r.Version}".TrimEnd()));
             throw new OpException("bad_arg", $"'runtime' has to be one of {_runtimes.Count} ({all})");
         }
         RuntimeEntry entry = _runtimes[index];
-        string what = $"{entry.Module} {entry.Version}".TrimEnd();
+        string what = $"{Text.Quote(entry.Module)} {entry.Version}".TrimEnd();
         switch (entry.Status)
         {
             case RuntimeEntry.Unsupported:
@@ -274,7 +293,9 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
                 throw new OpException("dac_untrusted", $"the debugging DLL for {what} was refused: {entry.Reason}");
             case RuntimeEntry.DacMissing:
                 throw new OpException("dac_missing", $"no debugging DLL for {what}: {entry.Reason}",
-                    $"it is {entry.DacName} of exactly this version; set symbols.allow_download to fetch it from Microsoft");
+                    $"it is {entry.DacName} of exactly this version" + (_mayDownload
+                        ? ", and Microsoft's symbol server did not give it: it may be unknown there, or not reachable from this PC"
+                        : "; set symbols.allow_download to fetch it from Microsoft"));
         }
         if (_isStale)
             Flush();                // only for a dump; a refresh has come before any other call
@@ -298,26 +319,131 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     /// </summary>
     public void CheckCount(int count, int most)
     {
-        if (count == 0 || count >= most)
-            Reader.Miss();
+        if (count >= most)
+            Reader.Miss(Gap.Cut);
+        else if (count == 0)
+            Reader.MissUnlessExplained(0);
     }
 
     /// <summary>
     /// What a type is called; null when the target does not give the name. ClrMD makes up another one then, like
-    /// "Node+System.Collections.Concurrent.ConcurrentDictionary&lt;T1, T2&gt;", and stays with it.
+    /// "Node+System.Collections.Concurrent.ConcurrentDictionary&lt;T1, T2&gt;", and stays with it. It is also null,
+    /// and nothing is missing, when there is no name: see <see cref="WhyNameless"/>.
     /// </summary>
     public string? NameOf(ClrType type)
     {
         if (_names.TryGetValue(type, out string? name))
             return name;
+        bool mayBeUnloaded = MayBeUnloaded(type.Module);
+        if (mayBeUnloaded)
+        {
+            // When the debugging DLL has no name for a type, ClrMD looks into the metadata. For what is left of a
+            // module, the DLL follows pointers to freed memory then. ClrMD does it once for a module: now.
+            Reader.Trial(() =>
+            {
+                type.Module!.GetTypeByName("?");
+                return false;
+            });
+        }
         long failures = Reader.Failures;
         name = type.Name;
         if (Reader.Failures != failures || IsStopped)
             name = null;
+        else if (name is null && (type.MetadataToken & 0xFFFFFF) == 0)
+            _nameless[type] = "dynamic";
+        else if (name is null && mayBeUnloaded)
+            _nameless[type] = "unloaded";
         else if (name is null)
             Reader.Miss();
-        return _names[type] = name;
+        // ClrMD takes the star of a one-dimensional array with a lower bound for a type argument.
+        return _names[type] = name?.Replace("<*>", "[*]", StringComparison.Ordinal);
     }
+
+    /// <summary>
+    /// Whether no method can be at an address, whatever is there: it lies in a module without .NET, or
+    /// outside of all modules and of all memory that the runtime has for code. This is for an address that the
+    /// debugging DLL could not judge, because it took what is there for pointers.
+    /// </summary>
+    public bool CannotBeManaged(ClrRuntime runtime, ulong address)
+    {
+        if (Reader.IsInNativeModule(address) is bool isNative)
+            return isNative;
+        if (!_managed.TryGetValue(runtime, out MemoryRange[]? ranges))
+        {
+            Reader.Trial(() =>
+            {
+                long failures = Reader.Failures;
+                List<MemoryRange> found = [];
+                bool ok = AttemptOne(() => found = FindManaged(runtime).ToList());
+                if (ok && Reader.Failures == failures && !IsStopped && found.Count != 0 && found.All(r => r.Length != 0))
+                    ranges = found.ToArray();
+                return false;
+            });
+            _managed[runtime] = ranges;
+        }
+        return ranges is not null && !ranges.Any(r => r.Contains(address));
+    }
+
+    /// <summary>
+    /// The heaps, and the modules of the runtime itself: a program in a single file maps them where Windows
+    /// does not know of them.
+    /// </summary>
+    private static IEnumerable<MemoryRange> FindManaged(ClrRuntime runtime) =>
+        runtime.EnumerateClrNativeHeaps().Where(h => h.MemoryRange.Length != 0).Select(h => h.MemoryRange)
+            .Concat(runtime.EnumerateModules().Where(m => m.ImageBase != 0).Select(m => MemoryRange.CreateFromLength(m.ImageBase, m.Size)));
+
+    /// <summary>
+    /// The signature of a method. <c>Whole</c> is null when a part of it cannot be read; then <c>Name</c> is what
+    /// is left for certain, "Type.Method", or null as well.
+    /// </summary>
+    public (string? Whole, string? Name) SignatureOf(ClrMethod method)
+    {
+        if (_signatures.TryGetValue(method.MethodDesc, out (string? Whole, string? Name) known))
+            return known;
+        long failures = Reader.Failures;
+        string? text = method.Signature;
+        int end = text?.IndexOf('(', StringComparison.Ordinal) ?? -1;
+        if (end > 0 && Reader.Failures == failures && !IsStopped)
+        {
+            known = (text, text![..end]);
+        }
+        else
+        {
+            Reader.MissUnlessExplained(failures);
+            // Type arguments are read separately, like parameters, and may be missing or wrong as well.
+            if (end > 0 && !IsStopped && !text.AsSpan(0, end).ContainsAny('[', '<', '`'))
+                known = (null, text![..end]);
+        }
+        return _signatures[method.MethodDesc] = known;
+    }
+
+    /// <summary>
+    /// Why <see cref="NameOf"/> is null although nothing is missing: "dynamic" for the home of methods that were
+    /// made at run time and are in no assembly, "unloaded" when its assembly is gone and only objects are
+    /// left. Null for all others.
+    /// </summary>
+    public string? WhyNameless(ClrType type) => NameOf(type) is null ? _nameless.GetValueOrDefault(type) : null;
+
+    /// <summary>
+    /// Whether nothing is left of a module but the runtime's record of it: its AppDomain is unloaded, but not
+    /// collected yet. The record looks like that of a module made at run time; only its types tell.
+    /// </summary>
+    public bool IsUnloaded(ClrModule module)
+    {
+        if (!MayBeUnloaded(module))
+            return false;
+        ClrHeap heap = module.AppDomain.Runtime.Heap;
+        ulong first = module.EnumerateTypeDefToMethodTableMap().FirstOrDefault().MethodTable;
+        return first != 0 && heap.GetTypeByMethodTable(first) is ClrType type && WhyNameless(type) == "unloaded";
+    }
+
+    /// <summary>
+    /// Only .NET Framework unloads AppDomains, and never the first one. That the module has an assembly tells
+    /// that its record was read; otherwise all of it is zero, too.
+    /// </summary>
+    private static bool MayBeUnloaded(ClrModule? module) => module is { IsDynamic: true, ImageBase: 0, MetadataAddress: 0 }
+        && module.AssemblyAddress != 0 && module.AppDomain is { Id: > 1 } domain
+        && domain.Runtime.ClrInfo.Flavor == ClrFlavor.Desktop;
 
     /// <summary>
     /// Does a step that may fail because of missing memory. ClrMD then throws something misleading, like
@@ -333,7 +459,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         }
         catch (Exception e) when (e is not OpException && Reader.Incomplete)
         {
-            Log.Write($"given up after missing memory: {e.GetType().Name}: {e.Message}");
+            Log.Write($"given up after missing memory: {e.GetType().Name}: {Text.Quote(e.Message)}");
             return false;
         }
     }
@@ -341,6 +467,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     /// <summary>The same for one of many things, where any error costs only that one: it counts as a hole.</summary>
     public bool AttemptOne(Action step)
     {
+        long failures = Reader.Failures;
         try
         {
             step();
@@ -348,8 +475,8 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         }
         catch (Exception e) when (e is not OpException)
         {
-            Log.Write($"left out: {e.GetType().Name}: {e.Message}");
-            Reader.Miss();
+            Log.Write($"left out: {e.GetType().Name}: {Text.Quote(e.Message)}");
+            Reader.MissUnlessExplained(failures);
             return false;
         }
     }

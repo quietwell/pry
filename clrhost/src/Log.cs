@@ -11,6 +11,13 @@ internal static class Log
     public static void Write(string text) =>
         Console.Error.WriteLine(text.Length > MaxLength ? text[..MaxLength] : text);
 
+    /// <summary>Notes an error with the place where it happened. Its message may repeat a text of the target.</summary>
+    public static void Write(string what, Exception e)
+    {
+        e = e.GetBaseException();
+        Write($"{what}: {e.GetType().Name}: {Text.Quote(e.Message)}\n{e.StackTrace}");
+    }
+
     /// <summary>
     /// Listens to what ClrMD traces. The reason why it refused a signature is told nowhere else.
     /// </summary>

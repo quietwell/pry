@@ -56,7 +56,7 @@ internal sealed class Modules : IOp
         // Several domains can share a module; it is named with the first one whose list can be read.
         string? domain = isWhole || IsCore(module) ? module.AppDomain.Name : null;
 
-        return new Row()
+        Row row = new Row()
             .Text("name", module.Name is string name ? RuntimeNames.Leaf(name) : null)
             .Text("assembly", assembly)
             .Address("base", module.ImageBase)
@@ -68,6 +68,8 @@ internal sealed class Modules : IOp
             .Set("metadata_size", module.MetadataAddress != 0 ? module.MetadataLength : null)
             .Text("app_domain", domain is { Length: > 0 } ? domain : null)
             .Text("pdb", pdb);
+        // The debugging DLL takes every module without a file for one that was made at run time.
+        return s.IsUnloaded(module) ? row.Set("dynamic", null).Set("in_memory", null).Set("kind", "unloaded") : row;
     }
 
     /// <summary>

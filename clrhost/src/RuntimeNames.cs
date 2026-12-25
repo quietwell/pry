@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 
 namespace Pry.ClrHost;
 
@@ -21,6 +22,12 @@ internal static class RuntimeNames
     /// file on this PC when its memory cannot be read and its name says where that file is.
     /// </summary>
     public static string Leaf(string path) => path[(path.AsSpan().LastIndexOfAny('\\', '/', ':') + 1)..];
+
+    /// <summary>
+    /// The name without the characters that no path can have: ClrMD leaves out modules with them, and says
+    /// nothing. In the memory of a process, a module can be called anything.
+    /// </summary>
+    public static string ForClrMD(string name) => string.Join('_', name.Split(Path.GetInvalidPathChars()));
 
     private static bool IsOneOf(string name, string first, string second) =>
         name.Equals(first, StringComparison.OrdinalIgnoreCase) || name.Equals(second, StringComparison.OrdinalIgnoreCase);

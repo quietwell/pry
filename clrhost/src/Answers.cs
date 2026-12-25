@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -23,6 +24,23 @@ internal static class Text
     public static string Hex(ulong value) => "0x" + value.ToString("x", CultureInfo.InvariantCulture);
 
     public static string Cut(string text) => text.Length > MaxLength ? text[..MaxLength] : text;
+
+    /// <summary>
+    /// A text from the target for use within a sentence of ours: short, in quotation marks that it cannot
+    /// close, and on one line. Whoever reads the sentence may take what is in it for our words otherwise.
+    /// </summary>
+    public static string Quote(string? text)
+    {
+        const int Most = 80;
+        text ??= "";
+        string cut = text.Length > Most ? text[..Most] : text;
+        return $"\"{string.Concat(cut.Select(c => IsHarmless(c) ? c : '_'))}{(text.Length > Most ? "..." : "")}\"";
+    }
+
+    private static bool IsHarmless(char c) => c is not ('"' or '\'' or '`') && char.GetUnicodeCategory(c) is not
+        (UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.Surrogate or UnicodeCategory.PrivateUse
+         or UnicodeCategory.OtherNotAssigned or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator
+         or UnicodeCategory.InitialQuotePunctuation or UnicodeCategory.FinalQuotePunctuation);
 }
 
 /// <summary>One row of an answer. Texts are cut to a bounded length; the row then says <c>truncated</c>.</summary>
@@ -78,7 +96,7 @@ internal sealed class RowList(TargetReader reader)
         if (json.Length > MaxBytes - _bytes)
         {
             IsFull = true;
-            reader.Miss();
+            reader.Miss(Gap.Cut);
             return false;
         }
         _bytes += json.Length + 1;

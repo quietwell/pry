@@ -98,10 +98,18 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            _reasons.Add($"cannot read {sources.Path}: {e.Message}");
+            _reasons.Add($"cannot read {Path.GetFileName(sources.Path)} (config): {Why(e)}");
             return null;
         }
     }
+
+    /// <summary>What went wrong with a file, without its path: that names the user of this PC.</summary>
+    private static string Why(Exception e) => e switch
+    {
+        FileNotFoundException or DirectoryNotFoundException => "it is not there",
+        UnauthorizedAccessException => "access is denied",
+        _ => e.GetType().Name,
+    };
 
     private DacFile? FromCache(WantedDac wanted)
     {
@@ -119,7 +127,7 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
                 byte[] bytes = ReadFile(path);
                 if (!Hash(bytes).Equals(hash, StringComparison.OrdinalIgnoreCase))
                 {
-                    _reasons.Add($"{path} is not the file that was put there");
+                    _reasons.Add($"{Path.GetFileName(path)} in the cache is not the file that was put there");
                     continue;
                 }
                 if (Check(bytes, Path.GetFileName(path), "cache", wanted) is DacFile file)
@@ -128,7 +136,7 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            _reasons.Add($"cannot use the cache: {e.Message}");
+            _reasons.Add($"cannot use the cache: {Why(e)}");
         }
         return null;
     }

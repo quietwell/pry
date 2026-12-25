@@ -164,6 +164,64 @@ public class ReaderTests
     }
 
     [Fact]
+    public void A_look_on_trial_leaves_nothing_behind_when_it_fails()
+    {
+        RemoteReader reader = Readers.Open(new FakeMemory());
+        reader.Read(0x1000, new byte[8]);
+        reader.Miss(Gap.Gc);
+
+        Assert.False(reader.Trial(() =>
+        {
+            reader.Read(0x1000, new byte[8]);
+            reader.Read(0x5000, new byte[8]);
+            reader.Miss();
+            Assert.True(reader.Trial(() => reader.Read(0x9000, new byte[8]) == 0));
+            Assert.Equal(6, reader.Failures);
+            return false;
+        }));
+        Assert.Equal((2, 2L), (reader.Holes, reader.Failures));
+
+        Assert.True(reader.Trial(() => reader.Read(0x5000, new byte[8]) == 0));
+        Assert.Equal([new("refused", 2), new("gc", 1)], reader.Gaps);
+        Assert.Throws<InvalidOperationException>(() => reader.Trial(() => throw new InvalidOperationException()));
+    }
+
+    /// <summary>ClrMD does not ask a second time, so either the page tells it in later calls, or the session has to.</summary>
+    [Fact]
+    public void Missing_metadata_is_counted_with_or_without_a_refused_read()
+    {
+        RemoteReader reader = Readers.Open(new FakeMemory());
+        reader.Trial(() => reader.Read(0x5000, new byte[8]) != 0);          // forgotten, so it explains nothing
+        Assert.False(reader.MissMetadata());
+        Assert.Equal([new("metadata", 1)], reader.Gaps);
+
+        reader.Begin(default);
+        reader.Read(0x5000, new byte[8]);
+        Assert.True(reader.MissMetadata());
+        reader.Read(0x9000, new byte[8]);
+        Assert.Equal([new("refused", 1), new("metadata", 1)], reader.Gaps);
+
+        reader.Begin(default);
+        Assert.Empty(reader.Gaps);
+        reader.Read(0x5000, new byte[8]);
+        Assert.Equal([new("metadata", 1)], reader.Gaps);
+    }
+
+    /// <summary>After that nothing was refused, only not asked for.</summary>
+    [Fact]
+    public void What_is_missing_after_a_stop_is_a_failure_but_no_gap()
+    {
+        RemoteReader reader = Readers.Open(new FakeMemory { StopAt = 0 });
+        reader.Read(0x10_0000, new byte[8]);
+        long failures = reader.Failures;
+        reader.Miss();
+        reader.Miss(Gap.Metadata);
+
+        Assert.Equal((StopReason.ReadBudget, 0, failures + 2), (reader.Stop, reader.Holes, reader.Failures));
+        Assert.Empty(reader.Gaps);
+    }
+
+    [Fact]
     public void A_refresh_forgets_the_memory()
     {
         FakeMemory memory = new FakeMemory().Put(Base, [1]);

@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Threading.Tasks;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 using Xunit;
@@ -57,27 +58,18 @@ public sealed class VariantsAttribute : TheoryAttribute
 /// <summary>One running process per variant, for all the tests that use them.</summary>
 public sealed class RunningPrograms : IDisposable
 {
-    private readonly Dictionary<string, RunningProgram> _running = new();
+    /// <summary>All of them at once, since each one takes some seconds to settle.</summary>
+    private readonly Dictionary<string, Task<RunningProgram>> _running =
+        Programs.Variants.ToDictionary(v => v, v => Task.Run(() => new RunningProgram(v)));
 
     public static TheoryData<string> Variants => [.. Programs.Variants];
 
-    internal RunningProgram this[string variant]
-    {
-        get
-        {
-            lock (_running)
-            {
-                if (!_running.TryGetValue(variant, out RunningProgram? program))
-                    _running[variant] = program = new RunningProgram(variant);
-                return program;
-            }
-        }
-    }
+    internal RunningProgram this[string variant] => _running[variant].GetAwaiter().GetResult();
 
     public void Dispose()
     {
-        foreach (RunningProgram program in _running.Values)
-            program.Dispose();
+        foreach (Task<RunningProgram> program in _running.Values.Where(p => p.IsCompletedSuccessfully || !p.IsCompleted))
+            program.GetAwaiter().GetResult().Dispose();
     }
 }
 
@@ -123,11 +115,31 @@ internal sealed unsafe class RunningProgram : IDisposable
             CreateNoWindow = true,
         })!;
         Manifest = JsonDocument.Parse(_process.StandardOutput.ReadLine() ?? "{}").RootElement;
-        _process.Refresh();
+        Settle();
         _modules = _process.Modules.Cast<ProcessModule>()
             .Select(m => new { name = m.ModuleName, @base = $"0x{(nuint)m.BaseAddress:x}" }).ToArray<object>();
         _threads = _process.Threads.Cast<ProcessThread>()
             .Select(t => new { tid = t.Id, teb = 0, regs = Registers((uint)t.Id) }).ToArray<object>();
+    }
+
+    /// <summary>
+    /// Waits until the program is done with starting. .NET 10 has a thread that compiles in the background and
+    /// ends after 4 s without work. The picture of the memory is not taken in one moment, so it could have the
+    /// thread in one half and not in the other.
+    /// </summary>
+    private void Settle()
+    {
+        const int Quiet = 5000;
+        HashSet<int> threads = [];
+        for (var quiet = Stopwatch.StartNew(); quiet.ElapsedMilliseconds < Quiet; Thread.Sleep(100))
+        {
+            _process.Refresh();
+            HashSet<int> now = _process.Threads.Cast<ProcessThread>().Select(t => t.Id).ToHashSet();
+            if (now.SetEquals(threads))
+                continue;
+            threads = now;
+            quiet.Restart();
+        }
     }
 
     public string Variant { get; }

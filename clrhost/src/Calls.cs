@@ -42,13 +42,15 @@ internal sealed class Calls(Session session)
         catch (Exception e) when (e is InvalidDataException or ClrDiagnosticsException)
         {
             // Nothing was missing, so it is as ClrMD says: there is no more than the runtime's DLL yet.
-            Log.Write(e.ToString());
-            return Refuse("clr_unsupported", $"{name}: {e.Message}", "the runtime may still be starting: call again");
+            Log.Write(name, e);
+            return Refuse("clr_unsupported", $"{name}: the debugging DLL cannot work with this runtime ({e.GetType().Name})",
+                          "the runtime may still be starting: call again");
         }
         catch (Exception e)
         {
-            Log.Write(e.ToString());
-            return Refuse("clr_helper_failed", $"{name}: {e.GetType().Name}: {e.Message}");
+            // The text of the exception may have been written by the target, or name files of this PC.
+            Log.Write(name, e);
+            return Refuse("clr_helper_failed", $"{name}: {e.GetType().Name}");
         }
     }
 
@@ -63,6 +65,8 @@ internal sealed class Calls(Session session)
             writer.WriteRawValue(data, skipInputValidation: true);
             writer.WriteString("stop", s_stops[(int)session.Stop]);
             writer.WriteNumber("holes", session.Holes);
+            writer.WritePropertyName("gaps");
+            JsonSerializer.Serialize(writer, session.Gaps, Json.Options);
             writer.WriteEndObject();
         }
         return buffer.WrittenSpan.ToArray();
