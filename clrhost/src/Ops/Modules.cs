@@ -1,0 +1,93 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using Microsoft.Diagnostics.Runtime;
+
+namespace Pry.ClrHost.Ops;
+
+/// <summary>The assemblies that a runtime has loaded, also those that never were a file.</summary>
+internal sealed class Modules : IOp
+{
+    public string Name => "modules";
+
+    public object Run(Session s, JsonElement args)
+    {
+        var rows = new RowList(s.Reader);
+        s.Attempt(() =>
+        {
+            ClrRuntime runtime = s.Runtime(args);
+            ClrModule[] modules = runtime.EnumerateModules().ToArray();
+            // ClrMD puts something else in the place of a name or number that it cannot get, and does not say so.
+            bool listIsWhole = s.Reader.Failures == 0;
+            s.CheckCount(modules.Length, TargetReader.Limits.MaxModules);
+            foreach (ClrModule module in modules)
+            {
+                if (s.IsStopped || rows.IsFull)
+                    break;
+                s.AttemptOne(() =>
+                {
+                    Row row = Describe(s, module, listIsWhole);
+                    if (!s.IsStopped)
+                        rows.Add(row);
+                });
+            }
+        });
+        return new { rows };
+    }
+
+    /// <param name="isWhole">Whether nothing was missing when the list was read.</param>
+    private static Row Describe(Session s, ClrModule module, bool isWhole)
+    {
+        long failures = s.Reader.Failures;
+        bool hasImage = module.ImageBase != 0;      // makes ClrMD ask for all that the runtime knows of the module
+        isWhole &= s.Reader.Failures == failures;
+
+        failures = s.Reader.Failures;
+        ulong size = hasImage ? module.Size : 0;
+        string? pdb = hasImage ? module.Pdb?.Path : null;
+        if (s.Reader.Failures != failures)
+            (size, pdb) = (0, null);                // taken from the headers, of which a part is missing
+        if (!isWhole && module.Layout == ModuleLayout.Unknown && IsCore(module))
+            size = 0;
+        string? assembly = module.AssemblyName;
+        if (!isWhole && assembly is not null && !Path.IsPathFullyQualified(assembly))
+            assembly = null;
+        // Several domains can share a module; it is named with the first one whose list can be read.
+        string? domain = isWhole || IsCore(module) ? module.AppDomain.Name : null;
+
+        return new Row()
+            .Text("name", module.Name is string name ? RuntimeNames.Leaf(name) : null)
+            .Text("assembly", assembly)
+            .Address("base", module.ImageBase)
+            .Set("size", size is > 0 and <= uint.MaxValue ? size : null)
+            .Set("layout", module.Layout switch { ModuleLayout.Mapped => "mapped", ModuleLayout.Flat => "flat", _ => null })
+            .Set("dynamic", module.IsDynamic ? true : isWhole || hasImage ? false : null)
+            .Set("in_memory", IsInMemory(s, module, isWhole))
+            .Address("metadata_va", module.MetadataAddress)
+            .Set("metadata_size", module.MetadataAddress != 0 ? module.MetadataLength : null)
+            .Text("app_domain", domain is { Length: > 0 } ? domain : null)
+            .Text("pdb", pdb);
+    }
+
+    /// <summary>
+    /// Whether a module never was a file. No runtime says so directly, and the name does not prove it: the
+    /// author of an assembly chooses what it is called. Null when it cannot be told.
+    /// </summary>
+    private static bool? IsInMemory(Session s, ClrModule module, bool isWhole)
+    {
+        if (module.IsDynamic)
+            return true;
+        if (s.Reader.IsLoadedModule(module.ImageBase))
+            return false;
+        if (!isWhole || module.Name is not string name)
+            return null;
+        bool hasPath = Path.IsPathFullyQualified(name)
+            && !name.Contains(", Version=", StringComparison.Ordinal);      // .NET Framework gives the full name of the assembly
+        if (module.AppDomain.Runtime.ClrInfo.IsSingleFile)
+            return hasPath ? false : null;      // the program's own assemblies are parts of one file, and look the same
+        return !hasPath || (IsCore(module) && module.Layout == ModuleLayout.Flat);
+    }
+
+    private static bool IsCore(ClrModule module) => module.AppDomain.Runtime.ClrInfo.Flavor == ClrFlavor.Core;
+}

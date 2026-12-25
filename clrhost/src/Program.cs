@@ -1,49 +1,74 @@
 using System;
-using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
-using System.Runtime.InteropServices;
-using System.Text.Json;
+using System.Text;
+using System.Threading;
 using Microsoft.Diagnostics.Runtime;
 
 namespace Pry.ClrHost;
 
 /// <summary>
-/// Skeleton of the helper: it says HELLO (contract C1) and ends when stdin closes. It serves no calls yet.
+/// Inspects the .NET runtimes of one process or dump for pry, over stdin and stdout (contract C1). It ends when
+/// stdin does.
 /// </summary>
 internal static class Program
 {
-    private const byte FrameHello = 7;
+    private const int ProtocolError = 2;
+    private const int CallStack = 16 << 20;       // the debugging DLL walks structures of the target recursively
+    private const int LeaveMs = 1000;             // pry waits 2 s before it ends the process
 
     private static int Main()
     {
         // Only frames may reach stdout, so a library that prints goes to stderr instead.
         using Stream output = Console.OpenStandardOutput();
+        Console.SetError(new StreamWriter(Console.OpenStandardError(), new UTF8Encoding(false)) { AutoFlush = true });
         Console.SetOut(Console.Error);
+        Trace.Listeners.Clear();
 
-        WriteFrame(output, FrameHello, 0, JsonSerializer.SerializeToUtf8Bytes(new
+        Frames.Write(output, FrameType.Hello, 0, Json.Write(new
         {
             protocol = 1,
             version = VersionOf(typeof(Program).Assembly),
-            arch = RuntimeInformation.ProcessArchitecture == Architecture.X86 ? "x86" : "x64",
+            arch = Session.Architecture,
             clrmd = VersionOf(typeof(DataTarget).Assembly),
         }));
 
         using Stream input = Console.OpenStandardInput();
-        input.CopyTo(Stream.Null);
+        var channel = new Channel(input, output);
+        var worker = new Thread(() => Serve(channel), CallStack) { IsBackground = true, Name = "calls" };
+        worker.Start();
+        try
+        {
+            channel.Listen();
+        }
+        catch (FrameException e)
+        {
+            Log.Write($"protocol error: {e.Message}");
+            return ProtocolError;
+        }
+        worker.Join(LeaveMs);
         return 0;
     }
 
-    private static void WriteFrame(Stream output, byte type, uint id, ReadOnlySpan<byte> payload)
+    private static void Serve(Channel channel)
     {
-        Span<byte> header = stackalloc byte[12];
-        header.Clear();
-        BinaryPrimitives.WriteUInt32LittleEndian(header, (uint)payload.Length);
-        header[4] = type;
-        BinaryPrimitives.WriteUInt32LittleEndian(header[8..], id);
-        output.Write(header);
-        output.Write(payload);
-        output.Flush();
+        using var folder = new PrivateFolder();
+        // ClrMD copies debugging DLLs to the temporary folder: let that be ours, which gets cleaned up.
+        Environment.SetEnvironmentVariable("TMP", folder.Path);
+        Environment.SetEnvironmentVariable("TEMP", folder.Path);
+
+        using var session = new Session(channel, folder);
+        var calls = new Calls(session);
+        try
+        {
+            while (channel.NextCall() is Frame call)
+                channel.Answer(call.Id, calls.Answer(call.Payload, channel.Cancelled));
+        }
+        catch (IOException e)
+        {
+            Log.Write($"pry is gone: {e.Message}");
+        }
     }
 
     /// <summary>The package version, without the commit that builds append after a plus sign.</summary>

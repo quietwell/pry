@@ -1,0 +1,276 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+using Xunit;
+
+namespace Pry.ClrHost.Tests;
+
+/// <summary>
+/// The test programs of clrhost/fixture that have the bitness of this process. Build them with
+/// scripts/build_clr_fixture.ps1.
+/// </summary>
+internal static class Programs
+{
+    public static bool X86 { get; } = RuntimeInformation.ProcessArchitecture == Architecture.X86;
+
+    public static string[] Variants { get; } = X86 ? ["net48-x86", "net10-x86"] : ["net48-x64", "net10-x64", "net10-x64-single"];
+
+    public static string Root { get; } = FindRoot();
+
+    private static string Folder(string variant) => Path.Combine(Root, "build", "clrhost", "fixture", variant);
+
+    public static string Exe(string variant) => Path.Combine(Folder(variant), "pry-clr-fixture.exe");
+
+    /// <summary>The debugging DLL that belongs to a variant.</summary>
+    public static string Dac(string variant) => variant.StartsWith("net48", StringComparison.Ordinal)
+        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Microsoft.NET",
+                       X86 ? "Framework" : "Framework64", "v4.0.30319", "mscordacwks.dll")
+        : Path.Combine(Folder(variant.Replace("-single", "", StringComparison.Ordinal)), "mscordaccore.dll");
+
+    public static string? Missing { get; } = Variants.All(v => File.Exists(Exe(v)) && File.Exists(Dac(v)))
+        ? null : "the test programs are not built: run scripts/build_clr_fixture.ps1";
+
+    private static string FindRoot()
+    {
+        for (string? folder = AppContext.BaseDirectory; folder is not null; folder = Path.GetDirectoryName(folder))
+        {
+            if (File.Exists(Path.Combine(folder, "clrhost", "src", "pry-clrhost.csproj")))
+                return folder;
+        }
+        throw new DirectoryNotFoundException("this test does not run inside the repository");
+    }
+}
+
+/// <summary>A test for each variant; skipped when they are not built.</summary>
+[AttributeUsage(AttributeTargets.Method)]
+public sealed class VariantsAttribute : TheoryAttribute
+{
+    public VariantsAttribute() => Skip = Programs.Missing;
+}
+
+/// <summary>One running process per variant, for all the tests that use them.</summary>
+public sealed class RunningPrograms : IDisposable
+{
+    private readonly Dictionary<string, RunningProgram> _running = new();
+
+    public static TheoryData<string> Variants => [.. Programs.Variants];
+
+    internal RunningProgram this[string variant]
+    {
+        get
+        {
+            lock (_running)
+            {
+                if (!_running.TryGetValue(variant, out RunningProgram? program))
+                    _running[variant] = program = new RunningProgram(variant);
+                return program;
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        foreach (RunningProgram program in _running.Values)
+            program.Dispose();
+    }
+}
+
+[CollectionDefinition(Name)]
+public sealed class OnPrograms : ICollectionFixture<RunningPrograms>
+{
+    public const string Name = "running programs";
+}
+
+/// <summary>A test program, and a picture of its memory that stays the same from test to test.</summary>
+internal sealed unsafe class RunningProgram : IDisposable
+{
+    private readonly Process _process;
+    private readonly Dictionary<ulong, byte[]> _pages = new();
+    private readonly object[] _threads;
+    private readonly object[] _modules;
+
+    [DllImport("kernel32")]
+    private static extern bool ReadProcessMemory(SafeProcessHandle process, void* address, byte* buffer, nuint size, nuint* read);
+
+    [DllImport("kernel32")]
+    private static extern nint OpenThread(uint access, bool inherit, uint id);
+
+    [DllImport("kernel32")]
+    private static extern uint SuspendThread(nint thread);
+
+    [DllImport("kernel32")]
+    private static extern uint ResumeThread(nint thread);
+
+    [DllImport("kernel32")]
+    private static extern bool GetThreadContext(nint thread, byte* context);
+
+    [DllImport("kernel32")]
+    private static extern bool CloseHandle(nint handle);
+
+    public RunningProgram(string variant)
+    {
+        Variant = variant;
+        _process = Process.Start(new ProcessStartInfo(Programs.Exe(variant))
+        {
+            RedirectStandardInput = true,         // the program ends when this closes, even if we are killed
+            RedirectStandardOutput = true,
+            CreateNoWindow = true,
+        })!;
+        Manifest = JsonDocument.Parse(_process.StandardOutput.ReadLine() ?? "{}").RootElement;
+        _process.Refresh();
+        _modules = _process.Modules.Cast<ProcessModule>()
+            .Select(m => new { name = m.ModuleName, @base = $"0x{(nuint)m.BaseAddress:x}" }).ToArray<object>();
+        _threads = _process.Threads.Cast<ProcessThread>()
+            .Select(t => new { tid = t.Id, teb = 0, regs = Registers((uint)t.Id) }).ToArray<object>();
+    }
+
+    public string Variant { get; }
+
+    public Process Process => _process;
+
+    /// <summary>What the program says about itself; see tests/clr/_fixture.py.</summary>
+    public JsonElement Manifest { get; }
+
+    public object LiveArgs(string? dac = null) => new
+    {
+        source = "live",
+        pid = _process.Id,
+        arch = Programs.X86 ? "x86" : "x64",
+        modules = _modules,
+        threads = _threads,
+        dac = new { path = dac ?? Programs.Dac(Variant), allow_download = false, servers = Array.Empty<string>(), cache_dir = "" },
+    };
+
+    /// <summary>A page as it was when it was first read; shorter when the rest is refused.</summary>
+    public byte[] Page(ulong page)
+    {
+        lock (_pages)
+        {
+            if (_pages.TryGetValue(page, out byte[]? bytes))
+                return bytes;
+            bytes = new byte[PageCache.PageSize];
+            fixed (byte* at = bytes)
+            {
+                if (!ReadProcessMemory(_process.SafeHandle, (void*)page, at, PageCache.PageSize, null))
+                    bytes = [];
+            }
+            return _pages[page] = bytes;
+        }
+    }
+
+    private static Dictionary<string, ulong> Registers(uint id)
+    {
+        var registers = new Dictionary<string, ulong>();
+        nint thread = OpenThread(0x0002 | 0x0008, false, id);
+        int size = Contexts.SizeOf(RuntimeInformation.ProcessArchitecture);
+        byte* context = (byte*)NativeMemory.AlignedAlloc((nuint)size, 16);
+        new Span<byte>(context, size).Clear();
+        *(uint*)(context + (Programs.X86 ? 0 : 0x30)) = Programs.X86 ? 0x10007u : 0x100007u;
+        SuspendThread(thread);
+        bool ok = GetThreadContext(thread, context);
+        ResumeThread(thread);
+        CloseHandle(thread);
+        foreach (Contexts.Slot slot in Programs.X86 ? Contexts.X86 : Contexts.X64)
+        {
+            ulong value = 0;
+            new ReadOnlySpan<byte>(context + slot.Offset, slot.Size).CopyTo(new Span<byte>(&value, 8));
+            if (ok)
+                registers[slot.Name] = value;
+        }
+        NativeMemory.AlignedFree(context);
+        return registers;
+    }
+
+    public void Dispose()
+    {
+        _process.StandardInput.Close();
+        if (!_process.WaitForExit(10_000))
+            _process.Kill();
+        _process.Dispose();
+    }
+}
+
+/// <summary>Serves the memory of a test program, except for what a test wants to be missing.</summary>
+internal sealed class ProgramMemory(RunningProgram program) : IMemorySource
+{
+    public HashSet<ulong> Refused { get; init; } = [];
+
+    /// <summary>Pages with other contents than those of the program.</summary>
+    public Dictionary<ulong, byte[]> Changed { get; } = new();
+
+    /// <summary>The pages that somebody asked for and that are there.</summary>
+    public HashSet<ulong> Served { get; } = [];
+
+    /// <summary>How many more READs are served.</summary>
+    public int Budget { get; set; } = int.MaxValue;
+
+    public int Reads { get; private set; }
+
+    /// <summary>The bytes of all answers, which are not the helper's to save.</summary>
+    public long Allocated { get; private set; }
+
+    public StopReason Read(ReadOnlySpan<Chunk> wanted, Span<ArraySegment<byte>> got)
+    {
+        Reads++;
+        if (Budget-- <= 0)
+            return StopReason.ReadBudget;
+        for (int i = 0; i < wanted.Length; i++)
+        {
+            byte[] bytes = new byte[wanted[i].Size];
+            Allocated += bytes.Length;
+            int length = 0;
+            while (length < bytes.Length)
+            {
+                ulong page = wanted[i].Address + (uint)length;
+                byte[] content = Refused.Contains(page) ? [] : Changed.GetValueOrDefault(page) ?? program.Page(page);
+                if (content.Length == 0)
+                    break;
+                Served.Add(page);
+                content.CopyTo(bytes, length);
+                length += content.Length;
+            }
+            got[i] = new ArraySegment<byte>(bytes, 0, length);
+        }
+        return StopReason.None;
+    }
+}
+
+/// <summary>The helper without its process: takes calls as pry sends them.</summary>
+internal sealed class Helper : IDisposable
+{
+    private readonly PrivateFolder _folder = new();
+    private readonly Session _session;
+    private readonly Calls _calls;
+
+    public Helper(IMemorySource? memory = null)
+    {
+        _session = new Session(memory ?? new FakeMemory(), _folder);
+        _calls = new Calls(_session);
+    }
+
+    public static bool IsComplete(JsonElement answer) => answer.GetProperty("ok").GetBoolean()
+        && answer.GetProperty("stop").GetString() == "" && answer.GetProperty("holes").GetInt32() == 0;
+
+    public JsonElement Call(string op, object? args = null, CancellationToken cancelled = default) => JsonDocument.Parse(
+        _calls.Answer(JsonSerializer.SerializeToUtf8Bytes(new { op, args = args ?? new { } }), cancelled)).RootElement;
+
+    /// <summary>The rows of an answer that has to be complete.</summary>
+    public JsonElement[] Rows(string op, object? args = null, string list = "rows")
+    {
+        JsonElement answer = Call(op, args);
+        Assert.True(IsComplete(answer), answer.ToString()[..Math.Min(500, answer.ToString().Length)]);
+        return answer.GetProperty("data").GetProperty(list).EnumerateArray().ToArray();
+    }
+
+    public void Dispose()
+    {
+        _session.Dispose();
+        _folder.Dispose();
+    }
+}

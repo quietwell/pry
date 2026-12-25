@@ -1,0 +1,212 @@
+using System;
+using System.Linq;
+using System.Threading;
+using Xunit;
+
+namespace Pry.ClrHost.Tests;
+
+public class ReaderTests
+{
+    private const ulong Base = 0x100000;
+
+    private static byte[] Pattern(int length) => Enumerable.Range(0, length).Select(i => (byte)(i * 7 + i / 256)).ToArray();
+
+    [Fact]
+    public void A_read_across_a_page_border_is_whole()
+    {
+        byte[] bytes = Pattern(0x3000);
+        RemoteReader reader = Readers.Open(new FakeMemory().Put(Base, bytes));
+        byte[] got = new byte[0x1800];
+
+        Assert.Equal(got.Length, reader.Read(Base + 0xC00, got));
+        Assert.Equal(bytes[0xC00..0x2400], got);
+        Assert.False(reader.Incomplete);
+    }
+
+    [Fact]
+    public void A_refused_page_ends_the_read_and_is_one_hole()
+    {
+        byte[] bytes = Pattern(0x1000);
+        RemoteReader reader = Readers.Open(new FakeMemory().Put(Base, bytes).Put(Base + 0x2000, bytes));
+        byte[] got = new byte[0x3000];
+
+        Assert.Equal(0x1000, reader.Read(Base, got));
+        Assert.Equal(bytes, got[..0x1000]);
+        Assert.Equal(1, reader.Holes);
+        Assert.False(reader.Read(Base + 0x1008, out ulong value));
+        Assert.Equal(0u, value);
+        Assert.Equal(1, reader.Holes);                 // the same page
+        Assert.Equal(StopReason.None, reader.Stop);
+        Assert.True(reader.Read(Base + 0x2000, out value));       // it hides nothing behind it
+        Assert.True(reader.Incomplete);
+    }
+
+    [Fact]
+    public void A_short_page_is_served_as_far_as_it_goes()
+    {
+        FakeMemory memory = new FakeMemory().Put(Base, Pattern(0x1000));
+        memory.Cut(Base, 0x100);
+        RemoteReader reader = Readers.Open(memory);
+
+        Assert.Equal(0x10, reader.Read(Base + 0xF0, new byte[0x20]));
+        Assert.Equal(1, reader.Holes);
+        Assert.False(reader.Read(Base + 0xFC, out ulong _));
+        Assert.True(reader.Read(Base + 0xF8, out ulong _));
+    }
+
+    [Theory]
+    [InlineData((byte)StopReason.ReadBudget)]
+    [InlineData((byte)StopReason.Timeout)]
+    [InlineData((byte)StopReason.Channel)]
+    [InlineData((byte)StopReason.Cancelled)]
+    public void A_stop_in_a_long_read_gives_nothing_and_lasts(byte reason)
+    {
+        // longer than one READ may be
+        var memory = new FakeMemory { StopAt = 1, StopWith = (StopReason)reason };
+        memory.Put(Base, new byte[0x600000]);
+        RemoteReader reader = Readers.Open(memory);
+
+        Assert.Equal(0, reader.Read(Base, new byte[0x600000]));
+        Assert.Equal((StopReason)reason, reader.Stop);
+        Assert.False(reader.Read(Base, out ulong _));             // although that part has arrived
+        Assert.Equal(2, memory.Reads.Count);
+        Assert.Equal(0, reader.Holes);                            // it was not refused, only not read
+
+        memory.StopAt = int.MaxValue;
+        reader.Begin(CancellationToken.None);
+        Assert.True(reader.Read(Base + 0x5FFFF8, out ulong _));
+        Assert.Equal(StopReason.None, reader.Stop);
+    }
+
+    [Fact]
+    public void A_cancelled_call_reads_nothing()
+    {
+        var memory = new FakeMemory();
+        RemoteReader reader = Readers.Open(memory.Put(Base, new byte[8]));
+        reader.Begin(new CancellationToken(canceled: true));
+
+        Assert.False(reader.Read(Base, out ulong _));
+        Assert.Equal(StopReason.Cancelled, reader.Stop);
+        Assert.Empty(memory.Reads);
+    }
+
+    private sealed class Broken : IMemorySource
+    {
+        public StopReason Read(ReadOnlySpan<Chunk> wanted, Span<ArraySegment<byte>> got) => throw new InvalidOperationException("no");
+    }
+
+    [Fact]
+    public void No_exception_leaves_a_read()
+    {
+        RemoteReader reader = Readers.Open(new Broken());
+
+        Assert.Equal(0, reader.Read(Base, new byte[8]));
+        Assert.True(reader.Incomplete);
+    }
+
+    [Theory]
+    [InlineData(0UL)]
+    [InlineData(0xFFFFUL)]
+    [InlineData(0x7FFF_FFFF_FFF0UL)]
+    [InlineData(0xFFFF_8000_0000_0000UL)]
+    [InlineData(0xFFFF_FFFF_FFFF_FFFFUL)]     // -1 for a 32-bit target, too
+    public void An_address_that_no_process_has_is_refused_without_asking(ulong address)
+    {
+        var memory = new FakeMemory();
+        RemoteReader reader = Readers.Open(memory);
+
+        Assert.Equal(0, reader.Read(address, new byte[0x20]));
+        Assert.Empty(memory.Reads);
+        Assert.Equal(1, reader.Holes);
+    }
+
+    [Fact]
+    public void Only_the_step_with_the_decoy_may_read_it()
+    {
+        RemoteReader reader = Readers.Open(new FakeMemory());
+
+        reader.WithDecoy(nuint.MaxValue, () => reader.Read(nuint.MaxValue, new byte[4]));
+        Assert.Equal(0, reader.Holes);
+        reader.Read(nuint.MaxValue, new byte[4]);
+        reader.WithDecoy(nuint.MaxValue, () => reader.Read(nuint.MaxValue, new byte[4]));
+        Assert.Equal(1, reader.Holes);
+    }
+
+    [Fact]
+    public void A_single_read_brings_its_surroundings_and_does_not_count_what_is_missing_there()
+    {
+        FakeMemory memory = new FakeMemory().Put(Base + 0x3000, new byte[0x1000]).Put(Base + 0xF000, new byte[0x1000]);
+        RemoteReader reader = Readers.Open(memory);
+
+        Assert.True(reader.Read(Base + 0x3000, out ulong _));
+        Assert.True(reader.Read(Base + 0xF000, out ulong _));
+        Assert.Single(memory.Reads);
+        Assert.Equal(0, reader.Holes);
+        Assert.False(reader.Read(Base + 0x4000, out ulong _));    // now somebody needs it
+        Assert.Equal(1, reader.Holes);
+    }
+
+    [Fact]
+    public void A_walk_comes_in_large_pieces_and_stays_in_its_ranges()
+    {
+        FakeMemory memory = new FakeMemory().Put(Base, new byte[0x480000]).Put(0x900000, new byte[0x2000]);
+        RemoteReader reader = Readers.Open(memory);
+        reader.Walk([new Extent(0x900010, 0x901F00), new Extent(Base, Base + 0x480000)]);
+
+        for (ulong at = Base; at < Base + 0x480000; at += 0x1000)
+            Assert.True(reader.Read(at, out ulong _));
+        Assert.True(reader.Read(0x901000, out ulong _));
+
+        Assert.Equal(2, memory.Reads.Count);
+        Assert.All(memory.Reads, r => Assert.InRange(r.Sum(c => c.Size), 1, Frames.MaxRead));
+        Assert.All(memory.Reads.SelectMany(r => r), c => Assert.True(
+            c.Address + (uint)c.Size is <= Base + 0x480000 or 0x902000));
+    }
+
+    [Fact]
+    public void A_refresh_forgets_the_memory()
+    {
+        FakeMemory memory = new FakeMemory().Put(Base, [1]);
+        RemoteReader reader = Readers.Open(memory);
+        Assert.Equal(1, reader.Read<byte>(Base));
+        memory.Put(Base, [2]);
+        Assert.Equal(1, reader.Read<byte>(Base));
+
+        reader.Refresh([], []);
+
+        Assert.Equal(2, reader.Read<byte>(Base));
+    }
+
+    [Fact]
+    public void Missing_registers_are_a_hole()
+    {
+        RemoteReader reader = Readers.Open(new FakeMemory());
+        reader.Refresh([], [new TargetThread(7, 0, null)]);
+
+        Assert.False(reader.GetThreadContext(7, 0, new byte[16]));
+        Assert.Equal(1, reader.Holes);
+    }
+
+    [Fact]
+    public void The_cache_stays_within_its_size()
+    {
+        var cache = new PageCache(4);
+        cache.Put(new Chunk(0x10000, 0x6000), new byte[0x5800]);
+
+        Assert.Equal(4, cache.Count);
+        Assert.False(cache.Has(0x10000));
+        Assert.True(cache.TryGet(0x15000, out ArraySegment<byte> last));
+        Assert.Equal(0x800, last.Count);
+    }
+
+    [Fact]
+    public void Nothing_is_known_about_the_pages_behind_a_refused_one()
+    {
+        var cache = new PageCache(10);
+        cache.Put(new Chunk(0x10000, 0x4000), new byte[0x1000]);
+
+        Assert.True(cache.TryGet(0x11000, out ArraySegment<byte> refused));
+        Assert.Equal(0, refused.Count);
+        Assert.False(cache.Has(0x12000));
+    }
+}

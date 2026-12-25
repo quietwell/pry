@@ -1,0 +1,252 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using Xunit;
+
+namespace Pry.ClrHost.Tests;
+
+/// <summary>What a target, or a caller, may send to do harm.</summary>
+[Collection(OnPrograms.Name)]
+public sealed class HostileTests(RunningPrograms programs)
+{
+    public static TheoryData<string> Variants => [.. Programs.Variants];
+
+    /// <summary>The runtime's own headers with some bytes changed, and most often in the fields that count something.</summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Changed_module_headers_do_no_harm(string variant)
+    {
+        RunningProgram program = programs[variant];
+        JsonElement args = JsonSerializer.SerializeToElement(program.LiveArgs(dac: ""));     // so no debugging DLL runs in here
+        string runtime = variant.StartsWith("net48", StringComparison.Ordinal) ? "clr.dll"
+            : variant.EndsWith("-single", StringComparison.Ordinal) ? "pry-clr-fixture.exe" : "coreclr.dll";
+        ulong image = Convert.ToUInt64(args.GetProperty("modules").EnumerateArray()
+            .Single(m => m.GetProperty("name").GetString() == runtime).GetProperty("base").GetString(), 16);
+
+        var whole = new ProgramMemory(program);
+        using (var helper = new Helper(whole))
+            Assert.Equal(runtime, helper.Rows("open", args, "runtimes").Single().GetProperty("module").GetString());
+        ulong[] pages = whole.Served.Where(p => p >= image).ToArray();
+        int header = BinaryPrimitives.ReadInt32LittleEndian(program.Page(image).AsSpan(0x3C));
+        var random = new Random(20261225);
+        uint[] values = [0, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0xFFFF, 0x1000_0000];
+
+        for (int trial = 0; trial < 400; trial++)
+        {
+            var memory = new ProgramMemory(program) { Budget = 2000 };        // pry has one, too
+            for (int i = random.Next(1, 8); i > 0; i--)
+            {
+                bool inHeader = trial % 2 == 0;
+                ulong page = inHeader ? image : pages[random.Next(pages.Length)];
+                byte[] bytes = memory.Changed.TryGetValue(page, out byte[]? before) ? before : (byte[])program.Page(page).Clone();
+                int at = inHeader ? header + random.Next(0, 0x220 / 2) * 2 : random.Next(0, 0x1000 / 4) * 4;
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(Math.Min(at, 0xFFC)), values[random.Next(values.Length)]);
+                memory.Changed[page] = bytes;
+            }
+            using var helper = new Helper(memory);
+            long allocated = GC.GetAllocatedBytesForCurrentThread();
+            var watch = Stopwatch.StartNew();
+
+            JsonElement answer = helper.Call("open", args);
+
+            Assert.True(watch.ElapsedMilliseconds < 10_000, $"trial {trial} took {watch.ElapsedMilliseconds} ms");
+            allocated = GC.GetAllocatedBytesForCurrentThread() - allocated - memory.Allocated;
+            Assert.True(allocated < 300 << 20, $"trial {trial} took {allocated >> 20} MB");
+            Assert.True(answer.GetProperty("ok").GetBoolean(), $"trial {trial}: {answer}");
+            Assert.True(answer.GetRawText().Length < 10_000);
+        }
+    }
+
+    [Fact]
+    public void A_module_that_is_no_image_is_a_hole_and_not_the_absence_of_a_runtime()
+    {
+        const ulong Image = 0x1000_0000;
+        object args = new
+        {
+            source = "live",
+            arch = Programs.X86 ? "x86" : "x64",
+            modules = new[] { new { name = "coreclr.dll", @base = "0x10000000" } },
+        };
+        foreach (FakeMemory memory in (FakeMemory[])[new(), new FakeMemory().Put(Image, new byte[0x1000])])
+        {
+            using var helper = new Helper(memory);
+            JsonElement answer = helper.Call("open", args);
+            Assert.Empty(answer.GetProperty("data").GetProperty("runtimes").EnumerateArray());
+            Assert.NotEqual(0, answer.GetProperty("holes").GetInt32());
+        }
+    }
+
+    /// <summary>A module of one page, with one export if it gets a name for it.</summary>
+    private static byte[] MakeImage(string? export)
+    {
+        const int Header = 0x80, Optional = Header + 24, Exports = 0x400;
+        byte[] image = new byte[0x1000];
+        void Put(int at, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(at), value);
+        bool x86 = Programs.X86;
+        image[0] = (byte)'M';
+        image[1] = (byte)'Z';
+        Put(0x3C, Header);
+        Put(Header, 0x4550);
+        Put(Header + 4, (x86 ? 0x14Cu : 0x8664u) | 1 << 16);          // one section
+        Put(Header + 20, (x86 ? 224u : 240u) | 0x2022u << 16);
+        Put(Optional, x86 ? 0x10Bu : 0x20Bu);
+        Put(Optional + 56, 0x2000);                                    // size of the image
+        Put(Optional + 60, 0x400);
+        Put(Optional + (x86 ? 92 : 108), 16);
+        if (export is not null)
+        {
+            Put(Optional + (x86 ? 96 : 112), Exports);
+            Put(Optional + (x86 ? 100 : 116), 0x100);
+            Put(Exports + 20, 1);                                      // functions, names
+            Put(Exports + 24, 1);
+            Put(Exports + 28, Exports + 0x40);
+            Put(Exports + 32, Exports + 0x44);
+            Put(Exports + 36, Exports + 0x48);
+            Put(Exports + 0x40, 0x800);
+            Put(Exports + 0x44, Exports + 0x50);
+            Encoding.ASCII.GetBytes(export).CopyTo(image, Exports + 0x50);
+        }
+        int section = Optional + (x86 ? 224 : 240);
+        Put(section + 8, 0x1000);
+        Put(section + 12, Exports);
+        Put(section + 16, 0xC00);
+        Put(section + 20, Exports);
+        return image;
+    }
+
+    [Theory]
+    [InlineData("app.exe", "DotNetRuntimeDebugHeader", "nativeaot", "NativeAOT")]
+    [InlineData("mscorwks.dll", null, "framework", "older than .NET Framework 4")]
+    [InlineData("app.exe", "SomethingElse", null, null)]
+    public void A_runtime_that_nobody_can_inspect_says_why(string name, string? export, string? flavor, string? reason)
+    {
+        string arch = Programs.X86 ? "x86" : "x64";
+        using var helper = new Helper(new FakeMemory().Put(0x1000_0000, MakeImage(export)));
+
+        JsonElement[] rows = helper.Rows("open", new { source = "live", arch, modules = new[] { new { name, @base = "0x10000000" } } }, "runtimes");
+
+        Assert.Equal(flavor is null ? 0 : 1, rows.Length);
+        if (flavor is null)
+            return;
+        Assert.Equal((flavor, "unsupported", arch), (rows[0].GetProperty("flavor").GetString(), rows[0].GetProperty("status").GetString(), rows[0].GetProperty("arch").GetString()));
+        Assert.Contains(reason!, rows[0].GetProperty("reason").GetString());
+        Assert.Equal(JsonValueKind.Null, rows[0].GetProperty("version").ValueKind);
+        JsonElement answer = helper.Call("modules");
+        Assert.Equal("clr_unsupported", answer.GetProperty("kind").GetString());
+        Assert.Contains(reason!, answer.GetProperty("error").GetString());
+    }
+
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void A_runtime_without_its_debugging_dll_says_why(string variant)
+    {
+        RunningProgram program = programs[variant];
+        foreach ((string path, string status, string reason) in ((string, string, string)[])
+            [("", "dac_missing", "downloads are off"),
+             (@"C:\nothing\mscordaccore.dll", "dac_missing", "cannot read"),
+             (System.IO.Path.Combine(Environment.SystemDirectory, "notepad.exe"), "dac_untrusted", "not signed by Microsoft")])
+        {
+            using var helper = new Helper(new ProgramMemory(program));
+            JsonElement row = helper.Rows("open", program.LiveArgs(path), "runtimes").Single();
+            Assert.Equal((status, Programs.X86 ? "x86" : "x64"), (row.GetProperty("status").GetString(), row.GetProperty("arch").GetString()));
+            Assert.Contains(reason, row.GetProperty("reason").GetString());
+            Assert.InRange(row.GetProperty("reason").GetString()!.Length, 1, Text.MaxLength);
+            Assert.Equal(status, helper.Call("threads").GetProperty("kind").GetString());
+        }
+    }
+
+    public static TheoryData<string> BadCalls => new()
+    {
+        "",
+        "{",
+        "[]",
+        "5",
+        "null",
+        "{}",
+        "{\"op\": 5}",
+        "{\"op\": \"nothing\"}",
+        "{\"op\": \"modules\"}",                                       // nothing is open
+        "{\"op\": \"open\"}",
+        "{\"op\": \"open\", \"args\": []}",
+        "{\"op\": \"open\", \"args\": {\"source\": \"live\", \"arch\": \"arm64\"}}",
+        "{\"op\": \"open\", \"args\": {\"source\": \"dump\", \"path\": \"C:\\\\nothing.dmp\"}}",
+        "{\"op\": \"open\", \"args\": {\"source\": \"dump\", \"path\": \"\"}}",
+        "{\"op\": \"open\", \"args\": {\"source\": \"dump\", \"path\": \"a\\u0000b\"}}",
+        "{\"op\": \"" + new string('x', 100_000) + "\"}",
+    };
+
+    [Theory]
+    [MemberData(nameof(BadCalls))]
+    public void A_bad_call_is_refused(string call)
+    {
+        using var folder = new PrivateFolder();
+        using var session = new Session(new FakeMemory(), folder);
+
+        JsonElement answer = JsonDocument.Parse(new Calls(session).Answer(Encoding.UTF8.GetBytes(call), CancellationToken.None)).RootElement;
+
+        Assert.False(answer.GetProperty("ok").GetBoolean());
+        Assert.Contains(answer.GetProperty("kind").GetString(), (string[])["bad_arg", "clr_unsupported"]);
+        Assert.InRange(answer.GetProperty("error").GetString()!.Length, 1, Text.MaxLength);
+    }
+
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Wrong_arguments_are_refused(string variant)
+    {
+        RunningProgram program = programs[variant];
+        using var helper = new Helper(new ProgramMemory(program));
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+
+        foreach ((string op, object args) in ((string, object)[])
+            [("modules", new { runtime = 1 }), ("modules", new { runtime = -2 }), ("modules", new { runtime = "0" }),
+             ("method_at", new { addresses = Enumerable.Repeat("0x1", 1025) }), ("method_at", new { addresses = new[] { "1" } }),
+             ("method_at", new { addresses = new[] { "0x11111111111111111" } }), ("method_at", new { addresses = "0x1" }),
+             ("stack", new { tids = new[] { -1 } }), ("stack", new { max_frames = 1e99 }), ("open", program.LiveArgs())])
+        {
+            JsonElement answer = helper.Call(op, args);
+            Assert.False(answer.GetProperty("ok").GetBoolean(), $"{op} was not refused");
+            Assert.Equal("bad_arg", answer.GetProperty("kind").GetString());
+        }
+        Assert.Empty(helper.Rows("method_at", new { addresses = Array.Empty<string>() }));
+    }
+
+    [Fact]
+    public void Texts_are_cut_and_always_valid()
+    {
+        Row row = new Row().Text("long", new string('a', 5_000_000)).Text("half", "x\uD800y").Text("control", "a\0\u001b[31m\"\\\r\n").Text("none", null);
+
+        JsonElement written = JsonDocument.Parse(Json.Write(row)).RootElement;
+
+        Assert.Equal(Text.MaxLength, written.GetProperty("long").GetString()!.Length);
+        Assert.True(written.GetProperty("truncated").GetBoolean());
+        Assert.Equal("x\uFFFDy", written.GetProperty("half").GetString());
+        Assert.Equal("a\0\u001b[31m\"\\\r\n", written.GetProperty("control").GetString());
+        Assert.Equal(JsonValueKind.Null, written.GetProperty("none").ValueKind);
+        // cut in the middle of a character
+        written = JsonDocument.Parse(Json.Write(new Row().Text("text", new string('a', Text.MaxLength - 1) + "\U0001F600"))).RootElement;
+        Assert.Equal(Text.MaxLength, written.GetProperty("text").GetString()!.Length);
+    }
+
+    [Fact]
+    public void Rows_that_do_not_fit_into_one_answer_are_a_hole()
+    {
+        RemoteReader reader = Readers.Open(new FakeMemory());
+        var rows = new RowList(reader);
+        Row row = new Row().Text("text", new string('\u4e00', Text.MaxLength));
+        int added = 0;
+        while (rows.Add(row))
+            added++;
+
+        Assert.True(added > 1000);
+        Assert.True(rows.IsFull);
+        Assert.Equal((added, 1), (rows.Count, reader.Holes));
+        Assert.InRange(Json.Write(new { rows }).Length, 1, Frames.MaxPayload - 1024);
+        Assert.False(rows.Add(new Row()));
+        Assert.Equal(1, reader.Holes);
+    }
+}
