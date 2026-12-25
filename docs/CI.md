@@ -7,12 +7,52 @@ built or tested in CI.
 It does not run on push or pull requests. Start it by hand from the
 repository's Actions tab (`workflow_dispatch`).
 
-Two jobs, both from `orchestrator/` via `uv`:
+Three jobs. `lint` and `test` run from `orchestrator/` via `uv`; `clrhost`
+also needs the .NET SDK:
 
 | Job | Steps |
 |---|---|
 | `lint` | `uv sync --extra dev` → `uv run ruff check src tests` → `uv run mypy src/pry` |
 | `test` | `uv sync --extra dev` → `uv run pytest -q` |
+| `clrhost` | `build_clrhost.ps1` → `build_clr_fixture.ps1` → `dotnet test` for x64 and x86 → `uv run pytest -q -rs tests/clr` |
+
+## The .NET inspection helper (`clrhost`)
+
+`clr_manage` needs a C# helper ([docs/CLR.md](CLR.md)). `lint` and `test` do
+without it: in `test`, the tests that need the real helper are skipped, and
+a stand-in plays it in the others. The `clrhost` job covers the rest:
+
+- **The build.** `scripts/build_clrhost.ps1` restores in locked mode, so a
+  package that differs from `clrhost/src/packages.lock.json` fails the job.
+  The SDK version is pinned as well, because the SDK decides which .NET
+  runtime is packed into the helper. `clrhost/THIRD-PARTY-NOTICES.md` names
+  that runtime: change both together.
+- **The test programs.** `scripts/build_clr_fixture.ps1` builds eight small
+  .NET programs whose contents are known. It skips what it cannot build and
+  still succeeds, so the job counts them afterwards.
+- **The helper's own tests** (xunit, `clrhost/tests`), once per bitness.
+- **`orchestrator/tests/clr`** with the real helper on the real programs.
+  They fetch Microsoft's debugging DLLs from the symbol server, so they need
+  the internet. `-rs` lists what was skipped: tests that compare with the
+  Windows debugger (`cdb.exe`) skip on a PC without it.
+
+The same by hand, from the repository root, with a .NET 10 SDK:
+
+```powershell
+.\scripts\build_clrhost.ps1
+.\scripts\build_clr_fixture.ps1
+dotnet restore clrhost\tests --locked-mode
+dotnet test clrhost\tests -c Release -r win-x64 --no-restore
+dotnet test clrhost\tests -c Release -r win-x86 --no-restore
+cd orchestrator
+uv run pytest -q -rs tests/clr
+```
+
+Not proven yet: the job has never run on a GitHub runner. The commands were
+run by hand on Windows 11 with .NET Framework 4.8.1. A runner has another
+.NET Framework build, and `clr_manage` cannot inspect one whose debugging
+DLL lacks the signature it asks for (`dac_untrusted` in
+[docs/CLR.md](CLR.md)); the `net48` tests would then fail there.
 
 ## Lint/typecheck baselines
 

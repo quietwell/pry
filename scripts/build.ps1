@@ -1,17 +1,20 @@
 param(
-    [ValidateSet("all", "user", "driver", "orchestrator")]
+    [ValidateSet("all", "user", "driver", "clrhost", "orchestrator")]
     [string]$Target = "all",
     [string]$Configuration = "Release",
+    [string]$Dotnet = "",
     [switch]$SkipVcpkgCheck
 )
 
 # Pry build orchestrator: python stubs -> cmake (comm/exerciser/
-# driver_mapper/agent) -> driver (WDK via cmake) -> orchestrator env sync.
+# driver_mapper/agent) -> driver (WDK via cmake) -> .NET inspection helper
+# (clrhost, .NET 10 SDK) -> orchestrator env sync.
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $presets = Join-Path $root "CMakePresets.json"
 $failures = @()
+$skipped = @()
 
 function Invoke-Step([string]$name, [scriptblock]$body) {
     Write-Host ""
@@ -23,13 +26,30 @@ function Invoke-Step([string]$name, [scriptblock]$body) {
     }
 }
 
+# -Dotnet, else the places where build_clrhost.ps1 looks. Empty when none of
+# them has a .NET 10 SDK.
+function Find-DotnetSdk {
+    $candidates = @($Dotnet)
+    if (-not $Dotnet) {
+        $onPath = Get-Command dotnet.exe -ErrorAction SilentlyContinue
+        $candidates = @((Join-Path $env:USERPROFILE ".pry\toolchains\dotnet-10\dotnet.exe"))
+        if ($onPath) { $candidates += $onPath.Source }
+    }
+    foreach ($path in $candidates) {
+        if ((Test-Path $path) -and ((& $path --list-sdks) -match "^10\.")) { return $path }
+    }
+    return ""
+}
+
 # 1) python stubs (checked in, but regenerate to stay in sync)
-Invoke-Step "proto -> python stubs" {
-    & (Join-Path $PSScriptRoot "gen_proto.ps1")
+if ($Target -ne "clrhost") {
+    Invoke-Step "proto -> python stubs" {
+        & (Join-Path $PSScriptRoot "gen_proto.ps1")
+    }
 }
 
 # 2) vcpkg grpc presence
-if (-not $SkipVcpkgCheck) {
+if (-not $SkipVcpkgCheck -and $Target -ne "clrhost") {
     Invoke-Step "vcpkg grpc check" {
         $env:VCPKG_DOWNLOADS = "C:\vcpkg-downloads"
         if (-not (Test-Path $env:VCPKG_DOWNLOADS)) {
@@ -82,7 +102,31 @@ if ($Target -in @("all", "driver")) {
     }
 }
 
-# 4) orchestrator env
+# 4) .NET inspection helper (clr_manage). The rest of pry works without it, so
+# a missing SDK is an error only when the helper was asked for.
+if ($Target -in @("all", "clrhost")) {
+    $sdk = Find-DotnetSdk
+    if ($sdk) {
+        Invoke-Step "dotnet publish (.NET inspection helper: pry-clrhost.exe, x64 and x86)" {
+            try {
+                & (Join-Path $PSScriptRoot "build_clrhost.ps1") -Dotnet $sdk -Configuration $Configuration
+            } catch {
+                Write-Host "    $_" -ForegroundColor Red
+                $global:LASTEXITCODE = 1
+            }
+        }
+    } else {
+        Write-Host ""
+        Write-Host "==> .NET inspection helper (pry-clrhost.exe): NOT BUILT, no .NET 10 SDK found" -ForegroundColor Yellow
+        Write-Host "    Without it clr_manage answers 'clr_helper_missing'; everything else works." -ForegroundColor Yellow
+        Write-Host "    Install the SDK (docs\CLR.md) or pass -Dotnet <path to dotnet.exe>, then run:" -ForegroundColor Yellow
+        Write-Host "    .\scripts\build.ps1 -Target clrhost" -ForegroundColor Yellow
+        if ($Target -eq "clrhost") { $failures += "no .NET 10 SDK for the .NET inspection helper" }
+        else { $skipped += ".NET inspection helper (no .NET 10 SDK)" }
+    }
+}
+
+# 5) orchestrator env
 if ($Target -in @("all", "orchestrator")) {
     Invoke-Step "uv sync (orchestrator)" {
         Push-Location (Join-Path $root "orchestrator")
@@ -102,7 +146,9 @@ if ($failures.Count) {
     exit 1
 }
 Write-Host "BUILD OK" -ForegroundColor Green
+if ($skipped.Count) { Write-Host "  NOT BUILT: $($skipped -join ', ')" -ForegroundColor Yellow }
 Write-Host "  build\tools\Release\drv_exerciser.exe   (driver IOCTL gate - run on the target first)"
 Write-Host "  build\driver_mapper\Release\driver_mapper.exe  (manual-map loader - needs driver_helper.sys beside it)"
 Write-Host "  build\agent\Release\pry_agent.exe"
 Write-Host "  build\driver\Release\pry_driver.sys  (test-signed only; TESTSIGNING ON on target)"
+Write-Host "  build\clrhost\win-x64, win-x86\pry-clrhost.exe  (clr_manage; runs on this PC, not on the target)"

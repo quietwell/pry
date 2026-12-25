@@ -34,6 +34,7 @@
 - **Process tracing** — Procmon-style tracing of a lab VM: process, thread, image, file, registry and handle events with bounded, redacted queries, plus an experimental, build-pinned syscall tier (see [docs/TRACE.md](docs/TRACE.md)).
 - **User- and kernel-mode debugging** — DbgEng sessions with software and hardware breakpoints, registers, stepping and stack walks, plus kernel structure, pool and IDT reads.
 - **Static and dynamic analysis** — headless IDA and Ghidra sessions, PE and driver analysis without IDA, CPU emulation, and a reconstruct-and-verify loop that compiles a C reconstruction of a function and checks it against the original.
+- **.NET inspection** — the .NET side of a running process or a process dump: loaded assemblies, the method behind an address, managed threads and stacks, objects by type, with nothing installed on the target (see [docs/CLR.md](docs/CLR.md)).
 - **Crash-safe lab workflow** — a wedge-to-bugcheck watchdog, post-crash forensics with minidump triage, periodic pre-crash memory snapshots, and helpers for lab boxes that reboot or change address.
 - **Shared findings** — a findings ledger and knowledge base shared across assistants, with report generation.
 - **Guard rails** — allowlisted targets, a bearer-token agent link, per-machine trust levels and config-gated destructive actions.
@@ -54,6 +55,7 @@ Agent on the target (pry_agent.exe, C++20, service or console)
    └── Exec      processes, one-shot and persistent shells
 Driver-free user-mode agent (pry_umagent.exe) — second view for parity checks
 IDA / Ghidra bridges — headless sessions proxied through ida_manage / ghidra_manage
+.NET helper (pry-clrhost.exe, C#, on the orchestrator's PC) — reads .NET programs for clr_manage
 Findings — SQLite ledger and report generator; dashboard — web UI with a live feed
 ```
 
@@ -62,7 +64,7 @@ Findings — SQLite ledger and report generator; dashboard — web UI with a liv
 - **Target:** a Windows 10 or 11 x64 lab VM — snapshot it first. The service-loaded driver needs administrator rights and `bcdedit /set TESTSIGNING ON` plus a reboot. The optional `manual_map` route uses `driver_mapper.exe` and needs HVCI/VBS off, an operator-supplied helper, and a PDB matching the target's running ntoskrnl; mapped images stay resident until reboot. See [`driver_mapper/README.md`](driver_mapper/README.md).
 - **Build host:** Windows 10/11 x64 with Visual Studio 2022 or newer (C++ tools), CMake 3.28 or newer, the Windows Driver Kit for the driver, and [vcpkg](https://vcpkg.io) for gRPC (`grpc:x64-windows-static-release`) and SQLite (`sqlite3:x64-windows-static-release`, used by the proc_trace store). If `VCPKG_ROOT` is on an exFAT volume, point `VCPKG_DOWNLOADS` at an NTFS path — tool extraction fails on exFAT.
 - **Orchestrator host** (may be the build host): [uv](https://docs.astral.sh/uv/) — it provisions Python 3.12 and the orchestrator environment.
-- **Optional:** IDA Pro 8.3+ with an activated idalib for `ida_manage`; a Ghidra install, a JDK and pyghidra for `ghidra_manage`.
+- **Optional:** IDA Pro 8.3+ with an activated idalib for `ida_manage`; a Ghidra install, a JDK and pyghidra for `ghidra_manage`; the .NET 10 SDK on the build host for the helper of `clr_manage` (see [docs/CLR.md](docs/CLR.md#build-the-helper)).
 - An MCP client (Claude Desktop, Claude Code, or any other MCP-compatible client).
 
 ## Installation
@@ -70,7 +72,8 @@ Findings — SQLite ledger and report generator; dashboard — web UI with a liv
 Build from source — there are no packaged releases.
 
 ```powershell
-# 1. Build everything: protobuf stubs, driver, agent, umagent, tools and the orchestrator environment
+# 1. Build everything: protobuf stubs, driver, agent, umagent, tools, the .NET helper (skipped without the .NET 10 SDK)
+#    and the orchestrator environment
 .\scripts\build.ps1                       # -Target user builds user-mode only (no WDK needed)
 
 # 2. Deploy to the lab VM: enables test-signing, copies the binaries, installs the agent service
@@ -264,6 +267,7 @@ Settings live in a YAML file passed with `--config` (start from [`configs/exampl
 | `dashboard.enabled`, `.bind`, `.port` | `true`, `127.0.0.1`, `8766` | Web dashboard |
 | `artifacts.dir`, `artifacts.findings_db` | `artifacts`, `artifacts/findings.db` | Artifact store and shared knowledge-base database |
 | `ida.*`, `ghidra.*` | IDA on, Ghidra off | Analysis engines (install paths, timeouts, backend interpreters) |
+| `clr.*` | on, helper in `build/clrhost` | `clr_manage`: where its helper is, how many run at a time, and a debugging DLL to try first; see [docs/CLR.md](docs/CLR.md#configuration) |
 | `watchdog.auto_arm`, `snapshots` | off | Re-arm the wedge watchdog after driver load and reboot; periodic capture of chosen memory ranges |
 | `PRY_ARTIFACTS_DIR` | — | Environment override for the artifact store root |
 | `scratchpad.dir`, `.keep_hours`, `.max_mb` | `scratchpad`, `48`, `1024` | pry's own temporary files (scripts sent with `run_script`, IDA and Ghidra helper logs), deleted when unused for that long or when the folder gets too big |
@@ -281,7 +285,7 @@ pry runs with the privileges of the process that starts it, and the assistant ca
 - Targets are allowlist-gated by `security.authorized_targets`; a connection outside it is refused before any packet leaves the orchestrator.
 - The MCP endpoint and dashboard bind to `127.0.0.1` by default, and the agent link is bearer-token authenticated.
 - Review tool calls before approving them — most MCP clients show each call for confirmation.
-- pry writes to `artifacts/` (artifact store, findings database, spills, trace exports and payloads under `artifacts/trace/`), `reports/` and its log file; the driver keeps an operation log on the target.
+- pry writes to `artifacts/` (artifact store, findings database, spills, trace exports and payloads under `artifacts/trace/`, Microsoft's .NET debugging DLLs under `artifacts/clr/`), `reports/` and its log file; the driver keeps an operation log on the target.
 - The driver uses its own IOCTL range, `METHOD_BUFFERED` control with `OUT_DIRECT` / `IN_DIRECT` bulk transfers, pool tag `PryD`, `ExAllocatePool2`, `__try/__except` around every dereference and explicit IRQL checks. Its device is `\\.\PryDrv`, reachable by administrators and SYSTEM only. The kernel ABI is revision-checked at ping, so agent and driver must match.
 - `tools\drv_exerciser.exe` exercises every IOCTL independently, and `scripts\verify_roundtrip.ps1` runs the full matrix on the target; no gRPC verb is wired to an unexercised IOCTL.
 - Kernel `.text` int3 breakpoints are PatchGuard-unsafe, so kernel breakpoints default to DR0–3 and context operations; int3-in-kernel is for PG-defanged, test-signed lab VMs only. HVCI/VBS block some physical writes, and the agent reports their state at connect.
@@ -311,14 +315,15 @@ agent/          pry_agent.exe — gRPC agent for the target (kernel-backed view)
 umagent/        pry_umagent.exe — driver-free user-mode agent
 tools/          drv_exerciser.exe — one subcommand per IOCTL (the safety gate)
 driver_mapper/  driver_mapper.exe — standalone manual-map loader for pry_driver.sys
+clrhost/        pry-clrhost.exe — .NET inspection helper for clr_manage (C#, ClrMD), its tests and test programs
 orchestrator/   Python 3.12: MCP server, agent client, IDA/Ghidra bridges, findings, dashboard
 plugins/        built-in analysis plugins (a local scripts_user/ overlay shadows them)
 scripts/        build, deploy, install, smoke and verification scripts
 configs/        example configuration and per-client MCP snippets
-docs/           design notes: SDK, debugger MCP, memory scanner, reconstruct-and-verify, ...
+docs/           design notes: SDK, debugger MCP, memory scanner, reconstruct-and-verify, .NET inspection, ...
 assets/         brand assets: logos, banner, icons
 ```
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Third-party components keep their own licenses (Capstone BSD-3, Keystone/Unicorn GPLv2, Speakeasy Apache-2.0); the optional `codegen` extra installs Keystone and Unicorn separately and they are not vendored here.
+MIT — see [LICENSE](LICENSE). Third-party components keep their own licenses (Capstone BSD-3, Keystone/Unicorn GPLv2, Speakeasy Apache-2.0); the optional `codegen` extra installs Keystone and Unicorn separately and they are not vendored here. What the built .NET helper contains is listed in [clrhost/THIRD-PARTY-NOTICES.md](clrhost/THIRD-PARTY-NOTICES.md).
