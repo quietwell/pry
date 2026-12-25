@@ -28,6 +28,8 @@ _BIN_ACTIONS = [
     # function extents from the exception directory (.pdata) and a
     # padding-only code-cave scan with a purity percentage.
     "functions", "caves",
+    # .NET header, metadata tables, app host and single-file detection
+    "dotnet",
     "sec", "strings", "iocs", "entropy", "scan", "pattern_scan", "caps",
     "funcs", "disasm_func", "xrefs", "paths", "callgraph", "cfg",
     "irp_surface", "ioctl_surface", "audit", "diff", "pseudo",
@@ -45,12 +47,21 @@ _ANALYSIS_COVERAGE_ACTIONS = frozenset({
     "ioctl_surface",
 })
 
+# Native code recovery run on an IL-only image decodes IL as machine code.
+_NATIVE_CODE_ACTIONS = frozenset({
+    "funcs", "disasm_func", "xrefs", "paths", "callgraph", "cfg", "pseudo"})
+_IL_ONLY = ("this is an IL-only .NET image: its methods are IL, which native "
+            "code recovery does not apply to, so these results do not describe "
+            "the program; bin_manage(action='dotnet', category='methods') "
+            "lists its methods")
+
 _BIN_ACTION_HELP = {
     "actions": {"one_liner": "this list — per-verb help",
                 "key_args": "none",
                 "example": "bin_manage(action='actions')"},
     "info": {"one_liner": "PE headers — timestamps, cert table, Rich "
-                          "header, debug dir",
+                          "header, debug dir; managed = the .NET summary, "
+                          "or null",
              "key_args": "path | sha256 | module+pid",
              "example": "bin_manage(action='info', sha256='...')"},
     "sections": {"one_liner": "section table + per-section entropy",
@@ -64,6 +75,18 @@ _BIN_ACTION_HELP = {
                   "key_args": "path | sha256 | module+pid, gaps",
                   "example": "bin_manage(action='functions', "
                              "module='ntdll.dll', pid=4812)"},
+    "dotnet": {"one_liner": ".NET metadata, read without running anything. "
+                            "category= summary (default: il | mixed | "
+                            "readytorun | ngen | apphost | single_file | "
+                            "nativeaot | none, identity, target framework, "
+                            "counts), assemblies (itself and its references; "
+                            "the bundled files of a single-file app), types, "
+                            "methods (with signatures), pinvoke, resources, "
+                            "strings (literals in the code)",
+               "key_args": "path | sha256 | module+pid, category, filter, "
+                           "limit, offset",
+               "example": "bin_manage(action='dotnet', sha256='...', "
+                          "category='types', filter='Form')"},
     "caves": {"one_liner": "code caves — runs of PURE padding in "
                            "executable sections, each row carrying its "
                            "purity percentage, aligned usable sub-range "
@@ -257,10 +280,12 @@ _BIN_ADDR_KEYS = frozenset({
     # pattern_scan hit rows: the buffer offset a hit sits at (file offset
     # for a file-layout source) and the pattern byte that killed a miss.
     "file_offset", "expected_byte",
+    # dotnet: where a single-file app's bundle starts in the file
+    "bundle_header_offset",
 })
 _BIN_SIZE_KEYS = frozenset({
     "driver_size", "size_of_image", "overlay_size", "cert_size",
-    "raw_size", "vsize",
+    "raw_size", "vsize", "compressed_size",
 })
 
 
@@ -330,7 +355,7 @@ def register(mcp, ctx: Context) -> None:
                          include_section_slack: bool = False,
                          job_id: str = "") -> str:
         """Static binary analysis of artifacts and live module images —
-        PE parse (info/imports/sec/caps), byte surface
+        PE parse (info/imports/sec/caps), .NET metadata (dotnet), byte surface
         (strings/iocs/entropy/scan), code engine (funcs/cfg/xrefs/paths/
         callgraph), driver IRP+IOCTL surfaces, audit/diff/pseudo, ROP
         gadget scan + Unicorn validation. Source via sha256=, path=
@@ -425,12 +450,12 @@ def register(mcp, ctx: Context) -> None:
                     salvage=salvage)
                 if fast is not None:
                     fast["origin"] = origin
-                    return _jh(fast)
+                    return _note_il_only(action, img, _jh(fast))
                 gated = _be.maybe_start_job(
                     action, data, img, img_base, budget, origin,
                     current_client_id(), refresh=refresh, sha=engine_sha)
                 if gated is not None:
-                    return _jh(gated)
+                    return _note_il_only(action, img, _jh(gated))
 
             # Off the event loop: the engine actions (funcs/xrefs/cfg/
             # audit/gadgets/…) run a synchronous recursive-descent decode
@@ -438,7 +463,7 @@ def register(mcp, ctx: Context) -> None:
             # stalls every other MCP request and reads as a dead server.
             # Everything under _dispatch_bin is sync + touches only
             # ctx.cfg, so to_thread is safe.
-            return await asyncio.to_thread(
+            out = await asyncio.to_thread(
                 _dispatch_bin, ctx, _an, action, data, img, img_base,
                                  min_len=min_len, buckets=buckets,
                                  pattern=pattern,
@@ -474,6 +499,7 @@ def register(mcp, ctx: Context) -> None:
                                  live_module=str(module or ""),
                                  data_sha=data_sha,
                                  engine_sha=engine_sha)
+            return _note_il_only(action, img, out)
 
         return await _guard(ctx, "bin_manage", action, args, run)
 
@@ -1022,7 +1048,12 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
                    global_cap=ctx.cfg.mcp_max_items())
 
     if action == "info":
-        return _jh(_info(img))
+        from . import bin_engine
+        return _jh(bin_engine.label_partial(
+            _info(img), salvage=_section_holes(img, salvage)))
+    if action == "dotnet":
+        return _jh(_dotnet(img, category, list_kw,
+                           _section_holes(img, salvage)))
     if action == "sections":
         rows = []
         for s in img.sections:
@@ -1368,7 +1399,126 @@ def _info(img) -> dict:
         "pdata_functions": len(img.pdata),
         "reloc_blocks": img.reloc_blocks,
         "load_config": bool(img.load_config),
+        "managed": _managed(img),
     }
+
+
+def _managed(img) -> dict | None:
+    """The .NET summary for ``info``; None when the image is not .NET. One
+    that cannot be read says so: that is not the same as "not .NET"."""
+    from ...analysis import dotnet as _net
+    try:
+        net = _net.parse(img)
+        if net is None:
+            return None
+        out = net.summary()
+    except _net.PeError as exc:
+        return {"problem": str(exc)}
+    return {**out, **{key: found for key, found in (
+        ("problems", net.problems), ("notes", net.notes)) if found}}
+
+
+def _section_holes(img, salvage: dict | None) -> dict | None:
+    """*salvage* without the holes between sections. .NET images align their
+    sections to 8 KB, so in a process the page behind a short section was
+    never there, and a read that misses it has missed nothing."""
+    holes = [h for h in (salvage or {}).get("holes") or ()
+             if any(s.va < h["offset"] + h["size"]
+                    and h["offset"] < s.va + max(s.vsize, 1)
+                    for s in img.sections)]
+    return {**salvage, "holes": holes,
+            "bytes_missing": sum(h["size"] for h in holes)} if holes else None
+
+
+#: category= on an image that holds no metadata of its own -> why the list is
+#: empty, and whether that means there is nothing.
+_NO_METADATA = {
+    "none": ("this image has no .NET header", True),
+    "apphost": ("this is only the native launcher of a .NET app: the code is "
+                "in the .dll it starts, usually beside it with the same name",
+                True),
+    "single_file": ("this is a single-file .NET app: its code is in the "
+                    "bundled assemblies, which this call did not open; "
+                    "category='assemblies' on the file lists them", False),
+    "nativeaot": ("NativeAOT compiled this .NET program to machine code and "
+                  "left no metadata tables; use funcs, xrefs and pseudo",
+                  False),
+    "readytorun": ("this is a composite ReadyToRun image: the metadata is in "
+                   "the assemblies it was built from", False),
+}
+
+
+def _dotnet(img, category: str, list_kw: dict, salvage: dict | None) -> dict:
+    """bin_manage(action='dotnet'): the summary, or one listing. *salvage*
+    names the parts of the image a live read could not get."""
+    from ...analysis import dotnet as _net
+    from .._envelope.ops import warn
+    from . import bin_engine
+    category = str(category or "summary").strip().lower()
+    if category not in _net.CATEGORIES:
+        return {"ok": False, "kind": "bad_arg",
+                "error": f"dotnet: unknown category={category!r}",
+                "hint": "category= " + " | ".join(_net.CATEGORIES)}
+    cut: list[tuple[str, str]] = []
+    try:
+        net = _net.parse(img)
+        kind = net.kind if net else "none"
+        if category == "summary":
+            out = net.summary() if net else {"kind": kind}
+            if net and net.problems:
+                cut.append(("bad_metadata", "not read: "
+                            + "; ".join(net.problems)))
+        else:
+            found = net.listing(category) if net else _net.Listing([], 0)
+            out = _list_envelope(
+                found.rows, kind="dotnet", **list_kw,
+                extras={"category": category, "image_kind": kind})
+            if found.truncated:
+                cut.append(("row_cap", f"only the first {len(found.rows)} of "
+                            f"{found.total} rows are listed and searched by "
+                            "filter="))
+            if found.bad_rows:
+                cut.append(("bad_metadata", f"{found.bad_rows} row(s) are "
+                            "damaged or incomplete; `problem` says why"))
+            if not found.rows and (net is None or net.meta is None):
+                why, nothing_there = _NO_METADATA[kind]
+                if nothing_there:
+                    warn(out, why)
+                else:
+                    cut.append(("no_metadata", why))
+        for note in net.notes if net else ():
+            warn(out, note)
+    except _net.PeError as exc:
+        return {"ok": False, "kind": "pe_parse",
+                "error": f"dotnet: {exc}",
+                "hint": exc.hint or (
+                    "parts of the module could not be read from the process: "
+                    "run this on the file" if salvage else
+                    "the .NET metadata is damaged, or was changed so that "
+                    "tools cannot read it; strings, sections and entropy "
+                    "still work"),
+                **({"salvage": salvage} if salvage else {})}
+    out = bin_engine.label_partial(out, salvage=salvage, also=cut)
+    out.setdefault("coverage",
+                   _coverage.coverage("static-analysis", "complete"))
+    if salvage and kind == "none":
+        # the marker of an app host may be in the part that was not read
+        out["coverage"]["status"] = "unknown"
+    return out
+
+
+def _note_il_only(action: str, img, answer: str) -> str:
+    """Say on a native code answer that the image has no native code."""
+    from ...analysis import dotnet as _net
+    if action not in _NATIVE_CODE_ACTIONS or img is None \
+            or not _net.is_il_only(img):
+        return answer
+    out = json.loads(answer)
+    if out.get("ok") is False:
+        out["hint"] = "; ".join(filter(None, (out.get("hint"), _IL_ONLY)))
+    else:
+        out["warnings"] = [*(out.get("warnings") or []), _IL_ONLY]
+    return _j(out)
 
 
 def _module_hint(img) -> str:
