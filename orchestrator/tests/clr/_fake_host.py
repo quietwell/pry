@@ -15,8 +15,14 @@ Options:
     open            fields that replace those of the RESULT of ``open``
     open_reads      spans that ``open`` reads first
     slow_open       seconds it takes
-    needs_dac       the runtimes want a DLL that begins with GOOD_DAC
+    needs_dac       the runtimes want a DLL that begins with GOOD_DAC. It is
+                    looked for as the real helper does it: in the path, then in
+                    the first ``reach`` (1000) folders of the cache. With a text,
+                    that has to follow; "{base}" in it is the base of the runtime
     dies_with_dac   it exits when it is given one
+    gaps            {op: {reason: count}}, instead of what was refused
+    is_old          its RESULTs have no gaps
+    x64, x86        {option: value}, for the helper of this bitness only
     results         {op: data}, for every op not built in below
     errors          {op: [kind, error, hint]}
     immortal        it stays when its stdin is closed
@@ -27,6 +33,7 @@ import hashlib
 import json
 import os
 import queue
+import shutil
 import struct
 import sys
 import threading
@@ -71,6 +78,10 @@ def configure(folder: Path, **options) -> None:
 def install(monkeypatch, tmp_path: Path, **options) -> Path:
     from pry.clr import host
     monkeypatch.setattr(host, "_command", command)
+    temp = tmp_path / "temp"
+    temp.mkdir(exist_ok=True)
+    for name in ("TEMP", "TMP"):          # so that what is left there is from these helpers
+        monkeypatch.setenv(name, str(temp))
     return make_folder(tmp_path, **options)
 
 
@@ -83,22 +94,44 @@ def calls(folder: Path, op: str = "") -> list[dict]:
     return [row for row in rows if op in ("", row["op"])]
 
 
-def pids(folder: Path) -> list[int]:
+class Pid(int):
+    """A process that ran at the time ``seen``. Windows soon uses a pid again."""
+
+    seen = float("inf")
+
+
+def pids(folder: Path) -> list[Pid]:
     """The helpers that ran, oldest first."""
-    log = folder / "started.txt"
-    return [int(line) for line in log.read_text().split()] if log.exists() else []
+    log, found = folder / "started.txt", []
+    for line in log.read_text().splitlines() if log.exists() else ():
+        number, seen = line.split()
+        found.append(Pid(number))
+        found[-1].seen = float(seen)
+    return found
+
+
+def temp_folders(folder: Path) -> list[Path]:
+    """What these helpers have in the folder for temporary files."""
+    left = Path(os.environ["TEMP"]).glob("pry-clrhost-*")
+    return [path for path in left if int(path.name.split("-")[2]) in pids(folder)]
 
 
 def is_running(pid: int) -> bool:
+    """Whether the process runs; of a :class:`Pid`, this process and no later one."""
     import ctypes
     k = ctypes.WinDLL("kernel32")
     k.OpenProcess.restype = ctypes.c_void_p
     k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     k.CloseHandle.argtypes = [ctypes.c_void_p]
-    handle = k.OpenProcess(0x00100000, False, pid)        # SYNCHRONIZE
+    k.GetProcessTimes.argtypes = [ctypes.c_void_p] * 5
+    handle = k.OpenProcess(0x00101000, False, pid)        # SYNCHRONIZE, QUERY_LIMITED
     if not handle:
         return False
     try:
+        times = (ctypes.c_uint64 * 4)()
+        k.GetProcessTimes(handle, *(ctypes.byref(times, 8 * n) for n in range(4)))
+        if times[0] / 1e7 - 11644473600 > getattr(pid, "seen", float("inf")):
+            return False
         return k.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT
     finally:
         k.CloseHandle(handle)
@@ -119,12 +152,14 @@ class Helper:
         self.folder = Path(exe).parents[1]
         self.arch = "x86" if Path(exe).parent.name == "win-x86" else "x64"
         self.options = json.loads((self.folder / "options.json").read_text("utf-8"))
+        self.options.update(self.options.get(self.arch, {}))
         self.stdin, self.stdout = sys.stdin.buffer, sys.stdout.buffer
         self.calls: queue.Queue = queue.Queue()
         self.data: queue.Queue = queue.Queue()
         self.cancelled = 0        # id of the call that was
         self.call_id = 0
         self.read_id = 1000
+        self.temp = Path(os.environ["TMP"], f"pry-clrhost-{os.getpid()}-fake")
         self.stop = 0             # status of the first read that was cut off
         self.holes = 0
 
@@ -142,6 +177,7 @@ class Helper:
         if len(data) != size:     # pry is gone, or wants us to go
             if self.options.get("immortal"):
                 time.sleep(1e6)
+            shutil.rmtree(self.temp, ignore_errors=True)
             os._exit(0)
         return data
 
@@ -205,6 +241,13 @@ class Helper:
                 result = {"ok": True, "data": data, "stop": stop, "holes": self.holes}
                 if op == "open":
                     result.update(self.options.get("open", {}))
+                gaps = self.options.get("gaps", {}).get(op)
+                if gaps is None:
+                    gaps = {"refused": result["holes"]} if result["holes"] else {}
+                else:
+                    result["holes"] = sum(gaps.values())
+                if not self.options.get("is_old"):
+                    result.setdefault("gaps", gaps)
             self.send(2, self.call_id, json.dumps(result).encode())
 
     def canned(self, args: dict) -> dict:
@@ -222,13 +265,29 @@ class Helper:
             if path and self.options.get("dies_with_dac"):
                 os._exit(5)
             for row in runtimes:
-                row["status"], row["dac"] = "dac_missing", {
-                    "name": row["dac"]["name"], "origin": "", "sha256": ""}
-                if path:
-                    data = Path(path).read_bytes()
-                    row["status"] = "ready" if data.startswith(GOOD_DAC) else "dac_untrusted"
-                    row["dac"].update(origin="config", sha256=hashlib.sha256(data).hexdigest())
+                self.find_dac(row, good if isinstance(good, str) else "",
+                              *([(Path(path), "config")] if path else []),
+                              *((file, "cache") for place in
+                                sorted(Path(args["dac"]["cache_dir"]).iterdir())[:self.options.get("reach", 1000)]
+                                if len(place.name) == 64 for file in place.iterdir()))
         return {"runtimes": runtimes}
+
+    def find_dac(self, row: dict, tail: str, *places: tuple[Path, str]) -> None:
+        row["status"], reasons = "dac_missing", []
+        row["dac"] = {"name": row["dac"]["name"], "origin": "", "sha256": ""}
+        for path, origin in places:
+            data = path.read_bytes()
+            if not data.startswith(GOOD_DAC):
+                row["status"] = "dac_untrusted"
+                reasons.append(f"{path.name} ({origin}) is not signed by Microsoft")
+            elif tail and not data[len(GOOD_DAC):].startswith(
+                    tail.format(base=row["base"]).encode()):
+                reasons.append(f"{path.name} ({origin}) is for another runtime")
+            else:
+                row["status"], row["reason"] = "ready", None
+                row["dac"].update(origin=origin, sha256=hashlib.sha256(data).hexdigest())
+                return
+        row["reason"] = "; ".join([*reasons, "downloads are off"])
 
     def op_refresh(self, args: dict) -> dict:
         return {}
@@ -331,8 +390,10 @@ def main() -> None:
             msvcrt.setmode(stream.fileno(), os.O_BINARY)
     helper = Helper(sys.argv[1])
     with open(helper.folder / "started.txt", "a") as log:
-        log.write(f"{os.getpid()}\n")
+        log.write(f"{os.getpid()} {time.time()}\n")
     _greet(helper)
+    helper.temp.mkdir()
+    (helper.temp / "empty.dll").write_bytes(b"MZ")
     threading.Thread(target=helper.serve, daemon=True).start()
     helper.listen()
 

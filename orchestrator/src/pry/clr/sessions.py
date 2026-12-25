@@ -10,13 +10,16 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from typing import Any, NamedTuple
+from typing import Any, BinaryIO, NamedTuple
 
 from ..config import PryConfig, _project_root
+from ..agent_client._errors import AgentRpcError
 from ..heap.reader import MAX_BYTES
+from ..minidump.mdmp import _read_mdmp_string
 from . import dac
-from .errors import ClrError
-from .host import KERNEL_HINT, ClrHost, cut_short, forget, unsure
+from .errors import ClrError, quoted
+from .host import (KERNEL_HINT, REFUSED, REPORT_HINT, ClrHost, cut_short, detached, set_gaps,
+                   unsure)
 from .memory import MemoryService
 
 # Of the time a call has left: reads end first, so that the helper can still
@@ -27,7 +30,12 @@ _CHECKING = 0.8           # for the second look at the threads
 
 _RUNTIMES = ("clr.dll", "coreclr.dll")
 
-_MAX_STREAMS = 4096       # of a dump
+# of a dump
+_MODULES, _SYSTEM_INFO = 4, 7           # streams
+_MODULE_SIZE = 108
+_MAX_STREAMS = 4096
+_MAX_MODULES = 20_000
+_NO_MODULES = "it has no list of modules"
 _ARCH_OF_DUMP = {0: "x86", 9: "x64"}
 
 
@@ -41,6 +49,7 @@ class _Settings:
     allow_download: bool
     servers: list[str]
     dac_cache: Path
+    dac_room: Path        # for copies of the target that nobody has checked
 
     @classmethod
     def of(cls, cfg: PryConfig, artifacts_dir: Path) -> _Settings:
@@ -54,7 +63,13 @@ class _Settings:
             dac_path=str(_project_root() / dac_path) if dac_path else "",
             allow_download=cfg.symbols.allow_download,
             servers=list(cfg.symbols.servers),
-            dac_cache=artifacts_dir.absolute() / "clr" / "dac")
+            dac_cache=artifacts_dir.absolute() / "clr" / "dac",
+            dac_room=artifacts_dir.absolute() / "clr" / "incoming")
+
+
+class _Bounds(NamedTuple):
+    end: float
+    max_bytes: int
 
 
 class _Module(NamedTuple):
@@ -100,13 +115,15 @@ class ClrSession:
         self._settings = settings
         self._on_idle = on_idle
         self._host: ClrHost | None = None
-        self._starting: asyncio.Task[None] | None = None
+        self._opening: asyncio.Task[None] | None = None
         self._loaded: set[tuple[int, str]] = set()    # the runtimes' modules at the open
-        self._refused: set[tuple[Any, Any]] = set()   # runtimes whose own DAC is untrusted
+        # runtimes of which the target's own DLL was tried and refused, and why
+        self._refused: dict[tuple[Any, Any], str] = {}
 
     async def call(self, op: str, args: dict[str, Any], *, timeout_s: float,
                    threads: bool = False, max_bytes: int = MAX_BYTES) -> dict[str, Any]:
         """The RESULT of ``op`` on the target as it is now; ClrError when refused.
+        Its ``gaps`` count what is missing by reason, and ``holes`` is their sum.
 
         ``runtime`` in ``args`` is an index into :attr:`runtimes` as they are now.
         A runtime that came or went since makes the helper open the target again;
@@ -140,9 +157,11 @@ class ClrSession:
                 if threads:
                     _mark_stable(result, before, await self._threads_again(end))
                 # what stays missing for good is counted in both
-                result["holes"] = max(result["holes"], fresh["holes"])
-                if not complete:
-                    result["holes"] += 1
+                gaps = {reason: max(result["gaps"].get(reason, 0), fresh["gaps"].get(reason, 0))
+                        for reason in result["gaps"] | fresh["gaps"]}
+                if not complete:             # threads without registers, as good as refused
+                    gaps[REFUSED] = gaps.get(REFUSED, 0) + 1
+                set_gaps(result, gaps)
                 return result
 
     # ------------------------------------------------- for ClrSessions only ----
@@ -165,6 +184,7 @@ class ClrSession:
         """Have a helper that has the target open, with the runtimes it has now.
         Needs the lock; returns the modules of a process. ``retry``: open it again
         if the last time left something out that may be there now."""
+        await self._opening_is_over()
         if self.closed:
             raise _closed()
         usable = self._host is not None and bool(self.opened) and await self._host.settled()
@@ -173,24 +193,34 @@ class ClrSession:
         if usable and not (retry and self._is_provisional()) \
                 and _runtime_modules(modules, self.runtimes) == self._loaded:
             return modules
+        if self.closed:
+            raise _closed()
         self.opened = {}
-        await self._open(modules, end, max_bytes)
+        opening = self._opening = detached(self._open(modules, end, max_bytes))
+        try:
+            await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if opening.cancelled() and caller is not None and not caller.cancelling():
+                raise _closed() from None         # by close(), not by our caller
+            if not opening.cancelling():
+                opening.cancel()
+            raise
         return modules
 
     async def close(self, *, patient: bool = False) -> None:
         """End the helper, and with it a call in hand; no other will start.
-        ``patient``: let a cancelled call finish first."""
+        ``patient``: let a cancelled call finish first. Only for a task of its own:
+        what a cancellation leaves out here, nobody does."""
         self.closed = True
         if self.timer is not None:
             self.timer.cancel()
-        if self._starting is not None:
-            self._starting.cancel()
-            await asyncio.wait({self._starting})
-        if self._host is not None:
-            try:
-                if patient:
-                    await self._host.settled()
-            finally:
+        try:
+            await self._opening_is_over(cancel=True)
+            if patient and self._host is not None:
+                await self._host.settled()
+        finally:
+            if self._host is not None:
                 await self._host.close()
 
     # -------------------------------------------------------------- opening ----
@@ -213,106 +243,170 @@ class ClrSession:
         found = [row for row in now if row.get("base") == old.get("base")] \
             or [row for row in now if row.get("base") not in known]
         if len(found) != 1:
-            raise ClrError("module_not_found", f"the .NET runtime {name} at {old.get('base')} "
-                           "is no longer loaded", "action='runtimes' lists those that are")
+            raise ClrError("module_not_found", f"the .NET runtime {quoted(name)} at "
+                           f"{hex(_int(old.get('base')))} is no longer loaded", "action='runtimes' lists those that are")
         return {**args, "runtime": found[0].get("index")}
 
+    async def _opening_is_over(self, *, cancel: bool = False) -> None:
+        """Wait for an open that its caller left: it still has to clean up."""
+        opening = self._opening
+        if opening is None or opening.done():
+            return
+        if cancel and not opening.cancelling():      # twice would cut the cleaning short
+            opening.cancel()
+        await asyncio.wait({opening})
+
     async def _open(self, modules: list[_Module], end: float, max_bytes: int) -> None:
-        what = f"pid {self.pid}" if self.path is None else self.path.name
-        copies: list[dac.Copy] = []
+        """Find the runtimes, in a new helper. It runs in a task of its own, which
+        is cancelled once at most, so each ``finally`` in it gets to its end."""
+        cfg = self._settings
+        await asyncio.to_thread(dac.tidy, cfg.dac_cache, cfg.dac_room)
+        bounds = _Bounds(end, max_bytes)
         if self.path is not None:
-            arch = await asyncio.to_thread(_dump_arch, self.path)
-            target: dict[str, Any] = {"source": "dump", "path": str(self.path)}
-            result = await self._open_with(arch, target, self._settings.dac_path, end, max_bytes)
+            what, hint = quoted(self.path.name), "the dump lacks memory: take a full one"
+            arch, doubt = await asyncio.to_thread(_look_into, self.path)
+            result = await self._open_with(arch, modules, bounds)
         else:
-            arch = "x86" if _is_wow64(modules) else "x64"
-            target = {"source": "live", "pid": self.pid, "arch": arch,
-                      "modules": _for_helper(modules), "threads": []}
-            result = await self._open_with(arch, target, self._settings.dac_path, end, max_bytes)
-            copies = await self._dacs_from_target(modules, result)
-            if copies:
-                try:
-                    result = await self._open_with(arch, target, str(copies[0].path),
-                                                   end, max_bytes)
-                except BaseException:
-                    for copy in copies:
-                        copy.discard()
-                    raise
-                self._refused |= {_which(row) for row in result["data"]["runtimes"]
-                                  if row.get("status") == "dac_untrusted"}
+            what, hint = f"pid {self.pid}", KERNEL_HINT
+            doubt = _doubt([(module.base, module.name) for module in modules])
+            arch, result = await self._open_as(modules, bounds)
+            result = await self._open_with_own_dacs(arch, modules, result, bounds)
         runtimes = result["data"]["runtimes"]
-        for copy in copies:
-            if not _claim(copy, runtimes):
-                await asyncio.to_thread(copy.discard)
+        if runtimes and doubt not in ("", _NO_MODULES) and not result["holes"]:
+            set_gaps(result, {REFUSED: 1})         # there may be another one
         if not runtimes:
             if result["stop"]:
                 raise cut_short(result["stop"], f"{what}: no .NET runtime was found yet")
+            if doubt:                # every process has modules, and they have names
+                raise ClrError("read_failed", f"{what}: no .NET runtime was found, but {doubt}, "
+                               "so there may be one", "call again" if self.path is None else
+                               "the dump is damaged: take another one")
             if result["holes"]:
-                raise unsure(what, result["holes"], KERNEL_HINT if self.path is None else
-                             "the dump lacks memory: take a full one")
+                raise unsure(what, result["holes"], hint)
             self.runtimes = []
             raise ClrError("no_clr", f"{what} has no .NET runtime loaded")
+        for row in runtimes:
+            if row.get("status") == "ready":
+                await asyncio.to_thread(dac.used, cfg.dac_cache, _sha256_of(row))
         self.opened, self.runtimes = result, runtimes
         self._loaded = _runtime_modules(modules, runtimes)
 
-    async def _open_with(self, arch: str, target: dict[str, Any], dac_path: str, end: float,
-                         max_bytes: int) -> dict[str, Any]:
-        """What ``open`` says in a new helper."""
+    async def _open_as(self, modules: list[_Module],
+                       bounds: _Bounds) -> tuple[str, dict[str, Any]]:
+        """The bitness of the process, and what ``open`` says in a helper of that."""
+        arch, is_certain = await self._bitness(modules)
+        first = await self._open_with(arch, modules, bounds)
+        rows = first["data"]["runtimes"]
+        other = "x64" if arch == "x86" else "x86"
+        # a runtime says what it is in its own header
+        if not (all(row.get("arch") == other for row in rows) if rows else
+                arch == "x86" and not is_certain):
+            return arch, first
+        second = await self._open_with(other, modules, bounds)
+        if second["data"]["runtimes"]:
+            return other, second
+        if rows:                          # then the first helper is the better one
+            return arch, await self._open_with(arch, modules, bounds)
+        # nothing in both: that is as certain as the less certain of them
+        return other, first if first["stop"] or first["holes"] else second
+
+    async def _bitness(self, modules: list[_Module]) -> tuple[str, bool]:
+        """``x64`` or ``x86``, and whether that is certain. The names of modules
+        only raise the question, since any program can load a wow64.dll; the
+        registers of its threads come from Windows and answer it."""
+        if not any(module.name.lower() == "wow64.dll" or "\\syswow64\\" in module.path.lower()
+                   for module in modules):
+            return "x64", False
+        try:
+            threads, _ = await self._threads()
+        except AgentRpcError:
+            raise
+        except RuntimeError:
+            threads = []
+        known = {name for thread in threads for name in thread["regs"]}
+        if "eip" in known or "rip" in known:
+            return "x86" if "eip" in known else "x64", True
+        return "x86", False
+
+    async def _open_with_own_dacs(self, arch: str, modules: list[_Module], result: dict[str, Any],
+                                  bounds: _Bounds) -> dict[str, Any]:
+        """``result``, or that of a new open in which runtimes without a good
+        debugging DLL have the target's own. The helper checks those as strictly
+        as any other. One is tried at a time, because the helper takes one path;
+        those that it accepted before are in the cache by then."""
+        cfg = self._settings
+        paths = {module.base: module.path for module in modules}
+        ready = {_which(row) for row in result["data"]["runtimes"] if row.get("status") == "ready"}
+        said: dict[tuple[Any, Any], list[Any]] = {}
+        accepted: set[str] = set()
+        asked: set[tuple[Any, Any]] = set()
+        allowance = dac.Allowance(dac.MAX_BYTES)
+        _collect_reasons(said, result)
+        while len(asked) < dac.MAX_COPIES and allowance.left > 0:
+            row = next((row for row in result["data"]["runtimes"]
+                        if row.get("status") in ("dac_missing", "dac_untrusted")
+                        and _which(row) not in asked | self._refused.keys()), None)
+            if row is None:
+                break
+            asked.add(_which(row))
+            folder = str(PureWindowsPath(paths.get(_int(row.get("base")), "")).parent)
+            if folder == ".":
+                continue
+            async with dac.fetched(self.client, folder, dac.names(row), cfg.dac_room,
+                                   allowance) as copy:
+                if copy is None:
+                    continue
+                result = await self._open_with(arch, modules, bounds, copy=copy)
+                _collect_reasons(said, result)
+                if any(other.get("status") == "ready" and _sha256_of(other) == copy.sha256
+                       for other in result["data"]["runtimes"]):
+                    accepted.add(copy.sha256)
+                    await asyncio.to_thread(copy.keep, cfg.dac_cache)
+                else:
+                    self._refused[_which(row)] = "; ".join(
+                        part for reason in said.get(_which(row), ())
+                        for part in str(reason).split("; ") if "(target)" in part)
+        if ready - {_which(row) for row in result["data"]["runtimes"]
+                    if row.get("status") == "ready"}:
+            # one that has the DLL of the config was without it in the last open
+            result = await self._open_with(arch, modules, bounds)
+            _collect_reasons(said, result)
+        for row in result["data"]["runtimes"]:
+            if row.get("status") != "ready":
+                reason = _joined(*said.get(_which(row), ()), self._refused.get(_which(row)))
+                if reason:
+                    row["reason"] = reason
+            elif _sha256_of(row) in accepted:
+                row["dac"]["origin"] = "target"
+        return result
+
+    async def _open_with(self, arch: str, modules: list[_Module], bounds: _Bounds, *,
+                         copy: dac.Copy | None = None) -> dict[str, Any]:
+        """What ``open`` says in a new helper of this bitness. ``copy``: the DLL
+        to try instead of the configured one."""
         if self._host is not None:
             await self._host.close()
-        host = await self._start(arch)
         cfg = self._settings
-        await asyncio.to_thread(cfg.dac_cache.mkdir, parents=True, exist_ok=True)
-        args = {**target, "dac": {"path": dac_path, "allow_download": cfg.allow_download,
-                                  "servers": cfg.servers, "cache_dir": str(cfg.dac_cache)}}
-        memory = self._memory(end, max_bytes) if self.path is None else None
-        result = await host.call("open", args, memory=memory, timeout_s=_left(end, _WORKING))
+        host = self._host = await ClrHost.start(cfg.helper_dir / f"win-{arch}" / "pry-clrhost.exe")
+        args: dict[str, Any] = {
+            "source": "live", "pid": self.pid, "arch": arch, "modules": _for_helper(modules),
+            "threads": []} if self.path is None else {"source": "dump", "path": str(self.path)}
+        args["dac"] = {"path": str(copy.path) if copy is not None else cfg.dac_path,
+                       "allow_download": cfg.allow_download, "servers": cfg.servers,
+                       "cache_dir": str(cfg.dac_cache)}
+        memory = self._memory(bounds.end, bounds.max_bytes) if self.path is None else None
+        result = await host.call("open", args, memory=memory,
+                                 timeout_s=_left(bounds.end, _WORKING))
         rows = result["data"].get("runtimes")
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise ClrError("clr_helper_failed", "the .NET helper opened the target "
-                           "without a list of runtimes")
+                           "without a list of runtimes", REPORT_HINT)
+        if copy is not None:
+            # a path is always "config" for the helper
+            for row in rows:
+                if row.get("reason"):
+                    row["reason"] = str(row["reason"]).replace("(config)", "(target)")
         return result
-
-    async def _start(self, arch: str) -> ClrHost:
-        """A new helper, unless :meth:`close` comes first."""
-        async def start() -> None:
-            self._host = await ClrHost.start(
-                self._settings.helper_dir / f"win-{arch}" / "pry-clrhost.exe")
-
-        if self.closed:
-            raise _closed()
-        self._host = None
-        starting = self._starting = asyncio.create_task(start())
-        starting.add_done_callback(forget)
-        try:
-            await asyncio.wait({starting})
-        except asyncio.CancelledError:
-            starting.cancel()
-            raise
-        if self.closed or starting.cancelled():
-            raise _closed()
-        starting.result()
-        assert self._host is not None
-        return self._host
-
-    async def _dacs_from_target(self, modules: list[_Module],
-                                result: dict[str, Any]) -> list[dac.Copy]:
-        """The target's own debugging DLLs for the runtimes that lack one, or have
-        only one that was refused. The helper checks them just as strictly."""
-        copies = []
-        paths = {module.base: module.path for module in modules}
-        for row in result["data"]["runtimes"]:
-            status = row.get("status")
-            if status != "dac_missing" and (status != "dac_untrusted"
-                                            or _which(row) in self._refused):
-                continue
-            folder = str(PureWindowsPath(paths.get(_int(row.get("base")), "")).parent)
-            if folder != ".":
-                copy = await dac.from_target(self.client, folder, dac.names(row),
-                                             self._settings.dac_cache)
-                if copy is not None:
-                    copies.append(copy)
-        return copies
 
     # ----------------------------------------------------- the live process ----
 
@@ -387,7 +481,7 @@ class ClrSessions:
     async def dump(self, path: Path, *, timeout_s: float) -> ClrSession:
         """The session of a process dump on this PC."""
         end = time.monotonic() + timeout_s
-        async with _until(end, f"opening {path.name}"):
+        async with _until(end, f"opening {quoted(path.name)}"):
             try:
                 path = await asyncio.to_thread(path.resolve, strict=True)
                 stat = await asyncio.to_thread(path.stat)
@@ -404,20 +498,20 @@ class ClrSessions:
         """Close what matches, calls in hand included; everything without
         arguments. How many that were. ``path``: the dump there, and nothing else;
         no helper has the file open any more afterwards."""
-        if path is None:
-            chosen = [session for session in self._sessions.values()
-                      if view in ("", session.view) and pid in (0, session.pid)]
-            return sum(await asyncio.gather(*map(self._drop, chosen)))
-        file = os.path.normcase(await asyncio.to_thread(path.resolve))
-        closed = sum(await asyncio.gather(*[
-            self._drop(session) for session in list(self._sessions.values())
-            if session.path is not None and os.path.normcase(session.path) == file]))
+        file = os.path.normcase(path.resolve()) if path is not None else ""
+        chosen = [session for session in self._sessions.values()
+                  if (view in ("", session.view) and pid in (0, session.pid) if path is None else
+                      session.path is not None and os.path.normcase(session.path) == file)]
+        # all of them before the first wait, so that a cancellation finds nothing left to do
+        closing = [task for session in chosen if (task := self._end(session)) is not None]
         # one that failed to open, or was idle for too long, may still be ending
-        if self._tasks:
-            await asyncio.wait(set(self._tasks))
-        return closed
+        waiting = {*closing, *self._tasks} if path is not None else {*closing}
+        if waiting:
+            await asyncio.wait(waiting)
+        return len(closing)
 
     async def close_all(self) -> None:
+        """Close everything, and wait for what was on its way out already."""
         await self.close()
         while self._tasks:
             await asyncio.wait(set(self._tasks))
@@ -442,8 +536,8 @@ class ClrSessions:
                     try:
                         await session.ready(end, max_bytes, retry=True)
                     except BaseException:
-                        if not session.opened and self._remove(session):
-                            self._spawn_close(session)
+                        if not session.opened:
+                            self._end(session, patient=True)
                         raise
                     return session
 
@@ -463,43 +557,44 @@ class ClrSessions:
                 self._settings.idle_close_s, self._expire, session)
 
     def _expire(self, session: ClrSession) -> None:
-        if not session.users and self._remove(session):
-            self._spawn_close(session)
+        if not session.users:
+            self._end(session, patient=True)
 
-    def _remove(self, session: ClrSession) -> bool:
-        """Take it off the list; whoever does has to :meth:`_finish` it."""
+    def _end(self, session: ClrSession, *, patient: bool = False) -> asyncio.Task[None] | None:
+        """Take it off the list and close it, in a task that no caller can cancel.
+        None if somebody else did so before."""
         if self._sessions.get(session.key) is not session:
-            return False
+            return None
         del self._sessions[session.key]
         session.closed = True
         self._closing += 1
-        return True
 
-    async def _finish(self, session: ClrSession, patient: bool) -> None:
-        try:
-            await session.close(patient=patient)
-        finally:
-            self._closing -= 1
-            self._freed.set()
+        async def finish() -> None:
+            try:
+                await session.close(patient=patient)
+            finally:
+                self._closing -= 1
+                self._freed.set()
 
-    async def _drop(self, session: ClrSession) -> bool:
-        if not self._remove(session):
-            return False
-        await self._finish(session, False)
-        return True
-
-    def _spawn_close(self, session: ClrSession) -> None:
-        task = asyncio.create_task(self._finish(session, True))
+        task = detached(finish())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def _drop(self, session: ClrSession) -> bool:
+        task = self._end(session)
+        if task is None:
+            return False
+        await asyncio.shield(task)
+        return True
 
 
 def _closed() -> ClrError:
-    return ClrError("clr_helper_failed", "the session was closed meanwhile", "call again")
+    return ClrError("clr_helper_lost", "the session was closed meanwhile", "call again")
 
 
 def _unopenable(path: Path, exc: OSError) -> ClrError:
-    return ClrError("file_not_found", f"cannot open {path.name}: {exc.strerror or exc}")
+    return ClrError("file_not_found", f"cannot open {quoted(path.name)}: {exc.strerror or exc}")
 
 
 def _int(value: Any) -> int:
@@ -513,6 +608,12 @@ def _int(value: Any) -> int:
 def _which(runtime: dict[str, Any]) -> tuple[Any, Any]:
     """What tells a runtime from another one that is loaded in its place later."""
     return runtime.get("base"), runtime.get("version")
+
+
+def _joined(*reasons: Any) -> str:
+    """The helper's reasons of two opens as one text, each part once."""
+    return "; ".join(dict.fromkeys(part for reason in reasons
+                                   for part in str(reason or "").split("; ") if part))
 
 
 def _leaf(name: Any) -> str:
@@ -529,9 +630,17 @@ def _runtime_modules(modules: list[_Module],
             if module.name.lower() in names or module.base in bases}
 
 
-def _is_wow64(modules: list[_Module]) -> bool:
-    return any(module.name.lower() == "wow64.dll" or "\\syswow64\\" in module.path.lower()
-               for module in modules)
+def _doubt(modules: list[tuple[int, str]]) -> str:
+    """Why this list of modules, base and name of each, cannot be all of them;
+    "" if it may be."""
+    if not modules:
+        return "its module list is empty"
+    unknown = sum(not base or not name.strip("\0 ") for base, name in modules)
+    if unknown:
+        return f"{unknown} of its modules have no readable name or place"
+    if not any(name.lower() == "ntdll.dll" for _, name in modules):
+        return "its module list lacks ntdll.dll, which every process has"
+    return ""
 
 
 def _for_helper(modules: list[_Module]) -> list[dict[str, Any]]:
@@ -539,16 +648,15 @@ def _for_helper(modules: list[_Module]) -> list[dict[str, Any]]:
             for module in modules]
 
 
-def _claim(copy: dac.Copy, runtimes: list[dict[str, Any]]) -> bool:
-    """Whether a runtime uses this copy; it is told where the copy is from."""
-    used = False
-    for row in runtimes:
-        found = row.get("dac")
-        if row.get("status") == "ready" and isinstance(found, dict) \
-                and str(found.get("sha256") or "").lower() == copy.sha256:
-            found["origin"] = "target"
-            used = True
-    return used
+def _sha256_of(runtime: dict[str, Any]) -> str:
+    """Of the debugging DLL that this runtime has."""
+    found = runtime.get("dac")
+    return str(found.get("sha256") or "").lower() if isinstance(found, dict) else ""
+
+
+def _collect_reasons(said: dict[tuple[Any, Any], list[Any]], result: dict[str, Any]) -> None:
+    for row in result["data"]["runtimes"]:
+        said.setdefault(_which(row), []).append(row.get("reason"))
 
 
 def _places(threads: list[dict[str, Any]]) -> dict[int, tuple[Any, Any]]:
@@ -573,24 +681,47 @@ def _mark_stable(result: dict[str, Any], before: list[dict[str, Any]] | None,
             row["stable"] = before is None or (tid in was and was[tid] == after.get(tid))
 
 
-def _dump_arch(path: Path) -> str:
-    """The bitness of a dump, from its SystemInfoStream."""
+def _look_into(path: Path) -> tuple[str, str]:
+    """The bitness of a dump, from its SystemInfoStream, and what is wrong with
+    its list of modules, "" for nothing."""
     try:
         with path.open("rb") as file:
             head = file.read(16)
             if len(head) < 16 or head[:4] != b"MDMP":
-                raise ClrError("bad_arg", f"{path.name} is not a dump of a process")
+                raise ClrError("bad_arg", f"{quoted(path.name)} is not a dump of a process")
             count, at = struct.unpack_from("<II", head, 8)
             file.seek(at)
             table = file.read(min(count, _MAX_STREAMS) * 12)
-            for kind, size, rva in struct.iter_unpack("<III", table[:len(table) // 12 * 12]):
-                if kind == 7 and size >= 2:
-                    file.seek(rva)
-                    machine = int.from_bytes(file.read(2), "little")
-                    if machine not in _ARCH_OF_DUMP:
-                        raise ClrError("clr_unsupported", f"{path.name} is from a processor "
-                                       f"of type {machine}; only x64 and x86 are supported")
-                    return _ARCH_OF_DUMP[machine]
+            streams = {kind: (size, rva) for kind, size, rva in
+                       reversed([*struct.iter_unpack("<III", table[:len(table) // 12 * 12])])}
+            size, rva = streams.get(_SYSTEM_INFO, (0, 0))
+            if size < 2:
+                raise ClrError("bad_arg", f"{quoted(path.name)} does not say "
+                               "what processor it is from")
+            file.seek(rva)
+            machine = int.from_bytes(file.read(2), "little")
+            if machine not in _ARCH_OF_DUMP:
+                raise ClrError("clr_unsupported", f"{quoted(path.name)} is from a processor "
+                               f"of type {machine}; only x64 and x86 are supported")
+            return _ARCH_OF_DUMP[machine], _doubt_in(file, *streams.get(_MODULES, (0, 0)))
     except OSError as exc:
         raise _unopenable(path, exc) from None
-    raise ClrError("bad_arg", f"{path.name} does not say what processor it is from")
+
+
+def _doubt_in(file: BinaryIO, size: int, rva: int) -> str:
+    """Why the ModuleListStream of a dump cannot be complete."""
+    if size < 4:
+        return _NO_MODULES
+    file.seek(rva)
+    count = int.from_bytes(file.read(4), "little")
+    if count > _MAX_MODULES:
+        return f"its module list claims to have {count} entries"
+    if count and size - 4 - count * _MODULE_SIZE > 8:           # 4 of these may be padding
+        return "its module list is longer than it says"
+    records = file.read(count * _MODULE_SIZE)
+    modules = [(base, name) for base, name in struct.iter_unpack(
+        "<Q12xI84x", records[:len(records) // _MODULE_SIZE * _MODULE_SIZE])]
+    if len(modules) < count:
+        return "its module list is cut off"
+    end = file.seek(0, 2)
+    return _doubt([(base, _leaf(_read_mdmp_string(file, name, end))) for base, name in modules])

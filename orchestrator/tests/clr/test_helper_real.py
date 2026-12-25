@@ -31,8 +31,8 @@ from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
     VARIANTS,
     Target,
     ask_debugger,
-    debugger,
     in_job,
+    start_debugger,
     start_target,
     target,
 )
@@ -70,8 +70,12 @@ async def opened(store: Path, on: Target | Path, client: LocalClient | None = No
 
 async def ask(session: ClrSession, op: str, *, threads: bool = False,
               **args: Any) -> dict[str, Any]:
-    """The data of an answer that has to be complete."""
+    """The data of an answer that has to be complete. A running program may need a
+    second look: .NET 10 ends a thread of its own about 4 s after the start, and
+    the stack that is being read goes with it."""
     result = await session.call(op, {"runtime": 0, **args}, timeout_s=50, threads=threads)
+    if session.source == "live" and result["holes"] and not result["stop"]:
+        result = await session.call(op, {"runtime": 0, **args}, timeout_s=50, threads=threads)
     assert (result["stop"], result["holes"]) == ("", 0), result
     return result["data"]
 
@@ -164,13 +168,14 @@ async def test_methods(target, store):
             assert row["il_offset"] is not None and row["token"].startswith("0x06")
         assert len({row["token"] for row in rows[1:-1]}) == len(said)
 
-        # each address is judged by itself: a bad one between them is the only one in doubt
+        # where there is nothing at all, and the runtime has no code either, no method can be:
+        # that its memory is refused is no gap, and says nothing about its neighbours
         nothing = [at for at in range(0x7FFF0000, 0x7FFE0000, -0x1000)
                    if not await is_there(target, at)][0]
         asked = [asked[0], hex(nothing), asked[1]]
         result = await session.call("method_at", {"runtime": 0, "addresses": asked}, timeout_s=50)
-        assert [row["status"] for row in result["data"]["rows"]] == ["not_managed", "unknown", "method"]
-        assert (result["stop"], result["holes"]) == ("", 1)
+        assert [row["status"] for row in result["data"]["rows"]] == ["not_managed", "not_managed", "method"]
+        assert (result["stop"], result["holes"], result["gaps"]) == ("", 0, {})
 
 
 async def test_threads(target, store):
@@ -360,13 +365,7 @@ async def test_a_lying_target_does_no_harm(start_target, store, variant):
 
 def write_dump(on: Target, path: Path, arch: str) -> Path:
     """Full memory, written by the cdb of this bitness."""
-    cdb = debugger(arch)
-    if cdb is None:
-        pytest.skip(f"no {arch} cdb.exe (Windows SDK debuggers)")
-    proc = subprocess.Popen([str(cdb), "-pv", "-p", str(on.pid), "-c", f".dump /ma {path}; qd"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
-    in_job(proc)
+    proc = start_debugger(arch, on.pid, "-c", f".dump /ma {path}; qd", stdin=subprocess.DEVNULL)
     out, _ = proc.communicate(timeout=120)
     assert path.is_file(), out
     return path

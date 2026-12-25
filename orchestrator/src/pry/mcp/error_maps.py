@@ -117,7 +117,8 @@ KNOWN_KINDS: frozenset[str] = frozenset({
 
     # ------ clr_manage surface (pry.clr and its helper) ------
     "clr_helper_missing",  # the helper program is not built for this bitness
-    "clr_helper_failed",   # it crashed, broke the protocol or was killed
+    "clr_helper_failed",   # it crashed or broke the protocol, and would do so again
+    "clr_helper_lost",     # it was killed, closed or slow to start: call again
     "no_clr",              # no .NET runtime in the process or dump
     "clr_unsupported",     # a runtime nothing here can inspect (NativeAOT, old), or not yet
     "dac_missing",         # no debugging DLL of exactly the runtime's build

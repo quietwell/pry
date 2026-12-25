@@ -6,9 +6,11 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import subprocess
+from collections.abc import Coroutine
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from ..mitm.proxy import JobObject
 from .errors import ClrError
@@ -21,18 +23,48 @@ PROTOCOL = 1
 HELLO_S = 20.0            # to start; a virus scanner may look at it first
 CANCEL_S = 5.0            # to answer a CANCEL
 CLOSE_S = 2.0             # to leave by itself
+_KILLED_S = 5.0           # for Windows to end a process that was killed
 _LAST_WORDS_S = 1.0       # for the exit code and the end of stderr
 _STDERR_KEEP = 64 << 10
 _STDERR_TOLD = 1000       # characters of it in an error
 _PIPE_LIMIT = 1 << 20
 
 BUILD_HINT = "build it with scripts/build_clrhost.ps1"
+REPORT_HINT = ("the next call starts a new helper, but the same call on the same data ends the "
+               "same way: report this text. On a running process another moment may do")
 KERNEL_HINT = "a protected process is closed to the user view: use the kernel view"
 
 _STOPS = ("", "read_budget", "timeout", "channel", "cancelled")
+REFUSED = "refused"       # the gap for memory that the target does not give
 _PASSED_ON = ("SystemRoot", "TEMP", "TMP", "PATH", "LOCALAPPDATA", "HTTPS_PROXY")
 # .NET reads it as hex, "0x" or not. The 32-bit one ignores it and ends near 1.2 GiB.
 _HEAP_LIMIT = {"x64": 2 << 30, "x86": 1 << 30}
+
+
+T = TypeVar("T")
+_detached: set[asyncio.Task[Any]] = set()      # asyncio itself does not keep its tasks
+
+
+def detached(work: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+    """A task that goes on when whoever waits for it is cancelled. Wait for it
+    with ``asyncio.shield``, and nobody has to hold it or look at its error."""
+    task = asyncio.create_task(work)
+    _detached.add(task)
+    task.add_done_callback(_detached.discard)
+    task.add_done_callback(forget)
+    return task
+
+
+async def to_the_end(work: Coroutine[Any, Any, T]) -> T:
+    """The result of ``work``, which has to be done before anything else, like
+    cleaning up: a cancellation meanwhile takes effect after it. Only a second
+    one does not wait, and then ``work`` still goes on."""
+    task = detached(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.wait({task})
+        raise
 
 
 def _command(exe: Path) -> list[str]:
@@ -72,20 +104,59 @@ class ClrHost:
         self._job = job
         self._lock = asyncio.Lock()
         self._last_id = 0
-        self._why = ""            # set when we ended it, and the reason
+        self._why = ""            # set when it is of no more use, and the reason
+        self._is_lost = False     # that reason is no fault of the helper
         self._stderr = bytearray()
-        self._drain = asyncio.create_task(self._drain_stderr())
+        self._drain = detached(self._drain_stderr())
         self._reading: asyncio.Task[Frame] | None = None
         self._winding_up: asyncio.Task[Any] | None = None      # the call being cancelled
+        self._ending: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------- start and end ----
 
     @classmethod
     async def start(cls, exe: Path) -> ClrHost:
-        """Run the helper and wait for its HELLO."""
+        """Run the helper and wait for its HELLO. When that fails or is cancelled,
+        the helper is gone before this returns; a caller that is cancelled again
+        and again does not have to wait for that, and the helper still goes."""
         arch = "x86" if exe.parent.name == "win-x86" else "x64"
         if not exe.is_file():
             raise ClrError("clr_helper_missing", f"no {arch} .NET helper at {exe}", BUILD_HINT)
+        running = detached(cls._run(exe, arch))
+        try:
+            host = await asyncio.shield(running)
+        except OSError as exc:
+            raise ClrError("clr_helper_failed", f"the .NET helper did not start: {exc}",
+                           BUILD_HINT) from None
+        except asyncio.CancelledError:
+            async def unwanted() -> None:
+                await (await running).close()
+
+            await to_the_end(unwanted())
+            raise
+        try:
+            async with asyncio.timeout(HELLO_S):
+                await host._greet(arch)
+        except BaseException as exc:
+            silent = isinstance(exc, TimeoutError)
+
+            async def give_up() -> ClrError | None:
+                # a busy PC, or a virus scanner that looks at the file first
+                error = await host._failed(f"said nothing for {HELLO_S:g} s",
+                                           lost=True) if silent else None
+                await host.close()
+                return error
+
+            error = await to_the_end(give_up())
+            if error is not None:
+                raise error from None
+            raise
+        return host
+
+    @classmethod
+    async def _run(cls, exe: Path, arch: str) -> ClrHost:
+        """The process, in a job object. Never cancelled: a process whose number
+        nobody has learnt yet could not be ended with all that belongs to it."""
         job = JobObject()
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -94,26 +165,12 @@ class ClrHost:
                 stderr=asyncio.subprocess.PIPE, limit=_PIPE_LIMIT,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-        except OSError as exc:
-            job.close()
-            raise ClrError("clr_helper_failed", f"the .NET helper did not start: {exc}",
-                           BUILD_HINT) from None
         except BaseException:
             job.close()
             raise
-        host = cls(proc, job)
-        try:
-            if not job.assign(proc.pid):      # it still leaves when its stdin closes
-                log.warning("clr: helper %d is in no job object", proc.pid)
-            async with asyncio.timeout(HELLO_S):
-                await host._greet(arch)
-        except TimeoutError:
-            raise await host._failed(f"said nothing for {HELLO_S:g} s") from None
-        except BaseException:
-            host.kill("did not start")
-            await host._last_words()
-            raise
-        return host
+        if not job.assign(proc.pid):          # it still leaves when its stdin closes
+            log.warning("clr: helper %d is in no job object", proc.pid)
+        return cls(proc, job)
 
     async def _greet(self, arch: str) -> None:
         frame = await self._next()
@@ -136,23 +193,40 @@ class ClrHost:
             return self.alive
 
     async def close(self) -> None:
-        """Have it leave, by force if need be. A call in hand fails."""
-        idle = self.alive and not self._lock.locked()
-        self._why = self._why or "was closed"
+        """Have it leave, by force if need be. A call in hand fails. It goes on to
+        the end when the caller is cancelled, and whoever calls it again waits for
+        the same end."""
+        if self._ending is None:
+            idle = self.alive and not self._lock.locked()
+            self._give_up("was closed", lost=True)
+            self._ending = detached(self._end(idle))
+        await asyncio.shield(self._ending)
+
+    async def _end(self, politely: bool) -> None:
         try:
-            if idle:
+            if politely:
                 assert self._proc.stdin is not None
                 self._proc.stdin.close()
                 with contextlib.suppress(TimeoutError):
                     async with asyncio.timeout(CLOSE_S):
                         await self._proc.wait()
         finally:
-            self.kill("was closed")
-        await self._last_words()
+            self.kill("was closed", lost=True)
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(_KILLED_S):
+                await self._proc.wait()
+                async with self._lock:        # the call in hand has failed by then
+                    pass
+        await asyncio.to_thread(_remove_folder, self._proc.pid)
 
-    def kill(self, why: str) -> None:
-        """End it now. Does not wait, so nothing can interrupt it."""
-        self._why = self._why or why
+    def _give_up(self, why: str, lost: bool) -> None:
+        if not self._why:                 # what comes later follows from the first
+            self._why, self._is_lost = why, lost
+
+    def kill(self, why: str, *, lost: bool) -> None:
+        """End it now. Does not wait, so nothing can interrupt it; :meth:`close`
+        has to follow at some time, to clean up. ``lost``: see :meth:`_failed`."""
+        self._give_up(why, lost)
         if self._proc.returncode is None:
             with contextlib.suppress(OSError):
                 self._proc.kill()
@@ -167,14 +241,26 @@ class ClrHost:
                 await self._proc.wait()
                 await asyncio.wait({self._drain})
 
-    async def _failed(self, what: str) -> ClrError:
-        """It is of no more use: end it and say why."""
-        self.kill(what)
+    async def _failed(self, what: str, *, lost: bool = False) -> ClrError:
+        """It is of no more use: end it and say why. ``lost``: it only went away,
+        so the same call can work with the next one. Otherwise it failed by
+        itself, and the next one would do so too."""
+        self.kill(what, lost=lost)
         await self._last_words()
         said = " ".join(self._stderr.decode("utf-8", "replace").split())[-_STDERR_TOLD:]
-        return ClrError("clr_helper_failed",
-                        f"the .NET helper {self._why}" + (f"; it wrote: {said}" if said else ""),
-                        "call again: a new helper is started")
+        text = f"the .NET helper {self._why}" + (f"; it wrote: {said}" if said else "")
+        if self._is_lost:
+            return ClrError("clr_helper_lost", text, "call again: a new helper is started"
+                            if self.hello else
+                            f"call again; if that happens every time, {BUILD_HINT}")
+        return ClrError("clr_helper_failed", text, REPORT_HINT if self.hello else BUILD_HINT)
+
+    async def _exited(self, code: int) -> ClrError:
+        # A program that crashes ends with a code from 0x80000000 on, and ours
+        # returns 0. A small one is from whoever ended it, like the Task Manager;
+        # but before the HELLO it is from Windows or .NET, which could not run it.
+        return await self._failed(f"exited with code {code}",
+                                  lost=bool(self.hello) and 0 < code < 1 << 31)
 
     async def _drain_stderr(self) -> None:
         assert self._proc.stderr is not None
@@ -195,11 +281,10 @@ class ClrHost:
         that within CANCEL_S is killed."""
         # A task of its own: it must live on to wind the call up, however often
         # the caller is cancelled. The lock is free again when that is done.
-        work = asyncio.create_task(self._call(op, args, memory, timeout_s))
+        work = detached(self._call(op, args, memory, timeout_s))
         try:
             return await asyncio.shield(work)
         except asyncio.CancelledError:
-            work.add_done_callback(forget)
             if work is not self._winding_up:
                 work.cancel()
             raise
@@ -208,7 +293,7 @@ class ClrHost:
                     timeout_s: float) -> dict[str, Any]:
         async with self._lock:
             if not self.alive:
-                raise await self._failed(f"exited with code {self._proc.returncode}")
+                raise await self._exited(self._proc.returncode or 0)
             self._last_id = call_id = self._last_id % 0xFFFF_FFFF + 1
             try:
                 request = encode(FrameType.CALL, call_id,
@@ -262,7 +347,7 @@ class ClrHost:
         except TimeoutError:
             raise await self._failed(f"did not stop within {CANCEL_S:g} s") from None
         except BaseException:
-            self.kill("was stopped in the middle of a call")
+            self.kill("was stopped in the middle of a call", lost=True)
             raise
         finally:
             self._winding_up = None
@@ -288,8 +373,7 @@ class ClrHost:
         so that no frame is ever lost half-way."""
         if self._reading is None:
             assert self._proc.stdout is not None
-            self._reading = asyncio.create_task(read_frame(self._proc.stdout))
-            self._reading.add_done_callback(forget)
+            self._reading = detached(read_frame(self._proc.stdout))
         await asyncio.wait({self._reading})
         reading, self._reading = self._reading, None
         try:
@@ -299,8 +383,16 @@ class ClrHost:
         except EOFError:
             await self._last_words()          # it may be on its way out by itself
             code = self._proc.returncode
-            raise await self._failed("closed its output" if code is None
-                                     else f"exited with code {code}") from None
+            raise await (self._failed("closed its output") if code is None
+                         else self._exited(code)) from None
+
+
+def _remove_folder(pid: int) -> None:
+    """The temporary folder of a helper that has ended. It removes that itself,
+    but not when it was killed. (After a killed pry the next helper does it.)"""
+    for place in {os.environ.get("TMP"), os.environ.get("TEMP")} - {None, ""}:
+        for folder in Path(str(place)).glob(f"pry-clrhost-{pid}-*"):
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def forget(task: asyncio.Task[Any]) -> None:
@@ -319,9 +411,20 @@ def _json_object(payload: bytes) -> dict[str, Any] | None:
 
 def _well_formed(result: dict[str, Any]) -> bool:
     if result.get("ok") is True:
+        gaps = result.get("gaps", {})
         return (isinstance(result.get("data"), dict) and result.get("stop") in _STOPS
-                and type(result.get("holes")) is int)
+                and type(result.get("holes")) is int and isinstance(gaps, dict)
+                and all(type(count) is int and count >= 0 for count in gaps.values()))
     return result.get("ok") is False and isinstance(result.get("kind"), str)
+
+
+def set_gaps(result: dict[str, Any], gaps: dict[str, int], *, at_least: int = 0) -> None:
+    """Put the reasons for what is missing into a RESULT, and ``holes``, their sum."""
+    result["gaps"] = {reason: count for reason, count in gaps.items() if count}
+    untold = at_least - sum(result["gaps"].values())
+    if untold > 0:
+        result["gaps"][REFUSED] = result["gaps"].get(REFUSED, 0) + untold
+    result["holes"] = sum(result["gaps"].values())
 
 
 def _checked(result: dict[str, Any], op: str, late: bool,
@@ -329,6 +432,8 @@ def _checked(result: dict[str, Any], op: str, late: bool,
     """The result, with what is known on this side about how complete it is."""
     stop = memory.stop if memory is not None else ""
     if result["ok"]:
+        # what no reason is given for, as by an older helper, was refused
+        set_gaps(result, result.get("gaps", {}), at_least=result["holes"])
         # the helper cannot tell why it was cancelled: only being late does that
         result["stop"] = stop or ("timeout" if result["stop"] == "cancelled" else result["stop"])
         return result
@@ -339,4 +444,5 @@ def _checked(result: dict[str, Any], op: str, late: bool,
                             memory.error if memory is not None else "")
         if memory is not None and memory.refused:
             raise unsure(op, memory.refused, KERNEL_HINT)
-    raise ClrError(kind, str(result.get("error") or kind), str(result.get("hint") or ""))
+    raise ClrError(kind, str(result.get("error") or kind), REPORT_HINT
+                   if kind == "clr_helper_failed" else str(result.get("hint") or ""))

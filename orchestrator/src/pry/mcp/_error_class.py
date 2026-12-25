@@ -97,6 +97,8 @@ _EXACT: dict[str, str] = {
     "agent_stream_closed": "transient", "handles_stream_closed": "transient",
     "dbgeng_session_stale": "transient", "stale_kaslr": "transient",
     "analysis_running": "transient", "watchdog_collision": "transient",
+    # clr_manage's helper was ended from outside; the next call starts another
+    "clr_helper_lost": "transient",
     # needs_confirm
     "confirm_required": "needs_confirm",
     # internal

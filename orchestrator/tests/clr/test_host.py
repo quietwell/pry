@@ -47,6 +47,7 @@ async def rig(monkeypatch, tmp_path):
     for host in rig.hosts:
         await host.close()
     assert not [pid for pid in rig.pids() if is_running(pid)]
+    assert not _fake_host.temp_folders(rig.folder)
 
 
 def _memory(read=None, **kw) -> MemoryService:
@@ -83,7 +84,7 @@ async def test_start_and_close(rig):
     assert time.monotonic() - began < 1.5            # it left by itself
     assert not host.alive and not is_running(pid)
     await host.close()
-    assert "was closed" in await _fails(_call(host, "echo"), "clr_helper_failed")
+    assert "was closed" in await _fails(_call(host, "echo"), "clr_helper_lost")
 
 
 async def test_x86(rig):
@@ -115,18 +116,56 @@ async def test_bad_start(rig, how, says):
 
 async def test_silent_start(monkeypatch, rig):
     monkeypatch.setattr(host_module, "HELLO_S", 1.0)
-    assert "said nothing" in await _fails(rig.start(start="silent"), "clr_helper_failed")
+    assert "said nothing" in await _fails(rig.start(start="silent"), "clr_helper_lost")
     assert not is_running(rig.pids()[0])
 
 
 async def test_cancelled_start(rig):
+    """It returns when the helper is gone."""
     starting = asyncio.create_task(rig.start(start="silent"))
     while not rig.pids():
         await asyncio.sleep(0.02)
     starting.cancel()
     with pytest.raises(asyncio.CancelledError):
         await starting
+    assert not is_running(rig.pids()[0])
+
+
+async def test_start_cancelled_again_and_again(rig):
+    """Then it does not wait, and the helper goes all the same."""
+    starting = asyncio.create_task(rig.start(start="silent"))
+    while not rig.pids():
+        await asyncio.sleep(0.02)
+    for _ in range(3):
+        starting.cancel()
+        await asyncio.sleep(0.02)
+    await asyncio.wait({starting})
+    assert starting.cancelled() and is_running(rig.pids()[0])
     await _gone(rig.pids()[0])
+
+
+async def test_a_cancelled_close_goes_on(rig):
+    host = await rig.start(immortal=True)             # takes CLOSE_S
+    closing = asyncio.create_task(host.close())
+    for _ in range(3):
+        await asyncio.sleep(0.02)
+        closing.cancel()
+    await asyncio.wait({closing})
+    assert closing.cancelled() and is_running(rig.pids()[0])
+    await host.close()                                # the same end, not a second one
+    assert not is_running(rig.pids()[0])
+
+
+@pytest.mark.parametrize("op", ["die", "hang", "garbage"])
+async def test_no_folder_of_a_helper_that_did_not_leave_by_itself(rig, monkeypatch, op):
+    monkeypatch.setattr(host_module, "CANCEL_S", 0.2)
+    host = await rig.start()
+    await _call(host, "echo")
+    assert _fake_host.temp_folders(rig.folder)
+    await _fails(_call(host, op, {"hex": "ff" * 12}, timeout_s=0.5),
+                 "clr_helper_lost" if op == "die" else "clr_helper_failed")
+    await host.close()
+    assert not _fake_host.temp_folders(rig.folder)
 
 
 async def test_small_environment(monkeypatch, rig):
@@ -204,6 +243,18 @@ async def test_budget_time_and_channel_stay_apart(rig):
         pages[stop] = result["data"]["pages"]
     assert pages["read_budget"] == 5 and pages["channel"] == 3 and pages["timeout"] > 0
     assert len(rig.pids()) == 1
+
+
+@pytest.mark.parametrize("sent, gaps, holes", [
+    ({}, {}, 0),
+    ({"holes": 3}, {"refused": 3}, 3),                                 # an older helper
+    ({"holes": 3, "gaps": {"gc": 1, "refused": 2, "cut": 0}}, {"gc": 1, "refused": 2}, 3),
+    ({"holes": 3, "gaps": {"gc": 1}}, {"gc": 1, "refused": 2}, 3),     # one it cannot explain
+    ({"holes": 0, "gaps": {"gc": 1}}, {"gc": 1}, 1)])
+def test_gaps(sent, gaps, holes):
+    result = host_module._checked(
+        {"ok": True, "data": {}, "stop": "", "holes": 0, **sent}, "stack", False, None)
+    assert (result["gaps"], result["holes"]) == (gaps, holes)
 
 
 async def test_a_refusal_of_the_helper(rig):
@@ -378,14 +429,27 @@ async def test_arguments_that_cannot_be_sent(rig):
 async def test_exit_during_a_call(rig):
     host = await rig.start()
     assert "exited with code 3; it wrote: the last words" in await _fails(
-        _call(host, "die"), "clr_helper_failed")
+        _call(host, "die"), "clr_helper_lost")
     assert not host.alive
+
+
+@pytest.mark.parametrize("code, kind", [
+    (1, "clr_helper_lost"), (0x7FFFFFFF, "clr_helper_lost"), (0, "clr_helper_failed"),
+    (-0x80000000, "clr_helper_failed"), (0xC0000005 - (1 << 32), "clr_helper_failed")])
+async def test_killed_or_crashed(rig, code, kind):
+    """What the helper wrote does not count, only how it ended; and the second
+    call is told the same as the first."""
+    host = await rig.start()
+    text = await _fails(_call(host, "die", {"code": code}), kind)
+    assert text == await _fails(_call(host, "echo"), kind)
+    await host.close()
+    assert "exited with code" in await _fails(_call(host, "echo"), kind)
 
 
 async def test_exit_during_a_read(rig):
     host = await rig.start()
     assert "exited with code 4" in await _fails(
-        _call(host, "die_reading", memory=_memory()), "clr_helper_failed")
+        _call(host, "die_reading", memory=_memory()), "clr_helper_lost")
 
 
 async def test_exit_between_calls(rig):
@@ -394,7 +458,7 @@ async def test_exit_between_calls(rig):
     async with asyncio.timeout(5):
         while host.alive:
             await asyncio.sleep(0.02)
-    assert "exited with code 15" in await _fails(_call(host, "echo"), "clr_helper_failed")
+    assert "exited with code 15" in await _fails(_call(host, "echo"), "clr_helper_lost")
 
 
 GARBAGE = {
@@ -437,6 +501,9 @@ async def test_reads_that_belong_to_no_call(rig):
     '{"ok": true, "data": {}, "holes": 0}',                # would look complete
     '{"ok": true, "data": {}, "stop": ""}',
     '{"ok": true, "data": {}, "stop": "tired", "holes": 0}',
+    '{"ok": true, "data": {}, "stop": "", "holes": 0, "gaps": 1}',
+    '{"ok": true, "data": {}, "stop": "", "holes": 0, "gaps": {"gc": "1"}}',
+    '{"ok": true, "data": {}, "stop": "", "holes": 0, "gaps": {"gc": -1}}',
 ])
 async def test_malformed_result(rig, result):
     assert "malformed RESULT" in await _fails(
@@ -446,7 +513,7 @@ async def test_malformed_result(rig, result):
 async def test_flooded_stderr(rig):
     host = await rig.start()
     assert (await _call(host, "flood"))["ok"]
-    text = await _fails(_call(host, "die"), "clr_helper_failed")
+    text = await _fails(_call(host, "die"), "clr_helper_lost")
     assert "ENDthe last words" in text and len(text) < 1200
 
 
@@ -455,7 +522,7 @@ async def test_close_during_a_call(rig):
     call = asyncio.create_task(_call(host, "hang", timeout_s=60))
     await _reached(rig, "hang")
     await host.close()
-    assert "was closed" in await _fails(call, "clr_helper_failed")
+    assert "was closed" in await _fails(call, "clr_helper_lost")
 
 
 async def test_close_of_a_helper_that_stays(monkeypatch, rig):
