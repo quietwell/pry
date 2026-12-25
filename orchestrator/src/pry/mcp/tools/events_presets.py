@@ -44,6 +44,32 @@ LEVEL_WARNING = 3
 LEVEL_INFORMATION = 4
 LEVEL_VERBOSE = 5
 
+# .NET runtime (CLR) providers and keywords. Both providers are
+# registered by Windows itself (clretwrc.dll of the in-box .NET
+# Framework), and .NET (Core) logs to the same two. The names share a
+# prefix, so a substring lookup for the first also finds the second;
+# etw_start prefers the exact name.
+_CLR_RUNTIME = "Microsoft-Windows-DotNETRuntime"
+_CLR_RUNDOWN = "Microsoft-Windows-DotNETRuntimeRundown"
+CLR_KW_GC = 0x1
+CLR_KW_LOADER = 0x8
+CLR_KW_JIT = 0x10
+CLR_KW_START_RUNDOWN = 0x40  # rundown provider only
+CLR_KW_EXCEPTION = 0x8000
+
+# clr_jit and clr_rundown need VERBOSE to name methods: the runtime
+# decides by the session's level whether it sends the event with the
+# name (143) or without (141). Measured with Windows PowerShell 5.1 on
+# Windows 11, same process and row count: level 4 gave 141 for ordinary
+# methods, level 5 gave 143. .NET 10 sent no method rows at all at
+# level 4 (seen through EventPipe, not ETW).
+
+_CLR_RESOLVE_HINT = (
+    "the CLR providers have no entry in the agent's friendly-name table, "
+    "so the GUID is resolved from the target with "
+    "event_manage(action='etw_providers', name_filter='DotNETRuntime') at "
+    "start time")
+
 
 #: name -> preset. ``providers`` entries are resolved in this order:
 #: an agent friendly-name alias, a GUID string, then a manifest-name
@@ -122,6 +148,89 @@ ETW_PRESETS: dict[str, dict[str, Any]] = {
             "registry open/query/set/delete. HIGH VOLUME: Windows reads "
             "the registry constantly. Pid-filter it. Resolved by manifest "
             "name from the target."),
+    },
+    "clr_loader": {
+        "providers": [_CLR_RUNTIME],
+        "keywords_any": CLR_KW_LOADER,
+        "level": LEVEL_INFORMATION,
+        "pid_filter_advised": True,
+        "note": (
+            "assemblies, modules and app domains as .NET loads and unloads "
+            "them. An assembly loaded from a byte array shows up too: its "
+            "ModuleILPath is the bare name instead of a file path. LOW "
+            "VOLUME per process: three rows per assembly, most of them at "
+            "start-up. Pass pid_filter=[<pid>], or every .NET process on "
+            "the box reports. What was loaded before the trace is not "
+            "listed; use 'clr_rundown' for that."),
+        "resolve_hint": _CLR_RESOLVE_HINT,
+    },
+    "clr_jit": {
+        "providers": [_CLR_RUNTIME],
+        "keywords_any": CLR_KW_JIT,
+        "level": LEVEL_VERBOSE,
+        "pid_filter_advised": True,
+        "note": (
+            "every method .NET compiles, with namespace, name and "
+            "signature: event 145 when compiling starts, event 143 with "
+            "start address (decimal) and size when it is done. HIGH VOLUME "
+            "while a program starts or opens a new window (two rows per "
+            "method, thousands of methods), little once it is warm. Pass "
+            "pid_filter=[<pid>]. Keep level 5: at level 4 ordinary methods "
+            "come without a name, or not at all. Precompiled framework "
+            "code is not compiled, so it does not appear; for methods "
+            "compiled before the trace use 'clr_rundown'."),
+        "resolve_hint": _CLR_RESOLVE_HINT,
+    },
+    "clr_exceptions": {
+        "providers": [_CLR_RUNTIME],
+        "keywords_any": CLR_KW_EXCEPTION,
+        "level": LEVEL_INFORMATION,
+        "pid_filter_advised": True,
+        "note": (
+            "every .NET exception thrown, handled ones included, with type, "
+            "message and HRESULT, plus the catch, finally and filter blocks "
+            "that ran, with their method. LOW VOLUME in a healthy program, "
+            "HIGH VOLUME in one that uses exceptions for control flow "
+            "(four or more rows per throw). Pass pid_filter=[<pid>]. The "
+            "stop rows (events 251, 253, 255 and 256) have no fields by "
+            "design."),
+        "resolve_hint": _CLR_RESOLVE_HINT,
+    },
+    "clr_gc": {
+        "providers": [_CLR_RUNTIME],
+        "keywords_any": CLR_KW_GC,
+        "level": LEVEL_INFORMATION,
+        "pid_filter_advised": True,
+        "note": (
+            "garbage collections: start, end, reason, generation, heap "
+            "sizes, and the suspend and restart of the program's threads. "
+            "MODERATE VOLUME: about 15 rows per collection, and an "
+            "allocation-heavy program collects many times a second. Pass "
+            "pid_filter=[<pid>]. Windows only knows the .NET Framework "
+            "layouts, so .NET 10 programs deliver the heap sizes (event 4) "
+            "and the summary (event 205) without fields. Allocations are "
+            "not included; level 5 adds a sample of them."),
+        "resolve_hint": _CLR_RESOLVE_HINT,
+    },
+    "clr_rundown": {
+        "providers": [_CLR_RUNDOWN],
+        "keywords_any": (CLR_KW_LOADER | CLR_KW_JIT
+                         | CLR_KW_START_RUNDOWN),
+        "level": LEVEL_VERBOSE,
+        "pid_filter_advised": True,
+        "note": (
+            "what a .NET process had loaded and compiled BEFORE the trace: "
+            "app domains, assemblies, modules and JIT-compiled methods with "
+            "name and address, listed once when the session starts. HIGH "
+            "VOLUME in one burst for a large application: it can exceed the "
+            "default ring of 16384 rows, and the oldest are lost, so pass "
+            "etw_ring_capacity=131072 and check events_dropped in "
+            "etw_stats. Pass pid_filter=[<pid>], or every .NET process on "
+            "the box lists itself. The list is complete once event 145 has "
+            "arrived. Keep level 5: at level 4 ordinary methods have no "
+            "name. Precompiled (NGEN) methods are left out on purpose: "
+            "keyword 0x20 adds them, over 200000 rows for one PowerShell."),
+        "resolve_hint": _CLR_RESOLVE_HINT,
     },
 }
 
