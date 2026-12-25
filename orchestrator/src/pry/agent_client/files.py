@@ -8,6 +8,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,30 @@ def _read_and_hash(path: str) -> tuple[bytes, str]:
     return data, hashlib.sha256(data).hexdigest()
 
 
+class _UploadChunks:
+    """The UploadChunk messages of one upload, header first.
+
+    Each iteration starts again at the header. The user view has no Files
+    service, so ``_call`` sends the same request object a second time, to the
+    kernel view. A generator is used up by the first attempt, and the agent
+    then answered "no upload header received"."""
+
+    def __init__(self, data: bytes, remote_path: str,
+                 create_parents: bool) -> None:
+        self._data = data
+        self._remote_path = remote_path
+        self._create_parents = create_parents
+
+    async def __aiter__(self) -> AsyncIterator[pb.UploadChunk]:
+        size = len(self._data)
+        header = pb.UploadHeader(path=self._remote_path, size=size)
+        if hasattr(header, "create_parents"):
+            header.create_parents = self._create_parents
+        yield pb.UploadChunk(header=header)
+        for off in range(0, size, _CHUNK):
+            yield pb.UploadChunk(data=self._data[off: off + _CHUNK])
+
+
 class FilesMixin:
     # ----------------------------------------------------------------- Files ----
 
@@ -90,16 +115,9 @@ class FilesMixin:
             local_sha = hashlib.sha256(data).hexdigest()
         size = len(data)
 
-        async def gen():
-            header = pb.UploadHeader(path=remote_path, size=size)
-            if hasattr(header, "create_parents"):
-                header.create_parents = create_parents
-            yield pb.UploadChunk(header=header)
-            for off in range(0, size, _CHUNK):
-                yield pb.UploadChunk(data=data[off: off + _CHUNK])
-
+        chunks = _UploadChunks(data, remote_path, create_parents)
         deadline = timeout_s if timeout_s else transfer_deadline_s(size)
-        msg = await self._call(self.files.Upload, gen(), timeout=deadline)
+        msg = await self._call(self.files.Upload, chunks, timeout=deadline)
         remote_sha = str(msg.sha256 or "").lower()
         written = int(msg.bytes_written)
         out: dict[str, Any] = {

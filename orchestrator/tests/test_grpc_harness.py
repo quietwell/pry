@@ -96,6 +96,9 @@ class FilesSvc(pbg.FilesServicer):
                 path = chunk.header.path
             else:
                 buf.extend(chunk.data)
+        if not path:      # the agent's answer to a stream without a header
+            return pb.UploadResponse(status=pb.OpStatus(
+                ok=False, error="no upload header received"))
         data = bytes(buf[:-1] if self.short_write and buf else buf)
         self.files[path] = data
         return pb.UploadResponse(status=pb.OpStatus(ok=True), path=path,
@@ -151,7 +154,7 @@ class WatchHwSvc(pbg.WatchHwServicer):
 
 class Harness:
     def __init__(self, *, identify: bool = True, debug: bool = True,
-                 computer_name: str = "LAB2-WIN") -> None:
+                 files: bool = True, computer_name: str = "LAB2-WIN") -> None:
         self.log = _Log()
         self.agent = AgentSvc(self.log, identify=identify,
                               computer_name=computer_name)
@@ -159,13 +162,15 @@ class Harness:
         self.debug = DebugSvc(self.log)
         self.watch = WatchHwSvc(self.log)
         self._with_debug = debug
+        self._with_files = files      # False = umagent, which has no Files
         self.server: grpc.aio.Server | None = None
         self.port = 0
 
     async def __aenter__(self) -> "Harness":
         self.server = grpc.aio.server()
         pbg.add_AgentServicer_to_server(self.agent, self.server)
-        pbg.add_FilesServicer_to_server(self.files, self.server)
+        if self._with_files:
+            pbg.add_FilesServicer_to_server(self.files, self.server)
         pbg.add_WatchHwServicer_to_server(self.watch, self.server)
         if self._with_debug:
             pbg.add_DebugServicer_to_server(self.debug, self.server)
@@ -258,6 +263,27 @@ async def test_upload_roundtrip_is_verified(tmp_path):
         src.read_bytes()).hexdigest()
     assert up["bytes_written"] == up["local_bytes"] == 256 * 300
     assert h.log.calls[0] == ("Upload", f"Bearer {TOKEN}")
+
+
+@pytest.mark.parametrize("size", [0, 10, 5 * 1024 * 1024 + 7])
+async def test_upload_on_the_user_view_reaches_the_kernel_view_whole(size):
+    """umagent answers Upload with UNIMPLEMENTED and the call is repeated on
+    the kernel view. The first attempt has read from the request stream by
+    then, so the second one must start again at the header."""
+    data = (bytes(range(251)) * (size // 251 + 1))[:size]
+    async with Harness(files=False) as um, Harness() as kern:
+        user, kernel = await um.client(), await kern.client()
+        user.view_name, kernel.view_name = "lab2.user", "lab2.kernel"
+        user.fallback, kernel.fallback = kernel, user
+        try:
+            up = await user.file_upload_bytes(data, r"C:\pry\blob.bin")
+        finally:
+            await user.close()
+            await kernel.close()
+    assert up["ok"] is True, up["error"]
+    assert up["bytes_written"] == size
+    assert kern.files.files == {r"C:\pry\blob.bin": data}
+    assert user.recent_ops()[-1]["routed_to"] == "lab2.kernel"
 
 
 async def test_short_upload_is_reported_not_ok(tmp_path):
