@@ -14,6 +14,7 @@
         "chain_check",
         "diff",
         "disasm_func",
+        "dotnet",
         "entropy",
         "exports",
         "funcs",
@@ -53,6 +54,21 @@
       "alias_of": null,
       "readonly": false,
       "tool": "bp_manage"
+    },
+    {
+      "actions": [
+        "actions",
+        "close",
+        "heap_stat",
+        "method_at",
+        "modules",
+        "runtimes",
+        "stack",
+        "threads"
+      ],
+      "alias_of": null,
+      "readonly": false,
+      "tool": "clr_manage"
     },
     {
       "actions": [

@@ -11,7 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from ...clr import ClrSessions
 
 _log = logging.getLogger(__name__)
 
@@ -139,6 +144,9 @@ class Context:
         # on the same machine omit unless verbose=True. Session-scoped
         # (orchestrator-process lifetime).
         self._watchdog_unconf_seen: set[str] = set()
+        # clr_manage's helper processes, one per inspected process or dump;
+        # made on first use, see the ``clr`` property and close_clr().
+        self._clr: ClrSessions | None = None
         # DHCP self-heal (session/endpoint_heal.py). The session reads fresh
         # phone-home beacons / learned identities through a provider that
         # returns None until the lazy registry is loaded (so building a
@@ -181,6 +189,28 @@ class Context:
             except Exception:  # noqa: BLE001 — hook install is best-effort
                 pass
         return self._registry
+
+    @property
+    def clr(self) -> ClrSessions:
+        """The .NET helpers of this orchestrator (see pry.clr)."""
+        if self._clr is None:
+            from ...clr import ClrSessions
+            self._clr = ClrSessions(self.cfg, self.cfg.artifacts_dir())
+        return self._clr
+
+    async def close_clr(self, view: str = "", *, pid: int = 0,
+                        path: Path | None = None) -> int:
+        """End the .NET helpers of a view, of one process in it, or of the
+        dump at *path*; without arguments all of them. How many that were."""
+        if self._clr is None:
+            return 0
+        if path is not None:
+            return await self._clr.close(path=path)
+        if view or pid:
+            return await self._clr.close(view=view, pid=pid)
+        closed = await self._clr.close()
+        await self._clr.close_all()        # also waits for those on their way out
+        return closed
 
     async def _on_link_healed(self, name: str, notice: dict[str, Any],
                               change: dict[str, Any] | None) -> None:
@@ -249,6 +279,8 @@ class Context:
         from ...caller import spawn_background
         from .debug.access_trace import running_clients
         clients = running_clients(self, name)
+        spawn_background(self.close_clr(name), name=f"pry-closeclr-{name}",
+                         owner="orchestrator:teardown")
         dropping = spawn_background(
             self.drop_debug_state(view=name, reason="view released"),
             name=f"pry-dropdebug-{name}", owner="orchestrator:teardown")
@@ -379,9 +411,9 @@ class Context:
         reboot/agent-restart: log follows streaming from the old lifetime,
         watchdog auto-kicks (watchdog state lives in the driver — gone on a
         new boot, for every view of the machine; kept across a mere agent
-        restart), access traces and debug attach leases, deferred run_script
-        temp files (their detached jobs died with the old lifetime), and
-        view-scoped ownership tags.
+        restart), access traces and debug attach leases, the .NET helpers of
+        clr_manage, deferred run_script temp files (their detached jobs died
+        with the old lifetime), and view-scoped ownership tags.
         Agent-side artifacts (resX spill files) are reported by the caller,
         never deleted. Returns a summary dict."""
         swept: dict[str, Any] = {"view": view, "follows": [],
@@ -426,6 +458,13 @@ class Context:
                 view=view, reason="view rebooted/restarted", rpc=False))
         except Exception:  # noqa: BLE001 — sweep is best-effort
             _log.warning("dropping %s debug state failed", view,
+                         exc_info=True)
+        try:
+            closed = await self.close_clr(view)
+            if closed:
+                swept["clr_helpers"] = closed
+        except Exception:  # noqa: BLE001 — sweep is best-effort
+            _log.warning("closing the .NET helpers of %s failed", view,
                          exc_info=True)
         try:
             swept["script_cleanup"] = await self.sweep_script_cleanup(view)

@@ -186,7 +186,7 @@ Useful cold-start / post-flap probes (no connected view required):
   destructive and permission-gated (`mcp__pry__*: ask`). Never work
   around a pending approval.
 
-## Tool index (35 MCP tools, all `action`-style)
+## Tool index (36 MCP tools, all `action`-style)
 
 Connect, drive, and triage:
 
@@ -347,6 +347,29 @@ Debug, emulate, and binary analysis:
   through the connected view and parsed in image layout, so it answers
   on the `<machine>.user` view. Reach for this before writing a PE
   walker by hand.
+  `dotnet` reads .NET metadata without running anything: `category=`
+  `summary` (default), `assemblies`, `types`, `methods`, `pinvoke`,
+  `resources` or `strings`. With `category='methods'`, `filter='Type.Method'`
+  finds a method, also by part of the name (a constructor is `Type..ctor`).
+  It also names app hosts, single-file apps and NativeAOT, and `info` carries
+  the summary as `managed`. The methods of an IL-only image are IL: `funcs`,
+  `disasm_func`, `cfg`, `xrefs`, `paths`, `callgraph` and `pseudo` warn there.
+- `clr_manage` — the .NET side of a running process (`pid=`) or of a process
+  dump (`path=` / `sha256=`), on both views, with nothing installed on the
+  target. `runtimes` first: it says which .NET runtimes are there and whether
+  each can be inspected. Then `modules` (also assemblies that never were a
+  file), `method_at` (JIT code address → method: `memory_manage` and native
+  debuggers have no name for such code), `threads`, `stack` and `heap_stat`
+  (objects and bytes per type).
+  `consistency: "live"` means the process ran on while it was read: a stack
+  is right where `stable` is true, and counts are of no single moment. For
+  exact answers inspect a dump. `in_memory: null` means that it cannot be told,
+  and with coverage `partial` any null may be a value that could not be read.
+  `exception` of `threads` is the last one thrown on .NET Framework, but only
+  one being handled now on .NET 10. In a live process `threads` and `stack`
+  suspend each thread for a moment; the other verbs only read.
+  `dac_missing` and `dac_untrusted` are about Microsoft's debugging DLL for
+  that .NET build, not about the target's program.
 - `module_manage(action='coherency')` — in-memory image vs on-disk
   file. The response carries a `per_section` rollup (mismatched bytes
   and range count per section, worst first). The per-section ratio is
@@ -616,6 +639,35 @@ reconstruct_manage(action='verify', path='dumps/ntdll.dll', func='RtlCharToInteg
   replays a run, and the response's `next.replay` holds that call.
 - Record the verdict with `knowledge_manage(action='record', …)`: the
   case counts, seed, coverage, run ID and the bound.
+
+**8 — Look inside a .NET program.** `clr_manage` knows what native tools
+cannot see: methods in JIT code, managed stacks, objects by type.
+
+```
+process_manage(action='list', filter='MyApp')
+clr_manage(action='runtimes', pid=4321)                      # status 'ready'?
+clr_manage(action='threads', pid=4321)                       # Windows thread ids, exceptions
+clr_manage(action='stack', pid=4321, tid=5678)
+clr_manage(action='method_at', pid=4321, address='0x7ff9a1b2c3d4')
+clr_manage(action='heap_stat', pid=4321, filter='MyApp.')
+clr_manage(action='modules', pid=4321)                       # base and size for the next call
+bin_manage(action='dotnet', pid=4321, address='<base>', size=<size>, category='types')
+```
+
+A live answer shows a moving target. For an exact one, take a dump and pass it
+as `path=` to the same verbs (64-bit processes only: a dump that the agent takes
+of a 32-bit one cannot be inspected):
+
+```
+dump_manage(action='process_snapshot', pid=4321)             # → remote_path
+file_manage(action='download', remote_path='<remote_path>')  # → path
+clr_manage(action='heap_stat', path='<path>')
+clr_manage(action='close', path='<path>')                    # before the file can be deleted
+```
+
+What .NET does over time comes from ETW: `event_manage(action='etw_start',
+etw_session_name='clr', etw_preset='clr_exceptions', pid_filter=[4321])`; the
+other presets are `clr_loader`, `clr_jit`, `clr_gc` and `clr_rundown`.
 
 ## Guided prompts
 

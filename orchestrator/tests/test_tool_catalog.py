@@ -26,6 +26,8 @@ KNOWN_TOOLS = {
     # (machines_*) and its SI #21 self-protection surface (selfprot_*) to
     # their own dispatchers for discoverability.
     "machines_manage", "selfprot_manage",
+    # .NET inspection of processes and dumps
+    "clr_manage",
     # reconstruct-and-verify slice 1
     "reconstruct_manage",
     # proc_trace M0a scaffold (every verb registered, answers not_implemented)

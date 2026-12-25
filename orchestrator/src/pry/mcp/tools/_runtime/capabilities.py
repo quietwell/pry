@@ -55,9 +55,12 @@ class Capability:
       mutating:   true for verbs that change OS state (kill, suspend,
                   adjust-privilege, kill-connection, create-dump, …).
       gate:       config / trust gate the mutator sits behind (e.g.
-                  ``security.allow_token_adjust``) or ``None`` for
-                  reads. Must be set when ``mutating=True`` unless an
-                  explicit ``gate=None`` is justified in-line.
+                  ``security.allow_token_adjust``), or the config key
+                  that turns a whole feature off, reads included
+                  (``clr.enabled``). ``None`` when nothing gates it,
+                  as for most reads. Must be set when
+                  ``mutating=True`` unless an explicit ``gate=None``
+                  is justified in-line.
       views:      which agent view(s) accept this verb — ``kernel``
                   (driver-backed agent), ``user`` (umagent). Defaults
                   to both; ``net_manage`` is ``user``-only, driver IDT
@@ -1058,8 +1061,47 @@ _bulk([
                     "each hit located by file offset / RVA / VA / "
                     "section (memory_manage pattern_scan is the live "
                     "twin)"),
+    Capability(tool="bin_manage", action="dotnet", domain="binary",
+               object="artifact",
+               help=".NET metadata (identity, references, types, methods, "
+                    "P/Invokes, resources, strings); module+pid reads a "
+                    "LIVE image through the connected view"),
     Capability(tool="bin_manage", action="actions", domain="binary",
                object="artifact", views=_NO_VIEW,
+               help="per-verb discovery"),
+])
+
+
+_bulk([
+    # ---- clr_manage: pid= reads through the connected view (either kind,
+    # no driver needed); path= / sha256= reads a dump and needs no view.
+    # clr.enabled=false refuses these reads, so it is their gate.
+    Capability(tool="clr_manage", action="runtimes", domain="dotnet",
+               object="runtime", gate="clr.enabled",
+               help="the .NET runtimes of a process or dump, and whether "
+                    "each can be inspected"),
+    Capability(tool="clr_manage", action="modules", domain="dotnet",
+               object="module", gate="clr.enabled",
+               help="loaded .NET assemblies, in-memory and dynamic ones "
+                    "included"),
+    Capability(tool="clr_manage", action="method_at", domain="dotnet",
+               object="method", gate="clr.enabled",
+               help="code address -> .NET method, type, token, IL offset"),
+    Capability(tool="clr_manage", action="threads", domain="dotnet",
+               object="thread", gate="clr.enabled",
+               help=".NET threads with their current exception"),
+    Capability(tool="clr_manage", action="stack", domain="dotnet",
+               object="thread", gate="clr.enabled",
+               help=".NET call stacks"),
+    Capability(tool="clr_manage", action="heap_stat", domain="dotnet",
+               object="heap", gate="clr.enabled",
+               help="object count and bytes per type on the .NET heap"),
+    Capability(tool="clr_manage", action="close", domain="dotnet",
+               object="runtime", views=_NO_VIEW,
+               help="end the orchestrator-side helper of a process, "
+                    "view or dump; the target is not touched"),
+    Capability(tool="clr_manage", action="actions", domain="dotnet",
+               object="runtime", views=_NO_VIEW,
                help="per-verb discovery"),
 ])
 

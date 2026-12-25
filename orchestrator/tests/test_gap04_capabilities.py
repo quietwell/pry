@@ -94,7 +94,7 @@ def test_no_registry_entry_for_a_nonexistent_verb():
 #: Registry coverage ratchet. The registry described 131 of 470
 #: advertised verbs when this work started; it must only improve.
 #: Lower this number when you add entries — never raise it.
-MAX_UNCLASSIFIED = 280
+MAX_UNCLASSIFIED = 278
 
 
 def test_registry_coverage_ratchet():

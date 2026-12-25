@@ -324,7 +324,8 @@ async def do_capabilities(ctx, *, name: str = "", tool: str = "",
 #: absent from this map is simply not counted — coverage is advisory and
 #: must never guess a tool name.
 _MODULE_TOOL: dict[str, str] = {
-    "bin": "bin_manage", "bp": "bp_manage", "cpu": "cpu_manage",
+    "bin": "bin_manage", "bp": "bp_manage", "clr": "clr_manage",
+    "cpu": "cpu_manage",
     "debug": "debug_manage", "desktop": "desktop_manage",
     "device": "device_manage", "dump": "dump_manage",
     "emulate": "emulate_manage", "events": "event_manage",

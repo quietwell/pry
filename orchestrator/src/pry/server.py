@@ -293,6 +293,12 @@ def build_app(config_path: str | None):
                 ctx.stop_health_watches()
             except Exception:  # noqa: BLE001 - shutdown must not raise
                 pass
+            # clr_manage: end its helper processes. A job object would end
+            # them with this process, but a clean stop lets them clean up.
+            try:
+                await ctx.close_clr()
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
             try:
                 await clients_reg.stop()
             finally:

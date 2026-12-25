@@ -180,6 +180,20 @@ reconstruct:
   default_cases: 256             # verify: seeded random cases when cases= is omitted
   max_insns: 5000000             # per-run instruction cap
 
+# clr_manage (.NET inspection of processes and dumps). All keys optional. A
+# helper program on this PC does the work (build it with
+# scripts/build_clrhost.ps1); nothing is installed on the target. It needs
+# Microsoft's debugging DLL of exactly the target's .NET build, and looks in
+# dac_path, the cache (artifacts/clr/dac), Microsoft's symbol server (with
+# symbols.allow_download) and the target's own .NET folder, in this order. One
+# that Microsoft did not sign for this purpose is refused; no key changes that.
+clr:
+  enabled: true
+  helper_dir: ""                 # holds win-x64/ and win-x86/pry-clrhost.exe; empty = build/clrhost
+  max_helpers: 4                 # one per inspected process or dump; the longest unused makes room
+  idle_close_s: 600              # a helper ends after this long without a call
+  dac_path: ""                   # a debugging DLL (mscordaccore.dll or mscordacwks.dll) to try first
+
 # --- trace_manage (proc_trace: Procmon-class tracing of a lab VM) ------------
 # Sessions need security.allow_trace AND security.allow_event_stream (both off
 # by default) and a machine with trust 'lab'; stop/purge/audit are never gated.

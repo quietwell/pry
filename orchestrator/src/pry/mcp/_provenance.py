@@ -263,6 +263,8 @@ _TABLE: dict[str, dict[str, str]] = {
         # Both read PE structure out of the analysed image, so their
         # rows are target-authored exactly like `sections`.
         "functions": _TARGET, "caves": _TARGET,
+        # .NET metadata: names, strings and resources of the image
+        "dotnet": _TARGET,
         "exports": _TARGET, "hashes": _TARGET, "imphash": _TARGET,
         "sec": _TARGET, "strings": _TARGET, "iocs": _TARGET,
         "entropy": _TARGET, "scan": _TARGET, "caps": _TARGET,
@@ -276,6 +278,13 @@ _TABLE: dict[str, dict[str, str]] = {
         "gadgets": _TARGET, "gadget_check": _TARGET,
         "chain_check": _TARGET, "analyze": _TARGET,
         "analyze_status": _TARGET, "analyze_list": _TARGET,
+    },
+    # .NET inspection. Type, method and module names, exception messages
+    # and even the text of errors come out of the inspected process.
+    "clr_manage": {
+        "actions": _TRUSTED, "close": _TRUSTED,
+        "runtimes": _TARGET, "modules": _TARGET, "method_at": _TARGET,
+        "threads": _TARGET, "stack": _TARGET, "heap_stat": _TARGET,
     },
     # Reconstruct-and-verify. toolchains is host toolchain metadata;
     # compile echoes compiler diagnostics that quote the C source, and

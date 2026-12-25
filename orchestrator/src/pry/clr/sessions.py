@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import os
 import struct
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -391,12 +392,22 @@ class ClrSessions:
 
             return await self._get(key, new, end, MAX_BYTES, None)
 
-    async def close(self, *, view: str = "", pid: int = 0) -> int:
+    async def close(self, *, view: str = "", pid: int = 0, path: Path | None = None) -> int:
         """Close what matches, calls in hand included; everything without
-        arguments. How many that were."""
-        chosen = [session for session in self._sessions.values()
-                  if view in ("", session.view) and pid in (0, session.pid)]
-        return sum(await asyncio.gather(*map(self._drop, chosen)))
+        arguments. How many that were. ``path``: the dump there, and nothing else;
+        no helper has the file open any more afterwards."""
+        if path is None:
+            chosen = [session for session in self._sessions.values()
+                      if view in ("", session.view) and pid in (0, session.pid)]
+            return sum(await asyncio.gather(*map(self._drop, chosen)))
+        file = os.path.normcase(await asyncio.to_thread(path.resolve))
+        closed = sum(await asyncio.gather(*[
+            self._drop(session) for session in list(self._sessions.values())
+            if session.path is not None and os.path.normcase(session.path) == file]))
+        # one that failed to open, or was idle for too long, may still be ending
+        if self._tasks:
+            await asyncio.wait(set(self._tasks))
+        return closed
 
     async def close_all(self) -> None:
         await self.close()

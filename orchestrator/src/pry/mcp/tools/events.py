@@ -176,7 +176,12 @@ _EVENT_ACTION_HELP = {
                                  "bundles for etw_start, each with a "
                                  "VOLUME note — read the note before "
                                  "starting one; 'window' / 'ui_input' "
-                                 "cover UI events and want a pid_filter",
+                                 "cover UI events and want a pid_filter; "
+                                 "clr_* cover .NET: assemblies loaded "
+                                 "(clr_loader), methods compiled (clr_jit), "
+                                 "exceptions, garbage collections (clr_gc) "
+                                 "and what was there before the trace "
+                                 "(clr_rundown)",
                     "key_args": "none",
                     "example": "event_manage(action='etw_presets')"},
     "etw_providers": {"one_liner": "list registered ETW providers "
@@ -283,7 +288,8 @@ def register(mcp, ctx: Context) -> None:
         views; name= picks the view.
 
         Volume control: etw_preset='window'|'ui_input'|'proc_life'|
-        'file'|'net'|'registry' expands to a vetted
+        'file'|'net'|'registry', or for .NET 'clr_loader'|'clr_jit'|
+        'clr_exceptions'|'clr_gc'|'clr_rundown', expands to a vetted
         (providers, keywords, level) bundle with a volume note, instead
         of guessing a raw keyword bitmask; pid_filter=[pid, ...] keeps
         only those pids on etw_tail / etw_events. A provider may also be

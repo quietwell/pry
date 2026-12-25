@@ -783,6 +783,43 @@ async def test_a_changed_dump_is_another_dump(rig, tmp_path):
     assert await rig.sessions.dump(path, timeout_s=10) is not first
 
 
+async def test_close_one_dump(rig, tmp_path):
+    first, second = _dump(tmp_path / "App.dmp"), _dump(tmp_path / "other.dmp")
+    await rig.live()
+    await rig.sessions.dump(first, timeout_s=10)
+    await rig.sessions.dump(second, timeout_s=10)
+    live, one, two = rig.pids()
+    # however the path is written; and the rest stays
+    assert await rig.sessions.close(path=tmp_path / "x" / ".." / "app.DMP") == 1
+    assert rig.running() == [live, two]
+    assert await rig.sessions.close(path=first) == 0
+    assert await rig.sessions.close(path=tmp_path / "none.dmp") == 0
+    first.unlink()
+    second.write_bytes(second.read_bytes() + b"more")
+    await rig.sessions.dump(second, timeout_s=10)
+    assert await rig.sessions.close(path=second) == 2, "the changed file is the same file"
+    assert rig.running() == [live]
+
+
+async def test_close_a_dump_that_failed_to_open(rig, tmp_path):
+    """Nothing is listed then, but the helper may still be ending."""
+    path = _dump(tmp_path / "app.dmp")
+    rig.configure(runtimes=[], immortal=True)
+    await _fails(rig.sessions.dump(path, timeout_s=10), "no_clr")
+    assert await rig.sessions.close(path=path) == 0
+    assert len(rig.pids()) == 1 and not rig.running()
+
+
+async def test_close_a_dump_during_a_call(rig, tmp_path):
+    path = _dump(tmp_path / "app.dmp")
+    session = await rig.sessions.dump(path, timeout_s=10)
+    call = asyncio.create_task(session.call("hang", {}, timeout_s=30))
+    await rig.reached("hang")
+    assert await rig.sessions.close(path=path) == 1
+    assert not rig.running()
+    await _fails(call, "clr_helper_failed")
+
+
 async def test_dump_dac_is_not_fetched_from_a_target(rig, tmp_path):
     rig.configure(needs_dac=True)
     session = await rig.sessions.dump(_dump(tmp_path / "app.dmp"), timeout_s=10)

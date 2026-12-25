@@ -115,6 +115,14 @@ KNOWN_KINDS: frozenset[str] = frozenset({
     "enum_failed",        # live module-list enumeration failed
     "func_not_found",     # func=/target= selector matched no function
 
+    # ------ clr_manage surface (pry.clr and its helper) ------
+    "clr_helper_missing",  # the helper program is not built for this bitness
+    "clr_helper_failed",   # it crashed, broke the protocol or was killed
+    "no_clr",              # no .NET runtime in the process or dump
+    "clr_unsupported",     # a runtime nothing here can inspect (NativeAOT, old)
+    "dac_missing",         # no debugging DLL of exactly the runtime's build
+    "dac_untrusted",       # there is one, but it fails the signature rules
+
     # ------ device_manage + threads surface ------
     "not_allowed",        # actuator refused by config gate (allow_ioctl_send)
     "thread_enum_failed", # system thread enumeration failed on target

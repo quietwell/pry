@@ -482,6 +482,26 @@ class TraceConfig:
 
 
 @dataclass
+class ClrConfig:
+    # clr_manage (.NET inspection). A helper program on this PC reads the
+    # target's memory through pry; nothing is installed on the target.
+    # Microsoft's debugging DLLs come from the symbol server when
+    # symbols.allow_download is on, and are cached in <artifacts>/clr/dac.
+    enabled: bool = True
+    # Folder with win-x64/ and win-x86/pry-clrhost.exe, which
+    # scripts/build_clrhost.ps1 builds. Relative = in the repo; empty =
+    # build/clrhost there.
+    helper_dir: str = ""
+    # Helpers at a time (one per inspected process or dump). The one unused
+    # for longest makes room.
+    max_helpers: int = 4
+    idle_close_s: int = 600
+    # A debugging DLL (mscordaccore.dll or mscordacwks.dll) to try first. It
+    # has to pass the same signature and version check as any other.
+    dac_path: str = ""
+
+
+@dataclass
 class RoutingConfig:
     # Fix-05 (user-view routing): when a call aimed at one view of a
     # connected '<machine>.kernel' / '<machine>.user' pair answers
@@ -527,6 +547,7 @@ class PryConfig:
     reconstruct: ReconstructConfig = field(default_factory=ReconstructConfig)
     mitm: MitmConfig = field(default_factory=MitmConfig)
     trace: TraceConfig = field(default_factory=TraceConfig)
+    clr: ClrConfig = field(default_factory=ClrConfig)
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     # T2.3 (PR#1): operators who want the pre-PR#1 hex+ascii+text shape on
     # every file_manage(action='read') call set this to 'both' (either
@@ -835,7 +856,7 @@ def _merge(dc: Any, data: dict[str, Any] | None, *, where: str = "",
 _SECTIONS = ("security", "mcp", "dashboard", "artifacts", "ida", "ghidra",
              "plugins", "symbols", "logging", "clients", "leases",
              "watchdog", "snapshots", "monitor", "reconstruct", "mitm",
-             "trace", "routing", "scratchpad")
+             "trace", "clr", "routing", "scratchpad")
 
 
 def _load_machine(alias: str, data: dict[str, Any],

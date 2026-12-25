@@ -18,6 +18,7 @@ from fastmcp import FastMCP
 from .. import prompts as _prompts  # sibling package: pry.mcp.prompts
 from . import bin as _bin
 from . import bp as _bp
+from . import clr as _clr
 from . import cpu as _cpu
 from . import debug as _debug
 
@@ -200,6 +201,7 @@ def build_server(ctx: Context) -> FastMCP:
     _value.register(mcp, ctx)
     _emulate.register(mcp, ctx)
     _bin.register(mcp, ctx)
+    _clr.register(mcp, ctx)
     _reconstruct.register(mcp, ctx)
     _device.register(mcp, ctx)
     # taxonomy: register the ten new tools immediately after

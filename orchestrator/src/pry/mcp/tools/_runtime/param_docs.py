@@ -344,6 +344,21 @@ OVERLOADED: dict[str, dict[str, str]] = {
         "slot": ("hw: debug-register slot 0-3, or 255 = auto (default); an "
                  "explicit slot already in use returns busy"),
     },
+    "bin_manage": {
+        "category": ("dotnet: summary | assemblies | types | methods | pinvoke | "
+                     "resources | strings; gadgets: gadget category"),
+    },
+    "clr_manage": {
+        "pid": "a running process; pass one of pid, path, sha256",
+        "path": "a process dump under artifacts/",
+        "sha256": "a process dump in the artifact store (prefix ok)",
+        "runtime": "index from action='runtimes'; -1 = the only one",
+        "address": "method_at: int, '0x..'; live also 'module+0xN'",
+        "addresses": "method_at: a list of them, at most 1024",
+        "tid": "stack: Windows thread id; 0 = all .NET threads",
+        "max_frames": "stack: frames per thread, at most 1000",
+        "timeout_s": "seconds the call may take, at most 55",
+    },
     "reconstruct_manage": {
         "sha256": "original: artifact sha256 (as bin_manage)",
         "path": "original: artifacts-relative PE path (as bin_manage)",
@@ -408,6 +423,11 @@ TYPED: dict[tuple[str, str], dict[str, Any]] = {
                                "description": "xrefs/paths: target VA or symbol"},
     ("bin_manage", "func"): {**_INT_OR_STR,
                              "description": "function VA or name"},
+    ("clr_manage", "address"): {**_INT_OR_STR},
+    ("clr_manage", "options"): {
+        "type": "object",
+        "description": ("max_read_mb: MB of the process to read at most "
+                        "(256); heap_stat min_count: leave out rarer types")},
     ("cpu_manage", "msr"): {**_INT_OR_STR,
                             "description": ("MSR index (int/hex) or a "
                                             "well-known name, e.g. 'IA32_EFER'")},

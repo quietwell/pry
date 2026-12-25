@@ -44,6 +44,7 @@ _ENUM_TOOLS: dict[str, tuple[str, str]] = {
     "value_manage": ("pry.mcp.tools.value", "VALUE_MANAGE_ACTIONS"),
     "emulate_manage": ("pry.mcp.tools.emulate", "EMU_ACTIONS"),
     "bin_manage": ("pry.mcp.tools.bin", "_BIN_ACTIONS"),
+    "clr_manage": ("pry.mcp.tools.clr", "CLR_ACTIONS"),
     "reconstruct_manage": ("pry.mcp.tools.reconstruct", "RECON_ACTIONS"),
     "device_manage": ("pry.mcp.tools.device", "DEVICE_ACTIONS"),
     "event_manage": ("pry.mcp.tools.events", "EVENT_ACTIONS"),

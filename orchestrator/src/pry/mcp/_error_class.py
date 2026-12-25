@@ -79,12 +79,16 @@ _EXACT: dict[str, str] = {
     # 32-bit process): fix the call shape or the deployed agent, then
     # retry — exactly `unavailable`'s meaning, and never retryable as-is.
     "wow64_unsupported": "unavailable",
+    # clr_manage: something has to be built, fetched or be another runtime.
+    # clr_helper_failed and no_clr are right by the rules of classify().
+    "clr_helper_missing": "unavailable", "clr_unsupported": "unavailable",
+    "dac_missing": "unavailable",
     # denied
     "access_denied": "denied", "attach_denied": "denied",
     "not_allowed": "denied", "connect_blocked": "denied",
     "mmio_blocked": "denied", "phys_map_denied": "denied",
     "foreign_owned": "denied", "reboot_refused": "denied",
-    "sharing_locked": "denied",
+    "sharing_locked": "denied", "dac_untrusted": "denied",
     # transient
     "busy": "transient", "connect_timeout": "transient",
     "deadline_exceeded": "transient", "evaluation_timeout": "transient",

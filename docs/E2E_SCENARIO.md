@@ -73,7 +73,7 @@ Success requires `DRIVER_MANUAL_MAPPED`, the expected ABI, and `PRY_FLAG_MANUAL_
 - upload → exec → download hash matches (`file_manage hash`)
 - dump_module produces a file whose `idb_open` succeeds and `decompile` returns output
 - findings ledger holds the recorded finding with evidence; report renders both formats
-- `npx @modelcontextprotocol/inspector` lists the 35 pry tools (`target_manage(action='tool_index')` prints the same map with a one-liner per tool)
+- `npx @modelcontextprotocol/inspector` lists the 36 pry tools (`target_manage(action='tool_index')` prints the same map with a one-liner per tool)
 - driver op log at `C:\Users\Public\Desktop\pry_kernel.log` shows each IOCTL
 
 ## 3. Failure triage
