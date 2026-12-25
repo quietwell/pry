@@ -50,9 +50,9 @@ MAX_READ = {"max_read_mb": f"how much of the process's memory the call may read,
 MIN_COUNT = {"min_count": "leave out types with fewer objects than this"}
 OPTIONS: dict[str, dict[str, str]] = {"heap_stat": {**MAX_READ, **MIN_COUNT}}
 
-# error kinds about the runtime itself -> its status then
-_NOT_READY = {"clr_unsupported": "unsupported", "dac_missing": "dac_missing",
-              "dac_untrusted": "dac_untrusted"}
+# status of a runtime that cannot be inspected -> the kind of error of a call about it
+KIND_OF = {"unsupported": "clr_unsupported", "unreadable": "read_failed",
+           "dac_missing": "dac_missing", "dac_untrusted": "dac_untrusted"}
 
 
 @dataclass(frozen=True)
@@ -214,8 +214,8 @@ class Look:
             if wrote:          # the helper's log, which may name things of the target
                 text = f"{own_words(said)}{wrote}{quoted(stderr[-_LOG_TOLD:], _LOG_TOLD)}"
             hint = own_words(exc.hint)
-            if runtime is not None and kind in _NOT_READY:
-                if runtime.get("status") == _NOT_READY[kind]:
+            if runtime is not None and kind in KIND_OF.values():
+                if KIND_OF.get(str(runtime.get("status"))) == kind:
                     text = (f"{quoted(runtime.get('module'))} {version_of(runtime)} cannot be "
                             f"inspected: {why_not(runtime)}")
                     hint = ""
@@ -224,7 +224,8 @@ class Look:
         return unreadable(self.action, self.user_view, f"pid {self.pid}", own_words(exc))
 
     def advice(self, kind: str, runtime: dict[str, Any]) -> str:
-        return advice(kind, runtime, self.ctx.cfg.symbols.allow_download)
+        return advice(kind, runtime, may_download=self.ctx.cfg.symbols.allow_download,
+                      is_dump=self.dump is not None)
 
     def gone(self) -> Refused:
         return Refused(self.action, "process_gone", f"pid {self.pid} ended during the call",

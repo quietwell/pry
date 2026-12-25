@@ -6,14 +6,14 @@ import re
 from typing import Any
 
 from ....clr.errors import quoted
+from ....clr.host import CLOSED_HINT, LACKS_HINT
 from ._text import own_words
 
 # in the helper's ``reason``: where a DLL that it refused was from
 _REFUSED = re.compile(r"\((config|cache|symbol_server|target)\) is not signed")
-# that it did not look for one, because the name comes from there
-_UNREAD = "module could not be read"
-# and that a symbol server was asked
-_ASKED = re.compile(r"\.dll (is not on|from) ")
+# and what a symbol server that was asked had to say
+_NOT_THERE = re.compile(r"\.dll is not on ")
+_NO_ANSWER = re.compile(r"\bno [\w.]+\.dll from ")
 
 
 def why_not(runtime: dict[str, Any]) -> str:
@@ -23,8 +23,6 @@ def why_not(runtime: dict[str, Any]) -> str:
     detail = f" ({reason})" if reason else ""
     if status == "ready":
         return ""
-    if status == "dac_missing" and _UNREAD in reason:
-        return f"which debugging DLL it needs is not known{detail}"
     if status == "dac_missing":
         return f"{_name(runtime)} of exactly this build was not found{detail}"
     if status == "dac_untrusted":
@@ -33,26 +31,28 @@ def why_not(runtime: dict[str, Any]) -> str:
     if status == "unsupported" and not reason:
         return ("that is so for NativeAOT programs, .NET Framework before 4, and a 32-bit "
                 "program in a dump that a 64-bit one wrote, as dump_manage does")
+    if status == "unreadable" and not reason:
+        return "a part of its module could not be read"
     return reason or f"its status is {status}"
 
 
-def advice(kind: str, runtime: dict[str, Any], may_download: bool) -> str:
+def advice(kind: str, runtime: dict[str, Any], *, may_download: bool, is_dump: bool) -> str:
     """What to do about the error ``kind`` of this runtime."""
     flavor = runtime.get("flavor")
     if kind == "clr_unsupported":
         return ("a NativeAOT program is machine code: use bin_manage and IDA"
                 if flavor == "nativeaot" else
                 "clr_manage(action='runtimes') says which runtimes are there")
+    if kind == "read_failed":
+        return LACKS_HINT if is_dump else CLOSED_HINT
     reason = str(runtime.get("reason") or "")
-    if kind == "dac_missing" and _UNREAD in reason:
-        return ("call again: a part of the runtime's module could not be read, and that part "
-                "says which DLL to look for. If it stays so, use the kernel view; a dump has to "
-                "be taken with full memory")
     fetch = "symbols.allow_download is off: turn it on to fetch the DLL from Microsoft"
     if kind == "dac_missing":
-        steps = [fetch] if not may_download else [
-            "the symbol server does not have it or was not reached: call again"] \
-            if _ASKED.search(reason) else []
+        steps = [fetch] if not may_download else []
+        if _NOT_THERE.search(reason):
+            steps.append("the symbol server does not have it")
+        if _NO_ANSWER.search(reason):
+            steps.append("the symbol server could not be asked: see that pry's PC can reach it")
         return "; ".join([*steps, "clr.dac_path can name a copy of Microsoft's DLL of exactly "
                                   "this build"])
     refused = set(_REFUSED.findall(reason))

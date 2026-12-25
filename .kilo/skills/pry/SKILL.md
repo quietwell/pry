@@ -396,7 +396,11 @@ Debug, emulate, and binary analysis:
   type is null although nothing is missing: `dynamic` (made at run time) or
   `unloaded`; an `ended` thread is gone.
   `dac_missing` and `dac_untrusted` are about Microsoft's debugging DLL for
-  that .NET build, not about the target's program. `clr_unsupported` with the
+  that .NET build, not about the target's program. Status `unreadable`, and
+  `read_failed` from the other verbs: something could not be read, so nothing
+  is known; try the other view or a dump. A runtime that the program's module
+  list renames or leaves out is found all the same (`listed_as`; no proof of
+  hiding). `no_clr` names what was looked at. `clr_unsupported` with the
   hint to call again means that the program is still starting. `truncated:
   true` in a row: a text was cut at 1,024 characters.
 - `module_manage(action='coherency')` — in-memory image vs on-disk

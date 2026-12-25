@@ -471,10 +471,10 @@ Names, messages and paths in an answer come from the inspected program. They are
 | `clr_helper_missing` | The helper for this bitness is not there | [Build it](#build-the-helper), or check `clr.helper_dir` |
 | `clr_helper_lost` | The helper was killed or closed during the call, or was too slow to start | Call again: a new one starts |
 | `clr_helper_failed` | The helper crashed, or cannot start | The same call would end the same way. Report the end of the error text; it is what the helper wrote last. For `decompile` the code itself may be the reason: take single methods with `token` |
-| `no_clr` | The process has no .NET runtime loaded | It is no .NET program, or it has not started .NET yet |
-| `read_failed` | No runtime was found, but parts of the memory were refused | There may be one. Use the kernel view |
+| `no_clr` | No .NET runtime was found, and nothing speaks for one. The text says what pry looked at: the module list alone, or also the program files in the memory of the process | Mostly it is no .NET program, or it has not started .NET yet. A program can change its module list, so if the text names only that list, try the other view |
+| `read_failed` | Something could not be read, so the answer is not known. Either no runtime was found, but there may be one: memory was refused, or something is loaded that only .NET programs have. Or there is one, and a part of its module could not be read (`status: "unreadable"`) | Do what the hint says: use the other view, or take a full dump |
 | `clr_unsupported` | This runtime cannot be inspected: NativeAOT, .NET Framework before 4, or a 32-bit program in a dump that a 64-bit tool wrote | `runtimes` says which. For NativeAOT use `bin_manage` and IDA. If the hint says that the program is still starting, call again |
-| `dac_missing` | The debugging DLL for exactly this .NET build was not found | Set `symbols.allow_download: true`, or see [Working offline](#working-offline) |
+| `dac_missing` | The debugging DLL for exactly this .NET build was not found | The hint says who was asked. Set `symbols.allow_download: true`, make sure that pry's PC reaches the symbol server, or see [Working offline](#working-offline). Before that the same call ends the same way |
 | `dac_untrusted` | At least one was found, but none with the signature that pry asks for | See [below](#only-one-signed-for-this-purpose-is-loaded). For an old .NET Framework: update it on the target. If `clr.dac_path` names the refused file, clear it |
 | `module_not_found`, `type_not_found`, `member_not_found` | There is no such module, type or member | The hint names similar ones |
 | `ambiguous_module` | Several modules have this name, or several application domains this static field | Pass the base address of one as `module`. For a field put the name in front: `name!Type.field`; `data.candidates` has them |
@@ -488,7 +488,16 @@ Names, messages and paths in an answer come from the inspected program. They are
 | `feature_disabled` | `clr.enabled` is off | Turn it on in the config |
 | `bad_arg` | An argument is wrong; the text says which | Pass exactly one of `pid`, `path` and `sha256` |
 
-`runtimes` itself does not fail when a runtime cannot be inspected. It lists it with `status` `dac_missing`, `dac_untrusted` or `unsupported`, a `reason`, and a warning. The other verbs then answer with the error of that name.
+`runtimes` itself does not fail when a runtime cannot be inspected. It lists it with a `reason` and a warning. The other verbs then answer with an error:
+
+| `status` | Error of the other verbs |
+|---|---|
+| `dac_missing` | `dac_missing` |
+| `dac_untrusted` | `dac_untrusted` |
+| `unsupported` | `clr_unsupported` |
+| `unreadable` | `read_failed` |
+
+**`listed_as`** is in a row only if the program's own module list does not show the runtime under its name: `""` means that it is not in the list, anything else is what the list calls it. pry looks into the memory of a running process when the list shows no runtime, finds it there and inspects it as usual. Some programs hide .NET this way, but a packer can cause it, too, so by itself it proves nothing. Tools that go by the module list do not find the runtime under its name; use `base`.
 
 ## Microsoft's debugging DLL
 

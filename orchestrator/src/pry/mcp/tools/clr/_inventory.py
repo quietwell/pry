@@ -5,7 +5,7 @@ from ....clr.errors import quoted
 from .._runtime.response import _j
 from ..context import Context
 from ..mem.heap_open import Refused
-from ._common import MAX_TOLD, Look, Page, dump_file
+from ._common import KIND_OF, MAX_TOLD, Look, Page, dump_file
 from ._dac import why_not
 from ._pages import Seen
 from ._text import version_of
@@ -17,14 +17,22 @@ async def runtimes(look: Look, page: Page) -> str:
         await look.note(session.opened, session)
         not_ready = [row for row in session.runtimes if why_not(row)]
         for row in not_ready[:MAX_TOLD]:
-            status = str(row.get("status"))
-            kind = "clr_unsupported" if status == "unsupported" else status
+            kind = KIND_OF.get(str(row.get("status")), "")
+            what_helps = look.advice(kind, row) if kind else ""
             look.warnings.append(
                 f"runtime {row.get('index')} ({quoted(row.get('module'))} {version_of(row)}) "
-                f"cannot be inspected: {why_not(row)}. {look.advice(kind, row)}")
+                f"cannot be inspected: {why_not(row)}" + (what_helps and f". {what_helps}"))
         if len(not_ready) > MAX_TOLD:
             look.warnings.append(f"{len(not_ready) - MAX_TOLD} more runtime(s) cannot be "
                                  "inspected: see status and reason in the rows")
+        for row in [row for row in session.runtimes if "listed_as" in row][:MAX_TOLD]:
+            other = row["listed_as"]
+            look.warnings.append(
+                f"runtime {row.get('index')} ({quoted(row.get('module'))}) was found in the "
+                "memory of the process, but its module list "
+                + (f"calls it {quoted(other)}" if other else "does not have it")
+                + ". Tools that go by that list do not find it under this name: use base. "
+                  "Somebody may want to hide it, or the program was only packed that way")
         return Seen(session.runtimes)
 
     return await look.answer(await look.seen(page, see), page)

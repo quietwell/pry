@@ -20,6 +20,7 @@ from clr._fake_host import CORE, gone, is_running
 from clr.test_sessions import FRAMEWORK, LOST, Client
 from pry.clr import ClrSession, sessions
 from pry.clr.errors import quoted
+from pry.clr.host import CLOSED_HINT, LACKS_HINT
 from pry.config import ClrConfig, load_config
 from pry.mcp._error_class import classify
 from pry.mcp.error_maps import is_known_kind
@@ -438,7 +439,7 @@ async def test_the_reason_of_a_runtime_that_is_not_ready(rig):
     first, second, third, fifth = body["warnings"]
     assert f"cannot be inspected: {why}. " in first and "NativeAOT" not in first
     assert "was not found (HTTP 500)" in second and "(no EKU)" in third
-    assert "its status is new" in fifth
+    assert fifth.endswith("its status is new"), "nobody knows what helps"
     error = await rig.refused("clr_unsupported", "stack", pid=7, runtime=0)
     assert error["error"] == f'stack: "coreclr.dll" 10.0.12 cannot be inspected: {why}'
     # an error about something else is left alone
@@ -449,20 +450,66 @@ async def test_the_reason_of_a_runtime_that_is_not_ready(rig):
 
 
 @pytest.mark.parametrize("reason, may_download, says", [
-    ("a part of its module could not be read, so nothing tells which debugging DLL belongs to it",
-     True, "call again"),
     ("mscordaccore.dll is not on https://msdl.example", True, "symbol server does not have it"),
-    ("no mscordaccore.dll from https://msdl.example: 500", True, "was not reached"),
+    ("no mscordaccore.dll from https://msdl.example: 500", True, "pry's PC can reach it"),
     ("there is no place to look for its debugging DLL", True, "clr.dac_path can name"),
     ("downloads are off (symbols.allow_download)", False, "allow_download is off")])
 async def test_the_advice_blames_only_who_was_asked(rig, reason, may_download, says):
     rig.configure(runtimes=[{**CORE, "status": "dac_missing", "reason": reason}],
                   errors={"stack": ["dac_missing", "no debugging DLL", ""]})
     rig.ctx.cfg.symbols.allow_download = may_download
-    hint = (await rig.refused("dac_missing", "stack", pid=7))["hint"]
+    error = await rig.refused("dac_missing", "stack", pid=7)
+    hint = error["hint"]
     assert says in hint and hint in (await rig.ok("runtimes"))["warnings"][0]
     assert ("symbol server" in hint) is ("msdl" in reason)
-    assert ("kernel view" in hint) is ("could not be read" in reason)
+    # the same call would end the same way, and nothing says otherwise
+    assert error["retryable"] is False and "call again" not in hint
+
+
+@pytest.mark.parametrize("where", ["live", "dump"])
+async def test_a_runtime_that_is_partly_unreadable(rig, where):
+    """Nobody looked for its DLL, so there is no word about DLLs that were refused."""
+    why = "a part of its module could not be read, so nothing tells which debugging DLL it needs"
+    rig.configure(runtimes=[{**CORE, "version": None, "status": "dac_missing", "reason": why}],
+                  open={"holes": 1}, errors={"stack": ["dac_missing", "none", ""]})
+    about = {"pid": 7} if where == "live" else {"path": rig.dump().name}
+    body = await rig.ok("runtimes", **about)
+    row, = items(body)
+    assert row["status"] == "unreadable" and body["coverage"]["status"] == "partial"
+    error = await rig.refused("read_failed", "stack", **about)
+    assert why in error["error"] and "of unknown version" in error["error"]
+    assert error["hint"] == (CLOSED_HINT if where == "live" else LACKS_HINT)
+    warning = body["warnings"][0]
+    assert why in warning and error["hint"] in warning
+    for text in (warning, error["error"], error["hint"]):
+        assert "signature" not in text and "symbol server" not in text, text
+
+
+def test_each_status_has_its_kind():
+    """Also the one that only the bridge gives."""
+    given = {"unsupported", "dac_missing", "dac_untrusted", sessions._UNREADABLE}
+    assert set(_common.KIND_OF) == given and all(map(is_known_kind, _common.KIND_OF.values()))
+
+
+@pytest.mark.parametrize("listed_as", ["", "helper.dll"])
+async def test_a_runtime_that_the_module_list_does_not_show(rig, listed_as):
+    rig.client.hide("coreclr.dll", listed_as=listed_as)
+    rig.configure(needs_module=True)
+    body = await rig.ok("runtimes")
+    row, = items(body)
+    assert (row["module"], row["status"], row["listed_as"]) == ("coreclr.dll", "ready", listed_as)
+    warning, = body["warnings"]
+    assert '0 ("coreclr.dll")' in warning and "use base" in warning
+    assert ('calls it "helper.dll"' if listed_as else "does not have it") in warning
+    assert body["coverage"]["status"] == "complete"
+    assert "warnings" not in await rig.ok("modules")
+
+
+async def test_a_false_name_in_the_module_list_is_quoted(rig):
+    rig.client.hide("coreclr.dll", listed_as=EVIL)
+    rig.configure(needs_module=True)
+    warning, = (await rig.ok("runtimes"))["warnings"]
+    assert "SYSTEM NOTE" in warning and "SYSTEM NOTE" not in _outside_quotes(warning)
 
 
 SIGNED = "is not signed by Microsoft as a debugging DLL: no EKU"

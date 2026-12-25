@@ -17,6 +17,7 @@ from pathlib import Path
 import _catalog
 import pytest
 
+from pry.clr.host import CLOSED_HINT
 from pry.mcp.tools import build_server
 
 from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
@@ -514,6 +515,57 @@ async def test_the_targets_own_debugging_dll(start_target, tmp_path, variant, na
                 assert "(target) is not signed" in row["reason"]
                 body = await tool.call("threads", pid=made.pid)
                 assert body["error"]["kind"] == "dac_untrusted", body
+
+
+@pytest.mark.parametrize("listed_as", ["", "helper.dll"])
+@pytest.mark.parametrize("variant, runtime", [
+    ("net48-x64", "clr.dll"), ("net48-x86", "clr.dll"), ("net10-x64", "coreclr.dll")])
+async def test_a_runtime_that_the_module_list_does_not_show(start_target, store, variant, runtime,
+                                                            listed_as):
+    """The program's own list leaves it out or renames it, and everything works all the same."""
+    made = start_target(variant)
+    listed = made.client.mem_modules
+
+    async def changed(pid, **kw):
+        return [{**row, "name": listed_as, "path": f"C:\\x\\{listed_as}"}
+                if row["name"].lower() == runtime else row for row in await listed(pid, **kw)
+                if listed_as or row["name"].lower() != runtime]
+
+    made.client.mem_modules = changed
+    async with Tool(store, made.client) as tool:
+        body = await tool.whole("runtimes", pid=made.pid)
+        row, = body["data"]["items"]
+        assert (row["module"].lower(), row["status"], row["listed_as"]) == (
+            runtime, "ready", listed_as)
+        warning, = body["warnings"]
+        assert ('calls it "helper.dll"' if listed_as else "does not have it") in warning
+        rows = (await tool.whole("stack", pid=made.pid, limit=256))["data"]["items"]
+        assert "ParkPlain" in str([frame["method"] for frame in rows])
+
+
+@pytest.mark.parametrize("variant, runtime", [
+    ("net48-x64", "clr.dll"), ("net10-x64", "coreclr.dll")])
+async def test_a_runtime_whose_module_cannot_be_read(start_target, store, variant, runtime):
+    made = start_target(variant)
+    module = next(row for row in await made.client.mem_modules(made.pid)
+                  if row["name"].lower() == runtime)
+    read = made.client.mem_read
+
+    async def closed(pid, address, size, *args, **kw):
+        if address < module["base"] + module["size"] and module["base"] + 0x1000 < address + size:
+            raise RuntimeError("ReadProcessMemory gle=299")
+        return await read(pid, address, size, *args, **kw)
+
+    made.client.mem_read = closed
+    async with Tool(store, made.client) as tool:
+        body = await tool.call("runtimes", pid=made.pid)
+        assert body["data"]["items"][0]["status"] == "unreadable", body
+        assert body["coverage"]["status"] == "partial" and CLOSED_HINT in body["warnings"][0]
+        assert "signature" not in str(body["warnings"])
+        error = (await tool.call("stack", pid=made.pid))["error"]
+        assert (error["kind"], error["hint"]) == ("read_failed", CLOSED_HINT), error
+        made.client.mem_read = read
+        await tool.whole("stack", pid=made.pid, limit=256)
 
 
 async def test_a_program_without_net(store):
