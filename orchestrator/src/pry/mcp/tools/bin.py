@@ -82,11 +82,13 @@ _BIN_ACTION_HELP = {
                             "counts), assemblies (itself and its references; "
                             "the bundled files of a single-file app), types, "
                             "methods (with signatures), pinvoke, resources, "
-                            "strings (literals in the code)",
+                            "strings (literals in the code). A text filter "
+                            "on methods and pinvoke also finds 'Type.Method', "
+                            "whole or in part; a constructor is 'Type..ctor'",
                "key_args": "path | sha256 | module+pid, category, filter, "
                            "limit, offset",
                "example": "bin_manage(action='dotnet', sha256='...', "
-                          "category='types', filter='Form')"},
+                          "category='methods', filter='TextBox.set_Text')"},
     "caves": {"one_liner": "code caves — runs of PURE padding in "
                            "executable sections, each row carrying its "
                            "purity percentage, aligned usable sub-range "
@@ -1448,6 +1450,18 @@ _NO_METADATA = {
 }
 
 
+class _Member(dict):
+    """A row of ``methods`` or ``pinvoke``. A text filter searches
+    ``str(row)``, where type and name stand apart; this adds them the way
+    people write them, so that 'Type.Method' does not look like a method
+    that does not exist. The row itself stays as it is."""
+
+    def __str__(self) -> str:
+        name = self.get("name") or self.get("method")
+        whole = f"\n{self['type']}.{name}" if name and self.get("type") else ""
+        return dict.__repr__(self) + whole
+
+
 def _dotnet(img, category: str, list_kw: dict, salvage: dict | None) -> dict:
     """bin_manage(action='dotnet'): the summary, or one listing. *salvage*
     names the parts of the image a live read could not get."""
@@ -1470,8 +1484,11 @@ def _dotnet(img, category: str, list_kw: dict, salvage: dict | None) -> dict:
                             + "; ".join(net.problems)))
         else:
             found = net.listing(category) if net else _net.Listing([], 0)
+            rows = found.rows
+            if category in ("methods", "pinvoke") and list_kw["filter"]:
+                rows = [_Member(r) for r in rows]
             out = _list_envelope(
-                found.rows, kind="dotnet", **list_kw,
+                rows, kind="dotnet", **list_kw,
                 extras={"category": category, "image_kind": kind})
             if found.truncated:
                 cut.append(("row_cap", f"only the first {len(found.rows)} of "

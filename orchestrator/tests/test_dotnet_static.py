@@ -1007,6 +1007,67 @@ async def test_tool_lists_page_and_filter(tmp_path, monkeypatch):
     assert "pinvoke" in out["error"]["hint"]
 
 
+@pytest.mark.parametrize("category, text, found", [
+    ("methods", "Program.Main", [1]),
+    ("methods", "App.Program.Main", [1]),
+    ("methods", "gram.ma", [1, 3]),              # any case; Main and Map
+    ("methods", "App.Program.", [1, 2, 3, 4]),
+    ("methods", "Outer..ctor", [5]),
+    ("methods", "App.Done..ctor", [7]),
+    ("methods", "App.Outer+Inner.Get", [6]),
+    ("methods", "Inner.Get", [6]),
+    ("pinvoke", "Program.Beep", [2]),
+    ("pinvoke", "app.program.beep", [2]),
+    # one column at a time, as before
+    ("methods", "Get", [6]),
+    ("methods", "Outer+Inner", [4, 6]),
+    ("methods", "0x2050", [1]),
+    ("pinvoke", "MessageBeep", [2]),
+    # not there
+    ("methods", "Program.Get", []),              # Inner has it
+    ("methods", "Outer.Get", []),
+    ("methods", "Program.Main.", []),
+    ("methods", "Main.App", []),
+    ("pinvoke", "Program.Main", []),
+    # by column: a column holds what it held
+    ("methods", {"type": "Program", "name": "Main"}, [1]),
+    ("methods", {"name": "Program.Main"}, []),
+    ("methods", {"type": "Program.Main"}, []),
+    # only these two lists have a type and a member in one row
+    ("types", "System.Object.App", []),
+])
+async def test_tool_finds_a_method_by_type_and_name(
+        tmp_path, monkeypatch, category, text, found):
+    data = dotnet_pe(sample().build())
+    server = await _server(tmp_path, monkeypatch, {"app.dll": data})
+    plain = await _raw(server, action="dotnet", path="app.dll",
+                       category=category)
+    out = await _raw(server, action="dotnet", path="app.dll",
+                     category=category, filter=text)
+    tokens = [f"0x06{i:06x}" for i in found]
+    # the same rows as without a filter, no column more
+    assert out["data"]["items"] == \
+        [r for r in plain["data"]["items"] if r["token"] in tokens]
+    assert [r["token"] for r in out["data"]["items"]] == tokens
+    assert out["summary"]["item_total"] == len(found)
+    assert out["coverage"]["status"] == "complete"
+
+
+async def test_tool_pages_what_type_and_name_found(tmp_path, monkeypatch):
+    server = await _server(tmp_path, monkeypatch,
+                           {"app.dll": dotnet_pe(sample().build())})
+    args = {"action": "dotnet", "path": "app.dll", "category": "methods",
+            "filter": "Program.", "fields": ["name"], "limit": 3}
+    out = await _raw(server, **args)
+    assert out["data"]["items"] == \
+        [{"name": n} for n in ("Main", "Beep", "Map")]
+    assert out["summary"]["item_total"] == 4
+    out = await _raw(server, **args, cursor=out["summary"]["next_cursor"])
+    assert out["data"]["items"] == [{"name": "Grid"}]
+    out = await _raw(server, **{**args, "summary": True})
+    assert out["summary"]["item_total"] == 4 and not out["data"]["items"]
+
+
 async def test_tool_says_when_it_did_not_see_everything(tmp_path, monkeypatch):
     m = sample()
     m.add(0x28, 0x7FFFFFFF, 1, m.s("junk"), 0)
@@ -1176,6 +1237,19 @@ def _full_name(row: dict) -> str:
     return (f"{row['name']}, Version={row['version']}, "
             f"Culture={row['culture']}, "
             f"PublicKeyToken={row['public_key_token'] or 'null'}")
+
+
+async def test_the_search_that_found_nothing(tmp_path, monkeypatch):
+    path = FRAMEWORK / "System.Windows.Forms.dll"
+    if not path.is_file():
+        pytest.skip(f"{path} is missing")
+    server = await _server(tmp_path, monkeypatch,
+                           {"forms.dll": path.read_bytes()})
+    for text in ("TextBox.set_Text", "System.Windows.Forms.TextBox.set_Text"):
+        out = await _raw(server, action="dotnet", path="forms.dll",
+                         category="methods", filter=text)
+        assert ("System.Windows.Forms.TextBox", "set_Text") in \
+            [(r["type"], r["name"]) for r in out["data"]["items"]]
 
 
 @pytest.mark.parametrize("name", [
