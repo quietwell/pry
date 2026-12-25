@@ -45,6 +45,7 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -207,23 +208,37 @@ def debugger(arch: str) -> Path | None:
     return path if path.is_file() else None
 
 
-def ask_debugger(on: Target, *commands: str, sos: bool = True) -> list[str]:
-    """What cdb prints for each command. It attaches without invading (-pv): the
-    process stands still meanwhile and runs on afterwards. SOS here is the one of
-    .NET Framework. Skips the test when there is no cdb."""
-    exe = debugger(on.manifest["arch"])
+def start_debugger(arch: str, pid: int, *args: str, **popen: Any) -> subprocess.Popen:
+    """cdb of this bitness on a process, without invading it (-pv): the process stands
+    still meanwhile and runs on afterwards. Skips the test when there is no cdb.
+
+    Start cdb only through here. Without a symbol path it uses ``srv*``: it fetches
+    PDB files from Microsoft, tens of megabytes, into C:\\ProgramData\\Dbg\\sym. Only
+    -sins together with -y replaces that path, and -i does it for program files."""
+    exe = debugger(arch)
     if exe is None:
-        pytest.skip(f"no {on.manifest['arch']} cdb.exe (Windows SDK debuggers)")
-    script = [".loadby sos clr"] if sos else []
+        pytest.skip(f"no {arch} cdb.exe (Windows SDK debuggers)")
+    nothing = Path(tempfile.gettempdir(), "pry-no-symbols")
+    nothing.mkdir(exist_ok=True)
+    env = {**os.environ, "_NT_SYMBOL_PATH": "", "_NT_ALT_SYMBOL_PATH": "",
+           "_NT_EXECUTABLE_IMAGE_PATH": ""}
+    proc = subprocess.Popen(
+        [str(exe), "-sins", "-y", str(nothing), "-i", str(nothing), "-pv", "-p", str(pid), *args],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+        creationflags=_CREATE_NO_WINDOW, **popen)
+    in_job(proc)
+    return proc
+
+
+def ask_debugger(on: Target, *commands: str, sos: bool = True) -> list[str]:
+    """What cdb prints for each command. SOS here is the one of .NET Framework. It
+    works without symbols, but complains with its first answer: that one is dropped."""
+    script = [".loadby sos clr", "!eeversion"] if sos else []
     for command in commands:
         script += [".echo <<<<", command]
-    # no symbol path: nothing may be fetched, and SOS needs no symbols
-    env = {k: v for k, v in os.environ.items() if "SYMBOL_PATH" not in k.upper()}
-    proc = subprocess.Popen([str(exe), "-pv", "-p", str(on.pid)], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            errors="replace", env=env, creationflags=_CREATE_NO_WINDOW)
+    proc = start_debugger(on.manifest["arch"], on.pid, stdin=subprocess.PIPE, text=True,
+                          errors="replace")
     try:
-        in_job(proc)
         out, _ = proc.communicate("\n".join([*script, ".echo <<<<", "q", ""]), timeout=120)
     finally:
         if proc.poll() is None:

@@ -315,6 +315,19 @@ def test_the_delay_is_added_to_each_read(start_target) -> None:
     assert min(delayed) < 0.3                  # 20 reads of 5 ms, not of 15 ms
 
 
+def test_the_debugger_looks_for_symbols_nowhere(target, monkeypatch, tmp_path) -> None:
+    """By default cdb fetches them from Microsoft, whatever the test asks it."""
+    for name in ("_NT_SYMBOL_PATH", "_NT_ALT_SYMBOL_PATH", "_NT_EXECUTABLE_IMAGE_PATH"):
+        monkeypatch.setenv(name, f"srv*{tmp_path}*http://127.0.0.1:9/nobody")
+    symbols, images, _, ntdll = ask_debugger(
+        target, ".sympath", ".exepath", ".reload /f ntdll.dll", "lm m ntdll", sos=False)
+    for text in (symbols, images):
+        path = Path(re.search(r"search path is: (.*)", text)[1])
+        assert path.is_dir() and not list(path.iterdir()), text
+    assert "(export symbols)" in ntdll and "pdb" not in ntdll
+    assert not list(tmp_path.iterdir())
+
+
 # ------------------------------------------------ SOS, on .NET Framework ----
 
 _ROW = re.compile(r"^\s*[0-9a-f]+\s+[0-9a-f]+\s+[0-9a-f]+\s+.+?\s+([01])\s+(?:static|instance)"
