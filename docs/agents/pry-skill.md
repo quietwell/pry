@@ -399,8 +399,8 @@ Debug, emulate, and binary analysis:
   `read_failed` from the other verbs: something could not be read, so nothing
   is known; try the other view or a dump. A runtime that the program's module
   list renames or leaves out is found all the same (`listed_as`; no proof of
-  hiding). `no_clr` names what was looked at. `clr_unsupported` with the
-  hint to call again means that the program is still starting. `truncated:
+  hiding). `no_clr` names what was looked at. `clr_starting` means that the
+  program is still starting: call again. `truncated:
   true` in a row: a text was cut at 1,024 characters.
 - `module_manage(action='coherency')` — in-memory image vs on-disk
   file. The response carries a `per_section` rollup (mismatched bytes

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
@@ -57,6 +58,8 @@ public sealed class DumpTests(RunningPrograms programs) : IDisposable
     private readonly string _path = Dumps.NewPath();
 
     public static TheoryData<string> Variants => [.. Programs.Variants];
+
+    public static TheoryData<string> NetFramework => [Programs.X86 ? "net48-x86" : "net48-x64"];
 
     public void Dispose() => File.Delete(_path);
 
@@ -243,5 +246,76 @@ public sealed class DumpTests(RunningPrograms programs) : IDisposable
             }
             Assert.Contains("damaged", helper.Call("open", args).GetProperty("error").GetString());
         }
+    }
+
+    /// <summary>
+    /// A runtime without a heap, as every program has it in the first moments. A process gets one, so that call may be
+    /// repeated; a dump never does. The page of the runtime's data that says so is another one in each build.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(NetFramework))]
+    public void A_runtime_that_is_still_starting_is_told_from_one_that_stays_so(string variant)
+    {
+        RunningProgram program = programs[variant];
+        ulong[] pages = PagesOfTheRuntimesData(program);
+        int found = 0;
+        foreach (ulong page in pages)
+        {
+            var memory = new ProgramMemory(program);
+            memory.Changed[page] = new byte[PageCache.PageSize];
+            using var helper = new Helper(memory);
+            helper.Call("open", program.LiveArgs());
+            JsonElement answer = helper.Call("heap_stat");
+            if (answer.GetProperty("ok").GetBoolean())
+                continue;
+
+            found++;
+            Assert.Equal("clr_starting", answer.GetProperty("kind").GetString());
+            Assert.StartsWith("the runtime is not ready yet: call again", answer.GetProperty("hint").GetString(), StringComparison.Ordinal);
+            memory.Changed.Clear();
+            helper.Call("refresh", program.LiveArgs());
+            Assert.True(Helper.IsComplete(helper.Call("heap_stat")), "the next call does not work");
+
+            Dumps.Write(program.Process, _path, Dumps.WithFullMemory);
+            byte[] dump = File.ReadAllBytes(_path);
+            dump.AsSpan(PlaceOf(dump, page), PageCache.PageSize).Clear();
+            File.WriteAllBytes(_path, dump);
+            using var other = new Helper();
+            Assert.Equal("ready", other.Rows("open", Dumps.Args(_path, variant), "runtimes").Single().GetProperty("status").GetString());
+            answer = other.Call("heap_stat");
+            Assert.Equal("clr_unsupported", answer.GetProperty("kind").GetString());
+            Assert.EndsWith("take another one", answer.GetProperty("hint").GetString(), StringComparison.Ordinal);
+        }
+        Assert.True(found > 0, $"none of {pages.Length} pages matters: this tests nothing");
+    }
+
+    /// <summary>Those that heap_stat needs.</summary>
+    private static ulong[] PagesOfTheRuntimesData(RunningProgram program)
+    {
+        ProcessModule runtime = program.Process.Modules.Cast<ProcessModule>().Single(m => m.ModuleName == "clr.dll");
+        using var image = new PEReader(File.OpenRead(runtime.FileName));
+        SectionHeader data = image.PEHeaders.SectionHeaders.Single(s => s.Name == ".data");
+        ulong start = (ulong)runtime.BaseAddress + (uint)data.VirtualAddress, end = start + (uint)data.VirtualSize;
+        var memory = new ProgramMemory(program);
+        using var helper = new Helper(memory);
+        helper.Call("open", program.LiveArgs());
+        Assert.True(Helper.IsComplete(helper.Call("heap_stat")));
+        return memory.Served.Where(p => p >= start && p < end).Order().ToArray();
+    }
+
+    /// <summary>Where a page of the program lies in a dump with full memory.</summary>
+    private static int PlaceOf(ReadOnlySpan<byte> dump, ulong page)
+    {
+        const uint Memory64List = 9;
+        ReadOnlySpan<byte> list = dump[Dumps.FindStream(dump, Memory64List)..];
+        long count = BinaryPrimitives.ReadInt64LittleEndian(list), place = BinaryPrimitives.ReadInt64LittleEndian(list[8..]);
+        for (int i = 0; i < count; i++)
+        {
+            ulong start = BinaryPrimitives.ReadUInt64LittleEndian(list[(16 + i * 16)..]), size = BinaryPrimitives.ReadUInt64LittleEndian(list[(24 + i * 16)..]);
+            if (page >= start && page < start + size)
+                return checked((int)(place + (long)(page - start)));
+            place += (long)size;
+        }
+        throw new InvalidDataException($"the dump lacks 0x{page:x}");
     }
 }

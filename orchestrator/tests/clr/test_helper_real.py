@@ -349,11 +349,11 @@ async def test_a_lying_target_does_no_harm(start_target, store, variant):
                         assert len(result["data"]["rows"]) < 100_000
                         answers += 1
                     except ClrError as exc:
-                        assert exc.kind in ("clr_helper_failed", "clr_unsupported",
+                        assert exc.kind in ("clr_helper_failed", "clr_starting", "clr_unsupported",
                                             "deadline_exceeded"), exc
                     assert time.monotonic() - start < 25
         except ClrError as exc:              # already at the open
-            assert exc.kind in ("clr_helper_failed", "clr_unsupported", "dac_missing", "no_clr",
+            assert exc.kind in ("clr_helper_failed", "clr_starting", "clr_unsupported", "dac_missing", "no_clr",
                                 "deadline_exceeded", "read_failed"), exc
         finally:
             lies += liar.lies

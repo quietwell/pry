@@ -388,7 +388,8 @@ class ClrSession:
                             "it while it runs (pid=), where that does not matter")
         if doubt:                    # every process has modules, and they have names
             return ClrError("read_failed", f"{maybe}{doubt}, so there may be one",
-                            "call again" if is_live else "the dump is damaged: take another one")
+                            "try the other view, or a dump" if is_live else
+                            "the dump is damaged: take another one")
         if result["holes"]:
             return unsure(self._what, result["holes"], KERNEL_HINT if is_live else LACKS_HINT)
         sign, loader = hidden.sign_of_net(closer.names), hidden.loader_of_net(closer.names)

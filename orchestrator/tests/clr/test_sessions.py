@@ -611,7 +611,12 @@ async def test_no_runtime_in_a_list_that_cannot_be_true(rig, modules, says):
     """Every process has modules, ntdll.dll among them, and they have names."""
     rig.client.modules = modules
     rig.configure(runtimes=[])
-    assert says in await _fails(rig.live(), "read_failed")
+    with pytest.raises(ClrError) as caught:
+        await rig.live()
+    assert caught.value.kind == "read_failed" and says in str(caught.value)
+    # it may stay so, and the kind says that the same call is of no use
+    assert classify(caught.value.kind) == ("failed", False)
+    assert caught.value.hint == "try the other view, or a dump"
 
 
 async def test_a_module_without_a_name_may_be_another_runtime(rig):

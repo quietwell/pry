@@ -536,8 +536,8 @@ async def test_the_hint_fits_what_was_refused(rig, flavor, sources, may_download
 
 
 async def test_an_error_names_the_verb_once(rig, monkeypatch):
-    rig.configure(errors={"stack": ["clr_unsupported", "stack: not initialized", "call again"]})
-    assert (await rig.refused("clr_unsupported", "stack", pid=7))["error"] == (
+    rig.configure(errors={"stack": ["clr_starting", "stack: not initialized", "call again"]})
+    assert (await rig.refused("clr_starting", "stack", pid=7))["error"] == (
         "stack: not initialized")
 
     async def late(session, op, args, **kw):
@@ -1171,7 +1171,7 @@ async def test_machine_has_to_be_clear(rig):
 
 @pytest.mark.parametrize("kind, cls", [
     ("clr_helper_missing", "unavailable"), ("clr_helper_failed", "failed"),
-    ("clr_helper_lost", "transient"),
+    ("clr_helper_lost", "transient"), ("clr_starting", "transient"),
     ("no_clr", "not_found"), ("clr_unsupported", "unavailable"),
     ("dac_missing", "unavailable"), ("dac_untrusted", "denied")])
 async def test_error_kinds(rig, kind, cls):
@@ -1185,9 +1185,10 @@ async def test_error_kinds(rig, kind, cls):
     elif kind == "no_clr":
         rig.configure(runtimes=[])
     else:
-        rig.configure(errors={"stack": [kind, "clr.dll 4.8.9032.0: it is refused", ""]})
+        hint = "call again in a moment" if kind == "clr_starting" else ""
+        rig.configure(errors={"stack": [kind, "clr.dll 4.8.9032.0: it is refused", hint]})
     error = await rig.refused(kind, "stack", pid=7)
-    again = kind == "clr_helper_lost"
+    again = cls == "transient"
     assert (error["class"], error["retryable"]) == (cls, again)
     assert classify(kind) == (cls, again)
     assert error.get("hint", "").startswith("call again") is again
@@ -1202,11 +1203,16 @@ async def test_error_kinds(rig, kind, cls):
 
 
 async def test_a_runtime_that_is_still_starting(rig):
-    """Its row says ready, and only the hint tells it from a hopeless one."""
-    hint = "the runtime may still be starting: call again"
-    rig.configure(errors={"stack": ["clr_unsupported", "stack: not initialized", hint]})
-    assert (await rig.refused("clr_unsupported", "stack", pid=7))["hint"] == hint
-    assert "starting" in CLR_ACTION_HELP["runtimes"]["one_liner"]
+    """Its row says ready, so the error has to tell it from a hopeless one."""
+    hint = "the runtime is not ready yet: call again in a moment"
+    rig.configure(errors={"stack": ["clr_starting", "stack: not initialized", hint]})
+    error = await rig.refused("clr_starting", "stack", pid=7)
+    assert (error["hint"], error["error"], error["retryable"]) == (
+        hint, "stack: not initialized", True)
+    rig.configure()
+    await rig.call("close", pid=7)
+    assert (await rig.ok("stack"))["coverage"]["status"] == "complete"
+    assert "clr_starting" in CLR_ACTION_HELP["runtimes"]["one_liner"]
 
 
 async def test_a_text_that_was_cut_says_so(rig):

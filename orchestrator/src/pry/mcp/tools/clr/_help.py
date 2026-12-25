@@ -21,9 +21,9 @@ CLR_ACTION_HELP: dict[str, dict] = {
                      "(NativeAOT, .NET Framework before 4, and a 32-bit program in a dump that "
                      "dump_manage wrote); reason says why. listed_as: the program's module list "
                      "has another name for it, or none (''), and it was found in the memory. "
-                     "no_clr says what was looked at: a program can change its module list. While a program is still starting, the "
-                     "other verbs can answer clr_unsupported for a runtime that is ready, "
-                     "with the hint to call again. version is that of the runtime's file: "
+                     "no_clr says what was looked at: a program can change its module list. While a "
+                     "program is still starting, the other verbs can answer clr_starting for a "
+                     "runtime that is ready: call again. version is that of the runtime's file: "
                      "10.0.1626.57010 is .NET 10.0.16. A program can have several runtimes: "
                      "pass the row's index as runtime= to the other verbs. The first call on "
                      "a process takes longest: it may have to download the debugging DLL",

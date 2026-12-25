@@ -41,10 +41,15 @@ internal sealed class Calls(Session session)
         }
         catch (Exception e) when (e is InvalidDataException or ClrDiagnosticsException)
         {
-            // Nothing was missing, so it is as ClrMD says: there is no more than the runtime's DLL yet.
+            // Nothing was missing, so it is as ClrMD says. The first one means that the runtime has no heap yet, which
+            // changes; the second one that the debugging DLL cannot be loaded or does not fit, and that stays so.
             Log.Write(name, e);
-            return Refuse("clr_unsupported", $"{name}: the debugging DLL cannot work with this runtime ({e.GetType().Name})",
-                          "the runtime may still be starting: call again");
+            (string kind, string hint) = ("clr_unsupported", "");
+            if (name != "open" && session.Reader is not RemoteReader)
+                hint = "the program may still have been starting when the dump was taken: take another one";
+            else if (name != "open" && e is InvalidDataException)
+                (kind, hint) = ("clr_starting", "the runtime is not ready yet: call again in a moment. If it stays so, it cannot be inspected");
+            return Refuse(kind, $"{name}: the debugging DLL cannot work with this runtime ({e.GetType().Name})", hint);
         }
         catch (Exception e)
         {

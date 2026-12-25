@@ -99,6 +99,8 @@ _EXACT: dict[str, str] = {
     "analysis_running": "transient", "watchdog_collision": "transient",
     # clr_manage's helper was ended from outside; the next call starts another
     "clr_helper_lost": "transient",
+    # the program has loaded the runtime a moment ago
+    "clr_starting": "transient",
     # needs_confirm
     "confirm_required": "needs_confirm",
     # internal

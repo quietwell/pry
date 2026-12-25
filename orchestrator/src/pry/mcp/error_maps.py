@@ -120,7 +120,8 @@ KNOWN_KINDS: frozenset[str] = frozenset({
     "clr_helper_failed",   # it crashed or broke the protocol, and would do so again
     "clr_helper_lost",     # it was killed, closed or slow to start: call again
     "no_clr",              # no .NET runtime in the process or dump
-    "clr_unsupported",     # a runtime nothing here can inspect (NativeAOT, old), or not yet
+    "clr_unsupported",     # a runtime nothing here can inspect (NativeAOT, old)
+    "clr_starting",        # it is there, but not ready yet: call again
     "dac_missing",         # no debugging DLL of exactly the runtime's build
     "dac_untrusted",       # there is one, but it fails the signature rules
 
