@@ -74,7 +74,7 @@ internal sealed class ObjectsMetadata
             return null;
         if (size > MaxBytes)
         {
-            session.Reader.Miss();
+            session.Reader.Miss(Gap.Unsupported);
             return null;
         }
         Dictionary<ulong, ObjectsMetadata> kept = s_kept.GetOrCreateValue(session);
@@ -86,7 +86,11 @@ internal sealed class ObjectsMetadata
         }
         byte[] bytes = new byte[size];
         if (session.Reader.Read(address, bytes) != bytes.Length)
+        {
+            if (!session.IsStopped)
+                session.Reader.MissMetadata();
             return null;
+        }
         try
         {
             var made = new ObjectsMetadata(session, bytes);

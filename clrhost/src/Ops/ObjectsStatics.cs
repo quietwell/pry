@@ -47,30 +47,40 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
             : [(own, new Found { Kind = Found.Uninitialized, Type = look.ShapeOf(field).Name, Note = NotUsedYet })];
     }
 
-    /// <summary>The value in each thread that has one.</summary>
-    public List<(ClrThread Thread, Found Value)> Read(ClrThreadStaticField field)
+    /// <summary>The value in each thread that has one. Without a thread: why that is not known.</summary>
+    public List<(ClrThread? Thread, Found Value)> Read(ClrThreadStaticField field)
     {
-        var found = new List<(ClrThread, Found)>();
+        var found = new List<(ClrThread?, Found)>();
         Shape shape = look.ShapeOf(field);
         long failures = look.Reader.Failures;
         if (look.IsFramework && field.ContainingType.Name?.Contains('<') == true)
         {
             // ClrMD says that no thread has it, whether that is so or not.
-            return look.Session.ThreadsOf(look.Runtime).Where(t => t.IsAlive).Take(1)
-                .Select(t => (t, Fail(field, "where .NET Framework keeps the thread's own fields of a generic type is not known here"))).ToList();
+            found.Add((null, Fail(field, "where .NET Framework keeps the thread's own fields of a generic type is not known here", Gap.Unsupported)));
+            return found;
         }
         foreach (ClrThread thread in look.Session.ThreadsOf(look.Runtime))
         {
             if (look.Session.IsStopped)
                 break;
-            if (!thread.IsAlive || !field.IsInitialized(thread))
+            // The runtime can take some time to notice that a thread has ended, and its values with it.
+            if (!thread.IsAlive || look.Reader.HasEnded(thread.OSThreadId) || !field.IsInitialized(thread))
                 continue;
             ulong place = field.GetAddress(thread);
             if (place != 0)
                 found.Add((thread, ReadPlace(field, place, shape)));
         }
         if (found.Count == 0 && !look.IsWholeSince(failures) && field.ContainingType.Module.AppDomain is not null)
-            throw new ObjectsRefusal("read_failed", $"which threads have a value for {Text.Cut(field.Name ?? "?")} could not be read");
+            throw new ObjectsRefusal("read_failed", $"which threads have a value for {Text.Quote(field.Name)} could not be read");
+        // Microsoft's debugging DLL for .NET Framework fails for every thread when no field like this in the whole
+        // module holds an object, and ClrMD turns that into "has none". A field with an object shows that it is not so.
+        bool hasObject = field.ContainingType.ThreadStaticFields.Any(f => f.ElementType is ClrElementType.Object
+            or ClrElementType.Class or ClrElementType.String or ClrElementType.SZArray or ClrElementType.Array or ClrElementType.Struct);
+        if (found.Count == 0 && look.IsFramework && !hasObject)
+        {
+            found.Add((null, Fail(field, "Microsoft's debugging DLL for .NET Framework does not tell where the threads keep it, "
+                + "or no thread has used it yet", Gap.Unsupported)));
+        }
         return found;
     }
 
@@ -81,13 +91,13 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
         long failures = look.Reader.Failures;
         if ((field.Attributes & FieldAttributes.HasFieldRVA) != 0)
         {
-            problem = Fail(field, "it is data inside of the module's file, and no value that a program changes");
+            problem = Fail(field, "it is data inside of the module's file, and no value that a program changes", Gap.Unsupported);
             return 0;
         }
         bool isReady = field.IsInitialized(domain);
         ulong place = isReady ? field.GetAddress(domain) : 0;
         if (place == 0 && !look.IsWholeSince(failures))
-            problem = Fail(field, "where it is could not be read");
+            problem = Fail(field, "where it is could not be read", since: failures);
         else if (place == 0 && look.IsFramework && field.ContainingType.Name?.Contains('<') == true)
             place = new ObjectsFrameworkStatics(look).PlaceOf(field, domain, out problem);
         return place;
@@ -97,6 +107,7 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
 
     private Found ReadPlace(ClrField field, ulong place, Shape shape)
     {
+        long failures = look.Reader.Failures;
         if (field.ElementType != ClrElementType.Struct || shape.Kind is ShapeKind.Reference or ShapeKind.Pointer or ShapeKind.Primitive)
         {
             // Such a place never moves, so a number that has changed there is a newer value and nothing else.
@@ -107,20 +118,24 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
         }
         // A struct lies in an object of its own, which also says what type it is.
         if (!look.Seen.ReadPointer(place, out ulong box))
-            return Fail(field, "its memory could not be read");
+            return Fail(field, "its memory could not be read", since: failures);
         if (box == 0)
             return new Found { Kind = Found.Uninitialized, Type = shape.Name, Note = NotUsedYet };
         if (!look.Seen.ReadPointer(box, out ulong methodTable) || look.TypeOf(methodTable) is not { IsValueType: true } type)
-            return Fail(field, $"there is no struct at {Text.Hex(box)}");
+            return Fail(field, $"there is no struct at {Text.Hex(box)}", since: failures);
         Shape exact = look.ShapeOf(type);
         if (shape.Name is not null && !look.AreEqual(exact.Name, shape.Name))
-            return Fail(field, $"there is a {Text.Cut(exact.Name ?? "?")} at {Text.Hex(box)}");
+            return Fail(field, $"there is a {Text.Quote(exact.Name)} at {Text.Hex(box)}", since: failures);
         return values.Read(box + look.PointerSize, exact with { Name = shape.Name ?? exact.Name, Arguments = ObjectsNames.ArgumentsOf(shape.Name ?? exact.Name) });
     }
 
-    private Found Fail(ClrField field, string why)
+    /// <param name="since">The failures of the reader before this was tried: a refused read is counted already.</param>
+    private Found Fail(ClrField field, string why, Gap gap = Gap.Inconsistent, long since = -1)
     {
-        look.Reader.Miss();
+        if (since < 0)
+            look.Reader.Miss(gap);
+        else
+            look.Reader.MissUnlessExplained(since);
         return ObjectsValues.Missing(look.ShapeOf(field).Name, why);
     }
 }

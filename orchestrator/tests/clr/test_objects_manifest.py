@@ -19,9 +19,9 @@ from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
     start_target,
     target,
 )
-from .test_clr_real import HELPERS
+from .test_clr_real import HELPERS, Tool
 from .test_objects_real import rows_of
-from .test_objects_rig import Rig, dump_of, fixture_program, text_of, whole, zoo
+from ._objects_rig import dump_of, fixture_program, text_of, whole, zoo
 
 pytestmark = [
     pytest.mark.skipif(sys.platform != "win32", reason="Windows only"),
@@ -43,7 +43,7 @@ def target_dump(target, store):  # noqa: F811
 @pytest.fixture(params=["live", "dump"])
 async def ask(request, target, target_dump, store):  # noqa: F811
     where = {"pid": target.pid} if request.param == "live" else {"path": target_dump}
-    async with Rig(store, target.client) as rig:
+    async with Tool(store, target.client) as rig:
         async def call(verb: str, **args) -> dict:
             return await rig.call(verb, **{"limit": 256, **where, **args})
 
@@ -116,14 +116,13 @@ async def test_every_static_of_the_manifest(ask, target):  # noqa: F811
 
 async def test_all_widgets(ask, target):  # noqa: F811
     count = target.manifest["widgets"]
-    seen, offset = set(), 0
-    while offset is not None:
+    seen, cursor = set(), ""
+    while cursor is not None:
         # with fields= the rows are objects, and not lines of text as in any long list
-        body = await ask("find_objects", type="Pry.Fixture.Widget", limit=500, offset=offset,
+        body = await ask("find_objects", type="Pry.Fixture.Widget", limit=500, cursor=cursor,
                          fields=["address", "preview"])
         cursor = body["summary"].get("next_cursor")
         assert (cursor is not None) == body["summary"]["truncated"]
-        offset = int(cursor.removeprefix("offset:")) if cursor else None
         assert body["summary"]["matches"] == body["summary"]["item_total"] == count
         for row in body["data"]["items"]:
             found = re.fullmatch(r'Id=(\d+), Name="widget-(\d+)"', row["preview"])
@@ -141,7 +140,7 @@ async def test_all_widgets(ask, target):  # noqa: F811
 async def test_sos_sees_the_same_object(variant, store):
     """!do on the objects of our answers and !da on an array, in .NET Framework."""
     with fixture_program(variant) as on:
-        async with Rig(store, on.client) as rig:
+        async with Tool(store, on.client) as rig:
             async def get(path: str) -> dict:
                 return rows_of(await rig.call("read_path", value=f"Pry.Fixture.Known.{path}", pid=on.pid))[0]
 
@@ -192,7 +191,7 @@ def desktop_dump(desktop, store):
 @pytest.fixture(params=["live", "dump"])
 async def look(request, desktop, desktop_dump, store):
     where = {"pid": desktop.pid} if request.param == "live" else {"path": desktop_dump}
-    async with Rig(store, desktop.client) as rig:
+    async with Tool(store, desktop.client) as rig:
         async def call(verb: str, **args) -> dict:
             return await rig.call(verb, **{"limit": 256, **where, **args})
 
@@ -214,10 +213,10 @@ async def test_an_empty_text_field_is_not_an_empty_text(look, desktop):
     assert "NOT known" in warning and held["hwnd"] in warning and "desktop_manage" in warning
     if look.source == "live":
         steps = body["next"]
-        assert steps["window_props"] == {
-            "tool": "desktop_manage", "action": "window_props",
-            "args": {"action": "window_props", "hwnd": held["hwnd"], "name": "lab.user"}}
-        assert "capture" in steps and "window_tree" in steps
+        assert set(steps) == {"capture", "window_tree"}
+        assert steps["capture"] == {
+            "tool": "desktop_manage", "action": "capture",
+            "args": {"action": "capture", "hwnd": held["hwnd"], "name": "lab.user"}}
     else:
         assert "next" not in body          # the window may be gone by now
 
@@ -242,6 +241,27 @@ async def test_an_empty_text_field_is_not_an_empty_text(look, desktop):
     assert body["data"]["object"]["control"]["kind"] == "in_window"
 
 
+async def test_from_the_process_to_a_field_of_its_window(look, desktop):
+    """The example of docs/CLR.md: nothing has to be known about the program."""
+    [form] = rows_of(await look("find_objects", type="System.Windows.Forms.Form", derived=True))
+    assert form["type"] == "Pry.Fixture.FixtureForm" and form["control"]["kind"] == "in_window"
+    body = await look("object", address=form["address"], type=form["type"])
+    own = [row["name"] for row in body["data"]["items"] if "declared_by" not in row]
+    assert own == ["Box", "HiddenBox"]
+    names = {row["name"] for row in rows_of(await look(
+        "statics", type="System.Windows.Forms.Application", filter="forms"))}
+    windows = "forms.list" if "forms" in names else "s_forms.InnerList"
+    path = f"System.Windows.Forms.Application.{windows}[0]"
+    hidden = {b["name"]: b for b in desktop.manifest["winforms"]["text_boxes"]}["pryHiddenBox"]
+    [row] = rows_of(await look("read_path", value=path + ".HiddenBox.Text"))
+    assert row["value"] == hidden["text"]
+    body = await look("read_path", value=path + ".Box.Text")
+    assert body["data"]["items"][0]["kind"] == "in_window"
+    assert body["coverage"]["limits"] == ["text_in_windows"]
+    body = await look("read_path", value=path + ".Nope")
+    assert "Box: System.Windows.Forms.TextBox" in body["data"]["fields"]
+
+
 async def test_a_text_in_a_window_is_no_reason_to_leave_out_a_control(look, desktop):
     """No match on Text may look like 'there is no such control'."""
     shown, hidden = desktop.manifest["winforms"]["text_boxes"]
@@ -259,22 +279,22 @@ async def test_a_text_in_a_window_is_no_reason_to_leave_out_a_control(look, desk
 async def test_values_are_right_while_everything_moves(variant, store):
     """Thing i has number i and text 'thing i', always; what is not that was put
     together from two objects."""
-    said = stable = 0
+    said = 0
     with zoo(variant, "--sway", "3") as on:
-        async with Rig(store, on.client) as rig:
+        async with Tool(store, on.client) as rig:
             for i in range(0, 200, 5):
                 body = await rig.call("read_path", value=f"Pry.Zoo.Moving.Things[{i}]", pid=on.pid)
                 assert body["ok"], body
                 for row in body["data"]["items"]:
                     if row["kind"] == "unstable":
-                        assert row["value"] is None and body["data"]["stable"] is False
+                        assert row["value"] is None and row.keys() <= {"path", "type", "kind", "value"}
+                        assert "moving_objects" in body["coverage"]["limits"]
                         continue
                     values = {f["name"]: f["value"] for f in row["fields"] if f["name"] != "Partner"}
                     assert values == {"Number": i, "Text": f"thing {i}"}, body
                     said += 1
-                stable += body["data"]["stable"]
-                if not body["data"]["items"] or not body["data"]["stable"]:
-                    assert body["coverage"]["status"] != "complete", body
+                if not body["data"]["items"]:
+                    assert body["coverage"]["status"] == "unknown", body
                     assert "moving_objects" in body["coverage"]["limits"]
             body = await rig.call("read_path", value="Pry.Zoo.Moving.Things[*]", pid=on.pid, limit=200)
             for row in body["data"]["items"]:
@@ -283,6 +303,9 @@ async def test_values_are_right_while_everything_moves(variant, store):
             body = await rig.call("find_objects", type="Pry.Zoo.Thing", where={"Number": 7}, pid=on.pid)
             assert body["ok"]
             for row in body["data"]["items"]:
+                if row.get("kind") == "unstable":
+                    assert "address" not in row and "moving_objects" in body["coverage"]["limits"]
+                    continue
                 assert row["preview"].startswith('Number=7, Text="thing 7"'), row
         assert on.proc.poll() is None
     assert said > 20, "nothing was ever stable, so this test has shown nothing"
@@ -335,12 +358,15 @@ async def test_churn(variant, store):
                 assert all(f["value"] is None and f["note"] for f in missing), body
             return not missing
 
-        async with Rig(store, on.client) as rig:
+        async with Tool(store, on.client) as rig:
             for _ in range(8):
                 judge(await rig.call("read_path", value=path, pid=on.pid))
                 body = await rig.call("find_objects", type=churn["type"], pid=on.pid)
                 assert body["ok"], body
                 for row in body["data"]["items"]:
+                    if row.get("kind") == "unstable":
+                        assert "address" not in row, row
+                        continue
                     assert row["preview"] in ('Number=77, Text="rrr-restless"', "Number=0, Text=null",
                                               "Number=77, Text=null"), body
             for _ in range(20):
@@ -356,7 +382,7 @@ async def test_churn(variant, store):
 @pytest.mark.parametrize("variant", ["net48-x64", "net10-x64", "net10-x86"])
 async def test_an_address_of_before_is_not_trusted(variant, store):
     with zoo(variant) as on:
-        async with Rig(store, on.client) as rig:
+        async with Tool(store, on.client) as rig:
             [row] = rows_of(await rig.call("read_path", value="Pry.Zoo.Moving.Thing", pid=on.pid))
             old = row["address"]
             on.command("move")

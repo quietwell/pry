@@ -361,6 +361,15 @@ Debug, emulate, and binary analysis:
   file), `method_at` (JIT code address → method: `memory_manage` and native
   debuggers have no name for such code), `threads`, `stack` and `heap_stat`
   (objects and bytes per type).
+  Its values: `read_path` follows fields from a static one,
+  `value='MyApp.App.Main._items[3].Name'`, and outlives the garbage
+  collector, unlike an address; `statics` shows where to start,
+  `find_objects` finds objects by type and field values, `object` shows one.
+  No code runs, so a property without a field of its own has no value here.
+  Kinds `unstable`, `unreadable`, `uninitialized` and `in_window` mean NOT
+  known, never null or empty: Windows holds the text of a WinForms control
+  on the screen (`next.capture`). A busy garbage collector makes values
+  `unstable`: call again, suspend the process, or use a dump.
   Its code: `decompile` shows a type or member as C#, from memory or from a
   .NET file under `artifacts/`; `dump_assembly` saves a loaded assembly,
   also one that never was a file. `jit_snapshot` lists every compiled method
@@ -379,9 +388,11 @@ Debug, emulate, and binary analysis:
   `threads` is the last one thrown on .NET Framework, but only one being
   handled now on .NET 10. In a live process `threads` and `stack` suspend
   each thread for a moment; the other verbs only read. A `partial` answer
-  says why, and `next` has the call for each reason. The pages of one list
-  come from one look, kept for two minutes. `min_count` of `heap_stat` hides
-  rare types: leave it out when you look for one. `kind` in a row says why a
+  says why, and `next` has the call for each reason. Page with
+  `cursor=<summary.next_cursor>`: it names the look that page 1 came from,
+  kept for two minutes. `offset=` is a new look at a running process.
+  `min_count` of `heap_stat` hides rare types: leave it out when you look
+  for one. `kind` in a row says why a
   type is null although nothing is missing: `dynamic` (made at run time) or
   `unloaded`; an `ended` thread is gone.
   `dac_missing` and `dac_untrusted` are about Microsoft's debugging DLL for
@@ -659,7 +670,7 @@ reconstruct_manage(action='verify', path='dumps/ntdll.dll', func='RtlCharToInteg
   case counts, seed, coverage, run ID and the bound.
 
 **8 — Look inside a .NET program.** `clr_manage` knows what native tools
-cannot see: methods in JIT code, managed stacks, objects by type.
+cannot see: methods in JIT code, managed stacks, objects and their fields.
 
 ```
 process_manage(action='list', filter='MyApp')
@@ -672,6 +683,15 @@ clr_manage(action='modules', pid=4321)                       # base and size for
 bin_manage(action='dotnet', pid=4321, address='<base>', size=<size>, category='types')
 clr_manage(action='decompile', pid=4321, module='MyApp.dll', type='MyApp.License')
 clr_manage(action='dump_assembly', pid=4321, module='Plugin.dll')   # → sha256 for bin_manage
+```
+
+A value inside of it, here from the main window of a WinForms program (on .NET
+10 the list is `s_forms.InnerList`; an error lists the fields that are there):
+
+```
+clr_manage(action='find_objects', pid=4321, type='System.Windows.Forms.Form', derived=True)
+clr_manage(action='object', pid=4321, address='<address>', type='<type>')      # its fields
+clr_manage(action='read_path', pid=4321, value='System.Windows.Forms.Application.forms.list[0]._order.Total')
 ```
 
 Which code does one action of the program compile? Take a snapshot, trigger the

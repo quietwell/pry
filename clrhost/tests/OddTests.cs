@@ -7,6 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Diagnostics.Runtime;
 using Microsoft.Win32.SafeHandles;
 using Xunit;
 
@@ -27,9 +28,12 @@ public sealed class OddProgram : IDisposable
             [DllImport("kernel32")] static extern uint GetCurrentThreadId();
             [DllImport("kernel32")] static extern bool TerminateThread(IntPtr thread, uint code);
             public static uint Ended;
-            static void End() { Ended = GetCurrentThreadId(); TerminateThread(GetCurrentThread(), 0); }
+            [ThreadStatic] public static int PerThread;
+            [ThreadStatic] public static string PerThreadText;
+            static void End() { PerThread = 9; Ended = GetCurrentThreadId(); TerminateThread(GetCurrentThread(), 0); }
             public void Fill() { for (int i = 0; i < 500; i++) kept[i] = new LeftBehind(); }
             public static void Wait(object text) {
+                PerThread = 5;
                 try { if (text == null) throw new OddError(); throw new OddError((string)text); }
                 catch (Exception) { Thread.Sleep(Timeout.Infinite); }
             }
@@ -53,6 +57,9 @@ public sealed class OddProgram : IDisposable
         }
         """;
 
+    private const string NoObjects =
+        "public class NoObjects { [System.ThreadStatic] public static int Number; public static void Use() { Number = 5; } }";
+
     private readonly string _folder = Directory.CreateTempSubdirectory("pry-clrhost-tests-").FullName;
 
     public OddProgram()
@@ -62,6 +69,8 @@ public sealed class OddProgram : IDisposable
             Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{Convert.ToBase64String(Encoding.UTF8.GetBytes(Source))}'))) -OutputAssembly '{file}'
             Add-Type -Path '{file}'
             [Odd]::Make('{file}')
+            Add-Type -TypeDefinition '{NoObjects}'
+            [NoObjects]::Use()
             [Console]::Out.WriteLine([Odd]::Ended)
             [void][Console]::In.ReadLine()
             """;
@@ -154,6 +163,52 @@ public sealed class OddTests(OddProgram program) : IClassFixture<OddProgram>, ID
     }
 
     [Fact]
+    public void An_object_of_an_unloaded_assembly_is_refused_for_that_reason()
+    {
+        using Helper helper = Open();
+        string table = helper.Rows("heap_stat").Single(r => r.GetProperty("count").GetInt32() == 500 && r.TryGetProperty("kind", out _))
+            .GetProperty("method_table").GetString()!;
+        ulong address;
+        using (DataTarget target = DataTarget.LoadDump(_path))
+        using (ClrRuntime runtime = target.ClrVersions.Single().CreateRuntime(Programs.Dac("net48-x64")))
+            address = runtime.Heap.EnumerateObjects().First(o => o.Type is ClrType type && Text.Hex(type.MethodTable) == table).Address;
+
+        JsonElement answer = helper.Call("object", new { address = Text.Hex(address) }), refusal = answer.GetProperty("data").GetProperty("refusal");
+
+        Assert.True(Helper.IsComplete(answer), answer.ToString());
+        Assert.Equal("not_supported", refusal.GetProperty("kind").GetString());
+        Assert.Contains("was unloaded", refusal.GetProperty("error").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_thread_that_has_ended_has_no_values_of_its_own()
+    {
+        using Helper helper = Open();
+
+        JsonElement answer = helper.Call("statics", new { type = "Odd" });
+        JsonElement[] rows = answer.GetProperty("data").GetProperty("rows").EnumerateArray().Where(r => r.GetProperty("name").GetString() == "PerThread").ToArray();
+
+        Assert.True(Helper.IsComplete(answer), answer.ToString());
+        Assert.True(rows.Length == 3 && rows.All(r => r.GetProperty("value").ToString() == "5"), string.Join("\n", rows));
+        Assert.DoesNotContain(rows, r => r.GetProperty("tid").GetUInt32() == program.EndedThread);
+        Assert.All(rows, r => Assert.True(r.GetProperty("managed_id").GetInt32() > 0));
+    }
+
+    /// <summary>The program has set it. Microsoft's debugging DLL fails for a module like this one, and ClrMD calls that "not used".</summary>
+    [Fact]
+    public void That_no_thread_has_used_a_field_is_said_only_when_it_is_known()
+    {
+        using Helper helper = Open();
+
+        JsonElement answer = helper.Call("statics", new { type = "NoObjects" });
+        JsonElement row = answer.GetProperty("data").GetProperty("rows").EnumerateArray().Single();
+
+        Assert.Equal("unreadable", row.GetProperty("kind").GetString());
+        Assert.Equal(JsonValueKind.Null, row.GetProperty("value").ValueKind);
+        Assert.Equal(1, answer.GetProperty("gaps").GetProperty("unsupported").GetInt32());
+    }
+
+    [Fact]
     public void An_exception_without_a_text_is_told_from_one_that_cannot_be_read()
     {
         using Helper helper = Open();
@@ -176,13 +231,14 @@ public sealed class OddTests(OddProgram program) : IClassFixture<OddProgram>, ID
         using Helper helper = Open();
 
         JsonElement[] threads = helper.Rows("threads");
-        JsonElement ended = threads.Single(t => t.TryGetProperty("kind", out JsonElement kind) && kind.GetString() == "ended");
+        JsonElement ended = threads.Single(t => t.GetProperty("tid").GetUInt32() == program.EndedThread);
         JsonElement stack = helper.Call("stack");
 
-        Assert.Equal((program.EndedThread, false), (ended.GetProperty("tid").GetUInt32(), ended.GetProperty("alive").GetBoolean()));
+        Assert.Equal(("ended", false), (ended.GetProperty("kind").GetString(), ended.GetProperty("alive").GetBoolean()));
         Assert.True(threads.Count(t => t.GetProperty("alive").GetBoolean()) > 4);
         Assert.True(Helper.IsComplete(stack), stack.GetProperty("gaps").ToString());
-        Assert.Equal([program.EndedThread], stack.GetProperty("data").GetProperty("ended_tids").EnumerateArray().Select(t => t.GetUInt32()));
+        // PowerShell can have ended one of its own, too
+        Assert.Contains(program.EndedThread, stack.GetProperty("data").GetProperty("ended_tids").EnumerateArray().Select(t => t.GetUInt32()));
         Assert.Empty(helper.Rows("stack", new { tids = new[] { program.EndedThread } }));
     }
 }

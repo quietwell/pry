@@ -18,6 +18,7 @@
     <RuntimeIdentifier Condition="$(FixtureVariant.Contains('x86'))">win-x86</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <PublishTrimmed>false</PublishTrimmed>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <PropertyGroup Condition="$(FixtureVariant.Contains('single'))">
     <PublishSingleFile>true</PublishSingleFile>
@@ -26,7 +27,18 @@
     <UseWindowsForms>true</UseWindowsForms>
     <DefineConstants>$(DefineConstants);WINFORMS</DefineConstants>
   </PropertyGroup>
-  <ItemGroup>
+  <!-- The program for the verbs about objects: a source file of its own, and no payload. -->
+  <PropertyGroup Condition="$(FixtureVariant.EndsWith('-objects'))">
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- fields and events that nobody uses: it is about how they look from outside -->
+    <NoWarn>$(NoWarn);CS0067;CS0169;CS0414;CS0649</NoWarn>
+  </PropertyGroup>
+  <ItemGroup Condition="$(FixtureVariant.EndsWith('-objects'))">
+    <Compile Include="ObjectsZoo.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="!$(FixtureVariant.EndsWith('-objects'))">
+    <Compile Include="Fixture.cs" />
     <EmbeddedResource Include="$(FixturePayload)" LogicalName="payload" />
   </ItemGroup>
 </Project>

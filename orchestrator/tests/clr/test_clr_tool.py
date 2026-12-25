@@ -163,10 +163,10 @@ async def test_rows(rig, action):
 
 async def test_totals_are_in_the_summary(rig):
     summary = (await rig.ok("heap_stat", limit=1))["summary"]
-    assert {k: summary[k] for k in ("objects", "bytes", "segments", "item_total", "truncated",
-                                    "next_cursor")} == {
-        "objects": 1254, "bytes": 50160, "segments": 3, "item_total": 2, "truncated": True,
-        "next_cursor": "offset:1"}
+    assert {k: summary[k] for k in ("objects", "bytes", "segments", "item_total",
+                                    "truncated")} == {
+        "objects": 1254, "bytes": 50160, "segments": 3, "item_total": 2, "truncated": True}
+    assert re.fullmatch("offset:1@[0-9a-f]{8}", summary["next_cursor"])
 
 
 async def test_rows_can_be_shaped(rig):
@@ -406,7 +406,8 @@ async def test_heap_rows_without_a_total(rig):
 # -------------------------------------------------------------- the verbs ------
 
 async def test_status_of_a_runtime_is_explained(rig):
-    bad = [{**CORE, "status": "dac_missing"}, {**FRAMEWORK, "index": 1, "status": "dac_untrusted"},
+    bad = [{**CORE, "status": "dac_missing", "reason": "mscordaccore.dll is not on https://x"},
+           {**FRAMEWORK, "index": 1, "status": "dac_untrusted"},
            {**CORE, "index": 2, "flavor": "nativeaot", "module": "tool.exe", "version": "",
             "status": "unsupported", "dac": {"name": "", "origin": "", "sha256": ""}}]
     rig.configure(runtimes=bad)
@@ -445,6 +446,23 @@ async def test_the_reason_of_a_runtime_that_is_not_ready(rig):
                   errors={"stack": ["clr_helper_failed", "it broke", ""]})
     await rig.call("close", pid=7)
     assert (await rig.refused("clr_helper_failed", "stack", pid=7))["error"] == "stack: it broke"
+
+
+@pytest.mark.parametrize("reason, may_download, says", [
+    ("a part of its module could not be read, so nothing tells which debugging DLL belongs to it",
+     True, "call again"),
+    ("mscordaccore.dll is not on https://msdl.example", True, "symbol server does not have it"),
+    ("no mscordaccore.dll from https://msdl.example: 500", True, "was not reached"),
+    ("there is no place to look for its debugging DLL", True, "clr.dac_path can name"),
+    ("downloads are off (symbols.allow_download)", False, "allow_download is off")])
+async def test_the_advice_blames_only_who_was_asked(rig, reason, may_download, says):
+    rig.configure(runtimes=[{**CORE, "status": "dac_missing", "reason": reason}],
+                  errors={"stack": ["dac_missing", "no debugging DLL", ""]})
+    rig.ctx.cfg.symbols.allow_download = may_download
+    hint = (await rig.refused("dac_missing", "stack", pid=7))["hint"]
+    assert says in hint and hint in (await rig.ok("runtimes"))["warnings"][0]
+    assert ("symbol server" in hint) is ("msdl" in reason)
+    assert ("kernel view" in hint) is ("could not be read" in reason)
 
 
 SIGNED = "is not signed by Microsoft as a debugging DLL: no EKU"
@@ -765,7 +783,28 @@ async def test_more_memory(rig):
     assert "more_memory" not in (await rig.ok("heap_stat", options={"max_read_mb": most}))["next"]
 
 
-async def test_types_that_min_count_hid(rig):
+async def test_next_does_not_run_in_a_circle(rig):
+    """Too many types for one answer, and rare ones behind min_count: each call is advised once."""
+    args, tried = {"filter": "Rare"}, []
+    while True:
+        rare = args.get("options", {}).get("min_count", 0)
+        assert rare not in tried
+        tried.append(rare)
+        rig.configure(results={"heap_stat": {
+            **RESULTS["heap_stat"], "omitted_types": 9 if rare < 4 else 0,
+            "types_below_min_count": 17 if rare else 0}})
+        await rig.call("close", pid=7)
+        body = await rig.ok("heap_stat", **args)
+        assert body["coverage"]["status"] == "partial"
+        steps = body.get("next", {})
+        if not steps:
+            break
+        [step] = steps.values()
+        args = {key: step["args"][key] for key in ("filter", "options")}
+    assert tried == [0, 2, 4] and "find_objects" in body["warnings"][0]
+
+
+async def test_types_that_min_count_hid(rig, monkeypatch):
     """What a filter does not find may be one of them."""
     rig.configure(results={"heap_stat": {**RESULTS["heap_stat"], "types_below_min_count": 17}})
     body = await rig.ok("heap_stat", filter="Rare", options={"min_count": 5})
@@ -783,6 +822,13 @@ async def test_types_that_min_count_hid(rig):
     await rig.call("close", pid=7)
     assert "warnings" not in await rig.ok("heap_stat", filter="Rare", options={"min_count": 5})
     assert "warnings" not in await rig.ok("heap_stat", filter="Rare")
+    # they would not fit either, so asking for all of them leads nowhere
+    with monkeypatch.context() as patch:
+        patch.setattr("pry.mcp.tools.clr._heap.MAX_TYPES", 18)
+        rig.configure(results={"heap_stat": {**RESULTS["heap_stat"], "types_below_min_count": 17}})
+        await rig.call("close", pid=7)
+        body = await rig.ok("heap_stat", filter="Rare", options={"min_count": 5})
+        assert "next" not in body and "find_objects" in body["warnings"][0]
     # an older helper does not tell
     rig.configure()
     await rig.call("close", pid=7)
@@ -833,26 +879,67 @@ async def test_pages_come_from_one_look(rig):
 
 
 @pytest.mark.usefixtures("three")
+@pytest.mark.parametrize("between", [{}, {"filter": {"kind": "managed"}}, {"limit": 2}])
+async def test_a_cursor_names_its_look(rig, between):
+    """Whoever asks for page 1 meanwhile gets another look, and leaves this one alone."""
+    first = await rig.ok("stack", limit=5)
+    rig.configure(results=_frames([102, 103]))
+    await rig.call("close", pid=7)              # else the helper would not read that
+    other = await rig.ok("stack", **{"limit": 3, **between})
+    assert other["summary"]["item_total"] == 8
+    rest = await rig.ok("stack", limit=20, cursor=first["summary"]["next_cursor"])
+    assert rest["summary"]["item_total"] == 12 and "warnings" not in rest
+    rows = items(first) + items(rest)
+    assert [(row["tid"], row["frame"]) for row in rows] == [
+        (tid, n) for tid in (101, 102, 103) for n in range(4)]
+    # and so do the pages of the other one
+    rest = await rig.ok("stack", limit=20, cursor=other["summary"]["next_cursor"],
+                        filter=between.get("filter", ""))
+    assert len(items(other) + items(rest)) == 8 and "warnings" not in rest
+
+
+@pytest.mark.usefixtures("three")
 async def test_a_look_that_is_gone_is_told(rig, monkeypatch):
-    await rig.ok("stack", limit=5)
+    cursor = (await rig.ok("stack", limit=5))["summary"]["next_cursor"]
     with monkeypatch.context() as patch:
         patch.setattr(_pages, "KEEP_S", -0.5)       # not 0: the clock ticks every 16 ms
-        body = await rig.ok("stack", limit=5, offset=5)
+        body = await rig.ok("stack", limit=5, cursor=cursor)
     assert "from a new look" in body["warnings"][0] and "look_age_s" not in body["data"]
+    assert "is not kept any more" in body["warnings"][0]
     assert len(_fake_host.calls(rig.folder, "stack")) == 2
     # the page after that belongs to this one, and does not repeat the warning
-    body = await rig.ok("stack", limit=5, offset=10)
+    body = await rig.ok("stack", limit=5, cursor=body["summary"]["next_cursor"])
     assert "warnings" not in body and "look_age_s" in body["data"]
 
 
 @pytest.mark.usefixtures("three")
-async def test_a_page_of_another_question_is_a_new_look(rig):
+async def test_an_offset_alone_is_a_new_look(rig):
+    """It does not tell which look the page before came from."""
     await rig.ok("stack", limit=5)
-    for other in ({"max_frames": 9}, {"tid": 102}, {"pid": 8}):
-        body = await rig.ok("stack", limit=5, offset=5, **other)
-        assert "from a new look" in body["warnings"][0], other
-    body = await rig.ok("stack", limit=5, offset=5, filter="App.", fields=["tid"])
-    assert "look_age_s" in body["data"]           # shaped otherwise, but the same rows
+    for cursor in ({"offset": 5}, {"cursor": "offset:5"}, {"cursor": "5"}):
+        body = await rig.ok("stack", limit=5, **cursor)
+        assert items(body)[0]["tid"] == 102 and "look_age_s" not in body["data"]
+        assert "from a new look" in body["warnings"][0] and "cursor=" in body["warnings"][0]
+    assert len(_fake_host.calls(rig.folder, "stack")) == 4
+    assert "warnings" not in await rig.ok("stack", limit=5, offset=0)
+
+
+@pytest.mark.usefixtures("three")
+async def test_a_cursor_of_another_question(rig):
+    first = await rig.ok("stack", limit=5)
+    cursor = first["summary"]["next_cursor"]
+    for other in ({"max_frames": 9}, {"tid": 102}, {"pid": 8}, {"filter": "App."}):
+        error = await rig.refused("bad_arg", "stack", **{"pid": 7, "limit": 5, "cursor": cursor,
+                                                         **other})
+        assert "belongs to another call" in error["error"], other
+    # shaped otherwise, or with the default spelled out, but the same rows
+    body = await rig.ok("stack", limit=3, cursor=cursor, fields=["tid"], runtime=0)
+    assert "look_age_s" in body["data"] and items(body)[0] == {"tid": 102}
+    for wrong in ("page2", "offset:5@zz", "offset:-5", "5@0123456"):
+        error = await rig.refused("bad_arg", "stack", pid=7, cursor=wrong)
+        assert "next_cursor" in error["hint"]
+    assert "not both" in (await rig.refused("bad_arg", "stack", pid=7, cursor=cursor,
+                                            offset=6))["error"]
 
 
 @pytest.mark.usefixtures("three")
@@ -860,7 +947,7 @@ async def test_a_page_keeps_what_its_look_lacks(rig):
     rig.spoil(holes=1, gaps={"refused": 1})
     first = await rig.ok("stack", limit=5)
     rig.spoil(holes=0, gaps={})
-    second = await rig.ok("stack", limit=5, offset=5)
+    second = await rig.ok("stack", limit=5, cursor=first["summary"]["next_cursor"])
     for key in ("coverage", "warnings", "next"):
         assert second[key] == first[key]
     assert second["data"]["runtime"] == first["data"]["runtime"]
@@ -876,16 +963,20 @@ async def test_pages_of_a_dump(rig):
 
 
 def test_kept_looks_are_few_and_small(monkeypatch):
-    pages = _pages.Pages()
-    for n in range(20):
-        pages.put(_pages.Seen([{"n": n}], key=n))
-    assert len(pages._kept) == _pages.MAX_LOOKS and pages.get(19) and not pages.get(0)
+    pages, count = _pages.Pages(), _pages.MAX_LOOKS + 5
+    looks = [_pages.Seen([{"n": n}], key=n) for n in range(count)]
+    for look in looks:
+        pages.put(look)
+    assert len(pages._kept) == _pages.MAX_LOOKS and len({look.id for look in looks}) == count
+    assert pages.get(looks[-1].id) is looks[-1] is pages.like(count - 1)
+    assert not pages.get(looks[0].id) and not pages.like(0)
     monkeypatch.setattr(_pages, "MAX_SIZE", 100)
-    pages.put(_pages.Seen([{"n": "x" * 200}], key="big"))
-    assert pages.get("big") is None
+    big = _pages.Seen([{"n": "x" * 200}], key="big")
+    pages.put(big)
+    assert big.id == "" and pages.like("big") is None
     for key in "abc":
         pages.put(_pages.Seen([{"n": "x" * 30}], key=key))
-    assert sum(seen.size for seen in pages._kept.values()) <= 100 and pages.get("c")
+    assert sum(seen.size for seen in pages._kept.values()) <= 100 and pages.like("c")
 
 
 # -------------------------------------------------- text of the target ----

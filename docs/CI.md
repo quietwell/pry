@@ -29,8 +29,9 @@ a stand-in plays it in the others. The `clrhost` job covers the rest:
   that runtime and every package in the helper (ClrMD, the decompiler of
   ILSpy and what they need): change them together. The build also fails if the published
   helper lacks its licences, or if the runtime's own debugging DLLs are in it.
-- **The test programs.** `scripts/build_clr_fixture.ps1` builds eight small
-  .NET programs whose contents are known. It skips what it cannot build and
+- **The test programs.** `scripts/build_clr_fixture.ps1` builds 13 small
+  .NET programs whose contents are known: eight variants of `Fixture.cs`
+  and five of `ObjectsZoo.cs`. It skips what it cannot build and
   still succeeds, so the job counts them afterwards.
 - **The helper's own tests** (xunit, `clrhost/tests`), once per bitness.
 - **`orchestrator/tests/clr`** with the real helper on the real programs.

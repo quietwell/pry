@@ -25,7 +25,7 @@ import unicodedata
 import zlib
 from collections import Counter
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -57,61 +57,44 @@ _INLINED = ("small methods are often inlined into their caller and then have no 
 
 HELP: dict[str, dict] = {
     "jit_snapshot": {
-        "one_liner": "every .NET method that has machine code: type, signature, module, token, "
-                     "address and size, by address, and kept under an id (summary.snapshot) for "
-                     "jit_diff. A method can have several rows: .NET 10 compiles "
-                     "often used ones again and keeps the old code; current=true is the one "
-                     "that calls go to. compilation: jit; r2r (came ready in the file; listed "
-                     "once the program has used it); ngen. cold_*: a rarely used part that "
-                     "lies elsewhere. Methods made at run time (DynamicMethod, stubs) are "
-                     "there, with token 0x06000000. An NGEN image (.NET "
-                     "Framework) contains all its methods, used or not: such images are "
-                     "left out and counted in ngen_not_listed; ngen= adds them. Methods that "
-                     "the runtime implements in C++ are not compiled code and not listed. "
+        "one_liner": "every .NET method that has machine code, with address and size, by "
+                     "address; kept under an id (summary.snapshot) for jit_diff, the newest 32. "
                      "A method that is not listed may have run all the same: small ones are "
                      "often inlined into their caller and then have no code of their own. "
-                     "The next pages of a list are read from its snapshot. The newest 32 are "
-                     "kept, 256 MB at most",
+                     "compilation: jit; r2r (came ready in the file; listed once the program "
+                     "has used it); ngen (.NET Framework: such an image holds all its methods, "
+                     "used or not, so they are left out and counted in ngen_not_listed; ngen= "
+                     "adds them). .NET 10 compiles often used methods again and keeps the old "
+                     "code: current=true is the one that calls go to. cold_*: a rarely used "
+                     "part that lies elsewhere. Methods made at run time have token 0x06000000",
         "key_args": _WHERE + ", ngen, filter, limit, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='jit_snapshot', pid=4321, filter={'module': 'app.dll'})"},
     "jit_diff": {
-        "one_liner": "what was compiled between two jit_snapshots, or since one. change: new; "
-                     "moved (calls go to other code now: from_* says where it was); added "
-                     "(one more version, not used for calls); gone; module_loaded; "
-                     "module_unloaded. maybe_new, maybe_added and maybe_gone: the snapshot "
-                     "that lacks the code is not complete, so it proves nothing. reason: "
-                     "compiled, first_use (r2r code taken from its file), freed, "
-                     "module_loaded or module_unloaded. A method is the same if module "
-                     "instance, token and type arguments are, whatever its name. Code of a "
-                     "module that was unloaded is gone, and new if the module comes back; one "
-                     "that comes back at exactly the same addresses cannot be told from one "
-                     "that stayed. "
-                     "No row for a method does not prove that it did not run: it may have had "
-                     "its code before, or be inlined into its caller, as small ones often are. "
-                     "A method made at run time has no lasting identity: compiled "
-                     "again, it is gone and new. Only one process can be compared with "
-                     "itself: a pid that Windows gave to another process is refused. "
-                     "With after= neither process nor connection is needed",
+        "one_liner": "what was compiled between two jit_snapshots, or since one: snapshot, "
+                     "trigger the action, diff. change: new; moved (calls go to other code now, "
+                     "from_* says where it was); added (one more version, not used for calls); "
+                     "gone; module_loaded; module_unloaded; maybe_* when the snapshot that lacks "
+                     "the code is not complete, so it proves nothing. reason 'first_use': r2r "
+                     "code taken from its file. No row for a method does not prove that it did "
+                     "not run: it may have had its code before, or be inlined into its caller, "
+                     "as small ones often are. A method made at run time has no lasting "
+                     "identity: compiled again, it is gone and new. Both snapshots have to be "
+                     "of one process. With after= neither process nor connection is needed",
         "key_args": "before, after | " + _WHERE + ", filter, limit, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='jit_diff', pid=4321, "
                    "before='jit-4321-20261225-081522-3fa9')"},
     "export_symbols": {
-        "one_liner": "the compiled .NET code for IDA and Ghidra. filter= chooses the methods "
-                     "(same columns as jit_snapshot; without it all). Writes code_<n>.pe, a "
-                     "PE image that has the code at its real addresses and each method as an "
-                     "exported symbol, and symbols.csv with the full names, below "
-                     "artifacts/clr/exports. ida_manage(action='open', path=...) "
-                     "and ghidra_manage(action='open', path=...) load the image with the names "
-                     "in place; next has the calls, and for Ghidra a second one that makes "
-                     "functions of the names. It takes several images when code is more than "
-                     "1.75 GB apart. An image is no program: it cannot run. In symbols, "
-                     "characters other than letters, digits, _ . $ are _; equal names get their "
-                     "address, .old_ is replaced code, .cold the second part. Bytes between "
-                     "methods are filled with 0xCC. In the CSV control characters and "
-                     "backslashes are escaped (\\u000a), and a cell that a spreadsheet "
-                     "would run as a formula starts with '",
+        "one_liner": "the compiled .NET code for IDA and Ghidra; filter= chooses the methods "
+                     "(columns of jit_snapshot; without it all). Writes below "
+                     "artifacts/clr/exports: code_<n>.pe, an image that has the code at its real "
+                     "addresses and each method as an exported symbol, but cannot run; and "
+                     "symbols.csv with the full names, because symbols keep only letters, "
+                     "digits, _ . $ (.old_ is replaced code, .cold the second part). next has "
+                     "the calls that open it, and for Ghidra a second one that makes functions "
+                     "of the names. Opening one in Ghidra through pry is not proven. Exports are "
+                     "never deleted",
         "key_args": _WHERE + ", filter, ngen, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='export_symbols', pid=4321, filter={'module': 'app.dll'})"},
@@ -753,7 +736,7 @@ async def export_symbols(look: Look, page: Page, *, runtime: int, ngen: Any = No
 
     # another page is no reason for another export
     seen = await look.seen(page, see, runtime=runtime, ngen=parts, filter=page.filter)
-    return await look.answer(seen, Page(page.limit, page.offset, page.fields, "", page.summary))
+    return await look.answer(seen, replace(page, filter=""))
 
 
 async def _export_symbols(look: Look, wanted: Any, runtime: int, parts: list[str]) -> Seen:

@@ -56,16 +56,16 @@ internal sealed class Statics : IOp
                     look.Seen.Row = rows.Count;
                     if (field is ClrThreadStaticField perThread)
                     {
-                        List<(ClrThread Thread, Found Value)> all = statics.Read(perThread);
-                        foreach ((ClrThread thread, Found value) in all)
+                        List<(ClrThread? Thread, Found Value)> all = statics.Read(perThread);
+                        foreach ((ClrThread? thread, Found value) in all)
                         {
                             look.Seen.Row = rows.Count;
-                            Add(value, field, r => r.Set("thread", thread.ManagedThreadId));
+                            Add(value, field, r => r.Set("managed_id", thread?.ManagedThreadId).Set("tid", thread?.OSThreadId));
                         }
                         if (all.Count == 0)
                         {
                             Add(new Found { Kind = Found.Uninitialized, Type = look.ShapeOf(field).Name,
-                                Note = "each thread has its own value, and none has used the type so far" }, field, r => r.Set("thread", null));
+                                Note = "each thread has its own value, and none has used the type so far" }, field, r => r.Set("managed_id", null).Set("tid", null));
                         }
                     }
                     else if (field is ClrStaticField own)

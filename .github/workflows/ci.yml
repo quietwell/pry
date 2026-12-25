@@ -58,7 +58,7 @@ jobs:
       # tests that need it would be skipped: that must not pass here.
       - run: |
           $built = @(Get-ChildItem build\clrhost\fixture -Recurse -Filter pry-clr-fixture.exe)
-          if ($built.Count -ne 8) { throw "$($built.Count) of 8 test programs were built" }
+          if ($built.Count -ne 13) { throw "$($built.Count) of 13 test programs were built" }
       - run: dotnet restore clrhost\tests --locked-mode
       - run: dotnet test clrhost\tests -c Release -r win-x64 --no-restore
       - run: dotnet test clrhost\tests -c Release -r win-x86 --no-restore

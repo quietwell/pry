@@ -2,7 +2,12 @@
 
 The helper counts in ``gaps`` why something is missing. Each reason has its own
 remedy, so each has its own coverage limit and its own sentence here; the calls
-that go with them are in :meth:`Look.next_steps`."""
+that go with them are in :meth:`Look.next_steps`.
+
+The verbs about objects have two more words for doubt, because the garbage collector
+moves objects while they are read. ``moving_objects``: what an answer was read from
+changed in every try, so it is not told (rows have kind 'unstable'). ``text_in_windows``:
+a control has handed its text to Windows, so the program does not have it."""
 from __future__ import annotations
 
 from typing import Any
@@ -34,7 +39,22 @@ REASONS: dict[str, tuple[str, str, str]] = {
         "row_cap",
         "the answer is full: the rows after the last one are left out",
         "the answer is full: the rows after the last one are left out"),
+    "unsupported": (
+        "not_supported",
+        "{n} thing(s) are of a kind that this tool cannot read; note says why. Neither another "
+        "call nor a dump changes that",
+        "{n} thing(s) are of a kind that this tool cannot read; note says why. Another dump does "
+        "not change that"),
 }
+# the limits that stand for memory which did not give what it should
+HOLES = {REASONS[reason][0] for reason in ("refused", "metadata", "gc", "inconsistent")}
+UNSUPPORTED = REASONS["unsupported"][0]
+
+MOVING = "moving_objects"
+IN_WINDOWS = "text_in_windows"
+HOLD_STILL = ("call again, or stop the process for the moment with process_manage("
+              "action='suspend') (if it is stopped already, in the middle of a garbage "
+              "collection, let it run and stop it again), or inspect a dump")
 
 # what may be missing when the look itself was not complete
 _LACKS = {
@@ -50,8 +70,9 @@ _LACKS = {
 _OF_THE_LIST = {"row_cap", "min_count", "max_frames", "ngen_not_listed"}
 _OF_THE_NAMES = {"unreadable_metadata", "names_missing"}
 # the same call may give more a moment later
-AGAIN = {"unreadable_memory", "unreadable_metadata", "gc_running", "inconsistent_data",
-         "runtimes_incomplete", "code_not_read"}
+AGAIN = {*HOLES, MOVING, "runtimes_incomplete", "code_not_read"}
+# a dump, which is of one moment, may give what a running process does not
+BY_DUMP = {"read_budget", "timeout", "inconsistent_data", MOVING}
 
 
 def gaps_of(result: dict[str, Any]) -> dict[str, int]:

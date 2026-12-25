@@ -279,7 +279,7 @@ async def test_pages_come_from_one_snapshot(rig, monkeypatch):
     # its file is gone: a new look, which says so
     for file in rig.snapshots.iterdir():
         file.unlink()
-    body = await rig.ok("jit_snapshot", pid=7, limit=2, offset=2)
+    body = await rig.ok("jit_snapshot", pid=7, limit=4, cursor=first["summary"]["next_cursor"])
     assert "from a new look" in body["warnings"][0]
     assert body["summary"]["snapshot"] != first["summary"]["snapshot"]
 
@@ -290,7 +290,8 @@ async def test_pages_of_a_diff_and_of_an_export(rig):
                          for n in range(5)))
     first = await rig.ok("jit_diff", pid=7, before=before, limit=3)
     asked, stored = len(rig.asked), len(list(rig.snapshots.iterdir()))
-    second = await rig.ok("jit_diff", pid=7, before=before, limit=3, offset=3)
+    second = await rig.ok("jit_diff", pid=7, before=before, limit=3,
+                          cursor=first["summary"]["next_cursor"])
     assert len(items(first) + items(second)) == 6 and "warnings" not in second
     assert second["summary"]["after"] == first["summary"]["after"]
     assert (len(rig.asked), len(list(rig.snapshots.iterdir()))) == (asked, stored)
@@ -300,9 +301,9 @@ async def test_pages_of_a_diff_and_of_an_export(rig):
     assert "warnings" not in await rig.ok("jit_diff", before=before, after=after, offset=3)
     # a second page is no second export, unless it is of another one
     first = await rig.ok("export_symbols", pid=7, limit=1)
-    await rig.ok("export_symbols", pid=7, limit=1, offset=1)
+    await rig.ok("export_symbols", pid=7, limit=1, cursor=first["summary"]["next_cursor"])
     assert len(list(rig.exports.iterdir())) == 1
-    await rig.ok("export_symbols", pid=7, limit=1, offset=1, filter="N1")
+    await rig.ok("export_symbols", pid=7, limit=1, filter="N1")
     assert len(list(rig.exports.iterdir())) == 2
 
 

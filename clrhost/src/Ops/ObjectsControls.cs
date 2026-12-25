@@ -33,9 +33,10 @@ internal sealed class ObjectsControls(ObjectsLook look, ObjectsValues values)
             return null;
         if (text.IsMissing)
             return text;
+        long failures = look.Reader.Failures;
         if (WindowOf(control) is not ulong window)
         {
-            look.Reader.Miss();
+            look.Reader.MissUnlessExplained(failures);
             return text.Kind == Found.Null ? ObjectsValues.Missing("System.String", "it could not be read whether the control has a window, which would hold the text") : text;
         }
         if (window == 0)

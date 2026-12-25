@@ -80,6 +80,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
 
     private readonly ObjectsSeen _seen = look.Seen;
     private int _parts;                 // of the value that is being expanded, at all depths
+    private long _failures;             // of the reader, when it began with the value that it is at
 
     public static int SizeOf(ClrElementType element, uint pointerSize) => element switch
     {
@@ -96,12 +97,13 @@ internal sealed class ObjectsValues(ObjectsLook look)
     /// <summary>The value at an address.</summary>
     public Found Read(ulong address, Shape shape)
     {
+        _failures = look.Reader.Failures;
         switch (shape.Kind)
         {
             case ShapeKind.Primitive:
                 Span<byte> bytes = stackalloc byte[8];
                 bytes = bytes[..SizeOf(shape.Element, look.PointerSize)];
-                return bytes.IsEmpty ? Fail(shape.Name, "values of this type are not read")
+                return bytes.IsEmpty ? Fail(shape.Name, "values of this type are not read", Gap.Unsupported)
                     : _seen.Read(address, bytes, isNumber: true) ? Primitive(shape, bytes) : Fail(shape.Name, "its memory could not be read");
             case ShapeKind.Pointer:
                 return _seen.ReadPointer(address, out ulong pointer)
@@ -111,7 +113,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
             case ShapeKind.Struct:
                 return ReadStruct(address, shape);
             default:
-                return Fail(shape.Name, shape.Problem);
+                return Fail(shape.Name, shape.Problem, shape.Reason);
         }
     }
 
@@ -134,10 +136,11 @@ internal sealed class ObjectsValues(ObjectsLook look)
     /// <summary>The object at an address that the runtime itself has given.</summary>
     public Found ObjectAt(ulong address)
     {
+        _failures = look.Reader.Failures;
         if (address % look.PointerSize != 0 || !_seen.ReadPointer(address, out ulong methodTable))
             return Fail(null, $"the object at {Text.Hex(address)} could not be read");
         if (look.TypeOf(methodTable) is not ClrType type)
-            return Fail(null, $"what is at {Text.Hex(address)} could not be read, or is no object");
+            return look.WhyNameless(methodTable) is string reason ? Fail(null, reason, Gap.Unsupported) : Fail(null, $"what is at {Text.Hex(address)} could not be read, or is no object");
         if (type.IsFree)
             return Fail(null, $"there is no object at {Text.Hex(address)}");
         return ReadObject(address, type);
@@ -145,6 +148,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
 
     public Found ReadObject(ulong address, ClrType type)
     {
+        _failures = look.Reader.Failures;
         string? name = look.Session.NameOf(type);
         if (type.IsString)
             return ReadText(address, name);
@@ -260,10 +264,13 @@ internal sealed class ObjectsValues(ObjectsLook look)
         return ok && length >= 0;
     }
 
-    private Found Fail(string? type, string why)
+    private Found Fail(string? type, string why, Gap? gap = null)
     {
-        // Whatever the reason, a part of the answer is missing.
-        look.Reader.Miss();
+        // Whatever the reason, a part of the answer is missing. A refused read is counted already.
+        if (gap is Gap reason)
+            look.Reader.Miss(reason);
+        else
+            look.Reader.MissUnlessExplained(_failures);
         return Missing(type, why);
     }
 
@@ -441,7 +448,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
 
     /// <summary>A field of the object at an address.</summary>
     public Found Read(ClrInstanceField field, ulong address) =>
-        field.Offset < 0 ? Fail(null, "the runtime does not say where it is")
+        field.Offset < 0 ? Fail(null, "the runtime does not say where it is", Gap.Unsupported)
             : Read(address + look.PointerSize + (uint)field.Offset, look.ShapeOf(field));
 
     /// <summary>A field of an object, with what has to be said when it is the text of a control.</summary>

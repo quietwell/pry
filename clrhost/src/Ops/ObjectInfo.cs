@@ -53,7 +53,7 @@ internal sealed class ObjectInfo : IOp
             if (s.NameOf(level) is string name && ObjectsNames.Key(name) == key)
                 return;
         }
-        throw new ObjectsRefusal("invalid_address", $"the object at {Text.Hex(address)} is a {Text.Cut(s.NameOf(type) ?? "?")}, not a {Text.Cut(wanted)}",
+        throw new ObjectsRefusal("invalid_address", $"the object at {Text.Hex(address)} is a {Text.Quote(s.NameOf(type))}, not a {Text.Quote(wanted)}",
             "the garbage collector moves objects, so another one may be there by now. Find the object again with find_objects or read_path");
     }
 

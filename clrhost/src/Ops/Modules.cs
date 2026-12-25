@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Diagnostics.Runtime;
 
@@ -45,9 +46,9 @@ internal sealed class Modules : IOp
 
         failures = s.Reader.Failures;
         ulong size = hasImage ? module.Size : 0;
-        string? pdb = hasImage ? module.Pdb?.Path : null;
         if (s.Reader.Failures != failures)
-            (size, pdb) = (0, null);                // taken from the headers, of which a part is missing
+            size = 0;                               // taken from the headers, of which a part is missing
+        string? pdb = hasImage ? PdbOf(s.Reader, module) : null;
         if (!isWhole && module.Layout == ModuleLayout.Unknown && IsCore(module))
             size = 0;
         string? assembly = module.AssemblyName;
@@ -70,6 +71,35 @@ internal sealed class Modules : IOp
             .Text("pdb", pdb);
         // The debugging DLL takes every module without a file for one that was made at run time.
         return s.IsUnloaded(module) ? row.Set("dynamic", null).Set("in_memory", null).Set("kind", "unloaded") : row;
+    }
+
+    /// <summary>
+    /// The file with the debugging information, as the headers name it. ClrMD reads as much as fits into a
+    /// borrowed buffer, not as much as the name is long. Behind a name at the end of a section that is a page
+    /// which never was there, and then nothing is missing.
+    /// </summary>
+    private static string? PdbOf(TargetReader reader, ClrModule module)
+    {
+        string? path = null;
+        reader.Trial(() =>
+        {
+            long failures = reader.Failures;
+            path = module.Pdb?.Path;
+            if (reader.Failures == failures)
+                return true;
+            if (path is not null && reader.Failures == failures + 1 && IsNameAt(reader, reader.LastShort, path))
+                return false;
+            path = null;
+            return true;
+        });
+        return path;
+    }
+
+    /// <summary>Whether this name, with the zero at its end, is what lies there: then the read that ended too early was for it.</summary>
+    private static bool IsNameAt(TargetReader reader, ulong address, string name)
+    {
+        byte[] bytes = new byte[name.Length + 1];               // as ClrMD does it: one character for each byte
+        return reader.Read(address, bytes) == bytes.Length && Encoding.ASCII.GetString(bytes) == name + '\0';
     }
 
     /// <summary>

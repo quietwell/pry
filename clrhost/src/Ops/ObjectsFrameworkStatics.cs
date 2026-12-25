@@ -17,6 +17,7 @@ internal sealed class ObjectsFrameworkStatics(ObjectsLook look)
     private const int MaxTypes = 5000, MaxEntries = 1 << 22;
 
     private readonly uint _pointer = look.PointerSize;
+    private readonly long _failures = look.Reader.Failures;      // one object for one field
 
     /// <summary>Where a static field is in a domain; 0 when the program has not used the type there.</summary>
     public ulong PlaceOf(ClrStaticField field, ClrAppDomain domain, out Found? problem)
@@ -53,7 +54,7 @@ internal sealed class ObjectsFrameworkStatics(ObjectsLook look)
 
     private ulong Fail(ClrStaticField field, out Found? problem)
     {
-        look.Reader.Miss();
+        look.Reader.MissUnlessExplained(_failures);
         problem = ObjectsValues.Missing(look.ShapeOf(field).Name, NotFound);
         return 0;
     }

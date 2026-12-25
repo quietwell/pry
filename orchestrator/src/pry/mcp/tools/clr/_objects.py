@@ -12,22 +12,91 @@ import json
 import time
 from typing import Any
 
+from ....clr.errors import quoted
 from .._runtime.addrs import _addr
 from .._runtime.driver_gate import sibling_view
 from .._runtime.response import _j
 from ..mem.heap_open import Refused
 from ._common import MAX_READ, Answer, Look, Page, _step
+from ._gaps import HOLD_STILL, HOLES, IN_WINDOWS, MOVING, REASONS, UNSUPPORTED
+from ._pages import Seen
+from ._text import named, own_words
 
 MAX_CHARS = 1 << 16        # of one text, and what the helper itself stops at
-MAX_ROWS = 1000            # objects or items per call
+MAX_ROWS = 1000            # objects or items per look
 MAX_PATH = 4096
+MAX_COMPARED = 2_000_000   # objects of one type that the helper remembers
 _TRIES = 8                 # for a moment without a garbage collection in it
 _STILL = "objects_still"   # the op that reads everything again
-_MOVING = "moving_objects"
+_UNSTABLE = "unstable"     # kind of a value that never stood still; no kind of error
 _HEAP = -2                 # among the rows that changed: objects moved, maybe none of these
 
 _AFTER_MOVE = ("the garbage collector moves objects, so an address is good only for now: "
                "read_path from a static field finds the object again")
+_HELD = ("the text of a WinForms control that has a window is held by Windows, not by the "
+         "program: it is NOT known here, and null does not say that it is empty ({}). "
+         "desktop_manage shows the window: capture what is on the screen; window_tree the "
+         "title that Windows keeps, which for an edit box can be older than what was typed")
+
+
+_WHERE = "pid | path | sha256"
+_NO_CODE = "No code of the program runs"
+
+HELP: dict[str, dict] = {
+    "find_objects": {
+        "one_liner": "the objects of one type (type=, the full name as heap_stat shows it), with "
+                     "address, size and the first fields. where={'Name': 'anna', 'Corner.X': 3} "
+                     "keeps those whose fields have these values; a key may be a path as in "
+                     "read_path. derived=true takes in derived types. summary.matches counts "
+                     "all. Garbage that was not collected yet is found too. In a live process an "
+                     "address is good only until the next garbage collection",
+        "key_args": _WHERE + ", type, where, derived, limit, offset, runtime",
+        "options": MAX_READ,
+        "example": "clr_manage(action='find_objects', pid=4321, type='MyApp.Order', "
+                   "where={'State': 'Open'}, limit=20)"},
+    "object": {
+        "one_liner": "one object by address: what it is (data.object) and all its fields, those "
+                     "of base classes with declared_by; or the items of an array. Pass type= to "
+                     "have checked that the address still has that object. kind says what a value "
+                     "is, for all verbs about objects; null is a real null. Four kinds mean that "
+                     "the value is NOT known: unreadable (note says why); unstable (it was moved "
+                     "or replaced during each try, as a busy garbage collector does: call again, "
+                     "suspend the process, or use a dump); uninitialized (the program has not "
+                     "used the type yet); in_window (the text of a WinForms control on the "
+                     "screen: Windows holds it, not the program). A whole number beyond 2^53 is "
+                     "hex text. A text is cut at max_chars",
+        "key_args": _WHERE + ", address, type, max_chars, limit, offset, runtime",
+        "options": MAX_READ,
+        "example": "clr_manage(action='object', pid=4321, address='0x1f2a3b4c5d0', "
+                   "type='MyApp.Order')"},
+    "statics": {
+        "one_liner": "the static fields of a type with their values: the place to start when you "
+                     "do not know a path. A nested type is Outer+Inner, a generic one takes its "
+                     "arguments: MyApp.Cache<System.Int32>. dll!Type picks one of several "
+                     "modules or application domains. A [ThreadStatic] field has a row for each "
+                     "thread that has a value. Not read: fields whose data lies in the module's file "
+                     "(the compiler makes them for array initializers), and on .NET Framework "
+                     "generic types that exist only in an NGEN image, and some numbers per "
+                     "thread. kind: see object",
+        "key_args": _WHERE + ", type, max_chars, filter, limit, runtime",
+        "options": MAX_READ,
+        "example": "clr_manage(action='statics', pid=4321, type='MyApp.Settings')"},
+    "read_path": {
+        "one_liner": "a value deep in the program: follow fields from a static field, "
+                     "value='MyApp.App.MainWindow._items[3].Name', or from an object, "
+                     "value='@0x1f2a3b4c5d0._name'. [3] is an item of an array, List<T> or "
+                     "Collection<T>; ['key'] or [5] an entry of a Dictionary; [*] all of them; "
+                     ".base goes to the base class, for a field that a derived class hides; "
+                     "['odd.name'] is a field with such characters. The way is gone anew each "
+                     f"time, so a path outlives the garbage collector. {_NO_CODE}: a property is "
+                     "read only if the compiler made a field for it. When a step fails, the "
+                     "error names it and data.fields what is there. from_char= gets the rest of "
+                     "a long text. kind: see object",
+        "key_args": _WHERE + ", value, type, max_chars, from_char, limit, offset, runtime",
+        "options": MAX_READ,
+        "example": "clr_manage(action='read_path', pid=4321, "
+                   "value='MyApp.App.MainWindow._viewModel.Items[3].Name')"},
+}
 
 
 # ------------------------------------------------------------- the verbs ----
@@ -35,124 +104,162 @@ _AFTER_MOVE = ("the garbage collector moves objects, so an address is good only 
 async def find_objects(look: Look, page: Page, *, runtime: int, type: str,
                        where: Any = None, derived: bool = False) -> str:
     """The objects of a type, or those of them with certain field values."""
-    name, first, count = _name(look, type, "MyApp.Order"), *_window(look, page)
-    conditions = _where(look, where)
-    args = {"type": name, "where": conditions, "derived": bool(derived),
-            "first": first, "count": count}
+    name, conditions = _name(look, type, "MyApp.Order"), _where(look, where)
+
+    async def see() -> Seen:
+        return await _find_objects(look, page, runtime, name, conditions, bool(derived))
+
+    return await look.answer(await look.seen(
+        page, see, runtime=runtime, type=name, where=conditions, derived=bool(derived)), page)
+
+
+async def _find_objects(look: Look, page: Page, runtime: int, name: str,
+                        conditions: dict[str, Any], derived: bool) -> Seen:
+    args = {"type": name, "where": conditions, "derived": derived,
+            "first": page.offset, "count": _window(look, page)}
     found, changed = await _steady(look, "find_objects", args, runtime, tries=2)
     data = found.data
-    again = {"type": name, **({"where": conditions} if conditions else {}),
-             **({"derived": True} if derived else {})}
     if data.get("refusal"):
-        return _refuse(look, page, found, changed - {_HEAP}, again)
-    rows = found.rows if -1 not in changed else []
-    gone = sum(i in changed for i in range(len(found.rows)))
-    rows = [row for i, row in enumerate(rows) if i not in changed]
-    if _HEAP in changed or -1 in changed:
-        look.limits[_MOVING] = ("the garbage collector moved objects during the search, so some "
-                                f"may be missing or counted twice: {_HOW_TO_HOLD}")
-    elif gone:
-        look.limits[_MOVING] = f"{gone} object(s) changed meanwhile and are left out: call again"
-    matches = data.get("matches")
+        return _refuse(look, found, changed - {_HEAP})
+    of_type, matches = data.get("of_type") or 0, data.get("matches")
+    if of_type > MAX_COMPARED:
+        look.limits["row_cap"] = (f"only the first {MAX_COMPARED} of {of_type} objects were "
+                                  "looked at")
+    rows = _settled(look, found.rows, changed - {_HEAP}, "object(s)") if -1 not in changed else []
+    if changed & {_HEAP, -1} and not look.ended:
+        look.limits[MOVING] = ("the garbage collector moved objects during the search, so some "
+                               f"may be missing or counted twice: {HOLD_STILL}")
     if look.is_live and rows:
         look.warnings.append(_AFTER_MOVE)
     undecided = data.get("undecided") or 0
     if data.get("in_windows"):
-        look.limits["text_in_windows"] = (
+        look.limits[IN_WINDOWS] = (
             f"the text of {data['in_windows']} control(s) is held by Windows and cannot be "
             "compared: leave Text out of where= and look at control.hwnd of the rows")
-    if undecided and not data.get("in_windows"):
-        look.limits.setdefault("unreadable_memory", f"{undecided} object(s) could not be "
-                               "compared with where=")
+    elif undecided:
+        look.warnings.append(f"{undecided} object(s) could not be compared with where=, so they "
+                             "are not among the matches")
+        if not look.limits:
+            look.limits["inconsistent_data"] = "a field that where= asks for could not be read"
     if matches == 0 and not look.limits:
-        if data.get("of_type"):
-            look.warnings.append(f"{data['of_type']} object(s) are of this type, but none fits where=")
-        else:
-            similar = data.get("similar") or []
-            look.warnings.append(
-                f"no object is of the type {name!r}; the name has to be complete, with the "
-                "namespace, and derived=true finds those of derived types too"
-                + (f". There are objects of: {', '.join(similar)}" if similar else ""))
-    totals = {"matches": matches, "of_type": data.get("of_type"),
-              "searched": data.get("objects")}
-    return _answer(look, page, rows, found, args=again, total=matches, first=first,
-                   learned=bool(rows or data.get("objects")), totals=totals,
-                   lacks="values are missing from the previews, but no object is"
-                   if data.get("whole") and look.limits.keys() == {"unreadable_memory"}
-                   and not undecided else "objects may be missing")
+        similar = data.get("similar") or []
+        look.warnings.append(
+            f"{of_type} object(s) are of this type, but none fits where=" if of_type else
+            f"no object is of the type {quoted(name)}; the name has to be complete, with the "
+            "namespace, and derived=true finds those of derived types too"
+            + (f". There are objects of: {named(similar, 8)}" if similar else ""))
+    _tell_held(look, rows)
+    is_whole = data.get("whole") and not undecided and look.limits.keys() <= {*HOLES, UNSUPPORTED}
+    return _windowed(
+        look, Seen(rows, found.runtime,
+                   learned=-1 not in changed and bool(rows or data.get("objects")),
+                   totals={"matches": matches, "of_type": data.get("of_type"),
+                           "searched": data.get("objects")},
+                   lacks="values are missing from the previews, but no object is" if is_whole
+                   else "objects may be missing"), page, matches or 0)
 
 
 async def object_info(look: Look, page: Page, *, runtime: int, address: Any,
                       type: str = "", max_chars: int = 0) -> str:
     """The verb ``object``: every field of one object, or the items of an array."""
-    first, count = _window(look, page)
-    va = _object_address(look, address)
-    args = {"address": va, "first": first, "count": count, "type": type.strip(),
-            "max_chars": _chars(look, max_chars)}
-    again = {"address": va, **({"type": type.strip()} if type.strip() else {})}
+    va, wanted, chars = _object_address(look, address), type.strip(), _chars(look, max_chars)
+    look.dump_helps = False
+
+    async def see() -> Seen:
+        return await _object_info(look, page, runtime, va, wanted, chars)
+
+    return await look.answer(await look.seen(
+        page, see, runtime=runtime, address=va, type=wanted, max_chars=max_chars), page)
+
+
+async def _object_info(look: Look, page: Page, runtime: int, va: str, wanted: str,
+                       chars: int) -> Seen:
+    args = {"address": va, "first": page.offset, "count": _window(look, page), "type": wanted,
+            "max_chars": chars}
     found, changed = await _steady(look, "object", args, runtime)
     about = found.data.get("object")
     if found.data.get("refusal") or not isinstance(about, dict) or -1 in changed:
-        return _refuse(look, page, found, changed, again)
+        return _refuse(look, found, changed)
     rows = _settled(look, found.rows, changed)
     if look.is_live:
-        look.warnings.append(f"{_AFTER_MOVE}. The object here now is a {about.get('type')}"
-                             + ("" if type.strip() else "; pass type= to have a later call check "
-                                "that it still is"))
-    is_array = about.get("kind") == "array"
-    return _answer(look, page, rows, found, args=again, extras={"object": about},
-                   total=found.data.get("total") if is_array else None, first=first,
-                   lacks="fields may be missing or have kind 'unreadable'")
+        look.warnings.append(f"{_AFTER_MOVE}. The object here now is a {quoted(about.get('type'))}"
+                             + ("" if wanted else "; pass type= to have a later call check that "
+                                "it still is"))
+    _tell_held(look, [about, *rows])
+    seen = Seen(rows, found.runtime, about={"object": about}, learned=True,
+                lacks="fields may be missing or have kind 'unreadable'")
+    if about.get("kind") == "array":
+        return _windowed(look, seen, page, found.data.get("total") or 0)
+    return seen
 
 
 async def statics(look: Look, page: Page, *, runtime: int, type: str,
                   max_chars: int = 0) -> str:
     """The static fields of a type with their values."""
-    name = _name(look, type, "MyApp.Settings")
-    args = {"type": name, "max_chars": _chars(look, max_chars)}
-    found, changed = await _steady(look, "statics", args, runtime)
-    if found.data.get("refusal") or -1 in changed:
-        return _refuse(look, page, found, changed, {"type": name})
-    rows = _settled(look, found.rows, changed)
-    if not rows and not look.limits:
-        look.warnings.append(f"{name} has no static fields. Constants are none: the compiler "
-                             "puts them where they are used")
-    return _answer(look, page, rows, found, args={"type": name}, learned=bool(rows) or not look.limits,
-                   lacks="fields may be missing or have kind 'unreadable'")
+    name, chars = _name(look, type, "MyApp.Settings"), _chars(look, max_chars)
+
+    async def see() -> Seen:
+        found, changed = await _steady(look, "statics", {"type": name, "max_chars": chars}, runtime)
+        if found.data.get("refusal") or -1 in changed:
+            return _refuse(look, found, changed)
+        rows = _settled(look, found.rows, changed)
+        if not rows and not look.limits:
+            look.warnings.append(f"{quoted(name)} has no static fields. Constants are none: the "
+                                 "compiler puts them where they are used")
+        _tell_held(look, rows)
+        return Seen(rows, found.runtime, learned=bool(rows) or not look.limits,
+                    lacks="fields may be missing or have kind 'unreadable'")
+
+    return await look.answer(await look.seen(page, see, runtime=runtime, type=name,
+                                             max_chars=max_chars), page)
 
 
 async def read_path(look: Look, page: Page, *, runtime: int, value: str, type: str = "",
                     max_chars: int = 0, from_char: int = 0) -> str:
-    """The value at the end of a path; the whole way is gone anew each time."""
+    """The value at the end of a path; the whole way is gone anew for each look."""
     if not isinstance(value, str) or not 0 < len(value.strip()) <= MAX_PATH:
         raise Refused(look.action, "bad_arg", f"value= is a path of 1 to {MAX_PATH} characters",
                       "e.g. value='MyApp.App.MainWindow._items[3].Name' or value='@0x1a2b30.Name'")
     if from_char < 0:
         raise Refused(look.action, "bad_arg", "from_char is 0 or more")
-    first, count = _window(look, page)
-    path = value.strip()
-    args = {"value": path, "type": type.strip(), "first": first, "count": count,
-            "max_chars": _chars(look, max_chars), "from_char": from_char}
-    again = {"value": path, **({"type": type.strip()} if type.strip() else {})}
+    path, wanted, chars = value.strip(), type.strip(), _chars(look, max_chars)
+    look.dump_helps = not path.startswith("@")
+
+    async def see() -> Seen:
+        return await _read_path(look, page, runtime, path, wanted, chars, from_char)
+
+    return await look.answer(await look.seen(
+        page, see, runtime=runtime, value=path, type=wanted, max_chars=max_chars,
+        from_char=from_char), page)
+
+
+async def _read_path(look: Look, page: Page, runtime: int, path: str, wanted: str, chars: int,
+                     from_char: int) -> Seen:
+    # without [*] there is one row, and an array in it shows as many items as were asked for
+    is_list = path.endswith("[*]")
+    args = {"value": path, "type": wanted, "max_chars": chars, "from_char": from_char,
+            "first": page.offset if is_list else 0,
+            "count": _window(look, page) if is_list else look.rows_per_page(page)}
     found, changed = await _steady(look, "read_path", args, runtime)
-    if found.data.get("refusal") or -1 in changed:
-        return _refuse(look, page, found, changed, again)
-    rows = _settled(look, found.rows, changed)
     data = found.data
-    look.warnings.extend(str(note) for note in data.get("notes") or ())
+    if data.get("refusal") or -1 in changed:
+        return _refuse(look, found, changed)
+    rows = _settled(look, found.rows, changed)
+    look.warnings += [own_words(note) for note in data.get("notes") or ()]
     if rows and rows[0].get("kind") == "in_window":
-        look.limits["text_in_windows"] = "the program does not have the text that was asked for"
+        look.limits[IN_WINDOWS] = "the program does not have the text that was asked for"
     if look.is_live and path.startswith("@"):
         look.warnings.append("an address from an earlier answer may belong to another object by "
                              "now: " + _AFTER_MOVE)
-    return _answer(look, page, rows, found, args=again, extras={"way": data.get("way") or []},
-                   total=data.get("total"), first=first,
-                   lacks="the text is not known" if look.limits.keys() == {"text_in_windows"}
-                   else "the value or parts of it could not be read")
-
-
-VERBS = {"find_objects": find_objects, "object": object_info, "statics": statics,
-         "read_path": read_path}
+    _tell_held(look, rows)
+    seen = Seen(rows, found.runtime, about={"way": data.get("way") or []},
+                lacks="the text is not known" if look.limits.keys() == {IN_WINDOWS}
+                else "the value or parts of it could not be read")
+    total = data.get("total")
+    if total is None:
+        return seen
+    seen.learned = True                 # an empty list is an answer, too
+    return _windowed(look, seen, page, total)
 
 
 # ------------------------------------------------- an answer that holds ----
@@ -169,18 +276,17 @@ async def _steady(look: Look, op: str, args: dict[str, Any], runtime: int,
         found = await look.ask(op, args, runtime=runtime)
         token = found.data.get("token")
         if not look.is_live:
-            if found.data.get("calm") is False and not look.limits.keys() - {"unreadable_memory"}:
-                look.limits[_MOVING] = (
-                    "the dump was taken while the garbage collector was moving objects, so a value "
-                    "may be that of another object: take another dump")
+            if found.data.get("calm") is False and look.limits.keys() <= HOLES:
+                look.limits["gc_running"] = REASONS["gc"][2] + (
+                    ". A value may be that of another object")
             return found, set()
-        if look.ended:                # nobody can look again whether it was right
+        if look.ended:                 # nobody can look again whether it was right
             return found, {-1}
         if not token:                  # it ended before anything could be kept
             return found, set() if look.limits else {-1}
         changed = await _changed(look, str(token), runtime)
         # a hole while objects were moving is one in the attempt, not in the process
-        if op != "find_objects" and "unreadable_memory" not in look.limits:
+        if op != "find_objects" and not look.limits.keys() & HOLES:
             changed.discard(_HEAP)
         if not changed:
             return found, changed
@@ -191,9 +297,9 @@ async def _steady(look: Look, op: str, args: dict[str, Any], runtime: int,
             break
     assert best is not None
     look.limits = best[2]
-    if _HEAP in best[1] and op != "find_objects" and "unreadable_memory" in look.limits:
-        look.limits[_MOVING] = ("objects were moved during each try, which may be why something "
-                                f"could not be read: {_HOW_TO_HOLD}")
+    if _HEAP in best[1] and op != "find_objects":
+        look.limits[MOVING] = ("objects were moved during each try, which may be why something "
+                               f"could not be read: {HOLD_STILL}")
     return best[0], best[1] if op == "find_objects" else best[1] - {_HEAP}
 
 
@@ -209,9 +315,7 @@ async def _changed(look: Look, token: str, runtime: int) -> set[int]:
         for _ in range(4):
             look.limits = {}
             data = (await look.ask(_STILL, {"token": token}, runtime=runtime)).data
-            if look.limits.keys() - {"unreadable_memory"}:       # not looked at to the end
-                return {-1}
-            if not data.get("known"):
+            if look.limits.keys() - {*HOLES, UNSUPPORTED} or not data.get("known"):    # not looked at to the end
                 return {-1}
             if data.get("calm"):
                 return ({int(row) for row in data.get("changed") or ()}
@@ -222,70 +326,48 @@ async def _changed(look: Look, token: str, runtime: int) -> set[int]:
         look.limits = limits
 
 
-def _settled(look: Look, rows: list[dict[str, Any]], changed: set[int]) -> list[dict[str, Any]]:
-    """The rows, without the values that did not hold."""
+def _settled(look: Look, rows: list[dict[str, Any]], changed: set[int],
+             what: str = "value(s)") -> list[dict[str, Any]]:
+    """The rows, without what did not hold."""
     if not changed:
         return rows
-    look.limits[_MOVING] = (f"{len(changed)} value(s) with kind 'unstable' were replaced or "
-                            f"moved during each try: {_HOW_TO_HOLD}")
-    keep = ("index", "name", "property", "declared_by", "module", "app_domain", "thread", "path")
+    look.limits[MOVING] = (f"{len(changed)} {what} with kind 'unstable' were replaced or moved "
+                           f"during each try: {HOLD_STILL}")
+    keep = ("index", "name", "property", "declared_by", "module", "app_domain", "managed_id",
+            "tid", "path")
     return [row if i not in changed else
             {**{key: row[key] for key in keep if key in row},
-             "type": row.get("declared") or row.get("type"), "kind": "unstable", "value": None}
+             "type": row.get("declared") or row.get("type"), "kind": _UNSTABLE, "value": None}
             for i, row in enumerate(rows)]
 
 
-_HOW_TO_HOLD = ("call again, or stop the process for the moment with process_manage("
-                "action='suspend') (if it is stopped already, in the middle of a garbage "
-                "collection, let it run and stop it again), or inspect a dump")
+# ------------------------------------------------------------ what it is ----
+
+def _window(look: Look, page: Page) -> int:
+    """How many rows to fetch of a long list: some more than the page has, so that the next
+    pages belong to the same look."""
+    return min(MAX_ROWS, max(64, 4 * look.rows_per_page(page)))
 
 
-# ---------------------------------------------------------- the envelope ----
+def _windowed(look: Look, seen: Seen, page: Page, total: int) -> Seen:
+    seen.first, seen.total = page.offset, total
+    if seen.rows and look.limits.get("row_cap") == REASONS["cut"][1]:
+        del look.limits["row_cap"]          # they are some of the rows, and the next page has more
+    return seen
 
-def _answer(look: Look, page: Page, rows: list[dict[str, Any]], found: Answer, *,
-            args: dict[str, Any], lacks: str, total: int | None = None, first: int = 0,
-            learned: bool | None = None, totals: dict[str, Any] | None = None,
-            extras: dict[str, Any] | None = None) -> str:
-    """The envelope of ``look`` with what is special here. ``total``: the helper has
-    sent only the rows from ``first`` on, out of so many."""
-    if total is not None:
-        if page.filter and total > len(rows):
-            look.warnings.append(f"filter= was applied to these {len(rows)} rows only, not to "
-                                 f"all {total}")
-        page = Page(limit=max(1, len(rows)), offset=0, fields=page.fields, filter=page.filter,
-                    summary=page.summary)
-    controls = [row["control"] for row in (*rows, *((extras or {}).get("object"),))
-                if isinstance(row, dict) and isinstance(row.get("control"), dict)]
+
+def _tell_held(look: Look, rows: list[dict[str, Any]]) -> None:
+    """Names the windows that have the texts which these rows cannot have."""
+    controls = [row["control"] for row in rows if isinstance(row.get("control"), dict)]
     held = [str(row["hwnd"]) for row in (*controls, *_parts(rows))
             if row.get("kind") == "in_window" and row.get("hwnd")]
-    if held:
-        look.warnings.append(
-            "the text of a WinForms control that has a window is held by Windows, not by the "
-            "program: it is NOT known here, and null does not say that it is empty "
-            f"({', '.join(held[:4])}). "
-            "desktop_manage shows the window: capture what is on the screen; window_tree the "
-            "title that Windows keeps, which for an edit box can be older than what was typed; "
-            "window_props its properties, which are not the text")
-    follow_up = {}
-    if look.limits.keys() - {"text_in_windows"}:
-        follow_up = _by_dump(look, found, args)
-    if held and look.is_live:
-        view = sibling_view(look.ctx, look.view, "user") or look.view
-        follow_up.update({verb: _step("desktop_manage", verb, hwnd=held[0], name=view)
-                          for verb in ("capture", "window_tree", "window_props")})
-    env = json.loads(look.answer(rows, page, learned=learned, session=found.session,
-                                 runtime=found.runtime, totals=totals, lacks=lacks,
-                                 follow_up=follow_up or None))
+    if not held:
+        return
+    look.warnings.append(_HELD.format(", ".join(dict.fromkeys(held[:4]))))
     if look.is_live:
-        env["data"]["stable"] = _MOVING not in look.limits
-    env["data"].update(extras or {})
-    if total is not None:
-        end = first + len(rows)
-        env["summary"].update(item_total=total, truncated=end < total)
-        env["summary"].pop("next_cursor", None)
-        if end < total:
-            env["summary"]["next_cursor"] = f"offset:{end}"
-    return _j(env)
+        view = sibling_view(look.ctx, look.view, "user") or look.view
+        look.steps.update({verb: _step("desktop_manage", verb, hwnd=held[0], name=view)
+                           for verb in ("capture", "window_tree")})
 
 
 def _parts(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -298,38 +380,27 @@ def _parts(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def _refuse(look: Look, page: Page, found: Answer, changed: set[int],
-            args: dict[str, Any]) -> str:
+def _refuse(look: Look, found: Answer, changed: set[int]) -> Seen:
     """There is no value. If that is certain it is an error; if something was
     missing or on the move, it is only not known."""
     refusal = found.data.get("refusal")
     refusal = refusal if isinstance(refusal, dict) else {}
-    error = str(refusal.get("error") or "")
-    if changed:
-        look.limits[_MOVING] = f"what it was read from changed during each try: {_HOW_TO_HOLD}"
+    error = own_words(refusal.get("error") or "")
+    if changed and not look.ended:
+        look.limits[MOVING] = f"what it was read from changed during each try: {HOLD_STILL}"
     if look.limits or not error:
         if not look.limits:
-            look.limits["unreadable_memory"] = "the helper gave no reason"
-        return _answer(look, page, [], found, args=args, learned=False,
-                       lacks=f"{error}. That may be so only because of what is missing" if error
-                       else "nothing could be told for sure")
+            look.limits["inconsistent_data"] = "the helper gave no reason"
+        return Seen([], found.runtime, learned=False,
+                    lacks=f"{error}. That may be so only because of what is missing" if error
+                    else "nothing could be told for sure")
     refused = Refused(look.action, str(refusal.get("kind") or "read_failed"), error,
-                      str(refusal.get("hint") or ""))
+                      own_words(refusal.get("hint") or ""))
     there = refusal.get("there")
     refused.body = _j({**json.loads(refused.body), "consistency": found.session.source,
                        **{key: value for key, value in (there or {}).items()
                           if value not in (None, [], "")}})
     raise refused
-
-
-def _by_dump(look: Look, found: Answer, args: dict[str, Any]) -> dict[str, Any]:
-    """The calls that get an exact answer. Not for a path that starts at an address,
-    which means nothing in a later dump."""
-    steps = look.by_dump(found.runtime)
-    if not steps or "address" in args or str(args.get("value") or "").startswith("@"):
-        return {}
-    steps[look.action]["args"].update(args)
-    return steps
 
 
 # --------------------------------------------------------- the arguments ----
@@ -359,13 +430,6 @@ def _where(look: Look, where: Any) -> dict[str, Any]:
     return where
 
 
-def _window(look: Look, page: Page) -> tuple[int, int]:
-    """Which rows the helper is to send, when it sends only some."""
-    limit = page.limit if page.limit > 0 else 64
-    cap = look.ctx.cfg.mcp_max_items()
-    return max(0, page.offset), min(limit, cap if cap > 0 else MAX_ROWS, MAX_ROWS)
-
-
 def _chars(look: Look, max_chars: Any) -> int:
     if type(max_chars) is not int or not 0 <= max_chars <= MAX_CHARS:
         raise Refused(look.action, "bad_arg", f"max_chars is a whole number up to {MAX_CHARS}")
@@ -381,74 +445,3 @@ def _object_address(look: Look, address: Any) -> str:
         raise Refused(look.action, "bad_arg", "address= is the address of an object",
                       "find_objects and read_path give addresses")
     return hex(va)
-
-
-# ------------------------------------------- for the registry of the tool ----
-
-_WHERE = "pid | path | sha256"
-_KINDS = ("kind says what the value is; null is a real null. Four kinds mean that it is NOT "
-          "known: unreadable (note says why), unstable (it moved or changed during each try), "
-          "uninitialized (the program has not used the type yet), in_window (Windows holds the "
-          "text of the control). A whole number beyond 2^53 is hex text")
-
-HELP: dict[str, dict] = {
-    "find_objects": {
-        "one_liner": "the objects of one type (type=, the full name as heap_stat shows it), with "
-                     "address, size and the first fields. where={'Name': 'anna', 'Corner.X': 3} "
-                     "keeps those whose fields have these values; a key may be a path. "
-                     "derived=true takes in derived types. Objects that nothing uses any more "
-                     "are found too until the garbage collector runs. summary.matches is the "
-                     "number of all. Each page is a new search. In a live process the addresses "
-                     "are good only until the next garbage collection",
-        "key_args": _WHERE + ", type, where, derived, limit, offset, runtime",
-        "options": MAX_READ,
-        "example": "clr_manage(action='find_objects', pid=4321, type='MyApp.Order', "
-                   "where={'State': 'Open'}, limit=20)"},
-    "object": {
-        "one_liner": "one object by address: data.object says what it is, the rows are all of its "
-                     "fields with type and value, those of base classes with declared_by, or the "
-                     "items of an array (limit, offset); a delegate has the method it calls. "
-                     + _KINDS + ". An address from an "
-                     "earlier call may belong to another object by now: pass type= to have that "
-                     "checked. A text is cut at max_chars (1024; truncated=true, length is that "
-                     "of all of it)",
-        "key_args": _WHERE + ", address, type, max_chars, limit, offset, runtime",
-        "options": MAX_READ,
-        "example": "clr_manage(action='object', pid=4321, address='0x1f2a3b4c5d0', "
-                   "type='MyApp.Order')"},
-    "statics": {
-        "one_liner": "the static fields of a type with their values. A nested type is Outer+Inner "
-                     "or Outer.Inner, a generic one takes its arguments: "
-                     "MyApp.Cache<System.Int32>. dll!Type picks one of several modules or "
-                     "application domains. A [ThreadStatic] field has a row for each thread that "
-                     "uses it (thread is the managed id). " + _KINDS,
-        "key_args": _WHERE + ", type, max_chars, filter, limit, runtime",
-        "options": MAX_READ,
-        "example": "clr_manage(action='statics', pid=4321, type='MyApp.Settings')"},
-    "read_path": {
-        "one_liner": "follow fields from a static field, value='MyApp.App.MainWindow._items[3]"
-                     ".Name', or from an object, value='@0x1f2a3b4c5d0._name'. [3] is an item of "
-                     "an array, List<T> or Collection<T>, [1,2] of one with more dimensions, "
-                     "['key'] or [5] an entry of a Dictionary, [*] lists all of them; .base goes "
-                     "to the base class, for a field that a derived class hides; ['odd.name'] is a "
-                     "field with characters that a path uses itself. The way is gone anew on each "
-                     "call, so this survives the garbage collector. No code of the program runs: "
-                     "a property is read only if the compiler made a field for it, and the answer "
-                     "says so. When a step fails the error names it and data.fields what is there. "
-                     "The rest of a long text: from_char=. kind is that of action 'object'; "
-                     "unreadable, unstable, uninitialized and in_window mean NOT known",
-        "key_args": _WHERE + ", value, type, max_chars, from_char, limit, offset, runtime",
-        "options": MAX_READ,
-        "example": "clr_manage(action='read_path', pid=4321, "
-                   "value='MyApp.App.MainWindow._viewModel.Items[3].Name')"},
-}
-
-PARAMS: dict[str, str] = {
-    "type": "full name of a .NET type; with object and read_path='@0x...': what the object at "
-            "the address has to be",
-    "where": "find_objects: {field or path: value}; all of them have to fit",
-    "derived": "find_objects: also objects of derived types",
-    "value": "read_path: Type.field.field[3]['key'], or @0xADDRESS.field",
-    "max_chars": f"characters shown of each text (default 1024, at most {MAX_CHARS})",
-    "from_char": "read_path: show the text from this character on",
-}

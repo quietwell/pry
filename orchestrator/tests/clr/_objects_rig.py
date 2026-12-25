@@ -1,8 +1,5 @@
-"""How the tests call the verbs about objects before ``clr_manage`` knows them.
-
-``Rig.call`` has the call path of the tool and the shape of ``Tool.call`` in
-test_clr_real.py: once the verbs are wired in, that one can take its place. Has no
-tests of its own."""
+"""What the tests of the verbs about objects share: their programs, dumps of them, and
+how a row of an answer compares with what .NET says of the value."""
 from __future__ import annotations
 
 import math
@@ -11,55 +8,15 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-import _catalog
 import pytest
 
-from pry.mcp.tools._runtime.guard import _guard
-from pry.mcp.tools.clr import _objects
-from pry.mcp.tools.clr._common import Look, Page
-from pry.mcp.tools.mem.heap_open import Refused
-
-from . import test_objects_programs as programs
 from ._fixture import Target, start_debugger, unavailable
-
-
-class Rig:
-    def __init__(self, store: Path, client: Any) -> None:
-        self.ctx = _catalog._minimal_context()
-        self.ctx.cfg.artifacts.dir = str(store)
-        if client is not None:
-            self.ctx.session.clients["lab.user"] = client
-
-    async def call(self, action: str, *, pid: int = 0, path: str = "", sha256: str = "",
-                   name: str = "user", limit: int = 0, offset: int = 0, filter: str = "",
-                   fields: list[str] | None = None, summary: bool = False, options: Any = None,
-                   timeout_s: float = 45.0, runtime: int = -1, **own: Any) -> dict:
-        async def run() -> str:
-            try:
-                look = await Look.at(self.ctx, action, pid=pid, path=path, sha256=sha256, name=name,
-                                     timeout_s=timeout_s, options=options)
-                return await _objects.VERBS[action](
-                    look, Page(limit, offset, fields, filter, summary), runtime=runtime, **own)
-            except Refused as refused:
-                return refused.body
-
-        res = await _guard(self.ctx, "clr_manage", action, {"action": action, "pid": pid,
-                           "name": name, "fields": fields or [], "filter": filter}, run)
-        return res.structured_content
-
-    async def __aenter__(self) -> Rig:
-        return self
-
-    async def __aexit__(self, *_exc: object) -> None:
-        await self.ctx.close_clr()
+from .test_clr_real import write_dump
 
 
 def zoo(variant: str, *args: str) -> Target:
-    """The second test program; the test is skipped where it cannot be built."""
-    reason = programs.build(variant)
-    if reason:
-        pytest.skip(reason)
-    return Target(programs.name_of(variant), *args)
+    """The second test program, ObjectsZoo.cs."""
+    return fixture_program(f"{variant}-objects", *args)
 
 
 def fixture_program(variant: str, *args: str) -> Target:
@@ -71,7 +28,6 @@ def fixture_program(variant: str, *args: str) -> Target:
 
 def dump_of(target: Target, store: Path) -> str:
     """A full dump of the target, as path= takes it."""
-    from .test_clr_real import write_dump
     (store / "dumps").mkdir(exist_ok=True)
     name = f"dumps/{target.variant}-{target.pid}.dmp"
     if target.manifest["arch"] == "x64":

@@ -60,6 +60,7 @@ ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "clrhost" / "fixture"
 BUILD = ROOT / "build" / "clrhost" / "fixture"
 VARIANTS = ("net48-x64", "net48-x86", "net10-x64", "net10-x86", "net10-x64-single")
+OBJECT_VARIANTS = tuple(f"{variant}-objects" for variant in VARIANTS)      # ObjectsZoo.cs
 WINFORMS_VARIANTS = ("net48-x64-winforms", "net48-x86-winforms", "net10-x64-winforms")
 
 _START_S = 60.0            # the first WinForms start on a cold PC takes several seconds

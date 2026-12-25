@@ -9,6 +9,7 @@ loads any of it, and it never opens a file because the target names it."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import weakref
 from pathlib import Path
@@ -46,16 +47,14 @@ HELP: dict[str, dict] = {
     "dump_assembly": {
         "one_liner": "save a loaded assembly as a file under artifacts/clr/assemblies, also one "
                      "that was only ever in memory; its sha256 then works with bin_manage, "
-                     "decompile, ida_manage and ghidra_manage. rebuilt=false: the program keeps "
-                     "the file as it was, and this is it, byte for byte (identical=true). "
-                     "rebuilt=true: it was put together from the image that Windows or .NET "
-                     "loaded. Its metadata and IL are those of the file; differs says what may "
-                     "not be (relocated addresses, headers, no signature), and identical is "
-                     "false when something is known to differ, else null. "
-                     "kind: il; readytorun or ngen (IL plus machine code made of it); mixed "
-                     "(with native code of its own). Bytes that could not be read are zero in the "
-                     "file and listed in unreadable. An assembly built with Reflection.Emit "
-                     "(dynamic in modules) has no file and cannot be saved",
+                     "decompile, ida_manage and ghidra_manage. identical=true: this is the file, "
+                     "byte for byte. rebuilt=true: it was put together from the loaded image; "
+                     "its metadata and IL are those of the file, and differs says what may not "
+                     "be (relocated addresses, headers, no signature). kind: il; readytorun or "
+                     "ngen (IL plus machine code made of it); mixed (with native code of its "
+                     "own). Bytes that could not be read are zero in the file and listed in "
+                     "unreadable. An assembly built with Reflection.Emit (dynamic in modules) "
+                     "has no file and cannot be saved",
         "key_args": _WHERE + ", module, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='dump_assembly', pid=4321, module='Plugin.dll')"},
@@ -244,10 +243,12 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
         look.asked.update(type="", token=made["token"])
         if made.get("base") and not in_file:
             look.asked["module"] = made["base"]
-    if text is not None and (is_cut or first):
-        _compare(look, (whose, made.get("base"), made.get("token")), data["text_id"], first)
+    whole = _fingerprint(whose, made.get("base"), made.get("token"), data.get("text_id"))
+    if text is not None and first:
+        _compare(look, page, whole)
+    rest = f"offset:{first + lines}@{whole}" if is_cut else ""
     if is_cut:
-        look.steps["rest"] = look.repeat(offset=first + lines)
+        look.steps["rest"] = look.repeat(cursor=rest)
     env = await look.envelope(Seen(
         [row], picked, "decompiler", {"lines": every, "chars": data.get("all_chars")},
         learned=text is not None or bool(data["member_count"]), source=source,
@@ -257,24 +258,26 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
         env["data"]["file"] = env["data"].pop("dump")
     env["data"].update(language="C#", first_line=first, line_count=lines, text=text)
     if is_cut:
-        env["summary"].update(truncated=True, next_cursor=f"offset:{first + lines}")
+        env["summary"].update(truncated=True, next_cursor=rest)
     return _j(env)
 
 
-def _compare(look: Look, what: Any, text_id: str, first: int) -> None:
-    """Whether this part is of the text that the part before it was of. The helper
-    makes it anew when the memory has changed, or when an assembly that it refers to
-    has been loaded since."""
-    key = (look.action, what)
-    earlier = look.pages.get(key) if first else None
-    if first and earlier is not None and earlier.totals["text_id"] != text_id:
+def _fingerprint(*of: Any) -> str:
+    return hashlib.sha256(repr(of).encode()).hexdigest()[:8]
+
+
+def _compare(look: Look, page: Page, whole: str) -> None:
+    """Whether these lines are of the text that the cursor is from. The helper makes
+    it anew when the memory has changed, or when an assembly that it refers to has
+    been loaded since."""
+    if page.look and page.look != whole:
         look.warnings.append("this is not the text that the lines before were from: the program "
-                             "has changed since. Read it again from the start")
+                             "has changed since, or the cursor belongs to another call. Read it "
+                             "again from the start")
         look.steps["from_start"] = look.repeat()
-    elif first and earlier is None and look.is_live:
-        look.warnings.append("no part of this text was read in the last two minutes, so it may "
-                             "not be the one that earlier lines were from")
-    look.pages.put(Seen([], totals={"text_id": text_id}, key=key))
+    elif not page.look and look.is_live:
+        look.warnings.append("offset= does not tell which text the lines before were from, and it "
+                             "may have changed. Pass summary.next_cursor as cursor= instead")
 
 
 def _what(look: Look, type: str, token: Any) -> dict[str, Any]:

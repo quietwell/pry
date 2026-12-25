@@ -22,6 +22,9 @@ internal static class Programs
 
     public static string[] Variants { get; } = X86 ? ["net48-x86", "net10-x86"] : ["net48-x64", "net10-x64", "net10-x64-single"];
 
+    /// <summary>The second test program, ObjectsZoo.cs.</summary>
+    public static string[] ObjectVariants { get; } = Variants.Select(v => v + "-objects").ToArray();
+
     public static string Root { get; } = FindRoot();
 
     private static string Folder(string variant) => Path.Combine(Root, "build", "clrhost", "fixture", variant);
@@ -34,7 +37,7 @@ internal static class Programs
                        X86 ? "Framework" : "Framework64", "v4.0.30319", "mscordacwks.dll")
         : Path.Combine(Folder(variant.Replace("-single", "", StringComparison.Ordinal)), "mscordaccore.dll");
 
-    public static string? Missing { get; } = Variants.All(v => File.Exists(Exe(v)) && File.Exists(Dac(v)))
+    public static string? Missing { get; } = Variants.Concat(ObjectVariants).All(v => File.Exists(Exe(v)) && File.Exists(Dac(v)))
         ? null : "the test programs are not built: run scripts/build_clr_fixture.ps1";
 
     private static string FindRoot()
@@ -56,11 +59,16 @@ public sealed class VariantsAttribute : TheoryAttribute
 }
 
 /// <summary>One running process per variant, for all the tests that use them.</summary>
-public sealed class RunningPrograms : IDisposable
+public class RunningPrograms : IDisposable
 {
     /// <summary>All of them at once, since each one takes some seconds to settle.</summary>
-    private readonly Dictionary<string, Task<RunningProgram>> _running =
-        Programs.Variants.ToDictionary(v => v, v => Task.Run(() => new RunningProgram(v)));
+    private readonly Dictionary<string, Task<RunningProgram>> _running;
+
+    public RunningPrograms() : this(Programs.Variants)
+    {
+    }
+
+    protected RunningPrograms(string[] variants) => _running = variants.ToDictionary(v => v, v => Task.Run(() => new RunningProgram(v)));
 
     public static TheoryData<string> Variants => [.. Programs.Variants];
 
@@ -70,8 +78,12 @@ public sealed class RunningPrograms : IDisposable
     {
         foreach (Task<RunningProgram> program in _running.Values.Where(p => p.IsCompletedSuccessfully || !p.IsCompleted))
             program.GetAwaiter().GetResult().Dispose();
+        GC.SuppressFinalize(this);
     }
 }
+
+/// <summary>The same for the second test program.</summary>
+public sealed class RunningObjectPrograms() : RunningPrograms(Programs.ObjectVariants);
 
 [CollectionDefinition(Name)]
 public sealed class OnPrograms : ICollectionFixture<RunningPrograms>

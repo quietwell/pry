@@ -10,6 +10,10 @@ from ._text import own_words
 
 # in the helper's ``reason``: where a DLL that it refused was from
 _REFUSED = re.compile(r"\((config|cache|symbol_server|target)\) is not signed")
+# that it did not look for one, because the name comes from there
+_UNREAD = "module could not be read"
+# and that a symbol server was asked
+_ASKED = re.compile(r"\.dll (is not on|from) ")
 
 
 def why_not(runtime: dict[str, Any]) -> str:
@@ -19,6 +23,8 @@ def why_not(runtime: dict[str, Any]) -> str:
     detail = f" ({reason})" if reason else ""
     if status == "ready":
         return ""
+    if status == "dac_missing" and _UNREAD in reason:
+        return f"which debugging DLL it needs is not known{detail}"
     if status == "dac_missing":
         return f"{_name(runtime)} of exactly this build was not found{detail}"
     if status == "dac_untrusted":
@@ -37,12 +43,19 @@ def advice(kind: str, runtime: dict[str, Any], may_download: bool) -> str:
         return ("a NativeAOT program is machine code: use bin_manage and IDA"
                 if flavor == "nativeaot" else
                 "clr_manage(action='runtimes') says which runtimes are there")
+    reason = str(runtime.get("reason") or "")
+    if kind == "dac_missing" and _UNREAD in reason:
+        return ("call again: a part of the runtime's module could not be read, and that part "
+                "says which DLL to look for. If it stays so, use the kernel view; a dump has to "
+                "be taken with full memory")
     fetch = "symbols.allow_download is off: turn it on to fetch the DLL from Microsoft"
     if kind == "dac_missing":
-        return (fetch if not may_download else "Microsoft's symbol server does not have it or "
-                "was not reached: call again") + (", or name a copy of Microsoft's DLL of "
-                                                  "exactly this build in clr.dac_path")
-    refused = set(_REFUSED.findall(str(runtime.get("reason") or "")))
+        steps = [fetch] if not may_download else [
+            "the symbol server does not have it or was not reached: call again"] \
+            if _ASKED.search(reason) else []
+        return "; ".join([*steps, "clr.dac_path can name a copy of Microsoft's DLL of exactly "
+                                  "this build"])
+    refused = set(_REFUSED.findall(reason))
     steps = []
     if "config" in refused:
         steps.append("clr.dac_path names a file without that signature: clear it, or name "

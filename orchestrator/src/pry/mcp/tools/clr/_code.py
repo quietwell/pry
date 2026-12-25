@@ -1,6 +1,7 @@
 """``method_at``: from a code address to the .NET method that holds it."""
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from ....agent_client._errors import AgentRpcError
@@ -23,7 +24,7 @@ async def method_at(look: Look, page: Page, *, runtime: int, address: Any,
 
     return await look.answer(
         await look.seen(page, see, runtime=runtime, addresses=wanted),
-        Page(page.limit or len(wanted), page.offset, page.fields, page.filter, page.summary))
+        replace(page, limit=page.limit or len(wanted)))
 
 
 async def _method_at(look: Look, runtime: int, wanted: list[str]) -> Seen:

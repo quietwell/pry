@@ -285,6 +285,8 @@ _TABLE: dict[str, dict[str, str]] = {
         "actions": _TRUSTED, "close": _TRUSTED,
         "runtimes": _TARGET, "modules": _TARGET, "method_at": _TARGET,
         "threads": _TARGET, "stack": _TARGET, "heap_stat": _TARGET,
+        "find_objects": _TARGET, "object": _TARGET, "statics": _TARGET,
+        "read_path": _TARGET,
         "dump_assembly": _TARGET, "decompile": _TARGET,
         "jit_snapshot": _TARGET, "jit_diff": _TARGET,
         "export_symbols": _TARGET,

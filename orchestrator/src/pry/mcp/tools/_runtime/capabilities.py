@@ -1096,6 +1096,21 @@ _bulk([
     Capability(tool="clr_manage", action="heap_stat", domain="dotnet",
                object="heap", gate="clr.enabled",
                help="object count and bytes per type on the .NET heap"),
+    Capability(tool="clr_manage", action="find_objects", domain="dotnet",
+               object="heap", gate="clr.enabled",
+               help="the objects of a .NET type, by the values of their "
+                    "fields"),
+    Capability(tool="clr_manage", action="object", domain="dotnet",
+               object="heap", gate="clr.enabled",
+               help="all fields of one .NET object, or the items of an "
+                    "array"),
+    Capability(tool="clr_manage", action="statics", domain="dotnet",
+               object="heap", gate="clr.enabled",
+               help="the static fields of a .NET type with their values"),
+    Capability(tool="clr_manage", action="read_path", domain="dotnet",
+               object="heap", gate="clr.enabled",
+               help="a value deep in a .NET program, by a path of fields, "
+                    "items and keys"),
     Capability(tool="clr_manage", action="dump_assembly", domain="dotnet",
                object="module", gate="clr.enabled",
                help="save a loaded assembly as a file under artifacts/, "

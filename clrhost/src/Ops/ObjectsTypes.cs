@@ -113,7 +113,7 @@ internal sealed class ObjectsTypes(ObjectsLook look)
                     continue;
                 }
                 if (isGone)
-                    look.Reader.Miss();
+                    look.Reader.Miss(Gap.Refused);
                 isGone = false;
                 int end = carried + got;
                 ulong start = at - (uint)carried;
@@ -184,7 +184,7 @@ internal sealed class ObjectsTypes(ObjectsLook look)
             .Select(h => new Extent(h.MemoryRange.Start, h.MemoryRange.End)).Distinct()
             .OrderBy(e => e.Start).TakeWhile(e => (total += e.End - e.Start) <= MaxScanned).ToArray();
         if (total > MaxScanned)
-            look.Reader.Miss();
+            look.Reader.Miss(Gap.Unsupported);
     }
 
     private ulong PointerAt(ReadOnlySpan<byte> bytes, int at) =>

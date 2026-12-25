@@ -44,7 +44,7 @@ internal sealed class FindObjects : IOp
             foreach (JsonProperty condition in where.EnumerateObject())
             {
                 if (condition.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
-                    throw new OpException("bad_arg", $"the value for {Text.Cut(condition.Name)} has to be a text, a number, true, false or null");
+                    throw new OpException("bad_arg", $"the value for {Text.Quote(condition.Name)} has to be a text, a number, true, false or null");
                 all.Add(new Condition(ObjectsPath.ParseRelative(condition.Name), condition.Value.Clone()));
             }
             return all.Count <= MaxConditions ? all : throw new OpException("bad_arg", $"at most {MaxConditions} conditions");
@@ -160,7 +160,7 @@ internal sealed class FindObjects : IOp
             Scanned = walk.Objects;
             OfType = all;
             if (all > found.Count)
-                s.Reader.Miss();
+                s.Reader.Miss(Gap.Cut);
             if (all == 0)
                 Similar = Like(others.Values);
 

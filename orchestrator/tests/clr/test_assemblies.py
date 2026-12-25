@@ -177,21 +177,23 @@ async def test_a_token_in_any_form(verbs, token):
 async def test_a_cut_says_how_to_go_on(verbs):
     verbs.configure(made={"all_lines": 900})
     body = await verbs.ok("decompile", name="user")
-    assert body["summary"]["truncated"] is True and body["summary"]["next_cursor"] == "offset:3"
+    cursor = body["summary"]["next_cursor"]
+    assert body["summary"]["truncated"] is True and re.fullmatch("offset:3@[0-9a-f]{8}", cursor)
     assert body["coverage"]["status"] == "complete", "a page is no gap"
     row, = items(body)
     assert row["members"] == ["0x06000001 method Run, 12 bytes of IL", "0x04000001 field count"]
     assert row["member_count"] == 2
     again = body["next"]["rest"]["args"]
-    assert {k: again[k] for k in ("pid", "module", "token", "offset", "name")} == {
-        "pid": 7, "module": "0x7ff820000000", "token": "0x02000002", "offset": 3,
+    assert {k: again[k] for k in ("pid", "module", "token", "cursor", "name")} == {
+        "pid": 7, "module": "0x7ff820000000", "token": "0x02000002", "cursor": cursor,
         "name": "lab.user"}
     await verbs.again(made={"all_lines": 900, "first_line": 3})
     body = await verbs.ok(**again)
-    assert "members" not in items(body)[0] and body["next"]["rest"]["args"]["offset"] == 6
+    assert "members" not in items(body)[0]
+    assert body["next"]["rest"]["args"]["cursor"] == cursor.replace(":3", ":6")
 
 
-async def test_parts_of_two_texts_are_told_apart(verbs, monkeypatch):
+async def test_parts_of_two_texts_are_told_apart(verbs):
     """The program goes on, and the text of a type can change with it."""
     verbs.configure(made={"all_lines": 900})
     again = (await verbs.ok("decompile"))["next"]["rest"]["args"]
@@ -201,12 +203,16 @@ async def test_parts_of_two_texts_are_told_apart(verbs, monkeypatch):
     await verbs.again(made={"all_lines": 900, "first_line": 6, "text_id": "b2"})
     third = await verbs.ok(**second["next"]["rest"]["args"])
     assert "not the text that the lines before were from" in third["warnings"][0]
-    assert "offset" not in third["next"]["from_start"]["args"]
+    assert "cursor" not in third["next"]["from_start"]["args"]
+    # another agent that has read the new text from its start makes no difference
+    await verbs.again(made={"all_lines": 900, "text_id": "b2"})
+    await verbs.ok("decompile")
+    await verbs.again(made={"all_lines": 900, "first_line": 6, "text_id": "b2"})
+    third = await verbs.ok(**second["next"]["rest"]["args"])
+    assert "not the text that the lines before were from" in third["warnings"][0]
     # nothing to compare with: nobody knows
-    with monkeypatch.context() as patch:
-        patch.setattr(_pages, "KEEP_S", -0.5)
-        later = await verbs.ok(**third["next"]["rest"]["args"])
-    assert "may not be the one" in later["warnings"][0]
+    later = await verbs.ok("decompile", offset=6)
+    assert "does not tell which text" in later["warnings"][0]
     assert "from_start" not in later["next"]
 
 

@@ -8,6 +8,7 @@ It works on a running process, through either agent view, and on a process dump.
 - [Build the helper](#build-the-helper)
 - [First steps on a running process](#first-steps-on-a-running-process)
 - [First steps on a dump](#first-steps-on-a-dump)
+- [The values: forms, objects, fields](#the-values-forms-objects-fields)
 - [The code: C#, saved assemblies, compiled methods](#the-code-c-saved-assemblies-compiled-methods)
 - [How to read an answer](#how-to-read-an-answer)
 - [Good to know about each verb](#good-to-know-about-each-verb)
@@ -30,6 +31,9 @@ It works on a running process, through either agent view, and on a process dump.
 | Which .NET threads are there? Is one handling an exception? | `threads` |
 | Where is each thread in the .NET code? | `stack` |
 | Which types fill the heap? | `heap_stat` |
+| What value does this field have, deep in the program? | `read_path` |
+| Which objects of this type are there, and which one has this value? | `find_objects` |
+| What is in this object? What do the static fields of this type hold? | `object`, `statics` |
 | What does this type or method do, as C#? | `decompile` |
 | Can I have this assembly as a file, also one that is only in memory? | `dump_assembly` |
 | Which methods are compiled, and where is their machine code? | `jit_snapshot` |
@@ -40,8 +44,9 @@ It works on a running process, through either agent view, and on a process dump.
 
 It does not:
 
-- read the fields of an object, or static fields;
-- set .NET breakpoints, hook methods or change anything in the target;
+- run code of the program, so a property is read only if the compiler made a field for it;
+- change a value;
+- set .NET breakpoints, hook methods or change anything else in the target;
 - inspect NativeAOT programs (it recognises them), .NET Framework before 4, ARM64, Unity or Mono.
 
 Tested with .NET Framework 4.8.1 and .NET 10, each for x64 and x86, and with a .NET 10 single-file app for x64. Other versions may work, but nobody has tried.
@@ -214,6 +219,90 @@ All verbs work on dumps in the same way. The pid of the process that a dump is o
 - Files larger than `security.max_transfer_mb` (512 MB by default) are not transferred.
 - The dump stays on the target too. It holds everything the program had in memory, passwords included. Delete it when you are done.
 
+## The values: forms, objects, fields
+
+A program keeps its data in objects. This example goes from a running desktop program to its main window and to a value inside it, without knowing anything about the program. The program is one of pry's test programs, a WinForms application on .NET Framework 4.8.1.
+
+**1. Find the windows.** Every WinForms window is a `System.Windows.Forms.Form`. With `derived=true` the program's own window classes are found too:
+
+```text
+clr_manage(action='find_objects', pid=27676, type='System.Windows.Forms.Form', derived=true, fields=['address', 'type', 'control'])
+```
+
+```text
+{"data": {"consistency": "live", "items": [
+   {"address": "0x4333fe8", "type": "Pry.Fixture.FixtureForm", "control": {"hwnd": "0x13709ee", "kind": "in_window", "value": null, ...}}]},
+ "summary": {"matches": 1, "of_type": 1, "searched": 11261},
+ "coverage": {"status": "complete", "limits": []}}
+```
+
+**2. See what is in it.** The fields of the program's own class come first, those of its base classes after them with `declared_by`:
+
+```text
+clr_manage(action='object', pid=27676, address='0x4333fe8', type='Pry.Fixture.FixtureForm', limit=3, fields=['name', 'type', 'kind', 'address'])
+```
+
+```text
+{"data": {"consistency": "live", "items": [
+   {"name": "Box", "type": "System.Windows.Forms.TextBox", "kind": "object", "address": "0x4362660"},
+   {"name": "HiddenBox", "type": "System.Windows.Forms.TextBox", "kind": "object", "address": "0x4364f48"},
+   {"name": "formState", "type": "System.Collections.Specialized.BitVector32", "kind": "struct"}]},
+ "summary": {"item_total": 67, "truncated": true}}
+```
+
+**3. Find a way that lasts.** The garbage collector moves objects, so an address is good only for now. A path that begins at a static field is gone anew each time and stays right. WinForms has a list of all open windows, in `System.Windows.Forms.Application`: `forms.list` on .NET Framework, `s_forms.InnerList` on .NET 10. `statics(type='System.Windows.Forms.Application')` shows which it is.
+
+```text
+clr_manage(action='read_path', pid=27676, value='System.Windows.Forms.Application.forms.list[0].HiddenBox.Text')
+```
+
+```text
+{"data": {"consistency": "live", "items": [
+   {"path": "System.Windows.Forms.Application.forms.list[0].HiddenBox.Text", "type": "System.String", "kind": "string", "value": "known text of the hidden pry text box", "length": 37}],
+   "way": [{"path": "System.Windows.Forms.Application.forms", "type": "System.Windows.Forms.FormCollection", ...}, ...]},
+ "coverage": {"status": "complete", "limits": []}}
+```
+
+A path goes on as deep as you like: `.field`, `[3]` for an item, `['key']` for an entry of a dictionary, `[*]` for all of them. When a step fails, the error names it, and `data.fields` lists what is there. So you can guess your way: `...list[0].Nope` answers with all the fields of the window.
+
+**4. The text of a control on the screen is not in the program.** As soon as a WinForms control has a window, Windows holds its text, and the field in the program is empty. pry does not pass that off as an empty text:
+
+```text
+clr_manage(action='read_path', pid=27676, value='System.Windows.Forms.Application.forms.list[0].Box.Text')
+```
+
+```text
+{"data": {"items": [{"path": "...list[0].Box.Text", "kind": "in_window", "value": null, "hwnd": "0xf0916", ...}]},
+ "coverage": {"status": "partial", "limits": ["text_in_windows"]},
+ "next": {"capture": {"tool": "desktop_manage", "action": "capture", "args": {"hwnd": "0xf0916", ...}}, "window_tree": ...}}
+```
+
+Take the first call in `next`: `desktop_manage(action='capture', hwnd='0xf0916')` is a picture of the control. `window_tree` gives the title that Windows keeps, but for an edit box that can be older than what was typed. Often the better way is the program's own data behind the control, such as the object that it was filled from.
+
+**Other ways in:**
+
+- `find_objects(type='MyApp.Order', where={'State': 'Open', 'Customer.Name': 'anna'})` finds objects by their values. A key may be a path. `summary.matches` counts all of them.
+- `statics(type='MyApp.Settings')` shows the static fields of a type. A `[ThreadStatic]` field has a row for each thread that has a value; on .NET 10 that can be a 0 in a thread that never used the field. A nested type is `Outer+Inner`, a generic one `Cache<System.Int32>`.
+- `from_char=1024` gets the next part of a long text, `max_chars=65536` a longer part at once.
+
+**What `kind` says when there is no value.** `null` is a real null of the program. These four mean that the value is **not known**:
+
+| `kind` | Why | What to do |
+|---|---|---|
+| `unstable` | It was moved or replaced during each try. pry reads every value of a running process twice, and does not show one that changed its place in between | Call again. If it stays so, stop the process with `process_manage(action='suspend')`, or use a dump |
+| `unreadable` | `note` says it | It depends on the reason, see `coverage.limits` |
+| `uninitialized` | The program has not used the type yet, so it has no value | Call again when it has |
+| `in_window` | Windows holds the text of the control | `next.capture` |
+
+**What it cannot do:**
+
+- In a program whose garbage collector is very busy, values are often `unstable` or `unreadable`. Suspend it, or take a dump.
+- On .NET Framework, a generic type that exists only in an NGEN image, like `KeyValuePair<String, Int32>` in that of `mscorlib`, is not searched for. Its values are `unreadable` with the limit `not_supported`.
+- Static fields whose data lies in the file of the module are not read. The compiler makes them for the contents of arrays; the arrays themselves are read.
+- On .NET Framework, `[ThreadStatic]` fields that hold plain numbers can be read only if another field of this kind in the same assembly holds an object. Microsoft's debugging DLL does not find them otherwise. They are `unreadable`, with the limit `not_supported`; so are those of generic types.
+- A property whose getter computes something has no value to read. The error says so.
+- A hostile program can claim that its types are derived from each other in a circle. That ends the helper: the call answers `deadline_exceeded`, and so does `heap_stat`. The next call starts a new helper. Look at another object.
+
 ## The code: C#, saved assemblies, compiled methods
 
 These verbs write files, all of them on pry's PC, below `clr/` in the artifacts folder. Nothing is written on the target.
@@ -321,6 +410,9 @@ Three things tell what an answer is worth. Look at them before you conclude anyt
 | `unreadable_metadata` | The same for the metadata of a module, so names are missing | Call again, or take a dump with full memory |
 | `gc_running` | A garbage collection was moving the objects | Call again in a moment. Of a dump, take another one |
 | `inconsistent_data` | What was read does not add up: it changed meanwhile, or it is damaged | Call again. If that does not help, use a dump |
+| `moving_objects` | The garbage collector moved the objects during each try, so their values are not told | Call again, suspend the process, or use a dump |
+| `not_supported` | This tool cannot read such a value; `note` says why | Nothing helps: neither another call nor a dump |
+| `text_in_windows` | The text of a control is in Windows, not in the program | See [above](#the-values-forms-objects-fields) |
 | `max_frames` | A stack is longer than you asked for | Raise `max_frames` (64 by default, 1000 at most) |
 | `process_gone` | The process ended during the call | |
 | `connection_lost` | The connection to the target broke | `target_manage(action='status')` |
@@ -352,7 +444,7 @@ clr_manage(action='heap_stat', pid=22988, options={'max_read_mb': 1})
 
 A program that allocates all the time is hard to count while it runs: expect `partial` there. For an exact count use a dump.
 
-**Long lists** come in pages of up to 256 rows; pass `summary.next_cursor` as `cursor=`. All pages of a list come from one look at the program, so they fit together. `data.look_age_s` says how many seconds old that look is. It is kept for two minutes. After that pry looks again, and the answer says so.
+**Long lists** come in pages of up to 256 rows. For the next page repeat the call with `cursor=`, and pass `summary.next_cursor` unchanged. The cursor names the look at the program that the page before came from, so all pages fit together, even if somebody else asks for the same list meanwhile. `data.look_age_s` says how many seconds old that look is. It is kept for two minutes. After that pry looks again, and the answer says so. `offset=` in a running process is always a new look: rows may be missing between two such pages, or come twice.
 
 **`kind`** in a row says why a name is missing although nothing went wrong: `dynamic` is something made at run time, which has no type, and `unloaded` something whose assembly is gone. A thread with `kind: "ended"` has just ended, and the runtime has not noticed yet.
 
@@ -365,7 +457,8 @@ Names, messages and paths in an answer come from the inspected program. They are
 - **`stack`** shows .NET frames only, and leaves out threads that have none. `summary.ended_tids` lists threads that have just ended. `thread_manage(action='stack')` shows native frames.
 - **`method_at`** takes up to 1024 `addresses=[...]` and judges each by itself. `not_managed` means: no .NET method, and nothing was missing when pry looked. `unknown` means: it could not be told. `jit_helper` is a routine of the runtime. .NET 10 compiles a busy method again; for an address in the old code you get the method, but no offsets.
 - **`modules`, `in_memory`** is `null` when it cannot be told. That is so for the assemblies of a single-file app: its own look the same as hidden ones. A filter such as `{'in_memory': true}` leaves these rows out and says so in `warnings`.
-- **`heap_stat`** counts garbage too that was not collected yet. `min_count` hides rare types, so leave it out when you look for one with `filter`.
+- **`heap_stat` and `find_objects`** count garbage too that was not collected yet. `min_count` of `heap_stat` hides rare types, so leave it out when you look for one with `filter`.
+- **`object`** needs an address of now. Pass `type` as well: then pry checks that this object is still there, and not another one.
 - **Several runtimes** in one process: pass `runtime=` with the `index` from `runtimes`.
 - **`close`** is rarely needed. Helpers are shared between chats and end by themselves after ten idle minutes, when the view disconnects, and with pry. But the helper of a dump keeps the file open. To delete or replace the file before that, call `clr_manage(action='close', path='dumps/app.dmp')`.
 
@@ -384,10 +477,12 @@ Names, messages and paths in an answer come from the inspected program. They are
 | `dac_missing` | The debugging DLL for exactly this .NET build was not found | Set `symbols.allow_download: true`, or see [Working offline](#working-offline) |
 | `dac_untrusted` | At least one was found, but none with the signature that pry asks for | See [below](#only-one-signed-for-this-purpose-is-loaded). For an old .NET Framework: update it on the target. If `clr.dac_path` names the refused file, clear it |
 | `module_not_found`, `type_not_found`, `member_not_found` | There is no such module, type or member | The hint names similar ones |
-| `ambiguous_module` | Several modules have this name | Pass the base address of one as `module` |
+| `ambiguous_module` | Several modules have this name, or several application domains this static field | Pass the base address of one as `module`. For a field put the name in front: `name!Type.field`; `data.candidates` has them |
+| `invalid_address` | There is no object at this address, or another one than `type` says | The garbage collector has moved it. Use `find_objects` or `read_path` again |
+| `offset_out_of_range`, `not_found` | The array has no such item, the dictionary no such key, or something on the way is null | The error names the step and what is there |
 | `decode_failed`, `pe_parse` | The assembly is damaged, or made to break tools | Take single members, or save it and use another tool |
-| `not_supported` | An assembly built with Reflection.Emit has no file | `stack`, `method_at` and `jit_snapshot` show its methods |
-| `deadline_exceeded` | The time was up before anything was learned | Raise `timeout_s`. Calls on one target wait for each other |
+| `not_supported` | It cannot be done. For `dump_assembly`: an assembly built with Reflection.Emit has no file | The error says why. `stack`, `method_at` and `jit_snapshot` show the methods of such an assembly |
+| `deadline_exceeded` | The time was up before anything was learned | Raise `timeout_s`. Calls on one target wait for each other. If it comes each time, see [what `read_path` cannot do](#the-values-forms-objects-fields) |
 | `process_gone` | The process is not there any more | `process_manage(action='list')` |
 | `file_not_found`, `artifact_missing` | There is no such dump in the artifacts folder | `file_manage(action='list_artifacts')` |
 | `feature_disabled` | `clr.enabled` is off | Turn it on in the config |
@@ -514,7 +609,7 @@ This does not work for assemblies with `in_memory: true` or `layout: "flat"`, be
 
 The helper is in `clrhost/src` (each operation is one or more files in `Ops`), pry's side in `orchestrator/src/pry/clr` and `orchestrator/src/pry/mcp/tools/clr`. What the published helper contains, and under which licences, is in [`clrhost/THIRD-PARTY-NOTICES.md`](../clrhost/THIRD-PARTY-NOTICES.md).
 
-**The test programs.** One small program in eight variants, whose contents are known: threads parked in known methods, a known exception, 1234 objects of one type, and an assembly that is loaded from memory.
+**The test programs.** Two small programs whose contents are known, in 13 variants. The first one, in eight, has threads parked in known methods, a known exception, 1234 objects of one type, and an assembly that is loaded from memory; three of the variants show a WinForms window. The other one, in the five `*-objects` variants, has a value of every kind.
 
 ```powershell
 .\scripts\build_clr_fixture.ps1

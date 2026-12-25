@@ -353,19 +353,29 @@ OVERLOADED: dict[str, dict[str, str]] = {
         "path": "a process dump under artifacts/; decompile: or a .NET file",
         "sha256": "the same by its hash in the artifact store (prefix ok)",
         "runtime": "index from action='runtimes'; -1 = the only one",
-        "address": "method_at: int, '0x..'; live also 'module+0xN'",
+        "address": ("method_at: code, int or '0x..', live also 'module+0xN'; "
+                    "object: that of an object, from find_objects or read_path"),
         "addresses": "method_at: a list of them, at most 1024",
         "tid": "stack: Windows thread id; 0 = all .NET threads",
         "max_frames": "stack: frames per thread, at most 1000",
         "module": ("dump_assembly / decompile: file or assembly name, or base "
                    "'0x..' (see modules)"),
-        "type": ("decompile: full type name; 'Outer+Inner', 'List`1' and "
-                 "'List<T>' work"),
+        "type": ("find_objects / statics / decompile: full type name, "
+                 "'Outer+Inner', 'List<System.Int32>'; object / read_path "
+                 "'@0x..': what the object has to be"),
+        "value": ("read_path: Type.field.field[3]['key'], or "
+                  "@0xADDRESS.field"),
+        "where": "find_objects: {field or path: value}, all have to fit",
+        "derived": "find_objects: objects of derived types, too",
+        "max_chars": "length of each text shown (1024, at most 65536)",
+        "from_char": "read_path: show the text from this character on",
         "token": "decompile: metadata token of a type or member",
         "ngen": ("jit_snapshot / export_symbols: list these NGEN images too: "
                  "parts of module names, or ['*']"),
         "before": "jit_diff: id of the earlier jit_snapshot",
         "after": "jit_diff: id of the later one; without it: as it is now",
+        "cursor": "the next page: summary.next_cursor of the one before",
+        "offset": "rows to skip in a new look; cursor= stays with the old one",
         "timeout_s": "seconds the call may take, at most 55",
     },
     "reconstruct_manage": {
@@ -434,6 +444,7 @@ TYPED: dict[tuple[str, str], dict[str, Any]] = {
                              "description": "function VA or name"},
     ("clr_manage", "address"): {**_INT_OR_STR},
     ("clr_manage", "token"): {**_INT_OR_STR},
+    ("clr_manage", "where"): {**_STR_OR_OBJ},
     ("clr_manage", "ngen"): {"anyOf": [
         {"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
     ("clr_manage", "options"): {

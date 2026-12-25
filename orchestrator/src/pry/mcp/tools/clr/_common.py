@@ -29,8 +29,8 @@ from .._runtime.response import _j
 from ..context import Context
 from ..mem.heap_open import Refused, unreadable
 from ._dac import advice, why_not
-from ._gaps import AGAIN, REASONS, gaps_of, lacks
-from ._pages import KEEP_S, Pages, Seen
+from ._gaps import AGAIN, BY_DUMP, REASONS, gaps_of, lacks
+from ._pages import KEEP_S, Pages, Seen, place_of
 from ._text import own_words, version_of
 
 TOOL = "clr_manage"
@@ -61,6 +61,7 @@ class Page:
 
     limit: int = 0
     offset: int = 0
+    look: str = ""                    # that the page has to come from, by the cursor
     fields: list[str] | None = None
     filter: Any = ""
     summary: bool = False
@@ -86,6 +87,7 @@ class Look:
     runtime: dict[str, Any] | None = None                    # the one it is about
     look_age_s: int | None = None     # of a kept look that this page is from
     session: ClrSession | None = None
+    dump_helps: bool = True           # False for an address, which means nothing in a later dump
 
     # ------------------------------------------------------------ the target ----
 
@@ -268,30 +270,48 @@ class Look:
         only at what is stored, so the target may be gone."""
         self.asked.update(args)
         session = None if in_files else await self.open()
-        wanted = {**args, "min_count": self.options.get("min_count", 0)}
-        key = (session.key if session else None, self.action,
-               json.dumps(wanted, sort_keys=True, default=str))
-        kept = await self._kept(key) if page.offset > 0 else None
-        if kept is not None:
+        key = self._question(args, session)
+        kept = await self._kept(key, page, stands_still=in_files or not self.is_live)
+        if kept is not None and kept.has(page.offset):
             self.look_age_s = int(time.monotonic() - kept.at)
             self.limits, self.steps, self.ended = dict(kept.limits), dict(kept.steps), kept.ended
             self.warnings += kept.warnings
             self.runtime = kept.runtime
             return kept
         if page.offset > 0 and self.is_live and not in_files:
-            self.warnings.append("this page is from a new look, because none that earlier pages "
-                                 f"came from is kept (that is for {KEEP_S:g} s): between those "
-                                 "pages and this one, rows may be missing or come twice")
+            why = ("offset= does not tell which look the page before came from. Pass its "
+                   "summary.next_cursor as cursor= instead" if not page.look else
+                   f"the look of the page before is not kept any more (that is for {KEEP_S:g} s "
+                   "at most)" if kept is None else
+                   f"the one before took only {len(kept.rows)} rows")
+            self.warnings.append("this page is from a new look, so between earlier pages and "
+                                 f"this one, rows may be missing or come twice: {why}")
         before = len(self.warnings)
         found = await see()
-        found.key, found.ended = key, self.ended
+        found.key, found.filter, found.ended = key, page.filter, self.ended
         found.source = found.source or (session.source if session else "")
         found.limits, found.steps = dict(self.limits), dict(self.steps)
         found.warnings = self.warnings[before:]
         return found
 
-    async def _kept(self, key: Any) -> Seen | None:
-        kept = self.pages.get(key)
+    def _question(self, args: dict[str, Any], session: ClrSession | None) -> Any:
+        """What the rows depend on: the target and the arguments of the verb."""
+        wanted = {**args, "min_count": self.options.get("min_count", 0)}
+        if session is not None and wanted.get("runtime") == -1 and len(session.runtimes) == 1:
+            wanted["runtime"] = session.runtimes[0].get("index")
+        return (session.key if session else None, self.action,
+                json.dumps(wanted, sort_keys=True, default=str))
+
+    async def _kept(self, key: Any, page: Page, *, stands_still: bool) -> Seen | None:
+        """The look that the cursor names. Without one, any look at a target that
+        ``stands_still`` is as good."""
+        kept = self.pages.get(page.look) if page.look else None
+        if kept is not None and (kept.key, kept.filter) != (key, page.filter):
+            raise Refused(self.action, "bad_arg", "cursor= belongs to another call",
+                          "pass it with all arguments of the call that it came from; only "
+                          "limit=, fields=, summary= and verbosity= may be others")
+        if kept is None and stands_still and page.offset > 0:
+            kept = self.pages.like(key)
         if kept is None or kept.reload is None:
             return kept
         try:
@@ -306,8 +326,11 @@ class Look:
         """This page of what was seen, and what it may lack."""
         env = await asyncio.to_thread(self._envelope, seen, page, default_limit) \
             if len(seen.rows) > _MANY else self._envelope(seen, page, default_limit)
-        if self.look_age_s is None and env["summary"]["truncated"]:
-            self.pages.put(seen)
+        if cursor := env["summary"].get("next_cursor"):
+            if self.look_age_s is None:
+                self.pages.put(seen)
+            if seen.id:
+                env["summary"]["next_cursor"] = f"{cursor}@{seen.id}"
         return env
 
     def _envelope(self, seen: Seen, page: Page, default_limit: int) -> dict[str, Any]:
@@ -326,11 +349,26 @@ class Look:
         if self.limits:
             warnings.append(f"not complete ({lacks(self.action, self.limits, seen.lacks)}): "
                             + "; ".join(self.limits.values()))
+        rows, limit, offset = seen.rows, page.limit, page.offset
+        if seen.total is not None:         # the page is cut here, and filter= sees only that
+            limit = self.rows_per_page(page, default_limit)
+            rows = rows[max(0, offset - seen.first):][:limit]
+            if page.filter and seen.total > len(rows):
+                warnings.append(f"filter= was applied to the {len(rows)} rows of this page only, "
+                                f"not to all {seen.total}")
         env = _list_envelope(
-            seen.rows, tool=TOOL, action=self.action, limit=page.limit, offset=page.offset,
+            rows, tool=TOOL, action=self.action, limit=limit,
+            offset=offset if seen.total is None else 0,
             fields=page.fields or (), filter=page.filter, summary=page.summary,
             global_cap=self.ctx.cfg.mcp_max_items(), default_limit=default_limit,
             extras=about, warnings=warnings)
+        if seen.total is not None:
+            end = offset + len(rows)
+            env["summary"].update(item_total=seen.total, truncated=end < seen.total)
+            env["summary"].pop("next_cursor", None)
+            if rows and end < seen.total:
+                env["summary"]["next_cursor"] = f"offset:{end}"
+        env["data"].update(seen.about)
         env["summary"].update(seen.totals)
         status = "complete" if not self.limits else "partial" if learned else "unknown"
         if status == "unknown":            # then 0 is no number of anything
@@ -339,6 +377,11 @@ class Look:
         if steps := self.next_steps():
             env["next"] = steps
         return env
+
+    def rows_per_page(self, page: Page, default_limit: int = 64) -> int:
+        cap = self.ctx.cfg.mcp_max_items()
+        limit = page.limit if page.limit > 0 else default_limit
+        return min(limit, cap) if cap > 0 else limit
 
     # ---------------------------------------------------------- what to do next ----
 
@@ -358,7 +401,7 @@ class Look:
                     **self.options, "max_read_mb": min(4 * self.read_mb, MAX_READ_MB)})
         if "timeout" in limits and self.seconds < MAX_TIMEOUT_S:
             steps["more_time"] = self.repeat(timeout_s=int(MAX_TIMEOUT_S))
-        if self.is_live and limits.keys() & {"read_budget", "timeout", "inconsistent_data"}:
+        if self.is_live and self.dump_helps and limits.keys() & BY_DUMP:
             steps.update(self._by_dump())
         return {**steps, **self.steps}
 
@@ -449,6 +492,20 @@ def _options(action: str, given: Any) -> dict[str, int]:
             raise Refused(action, "bad_arg",
                           f"options.{key} is a whole number from 1 to {top[key]}")
     return dict(given or {})
+
+
+def page_of(action: str, *, limit: int, offset: int, cursor: str, fields: list[str] | None,
+            filter: Any, summary: bool) -> Page:
+    look = ""
+    if cursor:
+        place = place_of(cursor)
+        if place is None or offset not in (0, place[0]):
+            raise Refused(action, "bad_arg", f"cursor={cursor[:40]!r} is not one of this tool"
+                          if place is None else "pass cursor= or offset=, not both",
+                          "cursor= is summary.next_cursor of the page before, unchanged")
+        offset, look = place
+    return Page(limit=limit, offset=offset, look=look, fields=fields,
+                filter=row_filter(action, filter), summary=summary)
 
 
 def row_filter(action: str, given: Any) -> Any:

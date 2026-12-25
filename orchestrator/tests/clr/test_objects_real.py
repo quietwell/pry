@@ -3,16 +3,16 @@
 What is right comes from the programs themselves: the manifest of the main fixture,
 and that of the zoo (clrhost/tests/ObjectsZoo.cs), in which .NET says what each
 value is. ``scripts/build_clrhost.ps1`` and ``scripts/build_clr_fixture.ps1`` build
-what is needed; the zoo builds itself."""
+what is needed."""
 from __future__ import annotations
 
 import sys
 
 import pytest
 
-from . import test_objects_programs as programs
-from .test_clr_real import HELPERS
-from .test_objects_rig import Rig, dump_of, is_same, text_of, whole, zoo
+from ._fixture import VARIANTS
+from ._objects_rig import dump_of, is_same, text_of, whole, zoo
+from .test_clr_real import HELPERS, Tool
 
 pytestmark = [
     pytest.mark.skipif(sys.platform != "win32", reason="Windows only"),
@@ -27,7 +27,7 @@ def store(tmp_path_factory):
     return tmp_path_factory.mktemp("store")
 
 
-@pytest.fixture(scope="module", params=programs.VARIANTS)
+@pytest.fixture(scope="module", params=VARIANTS)
 def animals(request):
     with zoo(request.param) as target:
         yield target
@@ -42,7 +42,7 @@ def animals_dump(animals, store):
 async def ask(request, animals, animals_dump, store):
     """``await ask(verb, ...)``: the whole answer."""
     where = {"pid": animals.pid} if request.param == "live" else {"path": animals_dump}
-    async with Rig(store, animals.client) as rig:
+    async with Tool(store, animals.client) as rig:
         async def call(verb: str, **args) -> dict:
             return await rig.call(verb, **{"limit": 256, **where, **args})
 
@@ -155,7 +155,7 @@ REFUSED = [
     ("Program.Child.Nope", "member_not_found", ".Nope", ["Name: System.Int32", "Auto: System.String"]),
     ("Program.Child.Trap", "member_not_found", "getter", ["Next: Pry.Zoo.Child"]),
     ("Program.Child.Hidden", "member_not_found", "getter", ["_hidden: System.String"]),
-    ("Program.Child.Anything.Left", "not_found", "Anything is null", []),
+    ("Program.Child.Anything.Left", "not_found", "Anything\" is null", []),
     ("Program.Child.Heritage", "member_not_found", "static", []),
     ("Program.Child.base.base.base.base.Name", "member_not_found", "no base class", []),
     ("Program.Nope", "member_not_found", "Nope", ["Child", "OfInt"]),
@@ -276,9 +276,13 @@ async def test_delegates_say_what_they_call(ask):
 
 async def test_statics_say_when_there_is_no_value_yet(ask):
     rows = {r["name"]: r for r in rows_of(await ask("statics", type="Pry.Zoo.Thread1"))}
-    assert (rows["PerThread"]["value"], rows["PerThread"]["thread"]) == (5, ask.target.manifest["main_thread"])
+    assert (rows["PerThread"]["value"], rows["PerThread"]["managed_id"]) == (5, ask.target.manifest["main_thread"])
     assert rows["PerThreadText"]["value"] == "of the main thread"
-    assert rows["Ordinary"]["value"] == 8 and "thread" not in rows["Ordinary"]
+    # .NET 10 keeps such a number in the thread itself, where it is 0 before anybody uses it
+    values = {r["managed_id"]: r["value"] for r in rows_of(await ask("statics", type="Pry.Zoo.Thread2"))}
+    assert values.pop(ask.target.manifest["main_thread"]) == 6
+    assert set(values.values()) <= ({0} if ask.is_core else set())
+    assert rows["Ordinary"]["value"] == 8 and "managed_id" not in rows["Ordinary"]
     # its static constructor has not run: 0 and null would be no values of the program
     body = await ask("statics", type="Pry.Zoo.LoadedOnly")
     if ask.is_core:
@@ -308,7 +312,7 @@ async def test_lists_and_dictionaries_come_in_pages(ask):
     assert [(r["index"], r["value"]) for r in body["data"]["items"]] == [(99_998, 99_998), (99_999, 99_999)]
     assert body["summary"]["item_total"] == 100_000 and not body["summary"]["truncated"]
     body = await ask("read_path", value=Z + "Lists.Big[*]", limit=3)
-    assert body["summary"]["next_cursor"] == "offset:3" and body["summary"]["truncated"]
+    assert body["summary"]["next_cursor"].startswith("offset:3") and body["summary"]["truncated"]
     rows = rows_of(await ask("read_path", value=Z + "Maps.Removed[*]"))
     assert {r["key"]["value"]: r["value"] for r in rows} == {i: f"value {i}" for i in range(1, 20, 2)}
     rows = rows_of(await ask("read_path", value=Z + "Lists.Grid[*]"))
@@ -373,11 +377,12 @@ async def test_find_objects_tells_a_wrong_name_from_none(ask):
 
 
 async def test_find_objects_page_by_page(ask):
-    seen = []
-    for offset in range(0, 30, 7):
-        body = await ask("find_objects", type="Pry.Zoo.Counted", derived=True, limit=7, offset=offset)
+    seen, cursor = [], ""
+    while cursor is not None:
+        body = await ask("find_objects", type="Pry.Zoo.Counted", derived=True, limit=7, cursor=cursor)
         assert body["summary"]["item_total"] == 30
         seen += [r["address"] for r in body["data"]["items"]]
+        cursor = body["summary"].get("next_cursor")
     assert len(seen) == len(set(seen)) == 30
 
 
@@ -418,5 +423,5 @@ async def test_object_refuses_what_is_no_object(ask):
         body = await ask("object", address=hex(wrong))
         assert body["error"]["kind"] == "invalid_address", (hex(wrong), body)
     body = await ask("object", address=row["address"], type="Pry.Zoo.Thing")
-    assert body["error"]["kind"] == "invalid_address" and "is a Pry.Zoo.Child" in body["error"]["error"]
+    assert body["error"]["kind"] == "invalid_address" and "is a \"Pry.Zoo.Child\"" in body["error"]["error"]
     assert whole(row["fields"][0]["value"]) == 3

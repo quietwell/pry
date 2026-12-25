@@ -5,8 +5,8 @@ param(
     [int]$Parallel = 4
 )
 
-# Builds the clr_manage test fixture, clrhost/fixture/Fixture.cs, into
-# build/clrhost/fixture/<variant>/. The .NET Framework variants use the C#
+# Builds the clr_manage test programs into build/clrhost/fixture/<variant>/:
+# clrhost/fixture/Fixture.cs, and ObjectsZoo.cs as the variants *-objects. The .NET Framework variants use the C#
 # compiler inside Windows; the .NET 10 ones need the .NET 10 SDK, taken from
 # -Dotnet (dotnet.exe or its folder), PRY_DOTNET_ROOT, ~\.pry\toolchains\dotnet-10
 # or PATH.
@@ -18,7 +18,9 @@ $root = Split-Path -Parent $PSScriptRoot
 $source = Join-Path $root "clrhost\fixture"
 $build = Join-Path $root "build\clrhost"
 $known = @("net48-x64", "net48-x86", "net10-x64", "net10-x86", "net10-x64-single",
-           "net48-x64-winforms", "net48-x86-winforms", "net10-x64-winforms")
+           "net48-x64-winforms", "net48-x86-winforms", "net10-x64-winforms",
+           "net48-x64-objects", "net48-x86-objects", "net10-x64-objects", "net10-x86-objects",
+           "net10-x64-single-objects")
 if (-not $Variant) { $Variant = $known }
 $Variant = @($Variant | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 foreach ($name in $Variant) {
@@ -49,9 +51,14 @@ function Join-Arguments([string[]]$list) {
     return ($list | ForEach-Object { if ($_ -match "\s") { '"' + $_ + '"' } else { $_ } }) -join " "
 }
 
-# The tests refuse a fixture that was built from other files than these.
-function Get-SourceStamp {
-    $names = "Directory.Build.props", "Fixture.cs", "pry-clr-fixture.csproj"
+function Get-SourceName([string]$variant) {
+    if ($variant -like "*-objects") { return "ObjectsZoo.cs" }
+    return "Fixture.cs"
+}
+
+# The tests refuse a program that was built from other files than these.
+function Get-SourceStamp([string]$variant) {
+    $names = "Directory.Build.props", (Get-SourceName $variant), "pry-clr-fixture.csproj"
     return ($names | ForEach-Object {
         (Get-FileHash -Algorithm SHA256 (Join-Path $source $_)).Hash.ToLowerInvariant() + "  " + $_
     }) -join "`n"
@@ -59,7 +66,6 @@ function Get-SourceStamp {
 
 $logs = Join-Path $build "obj\fixture\logs"
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
-$stamp = Get-SourceStamp
 $skipped = @{}
 $failed = @()
 
@@ -98,7 +104,8 @@ foreach ($name in $Variant) {
         if ($name -like "*winforms") {
             $arguments += "/define:WINFORMS", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll"
         }
-        $arguments += (Join-Path $source "Fixture.cs")
+        if ($name -like "*-objects") { $arguments += "/unsafe", "/nowarn:0067,0169,0414,0649" }
+        $arguments += (Join-Path $source (Get-SourceName $name))
     } else {
         $tool = $sdk
         if (-not $tool) { $skipped[$name] = "no .NET 10 SDK; pass -Dotnet"; continue }
@@ -124,7 +131,7 @@ while ($queue.Count -or $running) {
     foreach ($job in @($running | Where-Object { $_.Process.HasExited })) {
         $running = @($running | Where-Object { $_.Name -ne $job.Name })
         if ($job.Process.ExitCode -eq 0 -and (Test-Path (Join-Path $job.Out "pry-clr-fixture.exe"))) {
-            [IO.File]::WriteAllText((Join-Path $job.Out "source.sha256"), $stamp + "`n")
+            [IO.File]::WriteAllText((Join-Path $job.Out "source.sha256"), (Get-SourceStamp $job.Name) + "`n")
             Write-Host "built   $($job.Name)"
         } else {
             $failed += $job.Name

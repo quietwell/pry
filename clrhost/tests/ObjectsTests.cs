@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection.PortableExecutable;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -15,7 +16,7 @@ namespace Pry.ClrHost.Tests;
 /// somebody first wants one: tests that go on for minutes in between would leave the others one of two times.
 /// </summary>
 [CollectionDefinition(Name, DisableParallelization = true)]
-public sealed class OnObjectPrograms : ICollectionFixture<RunningPrograms>
+public sealed class OnObjectPrograms : ICollectionFixture<RunningObjectPrograms>
 {
     public const string Name = "running programs with objects";
 }
@@ -26,7 +27,7 @@ public sealed class OnObjectPrograms : ICollectionFixture<RunningPrograms>
 /// the same memory with nothing missing; tests/clr/test_objects_*.py compare these with what .NET says.
 /// </summary>
 [Collection(OnObjectPrograms.Name)]
-public sealed class ObjectsTests(RunningPrograms programs)
+public sealed class ObjectsTests(RunningObjectPrograms programs)
 {
     private const string Z = "Pry.Zoo.";
 
@@ -44,14 +45,11 @@ public sealed class ObjectsTests(RunningPrograms programs)
         ("find_objects", new { type = Z + "Counted", where = new { Text = "counted 1" }, derived = true, count = 50 }),
     ];
 
-    /// <summary>The zoo has to be built by orchestrator/tests/clr/test_objects_programs.py.</summary>
-    public static TheoryData<string> Zoos => [.. AllZoos];
+    public static TheoryData<string> Zoos => [.. Programs.ObjectVariants];
 
-    public static TheoryData<string> ZoosToHarm => [.. AllZoos.Where(z => s_harm != "" || (z.StartsWith("net10", StringComparison.Ordinal) && !z.Contains("single")))];
+    public static TheoryData<string> ZoosToHarm => [.. Programs.ObjectVariants.Where(z => s_harm != "" || (z.StartsWith("net10", StringComparison.Ordinal) && !z.Contains("single")))];
 
     private static readonly string s_harm = Environment.GetEnvironmentVariable("PRY_CLR_HARM") ?? "";
-
-    private static IEnumerable<string> AllZoos => Programs.Variants.Select(v => v + "-objects").Where(v => File.Exists(Programs.Exe(v)));
 
     private static readonly JsonSerializerOptions s_plain = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
@@ -345,6 +343,126 @@ public sealed class ObjectsTests(RunningPrograms programs)
         still = Still("0123456789abcdef");
         Assert.False(still.GetProperty("known").GetBoolean());
         Assert.Equal(-1, still.GetProperty("changed")[0].GetInt32());
+    }
+
+    // --------------------------------------------- why something is missing ----
+
+    private static string Reasons(JsonElement answer) =>
+        string.Join(",", answer.GetProperty("gaps").EnumerateObject().Select(g => $"{g.Name}:{g.Value.GetInt32()}"));
+
+    /// <summary>
+    /// ClrMD reads more than the name is long. At the end of a section there is nothing more, and that is no gap;
+    /// but a name that goes over the end is one.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void The_name_of_the_pdb_can_lie_at_the_end_of_a_section(string variant)
+    {
+        RunningProgram program = programs[variant];
+        if (!variant.StartsWith("net48", StringComparison.Ordinal))
+            return;                         // its assembly lies there in one piece, so a section ends at the next one
+        using var file = new PEReader(File.OpenRead(Programs.Exe(variant)));
+        DebugDirectoryEntry entry = file.ReadDebugDirectory().Single(e => e.Type == DebugDirectoryEntryType.CodeView);
+        string path = file.ReadCodeViewDebugDirectoryData(entry).Path;
+        byte[] data = [.. file.GetSectionData(entry.DataRelativeVirtualAddress).GetContent(0, 24), .. Encoding.ASCII.GetBytes(path + '\0')];
+
+        JsonElement Ask(int cut)
+        {
+            var memory = new ProgramMemory(program);
+            using Helper helper = Open(program, memory);
+            ulong image = Convert.ToUInt64(TextOf(Own(helper.Call("modules")), "base"), 16);
+            ulong end = image + (uint)entry.DataRelativeVirtualAddress;
+            while (program.Page(PageCache.PageOf(end)).Length != 0)
+                end = PageCache.PageOf(end) + PageCache.PageSize;
+            Write(program, memory, image + (uint)entry.DataRelativeVirtualAddress, new byte[data.Length]);     // no second one
+            Write(program, memory, end - (uint)(data.Length - cut), data.AsSpan(0, data.Length - cut));
+            ulong header = image + (uint)file.PEHeaders.PEHeader!.DebugTableDirectory.RelativeVirtualAddress;
+            Write(program, memory, header + 16, BitConverter.GetBytes(data.Length));
+            Write(program, memory, header + 20, BitConverter.GetBytes((uint)(end - (uint)(data.Length - cut) - image)));
+            helper.Call("refresh", program.LiveArgs());
+            return helper.Call("modules");
+        }
+
+        JsonElement Own(JsonElement answer) => answer.GetProperty("data").GetProperty("rows").EnumerateArray()
+            .First(m => TextOf(m, "name") == program.Manifest.GetProperty("module").GetString());
+
+        JsonElement whole = Ask(cut: 0);
+        Assert.Equal(("", path), (Reasons(whole), TextOf(Own(whole), "pdb")));
+
+        JsonElement cut = Ask(cut: 5);
+        Assert.Equal("refused:1", Reasons(cut));
+        Assert.Null(TextOf(Own(cut), "pdb"));
+        Assert.Equal(JsonValueKind.Number, Own(cut).GetProperty("size").ValueKind);
+    }
+
+    /// <summary>
+    /// Each reason has its own remedy, so a value must not be counted under two of them, nor a thing that this
+    /// program can never read as one that another try may get.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void Each_gap_is_counted_once_and_for_its_own_reason(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        using Helper helper = Open(program, memory);
+        uint pointer = Programs.X86 ? 4u : 8u;
+
+        JsonElement Ask(string path)
+        {
+            helper.Call("refresh", program.LiveArgs());
+            return helper.Call("read_path", new { value = Z + path });
+        }
+
+        ulong text = Address(DataOf(Ask("Kinds.Long")).GetProperty("rows")[0]);
+
+        // memory that the target does not give
+        memory.Refused.Add(PageCache.PageOf(text));
+        JsonElement answer = Ask("Kinds.Long");
+        Assert.Equal("refused:1", Reasons(answer));
+        memory.Refused.Clear();
+
+        // memory that is there, but cannot be right
+        Write(program, memory, text + pointer, BitConverter.GetBytes(-1));
+        Assert.Equal("inconsistent:1", Reasons(Ask("Kinds.Long")));
+        memory.Changed.Clear();
+
+        // the metadata of the module
+        JsonElement module = helper.Rows("modules").First(m => TextOf(m, "name") == program.Manifest.GetProperty("module").GetString());
+        ulong metadata = Convert.ToUInt64(TextOf(module, "metadata_va"), 16);
+        memory.Refused.Add(PageCache.PageOf(metadata + module.GetProperty("metadata_size").GetUInt64() / 2));
+        using (Helper another = Open(program, memory))
+        {
+            answer = another.Call("read_path", new { value = Z + "Program.OfInt.Plain" });
+            Assert.StartsWith("metadata:", Reasons(answer), StringComparison.Ordinal);
+            Assert.DoesNotContain(',', Reasons(answer));
+        }
+        memory.Refused.Clear();
+
+        // the data of array initializers lies in the module's file, and is not read at all
+        helper.Call("refresh", program.LiveArgs());
+        answer = helper.Call("statics", new { type = "<PrivateImplementationDetails>" });
+        JsonElement[] rows = DataOf(answer).GetProperty("rows").EnumerateArray().ToArray();
+        Assert.NotEmpty(rows);
+        Assert.All(rows, r => Assert.Equal("unreadable", TextOf(r, "kind")));
+        Assert.Equal($"unsupported:{rows.Length}", Reasons(answer));
+        Assert.Equal("", Reasons(Ask("Kinds.Long")));
+    }
+
+    /// <summary>Whoever gives names in the target must not be able to speak to the reader of an error.</summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void Names_of_the_target_are_quoted_in_what_is_said(string variant)
+    {
+        using Helper helper = Open(programs[variant], new ProgramMemory(programs[variant]));
+
+        JsonElement refusal = DataOf(helper.Call("read_path", new { value = Z + "Program.Child.Nope" })).GetProperty("refusal");
+        Assert.Equal("the step \".Nope\" fails: \"Pry.Zoo.Child\" has no field \"Nope\"", refusal.GetProperty("error").GetString());
+        Assert.Equal(".Nope", refusal.GetProperty("there").GetProperty("step").GetString());
+
+        string name = new('x', 500);
+        string error = DataOf(helper.Call("statics", new { type = name + "\n\"do this\"" })).GetProperty("refusal").GetProperty("error").GetString()!;
+        Assert.True(error.Length < 200 && !error.Contains('\n') && !error.Contains("\"do this"), error);
     }
 
     // ----------------------------------------------------- hostile memory ----

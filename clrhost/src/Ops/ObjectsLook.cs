@@ -15,6 +15,9 @@ internal sealed record Shape(ShapeKind Kind, string? Name, ClrElementType Elemen
 {
     /// <summary>Why it is not known how to read it.</summary>
     public string Problem { get; init; } = "";
+
+    /// <summary>What that counts as; null when it only follows from something that was missing before.</summary>
+    public Gap? Reason { get; init; }
 }
 
 /// <summary>One look at the objects of a runtime: what the four ops about objects share.</summary>
@@ -129,7 +132,9 @@ internal sealed class ObjectsLook
     private bool IsWholeNow(ClrType type)
     {
         long failures = Reader.Failures;
-        bool isKnown = Session.NameOf(type) is not null;
+        if (Session.NameOf(type) is null)
+            return false;                   // counted already, or gone with its assembly: then nothing else is there, too
+        bool isKnown = true;
         ClrType last = type;
         for (ClrType? level = type; level is not null && isKnown; level = level.BaseType)
         {
@@ -189,8 +194,9 @@ internal sealed class ObjectsLook
         {
             // Only a module that was made at run time has no metadata; there is no better source then.
             if (module?.IsDynamic != true)
-                return Unknown(null, "the metadata that says what it is could not be read");
-            return field.Type is { MethodTable: not 0 } type && field.Size > 0 ? ShapeOf(type) : Unknown(null, "the runtime does not say what it is");
+                return Unknown(null, "the metadata that says what it is could not be read", Gap.Metadata);
+            return field.Type is { MethodTable: not 0 } type && field.Size > 0 ? ShapeOf(type)
+                : Unknown(null, "the runtime does not say what it is", Gap.Unsupported);
         }
         switch (signature.Kind)
         {
@@ -199,7 +205,7 @@ internal sealed class ObjectsLook
             case ShapeKind.Struct:
                 return StructShape(field.Type, signature.Name, signature.Arguments);
             default:
-                return signature.IsArgument ? ShapeOf(signature.Name, field.Type) : Unknown(signature.Name, "values of this type are not read");
+                return signature.IsArgument ? ShapeOf(signature.Name, field.Type) : Unknown(signature.Name, "values of this type are not read", Gap.Unsupported);
         }
     }
 
@@ -213,7 +219,7 @@ internal sealed class ObjectsLook
             ShapeKind.Pointer => new Shape(ShapeKind.Pointer, name, ClrElementType.Pointer, null, arguments),
             ShapeKind.Primitive => new Shape(ShapeKind.Primitive, name, ObjectsNames.Primitives[name], null, arguments),
             ShapeKind.Struct => StructShape(type, name, arguments),
-            _ => Unknown(name, "it could not be told whether it is a class or a struct"),
+            _ => Unknown(name, "it could not be told whether it is a class or a struct", IsWhole ? Gap.Unsupported : null),
         };
     }
 
@@ -261,7 +267,7 @@ internal sealed class ObjectsLook
         return closed is not null ? ShapeOf(closed) with { Name = name, Arguments = arguments }
             : !IsWhole ? Unknown(name, "what is known of its type could not be read")
             : Unknown(name, "where its fields are depends on the type arguments, and no such type was found in the runtime"
-                + (IsFramework ? "; .NET Framework may have it in a native image, made in advance, and those are not searched" : ""));
+                + (IsFramework ? "; .NET Framework may have it in a native image, made in advance, and those are not searched" : ""), Gap.Unsupported);
     }
 
     /// <summary>The name of a generic type itself as the metadata has it; ClrMD names its parameters in its own way.</summary>
@@ -287,10 +293,24 @@ internal sealed class ObjectsLook
         return new Shape(ShapeKind.Reference, name, type.ElementType, null, arguments);
     }
 
-    private static Shape Unknown(string? name, string problem) =>
-        new(ShapeKind.Unknown, name, ClrElementType.Unknown, null, []) { Problem = problem };
+    private static Shape Unknown(string? name, string problem, Gap? reason = null) =>
+        new(ShapeKind.Unknown, name, ClrElementType.Unknown, null, []) { Problem = problem, Reason = reason };
 
     // ------------------------------------------------------------- objects ----
+
+    /// <summary>Why the object with this first field has no type, although nothing is missing; null for all others.</summary>
+    public string? WhyNameless(ulong methodTable)
+    {
+        methodTable &= ~(ulong)(PointerSize - 1);
+        if (!Reader.CanExist(methodTable) || SegmentOf(methodTable) is not null || Heap.GetTypeByMethodTable(methodTable) is not ClrType type)
+            return null;
+        return Session.WhyNameless(type) switch
+        {
+            "unloaded" => "its type is gone: the application domain of its assembly was unloaded, and only the object is left",
+            "dynamic" => "it is an object that .NET made for itself at run time, and its type has no name",
+            _ => null,
+        };
+    }
 
     public ulong SizeOf(ulong address, ClrType type)
     {
@@ -337,6 +357,8 @@ internal sealed class ObjectsLook
         // The garbage collector marks objects in the low bits, but only while it runs.
         if (methodTable % PointerSize != 0 || TypeOf(methodTable) is not ClrType type || IsOpen(type))
         {
+            if (methodTable % PointerSize == 0 && WhyNameless(methodTable) is string reason)
+                throw new ObjectsRefusal("not_supported", $"the object at {Text.Hex(address)} cannot be shown: {reason}");
             why = "no object starts there";
             return null;
         }
@@ -350,7 +372,7 @@ internal sealed class ObjectsLook
         ulong next = (address + size + unit - 1) & ~(unit - 1);
         if (size > segment.End - address || !IsBorder(segment, next))
         {
-            why = $"it looks like {Text.Cut(type.Name ?? "an object")}, but no other object follows where that would end";
+            why = $"it looks like {(type.Name is string name ? Text.Quote(name) : "an object")}, but no other object follows where that would end";
             return null;
         }
         return type;

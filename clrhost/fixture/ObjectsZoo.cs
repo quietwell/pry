@@ -1,6 +1,5 @@
 // A second test program for the verbs about objects: one of every kind of value that the main one
-// (clrhost/fixture) does not have. orchestrator/tests/clr/test_objects_programs.py builds it with OBJECTS_ZOO
-// defined, into build/clrhost/fixture/<variant>-objects/. In the test assembly this file is empty.
+// (Fixture.cs) does not have. scripts/build_clr_fixture.ps1 builds it as the variants <variant>-objects.
 //
 // It prints one JSON line: "values" says of a path what .NET itself says about it. Lines on stdin:
 //   move    lets the garbage collector move Moving.Thing; answers when that is done
@@ -9,8 +8,6 @@
 // With --sway the garbage collector moves Moving.Things all the time.
 //
 // C# 5, for the compiler inside Windows.
-#if OBJECTS_ZOO
-
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -252,6 +249,13 @@ namespace Pry.Zoo
         [ThreadStatic]
         public static string PerThreadText;
         public static int Ordinary = 8;
+    }
+
+    /// <summary>No static constructor, and no object: the runtime keeps such a field in another way.</summary>
+    public class Thread2
+    {
+        [ThreadStatic]
+        public static int PerThread;
     }
 
     public class NeverUsed
@@ -663,6 +667,7 @@ namespace Pry.Zoo
             Thread1.PerThread = 5;
             Thread1.PerThreadText = "of the main thread";
             Thread1.Ordinary = 8;
+            Thread2.PerThread = 6;
             Parent.Heritage = "from the parent";
             for (int i = 0; i < Counted.Length; i++)
             {
@@ -804,5 +809,3 @@ namespace Pry.Zoo
         }
     }
 }
-
-#endif

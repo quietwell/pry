@@ -29,6 +29,9 @@ internal enum Gap
 
     /// <summary>It was found, but did not fit into the answer.</summary>
     Cut,
+
+    /// <summary>It is there, but this program cannot read such a thing; asking again gives the same.</summary>
+    Unsupported,
 }
 
 /// <summary>
@@ -126,6 +129,9 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     /// hole that is known already.
     /// </summary>
     public long Failures { get; private set; }
+
+    /// <summary>Where the last read began that the target did not serve to its end.</summary>
+    public ulong LastShort { get; private set; }
 
     /// <summary>Whether an answer of this call may leave something out.</summary>
     public bool Incomplete => Stop != StopReason.None || Holes != 0;
@@ -306,7 +312,10 @@ internal abstract class TargetReader : IDataReader, IThreadReader
             if (Stop != StopReason.None)
                 return 0;
             if (got < buffer.Length && !IsOfEndedThread(tebOf, address, buffer.Length))
+            {
+                LastShort = address;
                 Refuse(address + (uint)got);
+            }
             return got;
         }
         catch (Exception e)

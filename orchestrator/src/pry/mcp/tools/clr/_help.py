@@ -1,15 +1,15 @@
 """``clr_manage(action='actions')``: what each verb does, and what it cannot."""
 from __future__ import annotations
 
-from . import _assemblies, _jit
+from . import _assemblies, _jit, _objects
 from ._common import MAX_READ, OPTIONS
 
 _WHERE = "pid | path | sha256"
 
 CLR_ACTION_HELP: dict[str, dict] = {
     "actions": {
-        "one_liner": "this list — per-verb help",
-        "key_args": "none",
+        "one_liner": "this list; verb= gives the help of one verb",
+        "key_args": "verb",
         "example": "clr_manage(action='actions', verb='stack')"},
     "runtimes": {
         "one_liner": "the .NET runtimes in a process or dump; start here. status says whether "
@@ -92,6 +92,7 @@ CLR_ACTION_HELP: dict[str, dict] = {
         "key_args": _WHERE + ", filter, options, limit, runtime",
         "options": OPTIONS["heap_stat"],
         "example": "clr_manage(action='heap_stat', path='dumps/app.dmp', filter='MyApp.')"},
+    **_objects.HELP,
     **_assemblies.HELP,
     **_jit.HELP,
     "close": {
