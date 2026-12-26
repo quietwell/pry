@@ -59,6 +59,8 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     private uint? _tebOf;                                     // the thread whose thread block is read next
     private ulong? _goneTeb;                                  // what is read next of one that is gone
     private ulong? _decoy;                                    // the page of an address that this program made up
+    private Extent? _fence;                                   // what a search reads when it leaves its list
+    private bool _isFenceReached;
     private StopReason _stop;
     private CancellationToken _cancelled;
     private ModuleInfo[]? _modules;
@@ -179,6 +181,27 @@ internal abstract class TargetReader : IDataReader, IThreadReader
         finally
         {
             _decoy = null;
+        }
+    }
+
+    /// <summary>
+    /// Does a step in which the debugging DLL searches a list towards its start, but does not know where that is. The read
+    /// of <paramref name="size"/> bytes at <paramref name="address"/>, the item before the first one, gets nothing, so the search ends
+    /// there. The target has refused nothing, so it is no hole.
+    /// </summary>
+    /// <returns>Whether the search came that far. Then it has looked at all items before.</returns>
+    public bool WithFence(ulong address, uint size, Action step)
+    {
+        _fence = new Extent(address, address + size);
+        _isFenceReached = false;
+        try
+        {
+            step();
+            return _isFenceReached;
+        }
+        finally
+        {
+            _fence = null;
         }
     }
 
@@ -313,6 +336,11 @@ internal abstract class TargetReader : IDataReader, IThreadReader
                 return 0;
             if (PointerSize == 4 && address >> 32 == uint.MaxValue)
                 address = (uint)address;            // sign-extended by the debugging DLL
+            if (_fence is Extent fence && address == fence.Start && address + (uint)buffer.Length == fence.End)
+            {
+                _isFenceReached = true;
+                return 0;
+            }
 
             uint? tebOf = _tebOf;
             _tebOf = null;

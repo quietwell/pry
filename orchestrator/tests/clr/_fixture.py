@@ -34,7 +34,8 @@ itself; Fixture.cs builds it. Addresses are hex strings.
 * ``winforms``: null, or in the winforms variants the thread, the ``form`` and its
   ``text_boxes``: ``name``, ``path``, ``text``, ``text_field`` and ``hwnd``. Only the box that never
   had a window has its text in the managed field: WinForms hands the text of a
-  shown box to Windows and keeps null.
+  shown box to Windows and keeps null. ``button``: ``name``, ``hwnd`` and ``runs``, the
+  methods that run for the first time when somebody presses it.
 """
 from __future__ import annotations
 

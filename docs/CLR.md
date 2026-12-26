@@ -389,11 +389,15 @@ clr_manage(action='jit_diff', pid=22988, before='jit-22988-20261225-092054-1cda'
 ```
 
 - `summary` counts all changes, also those that `filter` left out. Here the other eight are methods of .NET's own library, used for the first time.
-- `change` is `new`, `moved` (calls go to other code now), `added` (one more version of the code), `gone`, `module_loaded` or `module_unloaded`. `maybe_new`, `maybe_added` and `maybe_gone` mean that one of the two snapshots was not complete, so this proves nothing.
+- `change` is `new`, `moved` (calls go to other code now), `added` (one more version of the code), `gone`, `module_loaded` or `module_unloaded`.
+- **`maybe_new` and `maybe_added`** come when the `before` snapshot was not complete. The method has this code now, that is certain. But it may have had it before, so it is not proven that your action was the first to run it. `maybe_gone` is the same for `after`: the method may still have its code. What you can do:
+  1. Read the warnings of the `jit_snapshot` **before** you trigger the action. If something is missing that a comparison needs, one of them speaks of `maybe_new`: take another snapshot until none does. (`ngen_not_listed` alone does not matter here.)
+  2. If the action has happened already, the same click helps no more, because .NET compiles a method for its first call only. Start the program again and begin with a good snapshot.
+  3. If every snapshot has that warning, `coverage` says why, and [the table below](#how-to-read-an-answer) what helps. Until then the rows are a hint: a breakpoint at `native_start` shows whether the action runs the method.
 - The process as it is now is stored as well (`after`). With both ids, `jit_diff(before=..., after=...)` needs no process and no connection. `before` has to be the earlier one; the wrong order is refused, and the hint has the right one. The newest 32 snapshots are kept, 256 MB at most.
 - **A method that is missing may have run all the same.** .NET often inlines small methods: it puts their code into the caller, and they have none of their own. Then neither `jit_snapshot` nor `jit_diff` lists them. When a `filter` for a type or method finds nothing, the answer reminds you. (In a `jit_diff` there is a second reason: the method had its code before.) `decompile` or `bin_manage(action='dotnet', category='methods')` shows that the method exists; look for its caller in the snapshot.
 - Only one process can be compared with itself. pry knows by the start time when Windows has given its pid to another one.
-- **.NET Framework's NGEN images are left out unless you ask.** Such an image holds all its methods compiled, tens of thousands, used or not. So a snapshot of a .NET Framework program is `partial` with `ngen_not_listed`. `ngen=['System.Windows.Forms']` adds some by name, `ngen=['*']` all.
+- **.NET Framework's NGEN images are left out unless you ask.** Such an image holds all its methods compiled, tens of thousands, used or not. So a snapshot of a .NET Framework program is `partial` with `ngen_not_listed`. `ngen=['System.Windows.Forms']` adds some by name, `ngen=['*']` all. You rarely need that: a `filter` that no such method can match gives a complete answer, for example `filter={'compilation': 'jit'}` for what the process has compiled itself, or `filter={'module': 'MyApp'}` for your own program. A `jit_diff` is complete without it, because NGEN code was there before the program started.
 
 **Take the machine code to IDA or Ghidra.**
 
@@ -457,10 +461,10 @@ Three things tell what an answer is worth. Look at them before you conclude anyt
 | `damaged_code` | `decompile`: some methods are damaged | See `problems`; the others are right |
 | `text_cap`, `text_cut` | `decompile`: the text is longer than any that pry makes, or a part of it did not arrive. The warning says how much is there | `text_cap`: take single members with `token`; for a single method there is no way to the rest. `text_cut`: call again |
 | `metadata_incomplete` | `dump_assembly`: a part of the metadata is missing in the file | Save it again, or from a dump |
-| `ngen_not_listed`, `composite_not_listed` | `jit_snapshot`: compiled code is there that is not listed | For NGEN images pass `ngen=`. Code in a composite image, which several modules share, cannot be listed |
+| `ngen_not_listed`, `composite_not_listed` | `jit_snapshot`: compiled code is there that is not listed | For NGEN images pass `ngen=`, or a `filter` for `module` or `compilation` that leaves them out. Code in a composite image, which several modules share, cannot be listed |
 | `names_missing` | `jit_snapshot`: all code is listed, but some names are not | Call again, as long as `next` offers it. Types of an NGEN image that the program never used have no name |
 | `code_not_read` | `export_symbols`: some methods are not in the files | Call again |
-| `before_incomplete`, `after_incomplete` | `jit_diff`: one of the snapshots was not complete | `maybe_*` rows prove nothing. Take a new snapshot |
+| `before_incomplete`, `after_incomplete` | `jit_diff`: one of the snapshots was not complete | `maybe_*` rows are not proven. [What you can do then](#the-code-c-saved-assemblies-compiled-methods) |
 
 A dump is only suggested where it helps, and `next` holds the calls that go with the reasons: the same call again, one with more memory or time, or those that take a dump, download it and ask it. Make those three in the given order.
 

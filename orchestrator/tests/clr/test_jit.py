@@ -254,6 +254,8 @@ async def test_code_that_is_missing_is_never_called_complete(rig):
     assert body["coverage"] == {"scope": "enumeration", "status": "partial",
                                 "limits": ["unreadable_memory"]}
     assert "may be compiled" in body["warnings"][0]
+    # the time to say it is before the click, not after it
+    assert "maybe_new" in body["warnings"][0] and "before you trigger" in body["warnings"][0]
     assert list(body["next"]) == ["again", "jit_diff"]
     rig.holes, rig.stop = 0, "timeout"
     body = await rig.ok("jit_snapshot", pid=7, filter="Run")
@@ -264,6 +266,7 @@ async def test_code_that_is_missing_is_never_called_complete(rig):
     rig.map, rig.holes, rig.stop = code_map(method("Run", 0x10000), method(None, 0x20000)), 1, ""
     body = await rig.ok("jit_snapshot", pid=7)
     assert body["coverage"]["limits"] == ["names_missing"] and "of 1 method" in body["warnings"][0]
+    assert "maybe_new" not in str(body["warnings"]), "a diff goes without names"
     assert items(body)[1]["signature"] is None and items(body)[1]["module"] == "app.dll"
     assert list(body["next"]) == ["again", "jit_diff"]
 
@@ -328,6 +331,7 @@ async def test_ngen_images_that_are_left_out_are_named(rig):
     assert body["coverage"] == {"scope": "enumeration", "status": "partial",
                                 "limits": ["ngen_not_listed"]}
     assert '"mscorlib.dll"' in body["warnings"][0] and body["summary"]["ngen_not_listed"] == 1
+    assert "maybe_new" not in str(body["warnings"]), "a diff goes without them"
     for given, asked in (("corlib", ["corlib"]), (["*"], ["*"])):
         body = await rig.ok("jit_snapshot", pid=7, ngen=given)
         assert rig.asked[-1] == ("jit_map", {"runtime": 0, "ngen": asked})
@@ -336,6 +340,25 @@ async def test_ngen_images_that_are_left_out_are_named(rig):
     assert rig.asked[-1][1]["ngen"] == ["*"]
     for bad in ([1], [""], 5, ["x"] * 65, {"a": 1}):
         await rig.refused("bad_arg", "jit_snapshot", pid=7, ngen=bad)
+
+
+@pytest.mark.parametrize("wanted, can_match", [
+    ("", True), ("Run", True), ("mscorlib", True), ("app.dll", True), ({"method": "Run"}, True),
+    ({"module": "corlib"}, True), ({"module": "MSCORLIB", "method": "Run"}, True),
+    ({"compilation": "ngen"}, True), ({"module": "app"}, False), ({"compilation": "jit"}, False),
+    ({"module": "corlib", "compilation": "jit"}, False),
+    ({"module": "app", "type": "App.Main"}, False)])
+async def test_a_filter_that_no_left_out_method_can_match_gets_a_whole_answer(
+        rig, wanted, can_match):
+    rig.map = code_map(method("Run", 0x10000), modules=(APP, IMAGE))
+    for _ in range(2):
+        body = await rig.ok("jit_snapshot", pid=7, filter=wanted, limit=1)
+        assert body["coverage"]["limits"] == (["ngen_not_listed"] if can_match else [])
+        assert body["summary"]["ngen_not_listed"] == 1
+    # one kind of gap does not hide another one
+    rig.map, rig.holes = code_map(method("Run", 0x10000), modules=(APP, IMAGE), complete=False), 1
+    body = await rig.ok("jit_snapshot", pid=7, filter=wanted)
+    assert "unreadable_memory" in body["coverage"]["limits"]
 
 
 async def test_pages_come_from_one_snapshot(rig, monkeypatch):
@@ -624,6 +647,11 @@ async def test_an_incomplete_snapshot_proves_nothing(rig):
                    if row["change"].startswith("maybe"))
         assert body["coverage"]["status"] == "partial"
         assert sorted(body["coverage"]["limits"]) == sorted(limits)
+        # what is certain, and what to do
+        told = str(body["warnings"])
+        assert ("has code now" in told and "start the program again" in told) is (
+            "before_incomplete" in limits)
+        assert ("may still have its code" in told) is ("after_incomplete" in limits)
     after = await rig.take(longer)
     assert changes(await rig.ok("jit_diff", before=part_a, after=after)) == [("maybe_added", "A")]
     # and a look now that is cut short

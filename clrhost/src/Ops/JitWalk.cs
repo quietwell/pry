@@ -193,19 +193,53 @@ internal sealed class JitWalk(Session session, ClrRuntime runtime, JitDac dac)
         // and does not stop at the start of the table: it goes on until it hits memory that is not there.
         // That refused read says nothing about the target, unless the page is one that should be there: then it
         // may be the reason why a method was not found.
-        ulong nothing = FirstUnreadableBelow(table.Start);
-        if (nothing >= image || _known.Any(e => e.Start <= nothing && nothing < e.End))
+        // It may also stop sooner. It takes what lies before the table for entries, and one of them can happen to begin where a
+        // method in use does. Then it follows the rest of this entry, to anywhere. So it is stopped where it leaves the table.
+        ulong before = table.Start - entry;
+        bool isStartKnown = IsStartOfTable(before, entry, image + first);
+        if (!isStartKnown && !session.IsStopped)
+            _reader.Miss();                                         // then the headers are not those that the runtime has read
+        ulong nothing = isStartKnown ? 0 : FirstUnreadableBelow(table.Start);
+        if (!isStartKnown && (nothing >= image || _known.Any(e => e.Start <= nothing && nothing < e.End)))
             _reader.Miss(Gap.Refused);
         for (ulong at = image + last; at >= image + first && !session.IsStopped;)
         {
             JitCode? code = null;
             ulong ip = at;
-            _reader.WithDecoy(nothing, () => code = InImage(ip));
+            long failures = _reader.Failures;
+            bool isAtStart = false;
+            if (isStartKnown)
+                isAtStart = _reader.WithFence(before, entry, () => code = InImage(ip));
+            else
+                _reader.WithDecoy(nothing, () => code = InImage(ip));
             if (code is not JitCode found)
+            {
+                // It has looked at every function before this one only if it came to the start.
+                if (isStartKnown && !isAtStart && !session.IsStopped)
+                    _reader.MissUnlessExplained(failures);
                 yield break;
+            }
             yield return found;
             at = found.Start - 1;
         }
+    }
+
+    /// <summary>
+    /// Whether the table of functions starts for the runtime, too, where the headers of the image say, which the program can
+    /// overwrite. The debugging DLL goes by what the runtime noted: asked about the byte before the first function, it finds nothing at
+    /// once. If the table went on there, it would look at the entry before.
+    /// </summary>
+    private bool IsStartOfTable(ulong before, uint entry, ulong firstFunction)
+    {
+        bool isEntry = true, isRead = false;
+        _reader.Trial(() =>
+        {
+            long failures = _reader.Failures;
+            isEntry = _reader.WithFence(before, entry, () => dac.TryGetCode(firstFunction - 1, out _));
+            isRead = _reader.Failures == failures;
+            return false;
+        });
+        return isRead && !isEntry;
     }
 
     /// <summary>The start of the first page below an address that the target does not give.</summary>

@@ -689,6 +689,16 @@ namespace Pry.Fixture
             HiddenBox.Visible = false;
             Controls.Add(Box);
             Controls.Add(HiddenBox);
+            Pressed.Button = new System.Windows.Forms.Button();
+            Pressed.Button.Name = "pryButton";
+            Pressed.Button.Click += OnPressed;
+            Controls.Add(Pressed.Button);
+        }
+
+        /// <summary>Runs for the first time when a test presses the button, and so does what it calls.</summary>
+        private void OnPressed(object sender, EventArgs e)
+        {
+            Pressed.Times = Pressed.Count(Pressed.Times);
         }
 
         protected override bool ShowWithoutActivation
@@ -702,6 +712,18 @@ namespace Pry.Fixture
             box.Name = name;
             box.Text = text;
             return box;
+        }
+    }
+
+    public static class Pressed
+    {
+        public static System.Windows.Forms.Button Button;
+        public static int Times;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static int Count(int before)
+        {
+            return before + 1;
         }
     }
 
@@ -777,7 +799,9 @@ namespace Pry.Fixture
                 { "managed_id", Thread.CurrentThread.ManagedThreadId }, { "os_tid", osTid },
                 { "method", "Pry.Fixture.Desktop.Run" },
                 { "form", new Obj { { "type", Describer.NameOf(Form.GetType()) }, { "name", Form.Name }, { "text", Form.Text } } },
-                { "text_boxes", new Obj[] { DescribeBox(Form.Box, BoxText, "Box"), DescribeBox(Form.HiddenBox, HiddenBoxText, "HiddenBox") } }
+                { "text_boxes", new Obj[] { DescribeBox(Form.Box, BoxText, "Box"), DescribeBox(Form.HiddenBox, HiddenBoxText, "HiddenBox") } },
+                { "button", new Obj { { "name", Pressed.Button.Name }, { "hwnd", Json.Hex(Pressed.Button.Handle.ToInt64()) },
+                    { "runs", new string[] { "Pry.Fixture.FixtureForm.OnPressed", "Pry.Fixture.Pressed.Count" } } } }
             };
             Shown.Set();
         }
