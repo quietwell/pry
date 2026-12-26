@@ -201,6 +201,13 @@ internal sealed unsafe class RunningProgram : IDisposable
         }
     }
 
+    /// <summary>The next reads give the memory as it is then.</summary>
+    public void Forget()
+    {
+        lock (_pages)
+            _pages.Clear();
+    }
+
     private static Dictionary<string, ulong> Registers(uint id)
     {
         var registers = new Dictionary<string, ulong>();
