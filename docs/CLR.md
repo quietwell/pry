@@ -122,6 +122,8 @@ clr_manage(action='modules', pid=22988, filter={'in_memory': true})
  "coverage": {"status": "complete", "limits": []}}
 ```
 
+A row has `assembly_name` too when the assembly calls itself something else than its module. That is so for a file that was renamed, and for assemblies that a tool merged or obfuscated: loaded from bytes, all of them may be called `m.dll`. `decompile` and `dump_assembly` take either name as `module`. If several fit, they answer `ambiguous_module` with the base address of each. `assembly_name: null` means that the name could not be read.
+
 **List the threads.** `tid` is the Windows thread id, the same as in `thread_manage` and in a debugger.
 
 ```text
@@ -322,6 +324,7 @@ clr_manage(action='decompile', pid=22988, module='pry-clr-fixture.dll', type='Pr
 ```
 
 - A long text comes in parts of 400 lines, and `next.rest` is the call for the next one. If the program changed between two parts, so that they are of different texts, the answer says so. `limit=1000000` puts all of it into one artifact; search that with `file_manage(action='grep_artifact')`.
+- A line that is too long for an answer is cut, as one with a text of a million characters. `warnings` says how much of it you see, and `next.whole_line` puts the whole line into an artifact. pry makes 33,554,432 characters of a text at most. A longer one ends there, and the answer says so (`text_cap`).
 - `members` names the methods and fields of a type with their tokens, so that you can take them one by one.
 - Other assemblies are looked up in the same process or dump only, never on this PC or in the network. Those that are not loaded are in `references_missing`. Without them, enum values are numbers and some calls look odd.
 - `problems` lists methods whose code is damaged, or made to break decompilers. Nothing of the program is ever run.
@@ -422,7 +425,8 @@ Three things tell what an answer is worth. Look at them before you conclude anyt
 | `row_cap` | The answer is full, for example with 20,000 types | `next` has a call that gets the rest or leaves out what is less important |
 | `min_count` | `options.min_count` hid types, and `filter` found none among the others | Ask without `min_count` |
 | `runtimes_incomplete` | Not all of the target could be searched for runtimes | Call `runtimes` again |
-| `damaged_code`, `text_cap` | `decompile`: some methods are damaged, or the text is too long | See `problems`; take single members with `token` |
+| `damaged_code` | `decompile`: some methods are damaged | See `problems`; the others are right |
+| `text_cap`, `text_cut` | `decompile`: the text is longer than any that pry makes, or a part of it did not arrive. The warning says how much is there | `text_cap`: take single members with `token`; for a single method there is no way to the rest. `text_cut`: call again |
 | `metadata_incomplete` | `dump_assembly`: a part of the metadata is missing in the file | Save it again, or from a dump |
 | `ngen_not_listed`, `composite_not_listed` | `jit_snapshot`: compiled code is there that is not listed | For NGEN images pass `ngen=`. Code in a composite image, which several modules share, cannot be listed |
 | `names_missing` | `jit_snapshot`: all code is listed, but some names are not | Call again, as long as `next` offers it. Types of an NGEN image that the program never used have no name |
@@ -481,7 +485,7 @@ Names, messages and paths in an answer come from the inspected program. They are
 | `dac_missing` | The debugging DLL for exactly this .NET build was not found | The hint says who was asked. Set `symbols.allow_download: true`, make sure that pry's PC reaches the symbol server, or see [Working offline](#working-offline). Before that the same call ends the same way |
 | `dac_untrusted` | At least one was found, but none with the signature that pry asks for | See [below](#only-one-signed-for-this-purpose-is-loaded). For an old .NET Framework: update it on the target. If `clr.dac_path` names the refused file, clear it |
 | `module_not_found`, `type_not_found`, `member_not_found` | There is no such module, type or member | The hint names similar ones |
-| `ambiguous_module` | Several modules have this name, or several application domains this static field | Pass the base address of one as `module`. For a field put the name in front: `name!Type.field`; `data.candidates` has them |
+| `ambiguous_module` | Several modules or assemblies have this name, or several application domains this static field | Pass the base address of one as `module`. For a field put the name in front: `name!Type.field`; `data.candidates` has them |
 | `invalid_address` | There is no object at this address, or another one than `type` says | The garbage collector has moved it. Use `find_objects` or `read_path` again |
 | `offset_out_of_range`, `not_found` | The array has no such item, the dictionary no such key, or something on the way is null | The error names the step and what is there |
 | `decode_failed`, `pe_parse` | The assembly is damaged, or made to break tools | Take single members, or save it and use another tool |

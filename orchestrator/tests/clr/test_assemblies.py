@@ -8,6 +8,7 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 import _callsites
 import pytest
@@ -15,6 +16,8 @@ import pytest
 from clr import _fake_host
 from clr._fake_host import gone
 from clr.test_clr_tool import Rig, items, rig  # noqa: F401 — pytest finds the fixture by name
+from pry.clr.errors import ClrError
+from pry.clr.sessions import ClrSession
 from pry.mcp.error_maps import is_known_kind
 from pry.mcp.tools.clr import _assemblies, _pages
 from pry.mcp.tools.clr._common import TIMEOUT_S
@@ -33,8 +36,9 @@ MADE = {"row": {"module": "app.dll", "base": "0x7ff820000000", "token": "0x02000
                 "kind": "type", "name": "App.Main", "image": "il",
                 "references_used": ["mscorlib, 4.0.0.0"], "references_missing": [],
                 "problems": [], "problem_count": 0},
-        "text": "class Main\n{\n}\n", "first_line": 0, "lines": 3, "all_lines": 3,
-        "all_chars": 15, "text_id": "a1", "is_line_cut": False, "is_full": False, "out_of_time": False,
+        "text": "class Main\n{\n}\n", "from_char": 0, "to_char": 15, "end_char": 15,
+        "first_line": 0, "lines": 3, "all_lines": 3, "all_chars": 15, "text_id": "a1",
+        "is_line_cut": False, "line_chars": None, "is_full": False, "out_of_time": False,
         "members": [{"token": "0x06000001", "kind": "method", "name": "Run", "il_size": 12},
                     {"token": "0x04000001", "kind": "field", "name": "count"}],
         "member_count": 2}
@@ -229,8 +233,81 @@ async def test_a_large_limit_puts_the_text_into_an_artifact(verbs):
 
 
 async def test_a_line_that_is_too_long(verbs):
-    verbs.configure(made={"is_line_cut": True, "lines": 1})
-    assert "limit=1, offset=0" in (await verbs.ok("decompile"))["warnings"][0]
+    verbs.configure(made={"is_line_cut": True, "line_chars": 90000, "lines": 1})
+    body = await verbs.ok("decompile")
+    assert "the first 15 of the 90,000 characters of the line at offset=0" in body["warnings"][0]
+    # the promise is one that can be called, and it is about this text
+    again = body["next"]["whole_line"]["args"]
+    assert (again["limit"], again["token"], again["module"]) == (1, "0x02000002", "0x7ff820000000")
+    await verbs.again()
+    body = await verbs.ok(**again)
+    asked = verbs.rig.asked("decompile")
+    assert (asked["first_line"], asked["max_lines"]) == (0, 1) and "max_chars" not in asked
+    assert "warnings" not in body and "whole_line" not in body.get("next", {})
+
+
+@pytest.fixture
+def in_pieces(verbs, monkeypatch):
+    """The helper hands over a text of 9 lines in pieces; ``ends`` is where each ends."""
+    text = "".join(f"line {n} \U0001f600\n" for n in range(9))        # 10 UTF-16 units each
+    units = text.encode("utf-16-le")
+
+    def configure(ends: list[int], broken: Any = None) -> str:
+        def piece(start: int, end: int) -> dict:
+            return {"text": units[2 * start:2 * end].decode("utf-16-le"), "to_char": end}
+
+        verbs.configure(made={**piece(0, ends[0]), "end_char": 90, "all_chars": 90, "lines": 9,
+                              "all_lines": 9})
+        call = ClrSession.call
+
+        async def dealt(session, op, args, **more):
+            if "more_of" not in args:
+                return await call(session, op, args, **more)
+            assert (args["more_of"], args["end_char"]) == ("a1", 90)
+            following = ends[ends.index(args["from_char"]) + 1:]
+            if not following:
+                if isinstance(broken, Exception):
+                    raise broken
+                return {"stop": "", "gaps": {}, "data": {}}
+            return {"stop": "", "gaps": {}, "data": piece(args["from_char"], following[0])}
+
+        monkeypatch.setattr(ClrSession, "call", dealt)
+        return text
+
+    return configure
+
+
+async def test_a_long_text_comes_in_pieces(verbs, in_pieces):
+    text = in_pieces([20, 50, 90])
+    body = await verbs.ok("decompile", limit=1000)
+    assert body["data"]["text"] == text and body["data"]["line_count"] == 9
+    assert body["coverage"]["status"] == "complete" and "warnings" not in body
+
+
+@pytest.mark.parametrize("broken, words", [
+    (None, "another text was asked for"),
+    (ClrError("deadline_exceeded", "decompile: out of time"), "out of time")])
+async def test_pieces_that_do_not_come_are_missed(verbs, in_pieces, broken, words):
+    text = in_pieces([20, 55], broken)                      # it ends within the sixth line
+    body = await verbs.ok("decompile", limit=1000)
+    assert body["data"]["text"] == text[:50]                # 55 units, each smiley is two
+    assert body["data"]["line_count"] == 5
+    assert body["coverage"] == {"scope": "decompiler", "status": "partial",
+                                "limits": ["text_cut"]}
+    assert "only 55 of the 90 characters of these lines came" in body["warnings"][0]
+    assert words in body["warnings"][0]
+    assert body["summary"]["next_cursor"].startswith("offset:5@")
+
+
+async def test_a_text_without_end_says_what_is_missing(verbs):
+    verbs.configure(made={"is_full": True})
+    body = await verbs.ok("decompile", limit=1000)
+    assert body["coverage"]["limits"] == ["text_cap"]
+    assert "more than the 15 characters" in body["warnings"][0]
+    assert "take members one by one" in body["warnings"][0]
+    await verbs.again(made={"is_full": True, "row": {"kind": "method"}})
+    warning = (await verbs.ok("decompile", limit=1000))["warnings"][0]
+    assert "not to be had here" in warning and "members" not in warning
 
 
 async def test_no_text_in_time(verbs):

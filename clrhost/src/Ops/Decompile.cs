@@ -16,18 +16,21 @@ namespace Pry.ClrHost.Ops;
 /// </summary>
 internal sealed class Decompile : IOp
 {
-    // of one answer: written as JSON, a character takes up to six bytes, and all of it has to fit into 16 MiB
-    private const int MaxChars = 3 << 19;
+    // of the text in one answer, as JSON. All of an answer has to fit into 16 MiB; the names in it take 4 of them at most
+    private const int MaxTextBytes = 10 << 20;
     private const int MaxMembers = 500;
     private const int MaxReferences = 200;
     private const int MaxReferenceName = 200;
 
-    private Result? _last;
+    private Result? _last;          // only when nothing was missing, so that a later call may use it
+    private Result? _told;          // what the last answer was about
 
     public string Name => "decompile";
 
     public object Run(Session s, JsonElement args)
     {
+        if (Args.Text(args, "more_of") is { Length: > 0 } id)
+            return More(id, Args.Number(args, "from_char", 0), Args.Number(args, "end_char", 0));
         string type = Args.Text(args, "type").Trim();
         int token = Args.Number(args, "token", 0);
         if (type.Length != 0 == (token != 0))
@@ -68,7 +71,20 @@ internal sealed class Decompile : IOp
         string key = $"{Convert.ToHexString(SHA256.HashData(image.Bytes))} {token} {type}";
         Result result = _last?.Key == key ? _last : Make(s, image, references, type, token, limit);
         _last = result.Text is null || s.IsStopped || s.Holes != 0 ? null : result with { Key = key };
+        _told = result;
         return Describe(row, image, result, args);
+    }
+
+    /// <summary>
+    /// The next piece of a text that did not fit into one answer. This reads nothing of the target. Empty when it is not
+    /// the text of the last answer: somebody else has asked for another one since.
+    /// </summary>
+    private object More(string id, int from, int end)
+    {
+        if (_told is not { Text: string text } told || told.TextId != id || from < 0 || from > end || end > text.Length)
+            return new { };
+        int to = from + Characters.Fitting(text.AsSpan(from, end - from), MaxTextBytes);
+        return new { text = text[from..to], to_char = to };
     }
 
     private static Result Make(Session s, AssemblyImage image, AssemblyReferences references, string type, int token,
@@ -86,7 +102,7 @@ internal sealed class Decompile : IOp
             what = new Member(handle, AssemblyTypes.KindOf(handle), types.MemberName(handle));
             owner = types.OwnerOf(handle) is { IsNil: false } o ? types.NameOf(o) : null;
             if (what.Kind == "type" && owner is null)
-                throw new OpException("pe_parse", "this type has no name that could be read, or is nested in itself");
+                throw new OpException("pe_parse", $"this type cannot be decompiled: {types.WhyNoName((TypeDefinitionHandle)handle)}");
             members = code.Look(types, handle, limit.Token);
             AssemblyText written = code.Decompile(s, types, handle, references, limit);
             (text, isFull) = (written.ToString(), written.IsFull);
@@ -116,17 +132,24 @@ internal sealed class Decompile : IOp
            .Set("problems", result.Problems.Select(p => p.ToRow())).Set("problem_count", result.ProblemCount);
 
         Excerpt? part = result.Text is null ? null : Excerpt.Of(result.Text, Math.Max(0, Args.Number(args, "first_line", 0)),
-            Math.Max(1, Args.Number(args, "max_lines", int.MaxValue)), Math.Clamp(Args.Number(args, "max_chars", MaxChars), 100, MaxChars));
+            Math.Max(1, Args.Number(args, "max_lines", int.MaxValue)), Math.Max(100, Args.Number(args, "max_chars", int.MaxValue)));
+        string? piece = part is null ? null
+            : result.Text!.Substring(part.Start, Characters.Fitting(result.Text.AsSpan(part.Start, part.Length), MaxTextBytes));
         return new
         {
             row,
-            text = part?.Text,
+            text = piece,
+            // the piece is from here to there, and all that was asked for ends there
+            from_char = part?.Start,
+            to_char = part?.Start + piece?.Length,
+            end_char = part?.Start + part?.Length,
             first_line = part?.FirstLine,
             lines = part?.Lines,
             all_lines = part?.AllLines,
             all_chars = result.Text?.Length,
             text_id = result.TextId,
             is_line_cut = part?.IsLineCut,
+            line_chars = part?.LineChars,
             is_full = result.IsFull,
             out_of_time = result.Text is null,
             members = result.Members.Take(MaxMembers).Select(m => m.ToRow()),
