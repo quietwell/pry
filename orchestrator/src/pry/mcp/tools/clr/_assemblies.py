@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import weakref
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -26,6 +27,7 @@ from .._runtime.response import _j
 from ..mem.heap_open import Refused
 from ._common import MAX_READ, MAX_TIMEOUT_S, TOOL, Look, Page, _step
 from ._pages import Seen
+from ._text import own_words
 
 FOLDER = "clr/assemblies"      # below artifacts/
 LINES = 400                    # of C#, unless limit= says otherwise
@@ -62,7 +64,7 @@ HELP: dict[str, dict] = {
         "one_liner": "a type (type=) or one type, method, field, property or event (token=) as "
                      "C#, from a loaded module, a dump, or a .NET file under artifacts/ (path= | "
                      f"sha256=, no module=). The text is in data.text, {LINES} lines at a time: "
-                     "next.rest gets the following ones, a large limit= puts all of it into an "
+                     "next.rest gets the following ones, limit=1000000 puts all of it into one "
                      "artifact for file_manage(action='grep_artifact'), and members names what "
                      "can be taken alone. Other assemblies are only looked up in the same "
                      "process or dump, never on this PC or the network: references_missing lists "
@@ -193,7 +195,7 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
         if module:
             look.warnings.append("module= does nothing here: a file is one module")
             del look.asked["module"]
-        data = await _in_file(look, args)
+        data = await _in_file(look, args)            # with all of the text
         source, picked = "file", None
         whose: Any = str(look.dump)
     else:
@@ -204,12 +206,17 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
             raise _advised(refusal) from None
         data, source, picked = found.data, found.session.source, found.runtime
         whose = found.session.key
+
+        async def more(piece: dict[str, Any]) -> dict[str, Any]:
+            return (await look.ask("decompile", piece, runtime=runtime)).data
+
+        await _complete(look, data, more)
     made = data.get("row")
     if not isinstance(made, dict):
         _nothing(look, f"{quoted(module)} was not read to its end, so nothing was decompiled")
 
-    row = {key: made[key] for key in ("kind", "name", "type", "token", "module", "base", "image")
-           if key in made}
+    row = {key: made[key] for key in ("kind", "name", "type", "token", "module", "base", "image",
+                                      "truncated") if key in made}
     row["references_used"] = _names(made["references_used"])
     row["references_missing"] = _names(made["references_missing"])
     if made["problems"]:
@@ -229,11 +236,11 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
                                   f"({MAX_TIMEOUT_S:g} at most), or take members one by one")
     elif first >= every:
         look.warnings.append(f"the text has {every} lines, so there is none at offset={first}")
-    if data.get("is_line_cut"):
-        look.warnings.append(f"line {first} is too long to be shown whole: limit=1, "
-                             f"offset={first} puts it into an artifact")
     if data.get("is_full"):
-        look.limits["text_cap"] = "the text is longer than any that is made here: take members"
+        look.limits["text_cap"] = (
+            f"the text has more than the {data['all_chars']:,} characters that are made at most. "
+            "The rest of it is not to be had here" + (
+                ": take members one by one" if made.get("kind") == "type" else ""))
     if text is None or (is_cut and first == 0):
         row["members"] = [_member(member) for member in data["members"][:MAX_MEMBERS]]
         row["member_count"] = data["member_count"]
@@ -244,6 +251,11 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
         if made.get("base") and not in_file:
             look.asked["module"] = made["base"]
     whole = _fingerprint(whose, made.get("base"), made.get("token"), data.get("text_id"))
+    if data.get("is_line_cut"):
+        look.warnings.append(f"only the first {data['to_char'] - data['from_char']:,} of the "
+                             f"{data['line_chars']:,} characters of the line at offset={first} are "
+                             "shown: next.whole_line puts the line into an artifact")
+        look.steps["whole_line"] = look.repeat(limit=1, cursor=f"offset:{first}@{whole}")
     if text is not None and first:
         _compare(look, page, whole)
     rest = f"offset:{first + lines}@{whole}" if is_cut else ""
@@ -260,6 +272,33 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
     if is_cut:
         env["summary"].update(truncated=True, next_cursor=rest)
     return _j(env)
+
+
+async def _complete(look: Look, data: dict[str, Any],
+                    ask: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]) -> None:
+    """Get the rest of the lines in ``data``: one RESULT of the helper holds 16 MiB,
+    and a text may be longer. The helper counts characters in its own way, so the
+    places in the text are always those that it gives."""
+    if data.get("text") is None or data["to_char"] >= data["end_char"]:
+        return
+    pieces, at, end, why = [data["text"]], data["to_char"], data["end_char"], ""
+    while at < end and not why:
+        try:
+            piece = await ask({"more_of": data["text_id"], "from_char": at, "end_char": end})
+        except (Refused, ClrError) as exc:
+            why = own_words(exc)
+        else:
+            if piece.get("text"):
+                pieces.append(piece["text"])
+                at = piece["to_char"]
+            else:
+                why = "another text was asked for meanwhile, and the helper keeps only one"
+    data.update(text="".join(pieces), to_char=at)
+    if at < end:
+        look.limits["text_cut"] = (f"only {at - data['from_char']:,} of the "
+                                   f"{end - data['from_char']:,} characters of these lines came "
+                                   f"({why}): call again")
+        data["lines"] = data["text"].count("\n")            # those that are whole
 
 
 def _fingerprint(*of: Any) -> str:
@@ -311,10 +350,15 @@ async def _in_file(look: Look, args: dict[str, Any]) -> dict[str, Any]:
     try:
         async with asyncio.timeout(look.left), _turn():
             host = await ClrHost.start(exe)
+
+            async def ask(args: dict[str, Any]) -> dict[str, Any]:
+                return (await host.call("decompile", args, memory=None,
+                                        timeout_s=look.left * _WORKING))["data"]
+
             try:
                 args["max_ms"] = int(look.left * _DECOMPILING * 1000)
-                result = await host.call("decompile", {**args, "file": str(file)}, memory=None,
-                                         timeout_s=look.left * _WORKING)
+                data = await ask({**args, "file": str(file)})
+                await _complete(look, data, ask)
             finally:
                 await host.close()
     except TimeoutError:
@@ -322,7 +366,7 @@ async def _in_file(look: Look, args: dict[str, Any]) -> dict[str, Any]:
                       _BREAKS) from None
     except ClrError as exc:
         raise _advised(await look.refusal(exc)) from None
-    return result["data"]
+    return data
 
 
 _turns: weakref.WeakKeyDictionary[Any, asyncio.Semaphore] = weakref.WeakKeyDictionary()

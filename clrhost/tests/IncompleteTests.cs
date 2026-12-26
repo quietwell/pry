@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
@@ -135,11 +136,19 @@ public sealed class IncompleteTests(RunningPrograms programs)
     private static bool SaysNoMore(JsonElement value, JsonElement right)
     {
         if (value.ValueKind == JsonValueKind.Object && right.ValueKind == JsonValueKind.Object)
-            return value.EnumerateObject().All(f => s_counted.Contains(f.Name) || SaysNoMore(f.Value, right.GetProperty(f.Name)));
+            return value.EnumerateObject().All(f => s_counted.Contains(f.Name)
+                || (right.TryGetProperty(f.Name, out JsonElement same) ? SaysNoMore(f.Value, same) : IsLeftOut(f, right)));
         return value.ValueKind == JsonValueKind.Null || value.GetRawText() == right.GetRawText()
             || (value.ValueKind == JsonValueKind.String && right.ValueKind == JsonValueKind.String
                 && IsKnown(value.GetString(), [right.GetString()]));
     }
+
+    /// <summary>
+    /// A row of modules has the name of the assembly only when the name of the module does not tell it already. It has null
+    /// when it cannot be read, and the name when that of the module cannot be read.
+    /// </summary>
+    private static bool IsLeftOut(JsonProperty field, JsonElement right) => field.Name == "assembly_name"
+        && (field.Value.ValueKind == JsonValueKind.Null || field.Value.GetString() == Path.GetFileNameWithoutExtension(TextOf(right, "name")));
 
     private static string? TextOf(JsonElement row, string column) =>
         row.TryGetProperty(column, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;

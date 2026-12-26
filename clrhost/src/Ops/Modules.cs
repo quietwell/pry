@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -22,29 +23,44 @@ internal sealed class Modules : IOp
             // ClrMD puts something else in the place of a name or number that it cannot get, and does not say so.
             bool listIsWhole = s.Reader.Failures == 0;
             s.CheckCount(modules.Length, TargetReader.Limits.MaxModules);
-            foreach (ClrModule module in modules)
+            foreach (ClrModule[] some in modules.Chunk(AssemblyNames.AtOnce))
             {
-                if (s.IsStopped || rows.IsFull)
-                    break;
-                s.AttemptOne(() =>
+                // The first look at a module makes ClrMD ask for all that the runtime knows of it. Only then can be seen
+                // whether something was missing.
+                var known = new List<(ClrModule Module, bool IsWhole)>();
+                foreach (ClrModule module in some)
                 {
-                    Row row = Describe(s, module, listIsWhole);
-                    if (!s.IsStopped)
-                        rows.Add(row);
-                });
+                    s.AttemptOne(() =>
+                    {
+                        long failures = s.Reader.Failures;
+                        _ = module.ImageBase;
+                        known.Add((module, listIsWhole && s.Reader.Failures == failures));
+                    });
+                }
+                OwnName[] names = AssemblyNames.Read(s, known.ConvertAll(k => k.Module));
+                for (int i = 0; i < known.Count && !s.IsStopped && !rows.IsFull; i++)
+                {
+                    int at = i;
+                    s.AttemptOne(() =>
+                    {
+                        Row row = Describe(s, known[at].Module, names[at], known[at].IsWhole);
+                        if (!s.IsStopped)
+                            rows.Add(row);
+                    });
+                }
             }
         });
         return new { rows };
     }
 
-    /// <param name="isWhole">Whether nothing was missing when the list was read.</param>
-    private static Row Describe(Session s, ClrModule module, bool isWhole)
+    /// <param name="s">The session.</param>
+    /// <param name="module">The module.</param>
+    /// <param name="own">What its assembly calls itself.</param>
+    /// <param name="isWhole">Whether nothing was missing when the list, and what the runtime knows of this module, was read.</param>
+    private static Row Describe(Session s, ClrModule module, OwnName own, bool isWhole)
     {
+        bool hasImage = module.ImageBase != 0;
         long failures = s.Reader.Failures;
-        bool hasImage = module.ImageBase != 0;      // makes ClrMD ask for all that the runtime knows of the module
-        isWhole &= s.Reader.Failures == failures;
-
-        failures = s.Reader.Failures;
         ulong size = hasImage ? module.Size : 0;
         if (s.Reader.Failures != failures)
             size = 0;                               // taken from the headers, of which a part is missing
@@ -59,8 +75,13 @@ internal sealed class Modules : IOp
 
         Row row = new Row()
             .Text("name", module.Name is string name ? RuntimeNames.Leaf(name) : null)
-            .Text("assembly", assembly)
-            .Address("base", module.ImageBase)
+            .Text("assembly", assembly);
+        // Tools that merge or hide assemblies leave modules that are all called the same.
+        if (!own.IsTold)
+            row.Set("assembly_name", null);         // which is not the same as no other name
+        else if (own.Name is not null && AssemblyModules.IsOtherName(module, own.Name))
+            row.Text("assembly_name", own.Name);
+        row.Address("base", module.ImageBase)
             .Set("size", size is > 0 and <= uint.MaxValue ? size : null)
             .Set("layout", module.Layout switch { ModuleLayout.Mapped => "mapped", ModuleLayout.Flat => "flat", _ => null })
             .Set("dynamic", module.IsDynamic ? true : isWhole || hasImage ? false : null)
