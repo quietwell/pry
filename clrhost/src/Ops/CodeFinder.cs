@@ -71,6 +71,8 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
     private readonly TargetReader _reader = session.Reader;
     private readonly JitDac _dac = new(runtime);
     private readonly Dictionary<ulong, TableStart?> _starts = new();        // by the place of the image
+    private readonly Dictionary<ulong, (uint Table, uint Size)?> _tables = new();   // the same
+    private readonly Dictionary<ulong, bool> _areRight = new();             // by the place of the image
 
     private bool IsCore => runtime.ClrInfo.Flavor == ClrFlavor.Core;
 
@@ -117,6 +119,8 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
     {
         long failures = _reader.Failures;
         bool isNearCode = TryGetCode(address, out JitCode code, out bool isAtStart);
+        if (isNearCode && IsCore && code.IsPrecompiled && !IsFunction(code, address))
+            return new CodeOwner(CodeKind.Unknown) { Note = Changed, IsExplained = true };
         if (isNearCode && code.Contains(address))
             return Known(code);
         bool isAsked = _reader.Failures == failures;
@@ -152,6 +156,43 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
             false => new CodeOwner(CodeKind.None),
             null => new CodeOwner(CodeKind.Unknown),
         };
+    }
+
+    /// <summary>
+    /// False when the table of functions of the image has none where the debugging DLL says that one starts. Somebody has written into the table then, and what
+    /// the DLL has made of that is worth nothing: with zeros, a function that starts at the headers, or the right one with any size.
+    /// It has just looked for the function in the same way, so this reads next to nothing.
+    /// </summary>
+    private bool IsFunction(JitCode code, ulong address)
+    {
+        ulong image = ImageAt(address, out ClrModule? module);
+        if (image == 0 || code.Start <= image)
+            return image == 0;
+        bool isThere = true;
+        _reader.Trial(() =>
+        {
+            if (!_tables.TryGetValue(image, out (uint Table, uint Size)? place))
+                _tables[image] = place = HeaderOf(image, module, out ulong header) == NativeHeader.Found ? TableStart.PlaceOf(_reader, header) : null;
+            uint entry = TableStart.EntryOf(_reader);
+            if (place is not (uint table, uint size) || size < entry)
+                return false;                               // the headers are gone, but the DLL does not need them
+            long low = 0, high = size / entry - 1;
+            while (low <= high)
+            {
+                long middle = (low + high) / 2;
+                if (!_reader.Read(image + table + (ulong)middle * entry, out uint begin))
+                    return false;
+                if (image + begin == code.Start)
+                    return false;
+                if (image + begin < code.Start)
+                    low = middle + 1;
+                else
+                    high = middle - 1;
+            }
+            isThere = false;
+            return false;
+        });
+        return isThere;
     }
 
     /// <summary>
@@ -305,10 +346,56 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
             return new CodeOwner(CodeKind.Unknown);
         if (code is not ImageCode part)
             return new CodeOwner(CodeKind.None);
-        if (module is not null && isBehindCode == false)
+        if (module is not null && (isBehindCode == false || !IsRight(tables, module, near)))
             return Unreadable(Changed);
         return module is null || tables.IsComposite ? Unreadable(OfSeveral) : Name(tables, part, module);
     }
+
+    /// <summary>
+    /// Whether the image gives the methods in use to the same code as the runtime does. If not, its tables are not those that the runtime
+    /// has read: moved by one entry, they give each function to the method beside it. The nearest one is looked at for each address, and
+    /// others of the image once: the nearest can be generic, and those have a table of their own.
+    /// </summary>
+    /// <param name="tables">What the image says.</param>
+    /// <param name="module">Its module.</param>
+    /// <param name="near">The nearest method in use before the address.</param>
+    private bool IsRight(ReadyToRunImage tables, ClrModule module, JitCode? near)
+    {
+        const int MaxOthers = 256;
+        if (tables.IsComposite)
+            return true;
+        if (!_areRight.TryGetValue(module.ImageBase, out bool isRight))
+        {
+            isRight = true;
+            _reader.Trial(() =>
+            {
+                ulong at = module.ImageBase + module.Size - 1;
+                for (int i = 0; i < MaxOthers && isRight && !session.IsStopped; i++)
+                {
+                    if (!TryGetCode(at, out JitCode used, out _) || !used.IsPrecompiled || used.Start <= module.ImageBase || used.Start > at)
+                        break;
+                    isRight = Fits(tables, used);
+                    at = used.Start - 1;
+                }
+                return false;
+            });
+            if (!session.IsStopped)
+                _areRight[module.ImageBase] = isRight;
+        }
+        if (isRight && near is JitCode nearest)
+        {
+            _reader.Trial(() =>
+            {
+                isRight = Fits(tables, nearest);
+                return false;
+            });
+        }
+        return isRight;
+    }
+
+    /// <summary>False when the image and the runtime name different methods for the same code; true, too, when one of them does not say.</summary>
+    private bool Fits(ReadyToRunImage tables, JitCode used) => tables.OwnerOf(used.Start) is not int row
+        || !_dac.TryGetMethod(used.MethodDesc, out JitMethodData method) || (method.Token & 0xFFFFFF) == 0 || (method.Token & 0xFFFFFF) == row;
 
     private ImageLook Open(ulong image, ClrModule? module)
     {

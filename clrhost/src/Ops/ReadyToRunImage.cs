@@ -61,7 +61,7 @@ internal sealed class ReadyToRunImage
 
     private readonly TargetReader _reader;
     private readonly ulong _base;
-    private readonly int _entrySize;                // x64: start, end, unwind data; x86: start, unwind data
+    private readonly int _entrySize;
     private readonly ulong _table;                  // where the functions are in the target
     private readonly byte[] _functions;
     private readonly int _count;
@@ -75,13 +75,12 @@ internal sealed class ReadyToRunImage
         _table = table;
         _reader = reader;
         _base = image;
-        _entrySize = reader.PointerSize == 8 ? 12 : 8;
+        _entrySize = (int)TableStart.EntryOf(reader);
         _functions = functions;
         _coldMap = coldMap;
-        for (_count = functions.Length / _entrySize; _count > 0 && Begin(_count - 1) is 0 or uint.MaxValue; _count--)
-        {
-            // the table ends with entries that are none
-        }
+        _count = functions.Length / _entrySize;
+        if (_count > 0 && Begin(_count - 1) == uint.MaxValue)
+            _count--;                               // that one only marks the end
     }
 
     /// <summary>The image has the code of several assemblies, and its table of functions does not say which.</summary>
@@ -142,6 +141,11 @@ internal sealed class ReadyToRunImage
             if (reader.Read(image + place.Address, tables[i]) != tables[i].Length)
                 return null;
         }
+        if (!Rises(tables[0], (int)TableStart.EntryOf(reader)))
+        {
+            damage = ImageDamage.Inconsistent;
+            return null;
+        }
         var made = new ReadyToRunImage(reader, image, image + places[RuntimeFunctions].Address, tables[0], tables[1]) { IsComposite = isComposite, Size = (int)total };
         if (isComposite)
             return made;
@@ -157,6 +161,42 @@ internal sealed class ReadyToRunImage
             damage = ImageDamage.Inconsistent;
             return null;
         }
+    }
+
+    /// <summary>
+    /// Whether each function starts behind the one before. It is so in every image that a compiler has made: everybody searches the
+    /// table by halves, also the debugging DLL. If not, then somebody has written into it, and there may be code that nobody finds.
+    /// </summary>
+    public static bool Rises(ReadOnlySpan<byte> functions, int entrySize)
+    {
+        long last = 0;                              // at 0 are the headers of the image
+        for (int at = 0; at + entrySize <= functions.Length; at += entrySize)
+        {
+            uint begin = BinaryPrimitives.ReadUInt32LittleEndian(functions[at..]);
+            if (begin <= last)
+                return false;
+            last = begin;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// The same for the table of an image in the target. True, too, when its headers do not lead to one, or when it cannot be
+    /// read: that is told by those who need it.
+    /// </summary>
+    public static bool Rises(TargetReader reader, ClrModule module, ulong header)
+    {
+        bool isRising = true;
+        reader.Trial(() =>
+        {
+            if (TableStart.PlaceOf(reader, header) is not (uint table, uint size) || (ulong)table + size > module.Size || size > MaxTables)
+                return false;
+            var functions = new byte[size];
+            if (reader.Read(module.ImageBase + table, functions) == functions.Length)
+                isRising = Rises(functions, (int)TableStart.EntryOf(reader));
+            return false;
+        });
+        return isRising;
     }
 
     /// <summary>
@@ -187,6 +227,22 @@ internal sealed class ReadyToRunImage
     /// <param name="address">For the DLL a function of this image starts here or before it.</param>
     /// <param name="near">Where the nearest method in use starts; 0 when it has found none.</param>
     public bool FitsTo(ulong address, ulong near) => FunctionAt(checked((uint)(address - _base))) >= 0 && (near == 0 || (near >= _base && IsStart(near - _base)));
+
+    /// <summary>
+    /// The method that the image gives the function to that starts at an address, as its row in the metadata. Null when
+    /// it is not one method of this assembly.
+    /// </summary>
+    public int? OwnerOf(ulong address)
+    {
+        int index = address >= _base && address - _base <= uint.MaxValue ? FunctionAt((uint)(address - _base)) : -1;
+        if (index < 0 || Begin(index) != address - _base || Array.BinarySearch(_firsts, index) is not (>= 0 and int found))
+            return null;
+        (int row, int instance) = _methods[found];
+        if (instance < 0)
+            return row != 0 ? row : null;
+        ReadyToRunSignature.Method signature = ReadyToRunSignature.Read(Signatures, ref instance, names: null);
+        return signature.IsOfOtherModule ? null : signature.Row;
+    }
 
     private bool IsStart(ulong at)
     {

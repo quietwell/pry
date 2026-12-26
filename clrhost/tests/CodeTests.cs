@@ -101,6 +101,24 @@ public sealed class CodeTests(RunningPrograms programs)
         return Enumerable.Range(0, count).Select(_ => start + (ulong)random.NextInt64((long)size)).ToArray();
     }
 
+    /// <summary>Where the methods in use of a ReadyToRun image start, from the last one to the first.</summary>
+    private static List<uint> UsedIn(Opened open, JitDac dac, ClrModule module)
+    {
+        var used = new List<uint>();
+        for (ulong at = module.ImageBase + module.Size - 1; ;)
+        {
+            JitCode code = default;
+            open.Session.Reader.Trial(() => dac.TryGetCode(at, out code) && false);
+            if (code.Start < module.ImageBase || code.Start > at || !code.IsPrecompiled)
+                return used;
+            used.Add((uint)(code.Start - module.ImageBase));
+            at = code.Start - 1;
+        }
+    }
+
+    private static ClrModule[] ReadyToRunIn(Opened open) =>
+        [.. open.Runtime.EnumerateModules().Where(m => m.ImageBase != 0 && m.Layout != ModuleLayout.Flat && open.TablesOf(m) is not null)];
+
     private static JsonElement[] Rows(JsonElement answer) => answer.GetProperty("data").GetProperty("rows").EnumerateArray().ToArray();
 
     /// <summary>Whatever cannot be read: what is said is right, and what is not said is a hole.</summary>
@@ -500,6 +518,232 @@ public sealed class CodeTests(RunningPrograms programs)
     }
 
     /// <summary>
+    /// The program changes one number of the header, which the runtime does not read any more: the table of functions begins one entry earlier or
+    /// later, or the table of methods is a copy with its parts in another order. Both make sense for themselves, and would give each
+    /// function to another method.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void Tables_that_give_the_code_to_others_are_not_believed(string variant)
+    {
+        const string Moved = "functions, moved", Turned = "methods, turned";
+        RunningProgram program = programs[variant];
+        uint entry = Programs.X86 ? 8u : 12u;
+        var random = new Random(20261226);
+        var images = new List<ulong>();
+        var asked = new List<string>();
+        using (var open = new Opened(program, new ProgramMemory(program)))
+        {
+            using var dac = new JitDac(open.Runtime);
+            foreach (ClrModule module in ReadyToRunIn(open).Where(m => UsedIn(open, dac, m).Count != 0))    // else nothing can tell
+            {
+                images.Add(module.ImageBase);
+                asked.AddRange(Enumerable.Range(0, module.Name!.Contains("CoreLib") ? 300 : 60).Select(_ => Text.Hex(module.ImageBase + (ulong)random.NextInt64((long)module.Size))));
+            }
+        }
+        JsonElement[] right;
+        using (var helper = new Helper(new ProgramMemory(program)))
+        {
+            helper.Rows("open", program.LiveArgs(), "runtimes");
+            right = helper.Rows("method_at", new { addresses = asked });
+        }
+        Assert.True(right.Count(r => r.GetProperty("status").GetString() == "method") > 100);
+
+        foreach ((string part, int by) in new[] { (Moved, -1), (Moved, 1), (Turned, 0) })
+        {
+            var memory = new ProgramMemory(program);
+            foreach (ulong image in images)
+            {
+                ulong section = Overwriting.PartsOf(program, image).Single(p => p.Part == (part == Moved ? "functions" : "methods")).At;
+                uint table = Number(program, section + 4), size = Number(program, section + 8);
+                if (part == Moved)
+                {
+                    Put(memory, program, section + 4, BitConverter.GetBytes((uint)(table + by * entry)));
+                    continue;
+                }
+                byte[] methods = Turn(Bytes(program, image + table, (int)size));
+                Put(memory, program, image + table, methods);
+            }
+            foreach (int[] some in new[] { Enumerable.Range(0, asked.Count).ToArray(), [asked.Count / 2], [asked.Count - 1] })
+            {
+                using var helper = new Helper(memory);
+                helper.Call("open", program.LiveArgs());
+                JsonElement[] rows = Rows(helper.Call("method_at", new { addresses = some.Select(i => asked[i]) }));
+                foreach ((JsonElement row, JsonElement was) in rows.Zip(some.Select(i => right[i])))
+                {
+                    if (row.GetProperty("status").GetString() == "unknown")
+                        Assert.Contains("has overwritten", row.GetProperty("note").GetString());
+                    else
+                        Assert.True(row.GetProperty("token").ToString() == was.GetProperty("token").ToString() && row.GetProperty("status").ToString() == was.GetProperty("status").ToString(),
+                            $"{part} {by}: {row}, and it is {was}");
+                }
+                Assert.True(some.Length == 1 || rows.Count(r => r.GetProperty("status").GetString() == "unknown") > 100, $"{part} {by}: this tests nothing");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Only one method in use and the unused one behind it have changed places in the table of methods, and that far from the end of the image. The
+    /// others are all right, so only the nearest one shows it.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void Two_methods_that_have_changed_places_are_noticed(string variant)
+    {
+        const int Others = 256;                             // of the image, from its end, are looked at in any case
+        RunningProgram program = programs[variant];
+        uint entry = Programs.X86 ? 8u : 12u;
+        ulong image;
+        uint[] used;
+        using (var open = new Opened(program, new ProgramMemory(program)))
+        {
+            using var dac = new JitDac(open.Runtime);
+            image = open.Runtime.BaseClassLibrary.ImageBase;
+            used = [.. UsedIn(open, dac, open.Runtime.BaseClassLibrary)];
+        }
+        Assert.True(used.Length > Others + 100);
+        (uint functions, uint count) = (Table("functions", 4), Table("functions", 8) / entry);
+        uint Table(string name, uint field) => Number(program, Overwriting.PartsOf(program, image).Single(p => p.Part == name).At + field);
+        uint[] begins = Enumerable.Range(0, (int)count).Select(i => Number(program, image + functions + (uint)i * entry)).ToArray();
+        uint methods = Table("methods", 4);
+        byte[] table = Bytes(program, image + methods, (int)Table("methods", 8));
+        Dictionary<uint, (int At, int Size, bool HasMore)> places = EntriesOf(table);
+        var isUsed = used.ToHashSet();
+        int tried = 0;
+        foreach (uint one in used.Skip(Others + 1))
+        {
+            uint index = (uint)Array.BinarySearch(begins, one);
+            if (index + 1 >= count || isUsed.Contains(begins[index + 1]) || !places.TryGetValue(index, out var first) || !places.TryGetValue(index + 1, out var second)
+                || (first.Size, first.HasMore) != (second.Size, second.HasMore))
+                continue;
+            var memory = new ProgramMemory(program);
+            Put(memory, program, image + methods + (uint)first.At, table[second.At..(second.At + second.Size)]);
+            Put(memory, program, image + methods + (uint)second.At, table[first.At..(first.At + first.Size)]);
+            using var helper = new Helper(memory);
+            helper.Call("open", program.LiveArgs());
+            JsonElement row = Rows(helper.Call("method_at", new { addresses = new[] { Text.Hex(image + begins[index + 1]) } })).Single();
+            Assert.True(row.GetProperty("status").GetString() == "unknown", row.ToString());
+            Assert.Contains("has overwritten", row.GetProperty("note").GetString());
+            if (++tried == 5)
+                break;
+        }
+        Assert.Equal(5, tried);
+    }
+
+    /// <summary>Where the table of methods has the number of a function, by this number; and whether something about its needs follows.</summary>
+    private static Dictionary<uint, (int At, int Size, bool HasMore)> EntriesOf(byte[] table)
+    {
+        var found = new Dictionary<uint, (int, int, bool)>();
+        (uint head, int start) = Packed(table, 0);
+        int width = 1 << (int)(head & 3);
+        for (uint row = 0; row < head >> 2; row++)
+        {
+            int group = start + (int)(row / 16) * width;
+            int at = start + (int)(width == 1 ? table[group] : width == 2 ? BitConverter.ToUInt16(table, group) : BitConverter.ToUInt32(table, group));
+            bool isThere = true;
+            for (uint bit = 8; bit != 0 && isThere; bit >>= 1)
+            {
+                (uint node, int size) = Packed(table, at);
+                if ((row & bit) != 0 && (node & 2) != 0)
+                    at += (int)(node >> 2);
+                else if ((row & bit) == 0 && (node & 1) != 0)
+                    at += size;
+                else if ((node & 3) == 0 && node >> 2 == (row & 15))
+                    (at, bit) = (at + size, 1);
+                else
+                    isThere = false;
+            }
+            if (!isThere)
+                continue;
+            (uint value, int length) = Packed(table, at);
+            found[(value & 1) != 0 ? value >> 2 : value >> 1] = (at, length, (value & 1) != 0);
+        }
+        return found;
+    }
+
+    /// <summary>A number of 1 to 5 bytes, and how many they are.</summary>
+    private static (uint Value, int Size) Packed(byte[] table, int at)
+    {
+        int more = System.Numerics.BitOperations.TrailingZeroCount(~(uint)table[at]);
+        return more >= 4 ? (BitConverter.ToUInt32(table, at + 1), 5)
+            : ((uint)(Enumerable.Range(0, more + 1).Sum(i => (long)table[at + i] << (8 * i)) >> (more + 1)), more + 1);
+    }
+
+    /// <summary>The table of methods with the first of its groups of 16 behind all others.</summary>
+    private static byte[] Turn(byte[] table)
+    {
+        (uint head, int start) = Packed(table, 0);
+        int width = 1 << (int)(head & 3), groups = (int)(head >> 2) / 16;
+        byte[] turned = (byte[])table.Clone();
+        table.AsSpan(start + width, (groups - 1) * width).CopyTo(turned.AsSpan(start));
+        table.AsSpan(start, width).CopyTo(turned.AsSpan(start + (groups - 1) * width));
+        return turned;
+    }
+
+    /// <summary>
+    /// The program has written into the table of functions itself. Even the debugging DLL finds wrong things then, or nothing: with zeros, that a
+    /// method is as large as half of the image and starts at its headers.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void Where_the_table_of_functions_is_damaged_nothing_wrong_is_said(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var random = new Random(20261226);
+        var asked = new List<string>();
+        int entry = Programs.X86 ? 8 : 12;
+        var tables = new List<(ulong At, int Size, int ToUsed)>();
+        using (var open = new Opened(program, new ProgramMemory(program)))
+        {
+            using var dac = new JitDac(open.Runtime);
+            foreach (ClrModule module in ReadyToRunIn(open).Where(m => UsedIn(open, dac, m).Count != 0))
+            {
+                asked.Add(Text.Hex(module.ImageBase + 0x10));
+                asked.AddRange(Enumerable.Range(0, 60).Select(_ => Text.Hex(module.ImageBase + (ulong)random.NextInt64((long)module.Size))));
+                ulong section = Overwriting.PartsOf(program, module.ImageBase).Single(p => p.Part == "functions").At;
+                (ulong table, int size, List<uint> used) = (module.ImageBase + Number(program, section + 4), (int)Number(program, section + 8), UsedIn(open, dac, module));
+                int toUsed = Enumerable.Range(0, size / entry).First(i => Number(program, table + (uint)(i * entry)) == used[used.Count / 2]) * entry + entry;
+                tables.Add((table, size, toUsed));
+            }
+        }
+        JsonElement[] right;
+        using (var helper = new Helper(new ProgramMemory(program)))
+        {
+            helper.Rows("open", program.LiveArgs(), "runtimes");
+            right = helper.Rows("method_at", new { addresses = asked });
+        }
+        byte[] noise = new byte[256];
+        new Random(5).NextBytes(noise);
+        var damages = new (string How, Func<ulong, int, int, (int At, byte[] Bytes)> Of)[]
+        {
+            ("first page zero", (at, size, _) => (0, new byte[Math.Min(size, PageCache.PageSize - (int)(at % PageCache.PageSize))])),
+            // the last zero is a method in use: for the debugging DLL that one starts at the headers then
+            ("zero up to a method in use", (_, _, toUsed) => (0, new byte[toUsed])),
+            ("second half zero", (_, size, _) => (size / 2, new byte[size - size / 2])),
+            ("end zero", (_, size, _) => (size - Math.Min(size, 96), new byte[Math.Min(size, 96)])),
+            ("noise", (_, size, _) => (size / 3, noise[..Math.Min(noise.Length, size / 3)])),
+        };
+        foreach ((string how, var damage) in damages)
+        {
+            var memory = new ProgramMemory(program);
+            foreach ((ulong table, int size, int toUsed) in tables)
+            {
+                (int at, byte[] bytes) = damage(table, size, toUsed);
+                Put(memory, program, table + (uint)at, bytes);
+            }
+            using var helper = new Helper(memory);
+            helper.Call("open", program.LiveArgs());
+            JsonElement[] rows = Rows(helper.Call("method_at", new { addresses = asked }));
+            foreach ((JsonElement row, JsonElement was) in rows.Zip(right))
+            {
+                if (row.GetProperty("status").GetString() != "unknown")
+                    Assert.True(row.GetProperty("token").ToString() == was.GetProperty("token").ToString() && row.GetProperty("status").ToString() == was.GetProperty("status").ToString(), $"{how}: {row}, and it is {was}");
+            }
+            Assert.True(rows.Count(r => r.GetProperty("status").GetString() == "unknown") > 50, $"{how}: this tests nothing");
+        }
+    }
+
+    /// <summary>
     /// The same for an assembly without precompiled code: nobody can tell any more that it has none. And tables that claim a function where the
     /// debugging DLL knows that there is none are not those that the runtime uses.
     /// </summary>
@@ -564,19 +808,10 @@ public sealed class CodeTests(RunningPrograms programs)
         using (var open = new Opened(program, new ProgramMemory(program)))
         {
             using var dac = new JitDac(open.Runtime);
-            foreach (ClrModule module in open.Runtime.EnumerateModules().Where(m => m.ImageBase != 0 && m.Layout != ModuleLayout.Flat && open.TablesOf(m) is not null))
+            foreach (ClrModule module in ReadyToRunIn(open))
             {
                 ulong image = module.ImageBase, table = image + Number(program, Overwriting.PartsOf(program, image).Single(p => p.Part == "functions").At + 4);
-                var used = new List<uint>();                // from the last one to the first
-                for (ulong at = image + module.Size - 1; ;)
-                {
-                    JitCode code = default;
-                    open.Session.Reader.Trial(() => dac.TryGetCode(at, out code) && false);
-                    if (code.Start < image || code.Start > at || !code.IsPrecompiled)
-                        break;
-                    used.Add((uint)(code.Start - image));
-                    at = code.Start - 1;
-                }
+                List<uint> used = UsedIn(open, dac, module);
                 if (used.Count == 0)
                     continue;
                 string[] before = Enumerable.Range(0, 300).Select(i => Number(program, table + (uint)i * entry)).TakeWhile(begin => begin < used[^1])
