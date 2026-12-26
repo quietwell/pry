@@ -18,8 +18,8 @@ namespace Pry.ClrHost.Ops;
 /// </summary>
 internal sealed class JitRead : IOp
 {
-    private const int MaxPacked = 9 << 20;
-    private const long MaxBytes = 64 << 20;
+    public const int MaxPacked = 9 << 20;
+    public const long MaxBytes = 64 << 20;
     private const uint Neighbour = 0x1000;
 
     public string Name => "jit_read";
