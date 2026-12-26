@@ -43,6 +43,7 @@ class Seen:
     hidden: int | None = 0            # heap_stat: types below min_count; None: not told
     lacks: str = ""                   # what an incomplete answer may lack, if not the usual
     about: dict[str, Any] = field(default_factory=dict)      # goes into ``data`` beside the rows
+    modules: frozenset[str] = frozenset()      # jit_*: the names of all, with a row or not
     # Of a list that is too long to be fetched whole: ``rows`` are those from ``first`` on, of so many.
     total: int | None = None
     first: int = 0

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import csv
+import gc
 import hashlib
 import io
 import json
@@ -16,6 +17,7 @@ import random
 import re
 import struct
 import time
+import weakref
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -434,6 +436,8 @@ async def test_the_store_is_bounded_and_removes_only_its_own_files(rig, monkeypa
     for number in range(5):
         taken.append(await rig.take(method("Run", 0x10000 + number * 0x1000)))
         # the time of the file says nothing: some disks have steps of two seconds
+        # and that inside moves in steps, too: these are taken faster than any real ones
+        say(rig.snapshots / f"{taken[-1]}.jit", time=1_700_000_000 + number)
         os.utime(rig.snapshots / f"{taken[-1]}.jit", (2 * 10**9 - number,) * 2)
     there = {path.name for path in rig.snapshots.iterdir()}
     assert there == {*foreign, *(f"{name}.jit" for name in taken[2:])}
@@ -530,6 +534,57 @@ async def test_a_method_without_code_may_have_run(rig):
     rig.map, rig.stop = code_map(complete=False), "timeout"
     body = await rig.ok("jit_snapshot", pid=7, filter="Secret.Twice")
     assert body["coverage"]["status"] == "unknown" and "inlined" not in str(body)
+
+
+async def test_a_module_that_the_filter_does_not_find(rig):
+    """The filter compares names of files. "Nothing was compiled" would be wrong for an
+    assembly that is called otherwise."""
+    before = await rig.take(method("Run", 0x10000), modules=(APP, LIB))
+    rig.map = code_map(method("Run", 0x10000), method("New", 0x20000, token=0x06000002))
+
+    async def said(wanted: Any) -> list[bool]:
+        bodies = [await rig.ok("jit_snapshot", pid=7, filter=wanted),
+                  await rig.ok("jit_diff", pid=7, before=before, filter=wanted)]
+        return ["in its file name" in str(body.get("warnings")) for body in bodies]
+
+    for name in ("My.Assembly", "nix"):
+        assert await said({"module": name}) == [True, True]
+        assert await said({"module": name, "method": "Run"}) == [True, True]
+        body = await rig.call("export_symbols", pid=7, filter={"module": name})
+        assert body["error"]["kind"] == "not_found" and "in its file name" in body["error"]["hint"]
+    # of the last one nothing has run, which is an answer
+    for wanted in ("", "nix", {"module": "app"}, {"module": "APP.dll", "method": "Else"},
+                   {"module": "lib.dll"}):
+        assert await said(wanted) == [False, False]
+
+
+@pytest.mark.parametrize("action", ["jit_snapshot", "jit_diff"])
+async def test_a_kept_look_does_not_keep_the_snapshots(rig, monkeypatch, action):
+    """One with all NGEN images takes more than 100 MB, and a look is kept for minutes."""
+    made: list[weakref.ref] = []
+    prepare = _jit.Snapshot.__post_init__
+
+    def noting(self) -> None:
+        made.append(weakref.ref(self))
+        prepare(self)
+
+    monkeypatch.setattr(_jit.Snapshot, "__post_init__", noting)
+    before = await rig.take(method("Run", 0x10000))
+    rig.map = code_map(*(method(f"M{n}", 0x20000 + n * 0x100, token=0x06000010 + n)
+                         for n in range(5)))
+    args = {"before": before} if action == "jit_diff" else {}
+    first = await rig.ok(action, pid=7, limit=2, **args)
+    until = time.monotonic() + 5       # the thread that made one may hold it a moment longer
+    while alive := sum(one() is not None for one in made):
+        assert time.monotonic() < until, f"{alive} of {len(made)} are kept"
+        await asyncio.sleep(0.01)
+        gc.collect()
+    assert made
+    # and all the same the next page is of this look
+    rig.map = code_map(method("Other", 0x90000))
+    rest = await rig.ok(action, pid=7, limit=9, cursor=first["summary"]["next_cursor"], **args)
+    assert "look_age_s" in rest["data"]
+    assert {row["method"] for row in items(first) + items(rest)} >= {f"M{n}" for n in range(5)}
 
 
 async def test_which_one_is_the_later_one(rig):

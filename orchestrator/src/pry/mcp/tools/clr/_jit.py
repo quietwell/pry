@@ -25,6 +25,7 @@ import zlib
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -164,6 +165,10 @@ class Snapshot:
     def is_complete(self) -> bool:
         """Whether every module is there, and every piece of code with its method."""
         return bool(self.about["complete"])
+
+    @property
+    def module_names(self) -> frozenset[str]:
+        return frozenset(str(row["name"]) for row in self.modules.values() if row.get("name"))
 
     def current(self, index: int) -> Body | None:
         """The code that calls go to; None if that is not known."""
@@ -515,16 +520,29 @@ class _LeftOut(str):
 
 
 async def _answer(look: Look, seen: Seen, page: Page, *, default_limit: int = 64) -> str:
-    """With a word of warning when the filter names a method that has no row: that reads
-    like "it never ran"."""
+    """With a word of warning when the filter names a method or module that has no row: that
+    reads like "it never ran"."""
     env = await look.envelope(seen, page, default_limit=default_limit)
-    if not env["summary"]["item_total"] and env["coverage"]["status"] != "unknown" \
-            and _names_code(page.filter):
+    if env["summary"]["item_total"] or env["coverage"]["status"] == "unknown":
+        return _j(env)
+    if other := _no_such_module(seen.modules, page.filter):
+        env["warnings"] = [*env.get("warnings", ()), other]
+    elif _names_code(page.filter):
         env["warnings"] = [*env.get("warnings", ()), (
             "no change matches the filter. The method may have had its code before: jit_snapshot "
             "shows that. Also, " if look.action == "jit_diff" else
             "no compiled method matches the filter, but ") + _INLINED]
     return _j(env)
+
+
+def _no_such_module(modules: Iterable[str], wanted: Any) -> str:
+    """What to say when this filter= names a module, and none is called so."""
+    if not isinstance(wanted, dict) or not wanted.get("module") or _filter_rows(
+            [{"module": name} for name in modules], {"module": wanted["module"]}):
+        return ""
+    return (f"no module has {quoted(wanted['module'])} in its file name, which is all that this "
+            "filter compares: an assembly can have another name than its file. "
+            "clr_manage(action='modules') shows both, name and assembly_name")
 
 
 def _names_code(wanted: Any) -> bool:
@@ -566,7 +584,19 @@ async def _jit_snapshot(look: Look, runtime: int, parts: list[str]) -> Seen:
                 lacks="a method that is not listed may be compiled"
                 + (", and comes as maybe_new in a jit_diff with this one as before=: take "
                    "another snapshot before you trigger an action" if look.is_live else ""),
-                reload=(lambda: store.load(look.action, taken.id).rows()) if taken.id else None)
+                modules=taken.module_names,
+                reload=partial(_rows_of, store, look.action, taken.id) if taken.id else None)
+
+
+# What gets the rows of a kept look again is a function of its own: one within a verb would keep
+# the whole snapshots alive, of which a large one takes more than 100 MB.
+
+def _rows_of(store: _Store, action: str, name: str) -> list[dict[str, Any]]:
+    return store.load(action, name).rows()
+
+
+def _changes_of(store: _Store, action: str, before: str, after: str) -> list[dict[str, Any]]:
+    return _Diff(store.load(action, before), store.load(action, after)).rows
 
 
 # --------------------------------------------------------------------- comparing ----
@@ -639,12 +669,10 @@ async def _jit_diff(look: Look, runtime: int, before: str, after: str) -> Seen:
     totals = {"before": old.id, "after": new.id or None, "seconds": seconds,
               **{change: diff.counts[change] for change in _CHANGES}, "same": diff.same}
 
-    def reload() -> list[dict[str, Any]]:
-        return _Diff(store.load(look.action, old.id), store.load(look.action, new.id)).rows
-
     # that nothing has changed is an answer, too, once something was compared
     return Seen(diff.rows, new.about["runtime"], totals=totals, source=new.about["source"],
-                learned=bool(diff.rows or diff.same), reload=reload if new.id else None,
+                learned=bool(diff.rows or diff.same), modules=old.module_names | new.module_names,
+                reload=partial(_changes_of, store, look.action, old.id, new.id) if new.id else None,
                 lacks="methods may be missing, and maybe_* rows are not proven"
                 if look.limits.keys() - {"not_compared"} else "a change may be missing")
 
@@ -919,7 +947,8 @@ async def _export_symbols(look: Look, wanted: Any, runtime: int, parts: list[str
                       "choose with filter=, e.g. filter={'module': 'app.dll'}")
     if not chosen and not look.limits:
         raise Refused(look.action, "not_found", "no compiled method matches the filter",
-                      "clr_manage(action='jit_snapshot', filter=...) shows what there is"
+                      _no_such_module(taken.module_names, wanted)
+                      or "clr_manage(action='jit_snapshot', filter=...) shows what there is"
                       + (f"; {_INLINED}" if _names_code(wanted) else ""))
     code = await _read_code(look, found, chosen)
     for limit in _OF_NAMES - known.keys():     # what could not be read since is told by the count
