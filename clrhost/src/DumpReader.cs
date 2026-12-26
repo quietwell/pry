@@ -11,8 +11,10 @@ namespace Pry.ClrHost;
 /// A process dump, read through ClrMD's own reader. This one adds the account of what the dump lacks, and
 /// takes the folders off the module names, which would lead ClrMD to files on this PC.
 /// </summary>
-internal sealed class DumpReader(IDataReader dump) : TargetReader
+internal sealed class DumpReader(IDataReader dump) : TargetReader, IWastesMemory
 {
+    public WastedMemory Wasted { get; } = new();
+
     public override string DisplayName => dump.DisplayName;
 
     public override Architecture Architecture => dump.Architecture;
@@ -30,5 +32,11 @@ internal sealed class DumpReader(IDataReader dump) : TargetReader
     protected override bool TryGetContext(uint threadId, Span<byte> context) =>
         dump.GetThreadContext(threadId, 0, context);
 
-    protected override int ReadPrefix(ulong address, Span<byte> buffer) => dump.Read(address, buffer);
+    protected override int ReadPrefix(ulong address, Span<byte> buffer)
+    {
+        int got = dump.Read(address, buffer);
+        if (!Wasted.Allows(buffer.Length, got))
+            Stop = StopReason.HelperMemory;
+        return got;
+    }
 }

@@ -174,7 +174,7 @@ internal sealed class ObjectsStill : IOp
         ObjectsSeen? seen = ObjectsSeen.Find(s, Args.Text(args, "token"));
         bool isCalm = false, hasMoved = true;
         IReadOnlyCollection<int> changed = [-1];
-        s.Attempt(() =>
+        ObjectsLook.Attempt(s, () =>
         {
             ClrHeap heap = s.Runtime(args).Heap;
             isCalm = heap.CanWalkHeap;          // false while a garbage collection is moving objects

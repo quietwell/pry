@@ -27,6 +27,9 @@ internal enum StopReason : byte
     Timeout,
     Channel,
     Cancelled,
+
+    /// <summary>Not from the other side: see <see cref="WastedMemory"/>.</summary>
+    HelperMemory,
 }
 
 /// <summary>The other side broke the protocol; the connection is of no more use.</summary>

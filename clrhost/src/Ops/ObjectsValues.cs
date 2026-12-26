@@ -28,6 +28,15 @@ internal sealed class Found
     /// <summary>Why there is no value, or what else has to be known about it.</summary>
     public string? Note { get; set; }
 
+    /// <summary>A text as it is, when it has halves of pairs, which <see cref="Value"/> cannot have.</summary>
+    public string? Raw { get; init; }
+
+    /// <summary>Whether another value of the same type can be null, although this is no reference.</summary>
+    public bool MayBeNull { get; set; }
+
+    /// <summary>The type of an enum's value.</summary>
+    public ClrType? EnumType { get; init; }
+
     /// <summary>The object; 0 for what is no object of its own.</summary>
     public ulong Address { get; init; }
 
@@ -59,7 +68,7 @@ internal sealed class Found
             row.Text("declared", Declared);
         row.Set("kind", Kind);
         if (!HasParts)
-            row.Set("value", Value);
+            row.Set("value", Real.Of(Value));
         if (Address != 0)
             row.Address("address", Address);
         foreach ((string key, object? value) in More)
@@ -149,7 +158,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
     public Found ReadObject(ulong address, ClrType type)
     {
         _failures = look.Reader.Failures;
-        string? name = look.Session.NameOf(type);
+        string? name = look.NameOf(type);
         if (type.IsString)
             return ReadText(address, name);
         if (type.IsArray)
@@ -161,7 +170,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
             Found boxed = new()
             {
                 Kind = inside.Kind, Type = inside.Type, Value = inside.Value, Note = inside.Note, Data = inside.Data, Shape = inside.Shape,
-                Address = address, ObjectType = type,
+                Address = address, ObjectType = type, EnumType = inside.EnumType,
             };
             boxed.More.AddRange(inside.More);
             return boxed.With("boxed", true);
@@ -169,8 +178,12 @@ internal sealed class ObjectsValues(ObjectsLook look)
         if (IsDelegate(type))
             return ReadDelegate(address, type, name);
         var found = new Found { Kind = Found.Object, Type = name, Address = address, ObjectType = type };
-        if (CountOf(address, type) is int count)
-            found.With("count", count);
+        if (CountOf(address, type) is (int count, bool canBe))
+        {
+            found.With(canBe ? "count" : "claimed_count", count);
+            if (!canBe)
+                found.Note = $"its own fields say that it has {count} items, which cannot be: it has no room for them. Something has overwritten it, or it was just being changed";
+        }
         return found;
     }
 
@@ -216,32 +229,44 @@ internal sealed class ObjectsValues(ObjectsLook look)
         if (!ReadLength(address, out int length))
             return Fail(name, "the length of the text could not be read");
         int from = Math.Min(look.FirstChar, length), wanted = Math.Min(look.MaxChars, length - from);
-        byte[] bytes = new byte[wanted * 2];
-        ulong start = address + look.PointerSize + 4;
-        int got = wanted == 0 ? 0 : look.Reader.Read(start + (uint)from * 2, bytes) / 2;
-        _seen.Add(start + (uint)from * 2, bytes.AsSpan(0, got * 2), isNumber: false);
-        if (got == 0 && wanted != 0)
+        // One more on each side tells whether a cut would go through a pair.
+        int first = wanted == 0 ? from : Math.Max(0, from - 1), before = from - first, most = wanted == 0 ? 0 : Math.Min(before + wanted + 1, length - first);
+        byte[] bytes = new byte[most * 2];
+        ulong start = address + look.PointerSize + 4 + (uint)first * 2;
+        int got = most == 0 ? 0 : look.Reader.Read(start, bytes) / 2;
+        _seen.Add(start, bytes.AsSpan(0, got * 2), isNumber: false);
+        if (got <= before && wanted != 0)
             return Fail(name, "the text could not be read").With("length", length);
 
-        string text = Encoding.Unicode.GetString(bytes, 0, got * 2);
-        ReadOnlySpan<char> raw = MemoryMarshal.Cast<byte, char>(bytes.AsSpan(0, got * 2));
+        ReadOnlySpan<char> all = MemoryMarshal.Cast<byte, char>(bytes.AsSpan(0, got * 2));
+        int begin = before, end = Math.Min(begin + wanted, got);
+        bool isWhole = got == most;
+        if (IsInsidePair(all, begin))
+            begin--;                    // whoever goes on with from_char + max_chars has not seen the first half
+        if (IsInsidePair(all, end))
+            end += end - begin > 1 ? -1 : 1;
+        (from, got) = (first + begin, end - begin);
+        ReadOnlySpan<char> raw = all[begin..end];
+        string text = Encoding.Unicode.GetString(MemoryMarshal.AsBytes(raw));
         bool isCut = from + got < length;
-        int broken = CountBroken(raw, from != 0, isCut);
-        var found = new Found { Kind = Found.Text, Type = name, Value = text, Address = address };
+        int broken = CountBroken(raw);
+        var found = new Found { Kind = Found.Text, Type = name, Value = text, Address = address, Raw = broken != 0 ? new string(raw) : null };
         found.With("length", length);
         if (from != 0)
             found.With("from_char", from);
         if (isCut)
             found.With("truncated", true);
-        if (got < wanted)
+        if (!isWhole)
             found.Note = "the rest of the text could not be read";
         else if (broken != 0)
             found.Note = $"{broken} character(s) are halves of a pair and shown as U+FFFD";
         return found;
     }
 
-    /// <summary>Characters that are no text by themselves, but for those that were only cut from their other half here.</summary>
-    private static int CountBroken(ReadOnlySpan<char> text, bool startsLate, bool endsEarly)
+    private static bool IsInsidePair(ReadOnlySpan<char> text, int at) => at > 0 && at < text.Length && char.IsSurrogatePair(text[at - 1], text[at]);
+
+    /// <summary>Characters that are no text by themselves.</summary>
+    private static int CountBroken(ReadOnlySpan<char> text)
     {
         int broken = 0;
         for (int i = 0; i < text.Length; i++)
@@ -250,7 +275,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
                 continue;
             if (i + 1 < text.Length && char.IsSurrogatePair(text[i], text[i + 1]))
                 i++;
-            else if (!(startsLate && i == 0) && !(endsEarly && i + 1 == text.Length))
+            else
                 broken++;
         }
         return broken;
@@ -361,6 +386,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
         if (Field(address, shape, "value") is not Found found)
             return Fail(shape.Name, "the value could not be read");
         found.Type = shape.Name;
+        found.MayBeNull = true;
         return found;
     }
 
@@ -375,7 +401,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
         if (!_seen.Read(address, bytes, isNumber: true))
             return Fail(shape.Name, "its memory could not be read");
         Found number = Primitive(new Shape(ShapeKind.Primitive, null, inner!.ElementType, null, []), bytes);
-        return new Found { Kind = "enum", Type = shape.Name, Value = number.Value }.With("label", LabelOf(type, bytes));
+        return new Found { Kind = "enum", Type = shape.Name, Value = number.Value, EnumType = type }.With("label", LabelOf(type, bytes));
     }
 
     /// <summary>The name of an enum's value as .NET writes it; null when it has none.</summary>
@@ -411,7 +437,8 @@ internal sealed class ObjectsValues(ObjectsLook look)
     private string? NoteOf(Shape shape)
     {
         ClrType type = shape.Type!;
-        return (shape.Name?.EndsWith("e__FixedBuffer", StringComparison.Ordinal) == true
+        // The compiler of .NET Framework puts a number behind that name.
+        return (shape.Name?.TrimEnd("0123456789").EndsWith(">e__FixedBuffer", StringComparison.Ordinal) == true
                 || look.MetadataOf(type.Module)?.HasAttribute(type.MetadataToken, "InlineArrayAttribute") == true)
             ? "it holds a row of items, and the only field is the first of them" : null;
     }
@@ -515,7 +542,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
                 _parts++;
                 Row row = Name(new Row(), field);
                 if (found.ObjectType is not null && field.ContainingType.MethodTable != found.ObjectType.MethodTable && found.Kind == Found.Object)
-                    row.Text("declared_by", look.Session.NameOf(field.ContainingType));
+                    row.Text("declared_by", look.NameOf(field.ContainingType));
                 parts.Add(Expand(read(), false, depth + 1).Into(row));
             }
             found.With("fields", parts);
@@ -584,8 +611,8 @@ internal sealed class ObjectsValues(ObjectsLook look)
 
     private Found ReadArray(ulong address, ClrType type, string? name)
     {
-        // ClrMD finds out what the items are only when it gets an array of the type.
-        if (type.ComponentType is null && look.Heap.GetObjectType(address) is ClrType known && known.MethodTable == type.MethodTable)
+        // ClrMD finds out what the items are only when it gets an array of the type. For pointers it never does.
+        if (type.ComponentType is null && PointerItem(name) is null && look.Heap.GetObjectType(address) is ClrType known && known.MethodTable == type.MethodTable)
             type = known;
         if (!ReadLength(address, out int length))
             return Fail(name, "the length of the array could not be read");
@@ -646,21 +673,45 @@ internal sealed class ObjectsValues(ObjectsLook look)
 
     public Shape ItemShape(ClrType array)
     {
-        // A pointer has no type of its own that ClrMD could give, only a name.
-        if (array.ComponentType is null && look.Session.NameOf(array) is string name && name.LastIndexOf('[') is > 0 and int end && name[end - 1] == '*')
-            return new Shape(ShapeKind.Pointer, name[..end], ClrElementType.Pointer, null, []);
-        return look.ShapeOf(array.ComponentType);
+        // A pointer has no type of its own that ClrMD could give, and for void*[] of .NET Framework it gives System.String.
+        return PointerItem(look.NameOf(array)) is string pointer ? new Shape(ShapeKind.Pointer, pointer, ClrElementType.Pointer, null, [])
+            : look.ShapeOf(array.ComponentType);
     }
 
-    /// <summary>How many items a list or dictionary of .NET holds; null for any other object, or when it cannot be read.</summary>
-    private int? CountOf(ulong address, ClrType type)
+    /// <summary>The name of the items of an array of pointers; null for all others.</summary>
+    private static string? PointerItem(string? array) =>
+        array is not null && array.LastIndexOf('[') is > 1 and int end && array[end - 1] == '*' && array[end - 2] != '\\' ? array[..end] : null;
+
+    /// <summary>
+    /// How many items a list or dictionary of .NET holds by its own account, and whether that can be; null for any
+    /// other object, or when it cannot be read.
+    /// </summary>
+    private (int Count, bool CanBe)? CountOf(ulong address, ClrType type)
     {
         for (ClrType? level = type; level is not null; level = level.BaseType)
         {
             if (look.IsCore(level, "System.Collections.Generic.List") || look.IsCore(level, "System.Collections.ArrayList"))
-                return Field(address, level, "_size")?.Value as int?;
+                return Field(address, level, "_size")?.Value is int size && RoomOf(address, level, "_items") is int room ? (size, size >= 0 && size <= room) : null;
             if (look.IsCore(level, "System.Collections.Generic.Dictionary"))
-                return Field(address, level, "_count", "count")?.Value is int all && Field(address, level, "_freeCount", "freeCount")?.Value is int free ? all - free : null;
+            {
+                return Field(address, level, "_count", "count")?.Value is int all && Field(address, level, "_freeCount", "freeCount")?.Value is int free
+                    && RoomOf(address, level, "_entries", "entries") is int places
+                    ? (unchecked(all - free), all >= 0 && all <= places && free >= 0 && free <= all) : null;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>The length of the array in a field; 0 when there is none, and null when that cannot be read.</summary>
+    private int? RoomOf(ulong address, ClrType type, params ReadOnlySpan<string> names)
+    {
+        foreach (string name in names)
+        {
+            if (type.Fields.FirstOrDefault(f => f.Name == name) is not ClrInstanceField field)
+                continue;
+            if (!_seen.ReadPointer(address + look.PointerSize + (uint)field.Offset, out ulong array))
+                return null;
+            return array == 0 ? 0 : ReadLength(array, out int length) ? length : null;
         }
         return null;
     }
@@ -719,7 +770,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
         {
             if (!_seen.ReadPointer(target, out ulong methodTable) || look.TypeOf(methodTable) is not ClrType on)
                 return null;
-            row.Text("target_type", look.Session.NameOf(on)).Address("target", target);
+            row.Text("target_type", look.NameOf(on)).Address("target", target);
         }
         return row;
     }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text.Json;
@@ -26,6 +27,7 @@ internal sealed class ObjectsLook
     private const int UsualChars = 1024, MostChars = 1 << 16;
 
     private readonly Dictionary<ulong, ObjectsMetadata?> _metadata = new();
+    private readonly Dictionary<ulong, ulong> _missing = new();     // by module: an address of its metadata that cannot be read
     private readonly Dictionary<ulong, ClrType?> _types = new();
     private readonly Dictionary<ClrType, bool> _isWhole = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(ulong, int), Shape> _shapes = new();
@@ -95,8 +97,29 @@ internal sealed class ObjectsLook
         if (module is null)
             return null;
         if (!_metadata.TryGetValue(module.Address, out ObjectsMetadata? found))
-            _metadata[module.Address] = found = ObjectsMetadata.Read(Session, module);
+        {
+            _metadata[module.Address] = found = ObjectsMetadata.Read(Session, module, out ulong missing);
+            if (missing != 0)
+                _missing[module.Address] = missing;
+        }
         return found;
+    }
+
+    /// <summary>The name of a type; null when it has none, or when it could not be read, which is counted then.</summary>
+    /// <remarks>
+    /// Where a part of a module's metadata is missing, the debugging DLL of .NET Framework has a name for none of its
+    /// types, and every question costs as much memory as all of the metadata: see <see cref="WastedMemory"/>. So it is
+    /// asked once for each module, and after that only the missing page is.
+    /// </remarks>
+    public string? NameOf(ClrType type)
+    {
+        if (IsFramework && type.Module is ClrModule module && _missing.TryGetValue(module.Address, out ulong missing) && !Reader.Read(missing, out byte _))
+            return null;
+        long failures = Reader.Failures;
+        string? name = Session.NameOf(type);
+        if (name is null && IsFramework && !Session.IsStopped && Reader.Failures != failures)
+            MetadataOf(type.Module);    // finds out whether that is the reason
+        return name;
     }
 
     /// <summary>Whether a type is the one of this name in .NET itself; a program can have its own System.DateTime.</summary>
@@ -129,10 +152,34 @@ internal sealed class ObjectsLook
         return isWhole ? type : null;
     }
 
+    /// <summary>
+    /// Does all of an answer about objects. The memory of the target can hold anything, and neither ClrMD nor this
+    /// program foresees all of it. What then ends in an error is told as damage, and what was found before stays.
+    /// </summary>
+    public static void Attempt(Session session, Action step)
+    {
+        try
+        {
+            session.Attempt(step);
+        }
+        catch (Exception e) when (e is not (OpException or InvalidDataException or ClrDiagnosticsException or OutOfMemoryException))
+        {
+            Log.Write("given up, as if the target were damaged", e);
+            session.Reader.Miss(Gap.Inconsistent);
+        }
+    }
+
     private bool IsWholeNow(ClrType type)
     {
+        // ClrMD itself fails when it takes a type apart whose base is damaged.
+        bool isWhole = false;
+        return Session.AttemptOne(() => isWhole = LooksWhole(type)) && isWhole;
+    }
+
+    private bool LooksWhole(ClrType type)
+    {
         long failures = Reader.Failures;
-        if (Session.NameOf(type) is null)
+        if (NameOf(type) is null)
             return false;                   // counted already, or gone with its assembly: then nothing else is there, too
         bool isKnown = true;
         ClrType last = type;
@@ -143,7 +190,7 @@ internal sealed class ObjectsLook
         }
         // A base that could not be read when ClrMD made the type is simply not there: no failure from now on tells of
         // it. Without its base an enum passes for a class.
-        isKnown = isKnown && (last.MethodTable == Heap.ObjectType.MethodTable || type.TypeAttributes.HasFlag(TypeAttributes.Interface) || type.IsPointer
+        isKnown = isKnown && (last.MethodTable == Heap.ObjectType.MethodTable || type.IsFree || type.TypeAttributes.HasFlag(TypeAttributes.Interface) || type.IsPointer
                               || type.ElementType is ClrElementType.Pointer or ClrElementType.FunctionPointer);
         _ = (type.IsValueType, type.IsEnum, type.IsArray, type.IsString, type.IsPrimitive, type.Fields.Length);
         return isKnown && IsWholeSince(failures);
@@ -183,7 +230,7 @@ internal sealed class ObjectsLook
             return Resolve(field, arguments);
         if (_shapes.TryGetValue((owner.MethodTable, field.Token), out Shape? known))
             return known;
-        return _shapes[(owner.MethodTable, field.Token)] = Resolve(field, ObjectsNames.ArgumentsOf(Session.NameOf(owner)));
+        return _shapes[(owner.MethodTable, field.Token)] = Resolve(field, ObjectsNames.ArgumentsOf(NameOf(owner)));
     }
 
     private Shape Resolve(ClrField field, string[] arguments)
@@ -226,9 +273,10 @@ internal sealed class ObjectsLook
     /// <summary>What a type is, by its name and the metadata of the module that has it.</summary>
     public ShapeKind KindOf(string name)
     {
-        if (name == ObjectsNames.Canon || name.EndsWith(']'))
+        bool isOwn = name.Length > 1 && name[^2] == '\\';      // the last character belongs to the name of the type
+        if (name == ObjectsNames.Canon || (name.EndsWith(']') && !isOwn))
             return ShapeKind.Reference;
-        if (name.EndsWith('*') || name.EndsWith('&'))
+        if ((name.EndsWith('*') || name.EndsWith('&')) && !isOwn)
             return ShapeKind.Pointer;
         if (_kinds.TryGetValue(name, out ShapeKind known))
             return known;
@@ -276,12 +324,15 @@ internal sealed class ObjectsLook
     /// <summary>For the contents of a boxed value or the items of an array: the runtime knows these types exactly.</summary>
     public Shape ShapeOf(ClrType? type)
     {
-        string? name = type is null ? null : Session.NameOf(type);
+        string? name = type is null ? null : NameOf(type);
         if (type is null || name is null)
             return Unknown(null, "its type could not be read");
         if (Whole(type) is null)            // even whether it is a struct cannot be told then
             return Unknown(name, "what is known of its type could not be read");
         string[] arguments = ObjectsNames.ArgumentsOf(name);
+        // These two are classes: what is declared as one of them is a reference to a boxed value.
+        if (IsCore(type, "System.Enum") || IsCore(type, "System.ValueType"))
+            return new Shape(ShapeKind.Reference, name, ClrElementType.Class, null, arguments);
         if (type.IsEnum)
             return new Shape(ShapeKind.Struct, name, ClrElementType.Struct, type, arguments);
         if (type.IsPointer || type.ElementType is ClrElementType.Pointer or ClrElementType.FunctionPointer)
@@ -307,7 +358,8 @@ internal sealed class ObjectsLook
         return Session.WhyNameless(type) switch
         {
             "unloaded" => "its type is gone: the application domain of its assembly was unloaded, and only the object is left",
-            "dynamic" => "it is an object that .NET made for itself at run time, and its type has no name",
+            "dynamic" => "Microsoft's debugging DLL has no name for its type: so it is with objects that .NET makes for itself at run time, "
+                + "and with arrays of function pointers",
             _ => null,
         };
     }
@@ -372,7 +424,7 @@ internal sealed class ObjectsLook
         ulong next = (address + size + unit - 1) & ~(unit - 1);
         if (size > segment.End - address || !IsBorder(segment, next))
         {
-            why = $"it looks like {(Session.NameOf(type) is string name ? Text.Quote(name) : "an object")}, but no other object follows where that would end";
+            why = $"it looks like {(NameOf(type) is string name ? Text.Quote(name) : "an object")}, but no other object follows where that would end";
             return null;
         }
         return type;
@@ -381,7 +433,11 @@ internal sealed class ObjectsLook
     /// <summary>Whether an object can end here: another follows, or free room, or nothing any more.</summary>
     private bool IsBorder(ClrSegment segment, ulong at) => at >= segment.End
         || Heap.EnumerateAllocationContexts().Any(c => c.Start == at)
-        || (Reader.ReadPointer(at, out ulong methodTable) && TypeOf(methodTable) is not null);
+        || (Reader.ReadPointer(at, out ulong methodTable) && IsType(methodTable & ~(ulong)(PointerSize - 1)));
+
+    /// <summary>Whether there is a type at all, also one that has no name or whose base cannot be read.</summary>
+    private bool IsType(ulong methodTable) =>
+        Reader.CanExist(methodTable) && SegmentOf(methodTable) is null && Heap.GetTypeByMethodTable(methodTable) is not null;
 
     // ---------------------------------------------------------- the answer ----
 

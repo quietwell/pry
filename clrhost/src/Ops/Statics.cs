@@ -16,19 +16,16 @@ internal sealed class Statics : IOp
         string name = Args.Text(args, "type").Trim();
         if (name.Length is 0 or > 4096)
             throw new OpException("bad_arg", "'type' has to be the full name of a type", "like MyApp.Settings, or MyApp.Cache<System.Int32>");
-        string module = "";
-        if (name.IndexOfAny(['!', '<', '[']) is > 0 and int mark && name[mark] == '!')
-            (module, name) = (name[..mark], name[(mark + 1)..]);
         var rows = new RowList(s.Reader);
         object? refusal = null;
         string? token = null;
         bool calm = false;
-        s.Attempt(() =>
+        ObjectsLook.Attempt(s, () =>
         {
             var look = new ObjectsLook(s, args);
             try
             {
-                List(look, name, module, rows);
+                List(look, name, rows);
             }
             catch (ObjectsRefusal e)
             {
@@ -39,13 +36,13 @@ internal sealed class Statics : IOp
         return new { rows, refusal, calm, token };
     }
 
-    private static void List(ObjectsLook look, string name, string module, RowList rows)
+    private static void List(ObjectsLook look, string name, RowList rows)
     {
         var values = new ObjectsValues(look);
-        List<(ClrType Type, string Module)> types = new ObjectsWalk(look, values).TypesNamed(name, module);
+        List<ClrType> types = new ObjectsWalk(look, values).TypesNamed(name);
         var statics = new ObjectsStatics(look, values);
         bool hasDomains = look.Runtime.AppDomains.Length > 1;
-        foreach ((ClrType type, string from) in types)
+        foreach (ClrType type in types)
         {
             foreach (ClrField field in type.StaticFields.Concat<ClrField>(type.ThreadStaticFields))
             {
@@ -56,13 +53,7 @@ internal sealed class Statics : IOp
                     look.Seen.Row = rows.Count;
                     if (field is ClrThreadStaticField perThread)
                     {
-                        List<(ClrThread? Thread, ClrAppDomain? Domain, Found Value)> all = statics.Read(perThread);
-                        if (all.Count == 0)
-                        {
-                            all.Add((null, type.Module.AppDomain, new Found { Kind = Found.Uninitialized, Type = look.ShapeOf(field).Name,
-                                Note = "each thread has its own value, and none has used the type so far" }));
-                        }
-                        foreach ((ClrThread? thread, ClrAppDomain? domain, Found value) in all)
+                        foreach ((ClrThread? thread, ClrAppDomain? domain, Found value) in statics.Read(perThread))
                         {
                             look.Seen.Row = rows.Count;
                             Add(value, field, r => InDomain(r, domain).Set("managed_id", thread?.ManagedThreadId).Set("tid", thread?.OSThreadId));
@@ -86,7 +77,7 @@ internal sealed class Statics : IOp
             {
                 Row row = ObjectsValues.Name(new Row(), field);
                 if (types.Count > 1)
-                    row.Text("module", from);
+                    row.Text("module", RuntimeNames.Leaf(type.Module.Name ?? "")).Text("module_base", ObjectsTypes.BaseOf(type.Module));
                 more(row);
                 rows.Add(values.Expand(value).Into(row));
             }

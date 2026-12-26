@@ -7,7 +7,47 @@
 //   (empty) ends the program
 // With --sway the garbage collector moves Moving.Things all the time.
 //
-// C# 5, for the compiler inside Windows.
+// C# 5, for the compiler inside Windows; newer things only between #if NET. With PAYLOAD defined this is the
+// small assembly that the program has in it, and loads three times.
+#if PAYLOAD
+using System;
+
+namespace Pry.Zoo.Plug
+{
+    /// <summary>
+    /// No ordinary type here has a static number: on .NET Framework that would lead to the static fields of the
+    /// generic ones, too.
+    /// </summary>
+    public static class Plain
+    {
+        public static string Text;
+        public static string[] Many;
+        [ThreadStatic]
+        public static int Mine;
+        [ThreadStatic]
+        public static string MineText;
+
+        public static void Fill(string text, int number)
+        {
+            Text = text;
+            Many = new string[] { text + " a", text + " b" };
+            Mine = number;
+            MineText = text + " of the thread";
+            Variant<int>.Value = number + 1;
+            Variant<int>.Label = text;
+            Variant<string>.Value = text;
+            Variant<string>.Number = number + 2;
+        }
+    }
+
+    public static class Variant<T>
+    {
+        public static T Value;
+        public static string Label;
+        public static int Number;
+    }
+}
+#else
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -263,6 +303,15 @@ namespace Pry.Zoo
         public static string Text = Program.Touch();
     }
 
+    /// <summary>Nobody uses it, and it has no static constructor: what one sees of it are its true values.</summary>
+    public class NoConstructor
+    {
+        public static int Number;
+        public static string Text;
+        [ThreadStatic]
+        public static int Mine;
+    }
+
     /// <summary>The runtime knows it, because there is an array of it, but nothing has run its static constructor.</summary>
     public class LoadedOnly
     {
@@ -332,6 +381,248 @@ namespace Pry.Zoo
     public class Ints : List<int>
     {
         public string Extra = "a list of its own";
+    }
+
+    // ------------------------------------- what the name does not tell ----
+
+    public interface IAnimal { }
+
+    public class Animal : IAnimal { public int Legs = 4; }
+
+    public struct SmallAnimal : IAnimal { public int Size; }
+
+    public class Trio<A, B, C>
+    {
+        public A First;
+        public B Second;
+        public C Third;
+        public C Fourth;
+    }
+
+    public struct TrioS<A, B, C>
+    {
+        public A First;
+        public B Second;
+        public C Third;
+    }
+
+    public class Held<T>
+    {
+        public static T Shared;
+        public static int Count;
+        public T Value;
+    }
+
+    /// <summary>Values of types that say little about them: an interface, object, Enum; and pointers to what is no object.</summary>
+    public static unsafe class Vague
+    {
+        public static Dictionary<string, object> Any = new Dictionary<string, object> { { "text", "a text" }, { "number", 5 }, { "null", null }, { "pair", Kinds.MakePair(7) } };
+        public static Dictionary<string, IAnimal> Faces = new Dictionary<string, IAnimal> { { "a", new Animal() }, { "s", new SmallAnimal { Size = 6 } }, { "n", null } };
+        public static KeyValuePair<string, object> Entry = new KeyValuePair<string, object>("k", "v");
+        public static KeyValuePair<string, IAnimal>? Perhaps = new KeyValuePair<string, IAnimal>("p", null);
+        public static Tuple<object, int> Two = Tuple.Create<object, int>("t", 5);
+        public static List<IAnimal> Row = new List<IAnimal> { new Animal(), null };
+        public static Held<object> Object = new Held<object> { Value = "held" };
+        public static Held<ValueType> Struct = new Held<ValueType> { Value = 5 };
+        public static Held<Enum> Enum = new Held<Enum> { Value = Rights.Write };
+        public static Held<Delegate> Delegate = new Held<Delegate> { Value = new Func<string>(Program.Touch) };
+        public static Held<Array> Array = new Held<Array> { Value = new int[3] };
+        public static Held<int[,]> Grid = new Held<int[,]> { Value = new int[2, 2] };
+
+        // a type argument with a comma in it
+        public static Trio<int[,], long, int> Commas = new Trio<int[,], long, int> { First = new int[1, 1], Second = 42, Third = 7, Fourth = 9 };
+        public static Trio<int[,,], int, long> MoreCommas = new Trio<int[,,], int, long> { Second = 0, Third = 1L << 40, Fourth = 3 };
+        public static TrioS<int[,], short, int>[] CommaStructs = { new TrioS<int[,], short, int> { Second = 11, Third = 12 } };
+        public static Dictionary<int[,], int> CommaKeys = new Dictionary<int[,], int> { { new int[1, 1], 77 } };
+
+        public static Enum SomeEnum = Rights.Write;
+        public static Enum OtherEnum = Huge.High;
+        public static Enum NoEnum;
+        public static ValueType SomeStruct = Rights.Read;
+        public static int AfterEnums = 11;
+        [ThreadStatic]
+        public static Enum ThreadEnum;
+        [ThreadStatic]
+        public static int AfterThreadEnum;
+        public static Enum[] Enums = { Rights.Write, null, Tiny.Most };
+        public static List<Enum> EnumList = new List<Enum> { Rights.Read };
+        public static ValueType[] Structs = { 5, null, 2.5 };
+
+        public static int*[] Pointers = { (int*)0x10, null };
+        public static void*[] Voids;                // the second one points to a real object
+        public static int**[] Deep = { (int**)0x20 };
+        public static int*[,] PointerGrid = new int*[1, 2];
+        public static int* Pointer = (int*)0x30;
+
+        public static double MinusZero = -1.0 * 0.0;
+        public static double Whole = 9007199254740992.0;
+        public static double Large = 1e300;
+        public static float WholeF = 16777216f;
+        public static double[] Doubles = { 2.0, -0.0, 0.5 };
+
+#if NET
+        public static delegate*<int, int> Function = &Calls.Twice;
+        public static delegate*<int, void> NoFunction;
+        public static WithFunction InObject = new WithFunction();
+        [ThreadStatic]
+        public static delegate*<int, int> ThreadFunction;
+
+        /// <summary>Its type has no name for the debugging DLL of .NET 10.</summary>
+        public static class Nameless { public static delegate*<int, int>[] Functions = { &Calls.Twice, null }; public static int After = 13; }
+
+        public class WithFunction { public int Before = 1; public delegate*<int, int> Function = &Calls.Twice; public int After = 2; }
+#endif
+
+        public static void Fill()
+        {
+            // so large that it never moves
+            fixed (char* first = Kinds.Long)
+                Voids = new void*[] { null, (byte*)first - 4 - IntPtr.Size };     // the length and the type come before
+            ThreadEnum = Rights.Run;
+            AfterThreadEnum = 12;
+            Held<object>.Shared = "of object";
+            Held<object>.Count = 5;
+            Held<IAnimal>.Shared = new Animal();
+            Held<IAnimal>.Count = 6;
+            Held<int[,]>.Shared = new int[2, 2];
+            Held<int[,]>.Count = 7;
+            Held<Enum>.Shared = Rights.Run;
+            Held<Enum>.Count = 8;
+#if NET
+            ThreadFunction = &Calls.Twice;
+            Nameless.After = Nameless.Functions.Length + 11;
+#endif
+        }
+    }
+
+    // -------------------------------------------- static constructors ----
+
+    /// <summary>Its static constructor fails. .NET never lets the program use it, but the values are there.</summary>
+    public static class Throws
+    {
+        public static int Before = 7;
+        public static string Text;
+        public static Pair Both;
+        public static int Empty;
+        [ThreadStatic]
+        public static int Mine;
+
+        static Throws()
+        {
+            Text = "set before it threw";
+            Both = Kinds.MakePair(3);
+            Mine = 5;
+            throw new InvalidOperationException("the zoo's static constructor");
+        }
+
+        public static void Touch() { }
+    }
+
+    /// <summary>The same as a generic type, whose fields .NET Framework keeps elsewhere.</summary>
+    public static class Throws<T>
+    {
+        public static int Before = 8;
+        public static string Text;
+
+        static Throws()
+        {
+            Text = "set before it threw";
+            throw new InvalidOperationException("the zoo's static constructor");
+        }
+
+        public static void Touch() { }
+    }
+
+    /// <summary>Its static constructor waits as long as the program lives.</summary>
+    public static class Waits
+    {
+        public static int Before = 5;
+        public static string Text;
+        public static string After;
+
+        static Waits()
+        {
+            Text = "it runs";
+            Program.Reached.Set();
+            Thread.Sleep(Timeout.Infinite);
+            After = "never";
+        }
+
+        public static void Touch() { }
+    }
+
+    // ----------------------------------------------- lies and oddities ----
+
+    /// <summary>Collections whose fields say what cannot be.</summary>
+    public static class Liars
+    {
+        public static List<int> Below = Lie(new List<int> { 1, 2, 3 }, "_size", -5);
+        public static List<int> Above = Lie(new List<int> { 1, 2, 3 }, "_size", int.MaxValue);
+        public static ArrayList Old = Lie(new ArrayList { 1, 2 }, "_size", 100);
+        public static Dictionary<string, int> Fewer = Lie(MakeMap(), "count", -7);
+        public static Dictionary<string, int> Free = Lie(MakeMap(), "freeCount", 1000);
+        public static List<int> Honest = new List<int> { 1, 2, 3 };
+        public static List<int> Empty = new List<int>();
+
+        private static Dictionary<string, int> MakeMap() { return new Dictionary<string, int> { { "a", 1 }, { "b", 2 } }; }
+
+        private static T Lie<T>(T about, string field, int value)
+        {
+            const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+            (about.GetType().GetField(field, Hidden) ?? about.GetType().GetField("_" + field, Hidden)).SetValue(about, value);
+            return about;
+        }
+    }
+
+    /// <summary>One of each kind that where= can compare.</summary>
+    public class Sample
+    {
+        public char Letter;
+        public long Big;
+        public ulong UBig;
+        public decimal Money;
+        public Rights Rights;
+        public Below Below;
+        public string Text;
+        public IntPtr Pointer;
+        public DateTime When;
+        public DateTimeOffset There;
+        public TimeSpan Span;
+        public Guid Id;
+        public double Ratio;
+        public float RatioF;
+        public int? Maybe;
+        public object Any;
+        public bool Even;
+        public Pair Pair;
+        public Sample Next;
+
+        public static Sample[] All = Enumerable.Range(0, 30).Select(Make).ToArray();
+
+        private static Sample Make(int i)
+        {
+            Sample made = new Sample();
+            made.Letter = (char)('a' + i % 26);
+            made.Big = (1L << 53) + i;
+            made.UBig = ulong.MaxValue - (ulong)i;
+            made.Money = new decimal(i * 100 + 70) / 100m;
+            made.Rights = (Rights)(i % 8);
+            made.Below = i % 2 == 0 ? Below.Minus : Below.Zero;
+            made.Text = i % 5 == 0 ? "end\ud800" : i % 5 == 1 ? "end\ufffd" : "text " + i.ToString(CultureInfo.InvariantCulture);
+            made.Pointer = new IntPtr(i);
+            made.When = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddDays(i);
+            made.There = new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.FromHours(2)).AddDays(i);
+            made.Span = TimeSpan.FromSeconds(i);
+            made.Id = new Guid(i, 0, 0, new byte[8]);
+            made.Ratio = i == 3 ? double.NaN : i == 4 ? -0.0 : i / 10.0;
+            made.RatioF = i / 10f;
+            made.Maybe = i % 4 == 0 ? (int?)null : i;
+            made.Any = i % 3 == 0 ? (object)i : i % 3 == 1 ? "any" : (object)Kinds.MakePair(i);
+            made.Even = i % 2 == 0;
+            made.Pair = Kinds.MakePair(i);
+            made.Next = i % 2 == 0 ? null : made;
+            return made;
+        }
     }
 
     // ---------------------------------------------------- collections ----
@@ -587,6 +878,11 @@ namespace Pry.Zoo
         public static object Wide;                 // of a type with 1500 fields
         public static object Strange;              // of a type with impossible names
         public static LoadedOnly[] NotYet = new LoadedOnly[1];
+        public static NoConstructor[] NotAtAll = new NoConstructor[1];
+        public static readonly List<object> Marked = new List<object>();
+        private static readonly List<object> Plugs = new List<object>();
+        public static readonly ManualResetEvent Reached = new ManualResetEvent(false);
+        public static string Smileys = "x" + string.Concat(Enumerable.Repeat("\ud83d\ude00", 300).ToArray());
         private static readonly List<KeyValuePair<string, string>> values = new List<KeyValuePair<string, string>>();
         private static readonly object gate = new object();
 
@@ -685,10 +981,54 @@ namespace Pry.Zoo
             Emit();
             Domains.Value = "of the first domain";
             Domains.Number = 1;
+            Vague.Fill();
+            GC.KeepAlive(Sample.All);
+            GC.KeepAlive(Liars.Honest);
+            Fail(Throws.Touch);
+            Fail(Throws<int>.Touch);
+            Fail(Throws<string>.Touch);
+            Thread waiter = new Thread(Waits.Touch);
+            waiter.IsBackground = true;
+            waiter.Start();
+            Reached.WaitOne();
+            LoadPlugs();
 #if !NET
             AppDomain other = AppDomain.CreateDomain("Zoo Two");
             other.DoCallBack(Domains.FillOther);
 #endif
+        }
+
+        private static void Fail(Action touch)
+        {
+            try
+            {
+                touch();
+                throw new NotSupportedException("the static constructor did not fail");
+            }
+            catch (TypeInitializationException)
+            {
+            }
+        }
+
+        /// <summary>The same assembly three times; in .NET 10 the last one is in a context that can be unloaded.</summary>
+        private static void LoadPlugs()
+        {
+            using (Stream stream = typeof(Program).Assembly.GetManifestResourceStream("payload"))
+            {
+                byte[] bytes = new BinaryReader(stream).ReadBytes((int)stream.Length);
+                for (int i = 0; i < 3; i++)
+                {
+#if NET
+                    System.Runtime.Loader.AssemblyLoadContext context = new System.Runtime.Loader.AssemblyLoadContext("plug " + i, i == 2);
+                    Assembly plug = context.LoadFromStream(new MemoryStream(bytes));
+                    Plugs.Add(context);
+#else
+                    Assembly plug = Assembly.Load(bytes);
+#endif
+                    plug.GetType("Pry.Zoo.Plug.Plain", true).GetMethod("Fill").Invoke(null, new object[] { "plug " + i, 100 * (i + 1) });
+                    Plugs.Add(plug);
+                }
+            }
         }
 
         /// <summary>Types that no compiler makes.</summary>
@@ -720,6 +1060,18 @@ namespace Pry.Zoo
             odd.GetField("a.b").SetValue(Strange, 5);
             odd.GetField("with space[0]").SetValue(Strange, 6);
             odd.GetField("base").SetValue(Strange, 7);
+
+            foreach (string marks in new string[] { "Comma,Type", "nope.dll!Type", "Plus+Type", "Two::Colons" })
+            {
+                TypeBuilder builder = module.DefineType("Pry.Zoo." + marks, TypeAttributes.Public);
+                builder.DefineField("Number", typeof(int), FieldAttributes.Public);
+                builder.DefineField("Shared", typeof(string), FieldAttributes.Public | FieldAttributes.Static);
+                Type marked = builder.CreateType();
+                object one = Activator.CreateInstance(marked);
+                marked.GetField("Number").SetValue(one, marks.Length);
+                marked.GetField("Shared").SetValue(null, "of " + marks);
+                Marked.Add(one);
+            }
         }
 
         // ------------------------------------------------ what .NET says ----
@@ -809,3 +1161,4 @@ namespace Pry.Zoo
         }
     }
 }
+#endif

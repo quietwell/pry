@@ -27,6 +27,12 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
     /// <summary>Whether many objects are tried, for which a null on the way is no error, and nothing has to be told.</summary>
     public bool IsQuiet { get; init; }
 
+    /// <summary>
+    /// Whether the last path has gone to another object. Until then every object of the same type has the same fields;
+    /// after that it depends on what is there.
+    /// </summary>
+    public bool HasLeft { get; private set; }
+
     /// <summary>The objects on the way.</summary>
     public List<Row> Way { get; } = [];
 
@@ -61,12 +67,14 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
     private Found FollowSteps(Found found)
     {
         _classes = 0;
+        HasLeft = false;
         while (_step < _path.Steps.Count && _path.Steps[_step].Kind != StepKind.All)
         {
             if (IsQuiet && found.Kind == Found.Null)
                 return Nothing;
             Pass(found);
             Step step = _path.Steps[_step];
+            HasLeft |= found.Declared is not null;
             found = Take(found, step);
             _step++;
         }
@@ -120,11 +128,13 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
                 if (finder.FindGeneric(key, _path.Module) is [NamedType generic, ..])
                     throw NeedsArguments(finder, generic);
             }
+            if (_path.UnknownModule.Length != 0)
+                throw NoPlace(_path.UnknownModule);
             string[] similar = names < 2 ? [] : keys.Values.Skip(1).Take(names - 1).Append(keys.Values.First())
                 .OrderByDescending(k => k.Steps).SelectMany(k => finder.Similar(k.Key)).Distinct().Take(8).ToArray();
             throw new ObjectsRefusal("type_not_found", $"no type begins the path {Text.Quote(_path.UpTo(names))}"
                     + (_path.Module.Length != 0 ? $" in {Text.Quote(_path.Module)}" : ""),
-                    "a path begins with the full name of a type, namespace included, and then one of its static fields")
+                    ObjectsTypes.Advice(_path.UpTo(names), "", "a path begins with the full name of a type, namespace included, and then one of its static fields"))
                 .With("similar", similar);
         }
 
@@ -154,7 +164,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
         if (hits.Count == 0)
             throw Best(misses);
 
-        var found = new List<(string Where, Found Value, int Steps, ClrField Field, bool IsProperty)>();
+        var found = new List<(ClrModule Module, ClrAppDomain Domain, Found Value, int Steps, ClrField Field, bool IsProperty)>();
         foreach (var hit in hits)
         {
             _step = hit.Steps;
@@ -165,11 +175,10 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
             }
             if (IsLastAfterStart(hit.Steps))
                 WantLast?.Invoke();
-            string module = RuntimeNames.Leaf(hit.Type.Module.Name ?? "");
             foreach ((ClrAppDomain domain, Found value) in _statics.Read(field))
             {
-                if (_path.Module.Length == 0 || !IsDomain(_path.Module) || domain.Name == _path.Module)
-                    found.Add((look.Runtime.AppDomains.Length > 1 ? ObjectsLook.NameOf(domain) ?? module : module, value, hit.Steps, field, hit.IsProperty));
+                if (_path.Module.Length == 0 || !IsDomain(_path.Module) || ObjectsTypes.IsNamed(domain, _path.Module))
+                    found.Add((hit.Type.Module, domain, value, hit.Steps, field, hit.IsProperty));
             }
         }
         if (found.Count > 1 && found.Count(f => !f.Value.IsMissing) == 1 && look.IsWhole)
@@ -179,36 +188,62 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
             _step = found.Count == 0 ? 0 : found[0].Steps;
             throw Refuse("ambiguous_module", found.Count == 0 ? $"the field has no value in {Text.Quote(_path.Module)}"
                     : $"there are {found.Count} types of this name with values",
-                    "put the module or the application domain in front: name!Type.field")
-                .With("candidates", found.Select(f => Text.Cut(f.Where)).Distinct().Take(16).ToArray());
+                    "put one of data.candidates in front: name!Type.field. An address there is the base of a module, as modules shows it")
+                .With("candidates", PlacesOf(found.Select(f => (f.Module, f.Domain)).ToArray()));
         }
-        (_, Found start, int first, ClrField taken, bool auto) = found[0];
+        (_, _, Found start, int first, ClrField taken, bool auto) = found[0];
         _step = first;
         Note(taken, auto, steps[first].Name);
         _step = first + 1;
         return start;
     }
 
+    /// <summary>
+    /// What to put before a path so that it leads to one of these. The same file can be loaded several times, into
+    /// one domain or into several load contexts, and then only the address tells one from the other.
+    /// </summary>
+    private string[] PlacesOf((ClrModule Module, ClrAppDomain Domain)[] all)
+    {
+        Func<(ClrModule Module, ClrAppDomain Domain), string>[] ways =
+        [
+            p => look.Runtime.AppDomains.Length > 1 ? ObjectsLook.NameOf(p.Domain) ?? "" : RuntimeNames.Leaf(p.Module.Name ?? ""),
+            p => ObjectsTypes.BaseOf(p.Module),
+            p => $"{p.Domain.Name}#{p.Domain.Id}",
+        ];
+        foreach (var way in ways)
+        {
+            string[] places = all.Select(way).Distinct().ToArray();
+            if (places.Length == all.Length && !places.Contains(""))
+                return places.Select(Text.Cut).Take(16).ToArray();
+        }
+        return [];
+    }
+
+    public static ObjectsRefusal NoPlace(string name) =>
+        new("type_not_found", $"no module or application domain is called {Text.Quote(name)}", ObjectsTypes.Advice("", name, ""));
+
     /// <summary>The types that a name means, for all of their static fields.</summary>
-    public List<(ClrType Type, string Module)> TypesNamed(string name, string module)
+    public List<ClrType> TypesNamed(string written)
     {
         ObjectsTypes finder = look.Types;
+        (string module, string name, string unknown) = ObjectsTypes.Split(written, finder.IsPlace);
         string key = ObjectsNames.Key(name);
         List<NamedType> types = finder.Find(new HashSet<string> { ObjectsNames.OpenKey(key) }, module);
         if (types.Count == 0)
         {
             if (finder.FindGeneric(key, module) is [NamedType generic, ..])
                 throw NeedsArguments(finder, generic);
-            throw new ObjectsRefusal("type_not_found", $"there is no type {Text.Quote(name)}" + (module.Length != 0 ? $" in {Text.Quote(module)}" : ""),
-                "give the full name, namespace included; a nested type is Outer+Inner").With("similar", finder.Similar(key));
+            throw unknown.Length != 0 ? NoPlace(unknown)
+                : new ObjectsRefusal("type_not_found", $"there is no type {Text.Quote(name)}" + (module.Length != 0 ? $" in {Text.Quote(module)}" : ""),
+                    ObjectsTypes.Advice(name, "", "give the full name, namespace included; a nested type is Outer+Inner")).With("similar", finder.Similar(key));
         }
-        var found = new List<(ClrType, string)>();
+        var found = new List<ClrType>();
         var misses = new List<ObjectsRefusal>();
         foreach (NamedType type in types)
         {
             try
             {
-                found.AddRange(Close(finder, type, key).Select(t => (t, RuntimeNames.Leaf(type.Module.Name ?? ""))));
+                found.AddRange(Close(finder, type, key));
             }
             catch (ObjectsRefusal e)
             {
@@ -229,7 +264,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
 
     private bool IsLastAfterStart(int used) => used == _path.Steps.Count - 1;
 
-    private bool IsDomain(string name) => look.Runtime.AppDomains.Any(d => d.Name == name);
+    private bool IsDomain(string name) => look.Runtime.AppDomains.Any(d => ObjectsTypes.IsNamed(d, name));
 
     /// <summary>The type itself, or what the program has made of it with these arguments.</summary>
     private IEnumerable<ClrType> Close(ObjectsTypes finder, NamedType type, string key)
@@ -244,14 +279,14 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
         if (!key.Contains('<') || !type.IsGeneric && !type.Module.IsDynamic)
             return !type.IsGeneric ? [known] : throw NeedsArguments(finder, type);
         List<ClrType>? closed = finder.Closed(type);
-        ClrType[] exact = closed is null ? [] : ObjectsTypes.WithArguments(look.Session, closed, key).ToArray();
+        ClrType[] exact = closed is null ? [] : ObjectsTypes.WithArguments(look, closed, key).ToArray();
         return exact.Length != 0 ? exact : throw NeedsArguments(finder, type, closed, key);
     }
 
     private ObjectsRefusal NeedsArguments(ObjectsTypes finder, NamedType type, List<ClrType>? closed = null, string? key = null)
     {
         closed ??= finder.Closed(type);
-        string[] names = (closed ?? []).Select(look.Session.NameOf).OfType<string>()
+        string[] names = (closed ?? []).Select(look.NameOf).OfType<string>()
             .Where(n => !n.Contains("System.__Canon", StringComparison.Ordinal)).Select(Text.Cut).Take(32).ToArray();
         string name = Text.Quote(type.Name);
         return (key is null
@@ -265,7 +300,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
 
     private ObjectsRefusal NoStatic(ClrType type, string? name, NamedType named)
     {
-        string text = Text.Quote(look.Session.NameOf(type) ?? named.Name);
+        string text = Text.Quote(look.NameOf(type) ?? named.Name);
         string[] there = StaticNames(type);
         if (string.IsNullOrEmpty(name))
         {
@@ -282,7 +317,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
     /// <summary>What a name is, if it is something of a type other than a field.</summary>
     private string? Explain(ClrType type, string name)
     {
-        for (ClrType? level = type; level is not null; level = level.BaseType)
+        for (ClrType? level = type; level is not null && !level.IsArray; level = level.BaseType)
         {
             switch (look.MetadataOf(level.Module)?.OtherMember(level.MetadataToken, name))
             {
@@ -318,6 +353,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
         return step.Kind switch
         {
             StepKind.Name => Field(of, step.Name, classes),
+            StepKind.Quoted when of.Kind == Found.Array => throw Refuse("bad_arg", $"{Here} is an array, and its items are taken by a number, without quotes"),
             StepKind.Quoted => IsDictionary(of, out ClrType? map) ? Entry(of, map, step)
                 : of.Kind == Found.Object && !HasField(of, step.Name, orProperty: true) ? throw NoIndex(of, "is no Dictionary, the only thing that is looked up by a key here")
                 : Field(of, step.Name, classes),
@@ -356,6 +392,11 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
 
     private Found Field(Found of, string name, int classes)
     {
+        if (of.Kind == Found.Array)
+        {
+            throw Refuse("member_not_found", $"{Here} is an array, which has no fields: its `length` {of.More.First(m => m.Key == "length").Value} "
+                + "is in the row that the path has without this step");
+        }
         ClrType? type = of.Kind == Found.Struct ? of.Shape!.Type : of.HasParts ? of.ObjectType : null;
         if (type is null)
             throw Refuse("member_not_found", $"{Here} is {(of.Type is string value ? Text.Quote(value) : "a value")}, a value without fields: {Text.Quote(values.Preview(of))}");
@@ -376,7 +417,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
                 if (levels[hidden].Any(f => f.Name == name || ObjectsValues.PropertyOf(f.Name) == name))
                 {
                     string up = string.Concat(Enumerable.Repeat(".base", classes + hidden));
-                    Notes.Add($"{Text.Quote(name)} is that of {Text.Quote(look.Session.NameOf(named[0].ContainingType))}; a base class has another one: "
+                    Notes.Add($"{Text.Quote(name)} is that of {Text.Quote(look.NameOf(named[0].ContainingType))}; a base class has another one: "
                         + Text.Quote($"{TrimBase(_path.UpTo(_step))}{up}.{name}"));
                     break;
                 }
@@ -385,13 +426,17 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
                 ? values.Read(of.Data + (uint)named[0].Offset, look.ShapeOf(named[0], of.Shape!.Arguments))
                 : values.Read(named[0], of);
         }
-        if (name == "Text" && of.Kind == Found.Object && new ObjectsControls(look, values).TextOf(of) is Found text)
+        var controls = new ObjectsControls(look, values);
+        if (name == "Text" && of.Kind == Found.Object && controls.TextOf(of) is Found text)
         {
+            if (!IsQuiet && controls.OwnTextOf(of) is string redefined)
+                Notes.Add($"{Text.Quote(redefined)} has a property Text of its own, which may show another text than this one of WinForms");
             if (!IsQuiet)
                 Notes.Add($"Text of {(of.Type is string control ? Text.Quote(control) : "the control")} is computed by a getter, which was not run; this is what the control itself knows of it");
             return text;
         }
-        string own = of.Type is null ? "it" : Text.Quote(of.Type), what = Explain(type, name) is string other ? $"{own} has no field {Text.Quote(name)}: {other}"
+        string own = of.Type is null ? "it" : Text.Quote(of.Type), what = Explain(type, name) is string other
+                ? $"{own} has no field {Text.Quote(name)}: {other}" + (name is "Count" && of.More.Exists(m => m.Key == "count") ? ". The row without this step has `count`" : "")
             : _statics.Find(type, name, out _) is not null ? $"{Text.Quote(name)} is a static field: begin the path with the type, {Text.Quote($"{of.Type}.{name}")}"
             : $"{own} has no field {Text.Quote(name)}";
         throw Refuse("member_not_found", what).With("fields", Names(levels));
@@ -617,7 +662,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
         if (used > MaxEntries || (long)used * array.ObjectType!.ComponentSize > 256 << 20)
             throw Refuse("not_supported", $"{Here} has {used} entries, too many to look through");
         byte[] memory = values.Items(array, used) ?? throw new ObjectsRefusal("read_failed", $"the entries of {Here} could not be read");
-        string? type = look.Session.NameOf(map);
+        string? type = look.NameOf(map);
         return new Entries(this, array, memory, used, look.ShapeOf(entry) with { Arguments = ObjectsNames.ArgumentsOf(type) },
             new Entries.Places(key, value, isNew ? next.Offset : hash.Offset, isNew));
     }

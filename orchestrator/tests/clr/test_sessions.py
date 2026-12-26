@@ -627,7 +627,7 @@ async def test_a_module_without_a_name_may_be_another_runtime(rig):
 
 @pytest.mark.parametrize("stop, kind", [
     ("read_budget", "bad_arg"), ("timeout", "deadline_exceeded"),
-    ("channel", "channel_unavailable")])
+    ("channel", "channel_unavailable"), ("helper_memory", "read_failed")])
 async def test_no_runtime_so_far(rig, stop, kind):
     rig.configure(runtimes=[], open={"stop": stop})
     await _fails(rig.live(), kind)

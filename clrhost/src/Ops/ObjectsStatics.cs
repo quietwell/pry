@@ -10,6 +10,17 @@ namespace Pry.ClrHost.Ops;
 internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
 {
     private const string NotUsedYet = "the runtime has made no room for it: the program has not used this type yet, so it has no value";
+    private const string NotBegun = "the static constructor of the type has not ended, and all of its static fields are still empty: the program has "
+        + "not used the type yet, or the constructor may have only just begun";
+    private const string Running = "the static constructor of the type has begun and has not ended: it still runs, or waits for something";
+    private const string Failed = "the static constructor of the type threw, so the program gets a TypeInitializationException whenever it uses it; "
+        + "this is what the constructor has left";
+
+    private readonly Dictionary<(ulong Type, ulong Domain), bool?> _hasBegun = [];
+    private readonly Dictionary<ulong, bool> _isPlain = [];     // the types that have no static constructor
+
+    /// <summary>Where a field is; 0 when there is no room for it.</summary>
+    private readonly record struct Place(ulong Address, StaticsState State);
 
     /// <summary>A static field, by its name or that of its auto-property, of a type or one of its base classes.</summary>
     public ClrField? Find(ClrType type, string name, out bool isProperty)
@@ -32,19 +43,87 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
     {
         var found = new List<(ClrAppDomain, Found)>();
         var places = new HashSet<ulong>();
+        Shape shape = look.ShapeOf(field);
         ClrAppDomain own = field.ContainingType.Module.AppDomain;
         if (look.Session.IsStopped)
             return [(own, Fail(field, "the call ended before it was read"))];
         foreach (ClrAppDomain domain in look.Runtime.AppDomains.OrderBy(d => d.Address != own.Address))
         {
-            ulong place = PlaceOf(field, domain, out Found? problem);
+            Place place = PlaceOf(field, shape, domain, out Found? problem);
             if (problem is not null)
                 return [(domain, problem)];
-            if (place != 0 && places.Add(place))
-                found.Add((domain, ReadAt(field, place)));
+            if (place.Address != 0 && places.Add(place.Address))
+                found.Add((domain, ReadIn(field, shape, place, domain)));
         }
         return found.Count != 0 ? found
-            : [(own, new Found { Kind = Found.Uninitialized, Type = look.ShapeOf(field).Name, Note = NotUsedYet })];
+            : [(own, new Found { Kind = Found.Uninitialized, Type = shape.Name, Note = NotUsedYet })];
+    }
+
+    private Found ReadIn(ClrStaticField field, Shape shape, Place place, ClrAppDomain domain)
+    {
+        if (place.State != StaticsState.NotEnded)
+            return Mark(ReadPlace(field, place.Address, shape), place.State);
+        long failures = look.Reader.Failures;
+        return HasBegun(field.ContainingType, domain) switch
+        {
+            true => Mark(ReadPlace(field, place.Address, shape), place.State),
+            false => new Found { Kind = Found.Uninitialized, Type = shape.Name, Note = NotBegun },
+            null => Fail(field, "whether its static constructor has begun could not be read", since: failures),
+        };
+    }
+
+    /// <summary>
+    /// Says of a value that the static constructor has not ended well. A program that hangs in one, or fails in one,
+    /// is a usual reason to look at it from outside.
+    /// </summary>
+    private static Found Mark(Found value, StaticsState state)
+    {
+        if (state == StaticsState.Ready)
+            return value;
+        string why = state == StaticsState.Threw ? Failed : Running;
+        value.Note = value.Note is null ? why : $"{value.Note}; {why}";
+        return value.With("static_constructor", state == StaticsState.Threw ? "threw" : "not_ended");
+    }
+
+    /// <summary>
+    /// Whether anything is in the static fields of a type whose constructor has not ended. The runtime itself does
+    /// not tell whether it has begun. Null when that could not be read.
+    /// </summary>
+    private bool? HasBegun(ClrType type, ClrAppDomain domain)
+    {
+        if (_hasBegun.TryGetValue((type.MethodTable, domain.Address), out bool? known))
+            return known;
+        bool? hasBegun = false;
+        foreach (ClrStaticField field in type.StaticFields)
+        {
+            Shape shape = look.ShapeOf(field);
+            if ((field.Attributes & FieldAttributes.HasFieldRVA) != 0)
+                continue;
+            Place place = PlaceOf(field, shape, domain, out Found? problem);
+            hasBegun = problem is not null || look.Session.IsStopped ? null : place.Address == 0 ? false : IsFilled(field, shape, place.Address);
+            if (hasBegun != false)
+                break;
+        }
+        return _hasBegun[(type.MethodTable, domain.Address)] = hasBegun;
+    }
+
+    /// <summary>Whether a field has anything but zeros. Null when that could not be read.</summary>
+    private bool? IsFilled(ClrField field, Shape shape, ulong place)
+    {
+        if (!IsBoxed(field, shape))
+        {
+            byte[] value = new byte[shape.Kind == ShapeKind.Primitive ? ObjectsValues.SizeOf(shape.Element, look.PointerSize)
+                : field.IsPrimitive && ObjectsValues.SizeOf(field.ElementType, look.PointerSize) is > 0 and int size ? size : (int)look.PointerSize];
+            return look.Seen.Read(place, value) ? value.AsSpan().ContainsAnyExcept((byte)0) : null;
+        }
+        if (!look.Seen.ReadPointer(place, out ulong box))
+            return null;
+        if (box == 0)
+            return false;
+        if (!look.Seen.ReadPointer(box, out ulong methodTable) || look.TypeOf(methodTable) is not ClrType type)
+            return null;
+        byte[] inside = new byte[Math.Clamp(type.StaticSize - 2 * (int)look.PointerSize, 1, 4096)];
+        return look.Seen.Read(box + look.PointerSize, inside) ? inside.AsSpan().ContainsAnyExcept((byte)0) : null;
     }
 
     /// <summary>
@@ -64,6 +143,24 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
             found.Add((null, own, Fail(field, "where .NET Framework keeps the thread's own fields of a generic type is not known here", Gap.Unsupported)));
             return found;
         }
+        ClrType type = field.ContainingType;
+        using var dac = new ObjectsDac(look.Runtime, look.Reader);
+        if (!dac.KnowsAll && !look.IsFramework && type.Name?.Contains('<') == true || !dac.KnowsAll && type.Module.IsDynamic)
+        {
+            found.Add((null, own, Fail(field, NotKnownHere, Gap.Unsupported)));
+            return found;
+        }
+        StaticsState state = StaticsState.Ready;
+        if (own is not null)
+        {
+            if (dac.OfType(type, own) is not StaticsPlace ofType)
+            {
+                found.Add((null, own, Fail(field, "where it is could not be read", since: failures)));
+                return found;
+            }
+            state = StateOf(type, ofType.State);
+        }
+        bool isFilled = state != StaticsState.NotEnded || (own is not null && HasBegun(type, own) != false), isUnknown = false;
         foreach (ClrThread thread in look.Session.ThreadsOf(look.Runtime))
         {
             if (look.Session.IsStopped)
@@ -72,18 +169,32 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
             if (!thread.IsAlive || look.Reader.HasEnded(thread.OSThreadId))
                 continue;
             threads.Add(thread);
-            if (!field.IsInitialized(thread))
+            if (dac.OfThread(type, thread, state) is not StaticsPlace places)
+            {
+                isUnknown = true;
                 continue;
-            ulong place = field.GetAddress(thread);
-            if (place != 0)
-                found.Add((thread, look.IsFramework ? thread.CurrentAppDomain : own, ReadPlace(field, place, shape)));
+            }
+            ulong start = IsReference(field, shape) ? places.Objects : places.Numbers;
+            if (start == 0)
+                continue;
+            ulong place = start + (uint)field.Offset;
+            isFilled = isFilled || IsFilled(field, shape, place) != false;
+            found.Add((thread, look.IsFramework ? thread.CurrentAppDomain : own, Mark(ReadPlace(field, place, shape), state)));
+        }
+        if (!isFilled)
+            found.Clear();
+        if (isUnknown && look.IsWholeSince(failures))
+        {
+            found.Add((null, own, Fail(field, type.IsCollectible
+                ? "its assembly can be unloaded, and Microsoft's debugging DLL does not tell where the threads keep the fields of such a one"
+                : "Microsoft's debugging DLL does not tell where the threads keep it", Gap.Unsupported)));
+            return found;
         }
         if (found.Count == 0 && !look.IsWholeSince(failures) && own is not null)
             throw new ObjectsRefusal("read_failed", $"which threads have a value for {Text.Quote(field.Name)} could not be read");
         // Microsoft's debugging DLL for .NET Framework fails for every thread when no field like this in the whole
         // module holds an object, and ClrMD turns that into "has none". A field with an object shows that it is not so.
-        bool hasObject = field.ContainingType.ThreadStaticFields.Any(f => f.ElementType is ClrElementType.Object
-            or ClrElementType.Class or ClrElementType.String or ClrElementType.SZArray or ClrElementType.Array or ClrElementType.Struct);
+        bool hasObject = type.ThreadStaticFields.Any(f => IsReference(f, look.ShapeOf(f)));
         if (found.Count == 0 && look.IsFramework && !hasObject)
         {
             found.Add((null, own, Fail(field, "Microsoft's debugging DLL for .NET Framework does not tell where the threads keep it, "
@@ -99,6 +210,11 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
                     + "one, too: Microsoft's debugging DLL for .NET Framework tells only what a thread has in the domain where it is", Gap.Unsupported)));
             }
         }
+        if (found.Count == 0 && !look.Session.IsStopped)
+        {
+            found.Add((null, own, new Found { Kind = Found.Uninitialized, Type = shape.Name,
+                Note = state == StaticsState.NotEnded ? NotBegun : "each thread has its own value, and none has used the type so far" }));
+        }
         return found;
     }
 
@@ -111,31 +227,75 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
         return domains.Length < 2 ? [] : domains.Where(d => d.Modules.Any(m => m.Address == module.Address)).ToArray();
     }
 
-    /// <summary>Where a static field is in a domain; 0 when it has no place there.</summary>
-    private ulong PlaceOf(ClrStaticField field, ClrAppDomain domain, out Found? problem)
+    private const string NotKnownHere = "where this version of .NET keeps the static fields of a type that is generic, or was made at run time, is not known here";
+
+    /// <summary>
+    /// Whether a field is kept among the references. ClrMD's own idea of that is wrong for System.Enum, which it takes
+    /// for a number, and for a function pointer. A struct is there as well, in an object of its own; an enum is a number.
+    /// </summary>
+    private static bool IsReference(ClrField field, Shape shape) => shape.Kind switch
+    {
+        ShapeKind.Reference => true,
+        ShapeKind.Primitive or ShapeKind.Pointer => false,
+        ShapeKind.Struct => shape.Type?.IsEnum != true,
+        _ => !field.IsPrimitive,
+    };
+
+    private static bool IsBoxed(ClrField field, Shape shape) => shape.Kind == ShapeKind.Struct && IsReference(field, shape);
+
+    /// <summary>Where a static field is in a domain, if it has a place there.</summary>
+    private Place PlaceOf(ClrStaticField field, Shape shape, ClrAppDomain domain, out Found? problem)
     {
         problem = null;
         long failures = look.Reader.Failures;
         if ((field.Attributes & FieldAttributes.HasFieldRVA) != 0)
         {
             problem = Fail(field, "it is data inside of the module's file, and no value that a program changes", Gap.Unsupported);
-            return 0;
+            return default;
         }
-        bool isReady = field.IsInitialized(domain);
-        ulong place = isReady ? field.GetAddress(domain) : 0;
-        if (place == 0 && !look.IsWholeSince(failures))
+        ClrType type = field.ContainingType;
+        using var dac = new ObjectsDac(look.Runtime, look.Reader);
+        if (!dac.KnowsAll && look.IsFramework && !type.Module.IsDynamic && type.Name?.Contains('<') == true)
+        {
+            ulong place = new ObjectsFrameworkStatics(look).PlaceOf(field, domain, dac, out StaticsState state, out problem);
+            return new Place(place, StateOf(type, state));
+        }
+        if (!dac.KnowsAll && (type.Module.IsDynamic || type.Name?.Contains('<') == true))
+        {
+            problem = Fail(field, NotKnownHere, Gap.Unsupported);
+            return default;
+        }
+        if (dac.OfType(type, domain) is not StaticsPlace places)
+        {
             problem = Fail(field, "where it is could not be read", since: failures);
-        else if (place == 0 && look.IsFramework && field.ContainingType.Name?.Contains('<') == true)
-            place = new ObjectsFrameworkStatics(look).PlaceOf(field, domain, out problem);
-        return place;
+            return default;
+        }
+        ulong start = IsReference(field, shape) ? places.Objects : places.Numbers;
+        if (start == 0 && !look.IsWholeSince(failures))
+        {
+            problem = Fail(field, "where it is could not be read", since: failures);        // and not: there is no room
+            return default;
+        }
+        return new Place(start == 0 ? 0 : start + (uint)field.Offset, StateOf(type, places.State));
     }
 
-    private Found ReadAt(ClrStaticField field, ulong place) => ReadPlace(field, place, look.ShapeOf(field));
+    /// <summary>
+    /// What the state means for this type. .NET Framework does not always write down that one without a static
+    /// constructor is ready, and there is nothing to wait for then: zeros are its values.
+    /// </summary>
+    private StaticsState StateOf(ClrType type, StaticsState state)
+    {
+        if (state != StaticsState.NotEnded)
+            return state;
+        if (!_isPlain.TryGetValue(type.MethodTable, out bool isPlain))
+            _isPlain[type.MethodTable] = isPlain = look.MetadataOf(type.Module)?.HasStaticConstructor(type.MetadataToken) == false;
+        return isPlain ? StaticsState.Ready : state;
+    }
 
     private Found ReadPlace(ClrField field, ulong place, Shape shape)
     {
         long failures = look.Reader.Failures;
-        if (field.ElementType != ClrElementType.Struct || shape.Kind is ShapeKind.Reference or ShapeKind.Pointer or ShapeKind.Primitive)
+        if (!IsBoxed(field, shape))
         {
             // Such a place never moves, so a number that has changed there is a newer value and nothing else.
             look.Seen.IsFixed = true;

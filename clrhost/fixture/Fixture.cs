@@ -705,8 +705,25 @@ namespace Pry.Fixture
         }
     }
 
+    /// <summary>A control that has fields with the names that WinForms uses for its own.</summary>
+    public sealed class OwnNames : System.Windows.Forms.Panel
+    {
+        public string _text = "not the text of the control";
+        public string text = "not this one, too";
+        public int window = 5;
+        public string _window = "no window";
+
+        public OwnNames(string shown)
+        {
+            Text = shown;
+        }
+    }
+
     public static class Desktop
     {
+        public const string OwnText = "text of the control with names of its own";
+        public static OwnNames Own;
+        public static OwnNames OwnHidden;
         public const string BoxText = "known text of the pry text box";
         public const string HiddenBoxText = "known text of the hidden pry text box";
         public static FixtureForm Form;
@@ -733,6 +750,9 @@ namespace Pry.Fixture
         {
             osTid = Parked.GetCurrentThreadId();
             Form = new FixtureForm();
+            Own = new OwnNames(OwnText);
+            Form.Controls.Add(Own);
+            OwnHidden = new OwnNames(OwnText);
             Form.Shown += OnShown;
             System.Windows.Forms.Application.Run(Form);
             GC.KeepAlive(Form);

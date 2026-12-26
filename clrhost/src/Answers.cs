@@ -43,6 +43,31 @@ internal static class Text
          or UnicodeCategory.InitialQuotePunctuation or UnicodeCategory.FinalQuotePunctuation);
 }
 
+/// <summary>
+/// A number with a fraction, also when that is zero. 2 to the power of 53 without a point would pass for a whole
+/// number, one that JSON readers may round, and -0 for 0.
+/// </summary>
+[JsonConverter(typeof(Converter))]
+internal readonly record struct Real(string Digits)
+{
+    public static object Of(object? value) => value switch
+    {
+        double number when double.IsFinite(number) => new Real(number.ToString("R", CultureInfo.InvariantCulture)),
+        float number when float.IsFinite(number) => new Real(number.ToString("R", CultureInfo.InvariantCulture)),
+        _ => value!,
+    };
+
+    public override string ToString() => Digits;
+
+    internal sealed class Converter : JsonConverter<Real>
+    {
+        public override Real Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => throw new NotSupportedException();
+
+        public override void Write(Utf8JsonWriter writer, Real value, JsonSerializerOptions options) =>
+            writer.WriteRawValue(value.Digits.AsSpan().ContainsAny('.', 'E') ? value.Digits : value.Digits + ".0");
+    }
+}
+
 /// <summary>One row of an answer. Texts are cut to a bounded length; the row then says <c>truncated</c>.</summary>
 internal sealed class Row : Dictionary<string, object?>
 {
@@ -126,7 +151,33 @@ internal static class Args
     {
         if (!TryGet(args, name, out JsonElement value))
             return otherwise;
-        return value.ValueKind == JsonValueKind.String ? value.GetString()! : throw Wrong(name, "a text");
+        return value.ValueKind == JsonValueKind.String ? Characters(value, name) : throw Wrong(name, "a text");
+    }
+
+    /// <summary>The name of a value whose names are chosen by the caller.</summary>
+    public static string NameOf(JsonProperty property, string name)
+    {
+        try
+        {
+            return property.Name;
+        }
+        catch (InvalidOperationException)
+        {
+            throw new OpException("bad_arg", $"a name in '{name}' has half of a surrogate pair, which is no character");
+        }
+    }
+
+    /// <summary>JSON can write half of a pair of characters, which is no text; .NET refuses to read it then.</summary>
+    public static string Characters(JsonElement value, string name)
+    {
+        try
+        {
+            return value.GetString()!;
+        }
+        catch (InvalidOperationException)
+        {
+            throw new OpException("bad_arg", $"'{name}' has half of a surrogate pair, which is no character", "leave it out, or look at all values and pick");
+        }
     }
 
     public static int Number(JsonElement args, string name, int otherwise)

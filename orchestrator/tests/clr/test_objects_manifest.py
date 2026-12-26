@@ -241,6 +241,24 @@ async def test_an_empty_text_field_is_not_an_empty_text(look, desktop):
     assert body["data"]["object"]["control"]["kind"] == "in_window"
 
 
+async def test_a_control_with_names_of_its_own(look):
+    """Its _text is not the text of the control, although WinForms calls it so."""
+    wanted = "text of the control with names of its own"
+    body = await look("read_path", value="Pry.Fixture.Desktop.OwnHidden.Text")
+    assert rows_of(body)[0]["value"] == wanted
+    for name, value in (("_text", "not the text of the control"), ("text", "not this one, too"), ("window", 5)):
+        [row] = rows_of(await look("read_path", value=f"Pry.Fixture.Desktop.OwnHidden.{name}"))
+        assert row["value"] == value
+    [row] = rows_of(await look("read_path", value="Pry.Fixture.Desktop.OwnHidden"))
+    assert (row["control"]["value"], row["control"]["hwnd"]) == (wanted, None)
+    # the one on the form has a window, and what WinForms keeps of its text then differs by version
+    body = await look("read_path", value="Pry.Fixture.Desktop.Own.Text")
+    [row] = body["data"]["items"]
+    assert row["hwnd"] and (row["kind"] == "in_window" or row["value"] == wanted), body
+    body = await look("find_objects", type="Pry.Fixture.OwnNames", where={"Text": wanted})
+    assert body["summary"]["matches"] >= 1
+
+
 async def test_from_the_process_to_a_field_of_its_window(look, desktop):
     """The example of docs/CLR.md: nothing has to be known about the program."""
     [form] = rows_of(await look("find_objects", type="System.Windows.Forms.Form", derived=True))

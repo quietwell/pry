@@ -37,7 +37,7 @@ CLOSED_HINT = ("the user view cannot read what the program has closed, and the k
 LACKS_HINT = "the dump lacks memory: take a full one"
 KERNEL_HINT = "a protected process is closed to the user view: use the kernel view"
 
-_STOPS = ("", "read_budget", "timeout", "channel", "cancelled")
+_STOPS = ("", "read_budget", "timeout", "channel", "cancelled", "helper_memory")
 REFUSED = "refused"       # the gap for memory that the target does not give
 _PASSED_ON = ("SystemRoot", "TEMP", "TMP", "PATH", "LOCALAPPDATA", "HTTPS_PROXY")
 # .NET reads it as hex, "0x" or not. The 32-bit one ignores it and ends near 1.2 GiB.
@@ -88,6 +88,9 @@ def cut_short(stop: str, what: str, detail: str = "") -> ClrError:
         "read_budget": ("bad_arg", "the read budget was used up", "raise options.max_read_mb"),
         "channel": ("channel_unavailable", "the connection to the target failed",
                     "check target_manage(action='status')"),
+        "helper_memory": ("read_failed", "a part of a module's metadata could not be read, and the "
+                          "debugging DLL took too much memory over it", "call again, or use a dump "
+                          "with full memory"),
     }.get(stop, ("deadline_exceeded", "out of time", "raise timeout_s"))
     return ClrError(kind, f"{what}: {error}" + (f" ({detail})" if detail else ""), hint)
 
@@ -348,7 +351,10 @@ class ClrHost:
                         return await self._result(frame, call_id)
                     # a READ sent before the CANCEL got there: nobody waits for it
         except TimeoutError:
-            raise await self._failed(f"did not stop within {CANCEL_S:g} s") from None
+            raise await self._failed(
+                f"did not stop within {CANCEL_S:g} s: as a rule Microsoft's debugging DLL goes "
+                "round in circles then, in data that is damaged or was changed while it was read"
+            ) from None
         except BaseException:
             self.kill("was stopped in the middle of a call", lost=True)
             raise

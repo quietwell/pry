@@ -56,6 +56,15 @@ HOLD_STILL = ("call again, or stop the process for the moment with process_manag
               "action='suspend') (if it is stopped already, in the middle of a garbage "
               "collection, let it run and stop it again), or inspect a dump")
 
+# the helper ended the call, by whether the target is a process
+HELPER_MEMORY = {live: (
+    "a part of the metadata of a module could not be read. For each name in there, Microsoft's "
+    "debugging DLL takes as much memory as all of it has, on pry's PC, so the call was ended "
+    "early: " + what) for live, what in (
+        (True, "call again, for the page may be there then, or use a dump with full memory"),
+        (False, "take a dump with full memory, as dump_manage(action='process_snapshot') does "
+                "by default"))}
+
 # what may be missing when the look itself was not complete
 _LACKS = {
     "runtimes": "another runtime may be there",
@@ -70,9 +79,9 @@ _LACKS = {
 _OF_THE_LIST = {"row_cap", "min_count", "max_frames", "ngen_not_listed"}
 _OF_THE_NAMES = {"unreadable_metadata", "names_missing"}
 # the same call may give more a moment later
-AGAIN = {*HOLES, MOVING, "runtimes_incomplete", "code_not_read"}
+AGAIN = {*HOLES, MOVING, "runtimes_incomplete", "code_not_read", "helper_memory"}
 # a dump, which is of one moment, may give what a running process does not
-BY_DUMP = {"read_budget", "timeout", "inconsistent_data", MOVING}
+BY_DUMP = {"read_budget", "timeout", "inconsistent_data", MOVING, "helper_memory"}
 
 
 def gaps_of(result: dict[str, Any]) -> dict[str, int]:

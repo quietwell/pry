@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text.Json;
 using Microsoft.Diagnostics.Runtime;
@@ -57,7 +58,7 @@ internal sealed class ObjectsTypes(ObjectsLook look)
             {
                 foreach ((ulong table, int token) in each.EnumerateTypeDefToMethodTableMap())
                 {
-                    if (look.Heap.GetTypeByMethodTable(table) is ClrType type && look.Session.NameOf(type) is string name
+                    if (look.Heap.GetTypeByMethodTable(table) is ClrType type && look.NameOf(type) is string name
                         && keys.Contains(ObjectsNames.OpenKey(ObjectsNames.Key(name))))
                         found.Add(new NamedType(each, token, name, type));
                 }
@@ -66,13 +67,48 @@ internal sealed class ObjectsTypes(ObjectsLook look)
         return found;
     }
 
-    private static bool IsNamed(ClrModule module, string name)
+    /// <summary>Whether somebody means this module, or its domain: by name, by name and number, or by its address.</summary>
+    public static bool IsNamed(ClrModule module, string name)
     {
+        if (name.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            && ulong.TryParse(name.AsSpan(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong address))
+            return address != 0 && (address == module.ImageBase || address == module.Address);
         string leaf = RuntimeNames.Leaf(module.Name ?? "");
         return leaf.Equals(name, StringComparison.OrdinalIgnoreCase)
             || (leaf.LastIndexOf('.') is > 0 and int dot && leaf[..dot].Equals(name, StringComparison.OrdinalIgnoreCase))
-            || module.AppDomain.Name == name;
+            || IsNamed(module.AppDomain, name);
     }
+
+    /// <summary>Two domains can have the same name, so the number of a domain can follow it.</summary>
+    public static bool IsNamed(ClrAppDomain domain, string name) => domain.Name == name || $"{domain.Name}#{domain.Id}" == name;
+
+    /// <summary>What tells a module from another one of the same name, as the list of modules has it.</summary>
+    public static string BaseOf(ClrModule module) => Text.Hex(module.ImageBase != 0 ? module.ImageBase : module.Address);
+
+    /// <summary>Whether there is a module or a domain that somebody can mean with this.</summary>
+    public bool IsPlace(string name) => look.Runtime.AppDomains.Any(d => IsNamed(d, name)) || look.Runtime.EnumerateModules().Any(m => IsNamed(m, name));
+
+    /// <summary>
+    /// Takes a name like <c>app.dll!MyApp.Settings</c> apart. A domain can be called anything, and an exclamation mark
+    /// can be in the name of a type, too, so only what is there counts. <c>Unknown</c> is what looks like a place and is none.
+    /// </summary>
+    public static (string Place, string Name, string Unknown) Split(string text, Func<string, bool> isPlace)
+    {
+        const int MaxMarks = 16;
+        int mark = text.IndexOf('!');
+        for (int i = 0; i < MaxMarks && mark >= 0; i++)
+        {
+            if (mark > 0 && isPlace(text[..mark]))
+                return (text[..mark], text[(mark + 1)..], "");
+            mark = text.IndexOf('!', mark + 1);
+        }
+        return ("", text, text.IndexOfAny(['!', '[', '"', '<']) is > 0 and int first && text[first] == '!' ? text[..first] : "");
+    }
+
+    /// <summary>What to say when there is no type of a name, if the way it is written may be the reason.</summary>
+    public static string Advice(string name, string unknown, string usual) =>
+        name.Contains("::", StringComparison.Ordinal) ? $"names in .NET have a dot, or a plus before a nested type, and no \"::\": {Text.Quote(name.Replace("::", ".", StringComparison.Ordinal))}"
+        : unknown.Length != 0 ? "modules lists the modules; before the exclamation mark can be the name of one, its base address, or the name of an application domain" : usual;
 
     /// <summary>
     /// All the types that the program has made of a generic one, by going through the memory in which the
@@ -139,8 +175,8 @@ internal sealed class ObjectsTypes(ObjectsLook look)
     }
 
     /// <summary>The type with exactly these arguments, for the values in its static fields.</summary>
-    public static IEnumerable<ClrType> WithArguments(Session session, IEnumerable<ClrType> closed, string key) =>
-        closed.Where(t => session.NameOf(t) is string name && !name.Contains("System.__Canon", StringComparison.Ordinal) && ObjectsNames.Key(name) == key);
+    public static IEnumerable<ClrType> WithArguments(ObjectsLook look, IEnumerable<ClrType> closed, string key) =>
+        closed.Where(t => look.NameOf(t) is string name && !name.Contains("System.__Canon", StringComparison.Ordinal) && ObjectsNames.Key(name) == key);
 
     /// <summary>A type with the same layout as this generic struct: the shared one will do, whose references are not told apart.</summary>
     public ClrType? FindLayout(string name)
@@ -148,7 +184,7 @@ internal sealed class ObjectsTypes(ObjectsLook look)
         string open = ObjectsNames.OpenKey(ObjectsNames.Key(name));
         foreach (NamedType generic in Find(new HashSet<string> { open }))
         {
-            if (Closed(generic)?.Find(t => look.AreEqual(look.Session.NameOf(t), name)) is ClrType type)
+            if (Closed(generic)?.Find(t => look.AreEqual(look.NameOf(t), name)) is ClrType type)
                 return type;
         }
         return null;

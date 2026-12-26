@@ -67,14 +67,21 @@ internal sealed class ObjectsMetadata
     ~ObjectsMetadata() => _pin.Free();
 
     /// <summary>Null when the module has none, as one made at run time, or when it cannot be read.</summary>
-    public static ObjectsMetadata? Read(Session session, ClrModule module)
+    /// <param name="missing">The first address of it that cannot be read; 0 when that is not the reason.</param>
+    public static ObjectsMetadata? Read(Session session, ClrModule module, out ulong missing)
     {
+        missing = 0;
         ulong address = module.MetadataAddress, size = module.MetadataLength;
         if (module.IsDynamic || address == 0 || size == 0)
             return null;
         if (size > MaxBytes)
         {
             session.Reader.Miss(Gap.Unsupported);
+            return null;
+        }
+        if (!session.Reader.CanExist(address) || !session.Reader.CanExist(address + size - 1))
+        {
+            session.Reader.Miss(Gap.Inconsistent);
             return null;
         }
         Dictionary<ulong, ObjectsMetadata> kept = s_kept.GetOrCreateValue(session);
@@ -85,10 +92,13 @@ internal sealed class ObjectsMetadata
             kept.Remove(address);
         }
         byte[] bytes = new byte[size];
-        if (session.Reader.Read(address, bytes) != bytes.Length)
+        if (session.Reader.Read(address, bytes) is int got && got != bytes.Length)
         {
             if (!session.IsStopped)
+            {
                 session.Reader.MissMetadata();
+                missing = address + (uint)got;
+            }
             return null;
         }
         try
@@ -151,10 +161,10 @@ internal sealed class ObjectsMetadata
     }) ?? new();
 
     /// <summary>Whether a type is a struct or an enum; "" when it is neither, null when that cannot be told.</summary>
-    public string? ValueKind(int typeToken) => Try(() =>
+    public string? ValueKind(int typeToken) => TryType(typeToken, () =>
     {
         TypeDefinition type = _reader.GetTypeDefinition((TypeDefinitionHandle)MetadataTokens.EntityHandle(typeToken));
-        string name = type.BaseType.Kind switch
+        string name = type.BaseType.IsNil ? "" : type.BaseType.Kind switch            // an interface, or System.Object
         {
             HandleKind.TypeReference => NameOf((TypeReferenceHandle)type.BaseType),
             HandleKind.TypeDefinition => NameOf((TypeDefinitionHandle)type.BaseType),
@@ -165,15 +175,15 @@ internal sealed class ObjectsMetadata
     });
 
     /// <summary>What a type is called; null when that cannot be told.</summary>
-    public string? NameOf(int typeToken) => Try(() => NameOf((TypeDefinitionHandle)MetadataTokens.EntityHandle(typeToken)));
+    public string? NameOf(int typeToken) => TryType(typeToken, () => NameOf((TypeDefinitionHandle)MetadataTokens.EntityHandle(typeToken)));
 
     /// <summary>The names of the types whose own name, without namespace, is this one, whatever the case.</summary>
     public IEnumerable<string> Similar(string shortName) => Try(() => _reader.TypeDefinitions
         .Where(h => string.Equals(Plain(_reader.GetString(_reader.GetTypeDefinition(h).Name)), shortName, StringComparison.OrdinalIgnoreCase))
-        .Select(NameOf).ToList()) ?? [];
+        .Select(h => NameOf(h)).ToList()) ?? [];
 
     /// <summary>What a type has under a name besides fields: "property", "event", "constant"; null for nothing.</summary>
-    public string? OtherMember(int typeToken, string name) => Try(() =>
+    public string? OtherMember(int typeToken, string name) => TryType(typeToken, () =>
     {
         TypeDefinition type = _reader.GetTypeDefinition((TypeDefinitionHandle)MetadataTokens.EntityHandle(typeToken));
         if (type.GetProperties().Any(p => _reader.StringComparer.Equals(_reader.GetPropertyDefinition(p).Name, name)))
@@ -189,8 +199,18 @@ internal sealed class ObjectsMetadata
         return null;
     });
 
+    /// <summary>
+    /// Whether a type has a static constructor, also one that the compiler has made for the first values of its
+    /// fields. Null when that cannot be read.
+    /// </summary>
+    public bool? HasStaticConstructor(int typeToken) => TryType(typeToken, () =>
+    {
+        TypeDefinition type = _reader.GetTypeDefinition((TypeDefinitionHandle)MetadataTokens.EntityHandle(typeToken));
+        return type.GetMethods().Any(m => _reader.StringComparer.Equals(_reader.GetMethodDefinition(m).Name, ".cctor")) ? "yes" : "no";
+    }) is string answer ? answer == "yes" : null;
+
     /// <summary>The names and values of an enum, in the order of the file.</summary>
-    public IReadOnlyList<(string Name, ulong Value)>? EnumNames(int typeToken) => Try(() =>
+    public IReadOnlyList<(string Name, ulong Value)>? EnumNames(int typeToken) => TryType(typeToken, () =>
     {
         TypeDefinition type = _reader.GetTypeDefinition((TypeDefinitionHandle)MetadataTokens.EntityHandle(typeToken));
         var names = new List<(string, ulong)>();
@@ -219,7 +239,7 @@ internal sealed class ObjectsMetadata
     });
 
     /// <summary>Whether [Flags] or the like is on a type.</summary>
-    public bool HasAttribute(int typeToken, string name) => Try(() =>
+    public bool HasAttribute(int typeToken, string name) => TryType(typeToken, () =>
     {
         TypeDefinition type = _reader.GetTypeDefinition((TypeDefinitionHandle)MetadataTokens.EntityHandle(typeToken));
         foreach (CustomAttributeHandle handle in type.GetCustomAttributes())
@@ -244,6 +264,9 @@ internal sealed class ObjectsMetadata
     }) is not null;
 
     // -------------------------------------------------------------- inside ----
+
+    /// <summary>An array has no row among the types. That is no damage: there is nothing to say about it.</summary>
+    private T? TryType<T>(int typeToken, Func<T?> read) where T : class => (typeToken & 0xFF_FFFF) == 0 ? null : Try(read);
 
     private T? Try<T>(Func<T?> read) where T : class
     {
@@ -271,29 +294,32 @@ internal sealed class ObjectsMetadata
         return field.DecodeSignature(new Names(this), arguments);
     }
 
-    private string NameOf(TypeDefinitionHandle handle)
+    /// <param name="isPart">It becomes a part of a longer name, in which a comma for example has a meaning.</param>
+    private string NameOf(TypeDefinitionHandle handle, bool isPart = false)
     {
         TypeDefinition type = _reader.GetTypeDefinition(handle);
-        string name = _reader.GetString(type.Name);
+        string name = Text(type.Name, isPart);
         for (int depth = 0; depth < MaxArguments && !type.GetDeclaringType().IsNil; depth++)
         {
             type = _reader.GetTypeDefinition(type.GetDeclaringType());
-            name = $"{_reader.GetString(type.Name)}+{name}";
+            name = $"{Text(type.Name, isPart)}+{name}";
         }
-        return type.Namespace.IsNil ? name : $"{_reader.GetString(type.Namespace)}.{name}";
+        return type.Namespace.IsNil ? name : $"{Text(type.Namespace, isPart)}.{name}";
     }
 
-    private string NameOf(TypeReferenceHandle handle)
+    private string NameOf(TypeReferenceHandle handle, bool isPart = false)
     {
         TypeReference type = _reader.GetTypeReference(handle);
-        string name = _reader.GetString(type.Name);
+        string name = Text(type.Name, isPart);
         for (int depth = 0; depth < MaxArguments && type.ResolutionScope.Kind == HandleKind.TypeReference; depth++)
         {
             type = _reader.GetTypeReference((TypeReferenceHandle)type.ResolutionScope);
-            name = $"{_reader.GetString(type.Name)}+{name}";
+            name = $"{Text(type.Name, isPart)}+{name}";
         }
-        return type.Namespace.IsNil ? name : $"{_reader.GetString(type.Namespace)}.{name}";
+        return type.Namespace.IsNil ? name : $"{Text(type.Namespace, isPart)}.{name}";
     }
+
+    private string Text(StringHandle handle, bool isPart) => isPart ? ObjectsNames.Escape(_reader.GetString(handle)) : _reader.GetString(handle);
 
     private static string Plain(string name) => name.IndexOf('`') is > 0 and int at ? name[..at] : name;
 
@@ -312,10 +338,10 @@ internal sealed class ObjectsMetadata
             };
 
         public Signature GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind) =>
-            Named(owner.NameOf(handle), rawTypeKind);
+            Named(owner.NameOf(handle, isPart: true), rawTypeKind);
 
         public Signature GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind) =>
-            Named(owner.NameOf(handle), rawTypeKind);
+            Named(owner.NameOf(handle, isPart: true), rawTypeKind);
 
         public Signature GetTypeFromSpecification(MetadataReader reader, string[] arguments, TypeSpecificationHandle handle, byte rawTypeKind) =>
             new(ShapeKind.Unknown, "?");                        // only a modifier can be given in this way
@@ -369,6 +395,7 @@ internal static class ObjectsNames
     public const string Canon = "System.__Canon";
 
     private const int MaxLength = 4096;         // a longer name is compared as it is
+    private const string Special = ",+&*[]\\";  // the runtime writes a backslash before those that belong to a name itself
 
     /// <summary>The types that .NET itself has as numbers and the like.</summary>
     public static readonly IReadOnlyDictionary<string, ClrElementType> Primitives = new Dictionary<string, ClrElementType>
@@ -420,11 +447,20 @@ internal static class ObjectsNames
         var found = new List<string>();
         if (name is null || !name.Contains('<') || name.EndsWith(']'))
             return [];
-        int depth = 0, start = 0;
+        int depth = 0, start = 0, bounds = 0;
         for (int i = 0; i < name.Length; i++)
         {
             switch (name[i])
             {
+                case '\\':
+                    i++;
+                    break;
+                case '[' when depth > 0:
+                    bounds++;               // the commas of int[,] separate nothing
+                    break;
+                case ']' when bounds > 0:
+                    bounds--;
+                    break;
                 case '<' when i > 0 && name[i - 1] is not ('.' or '+') || depth > 0:
                     if (depth++ == 0)
                         start = i + 1;
@@ -432,7 +468,7 @@ internal static class ObjectsNames
                 case '<':
                     i = name.IndexOf('>', i) is >= 0 and int end ? end : name.Length;       // a name the compiler made, like <>c
                     break;
-                case ',' when depth == 1:
+                case ',' when depth == 1 && bounds == 0:
                     found.Add(name[start..i].Trim());
                     start = i + 1;
                     break;
@@ -455,17 +491,27 @@ internal static class ObjectsNames
             return name;
         name = FromReflection(name);
         var key = new StringBuilder(name.Length);
-        int word = 0;
+        int word = 0, depth = 0;
         void EndWord()
         {
             string text = key.ToString(word, key.Length - word);
             if (s_keywords.TryGetValue(text, out string? full))
                 key.Remove(word, text.Length).Append(full);
         }
-        foreach (char c in name)
+        for (int i = 0; i < name.Length; i++)
         {
+            char c = name[i];
             if (c is ' ')
                 continue;
+            if (c is '\\' && i + 1 < name.Length && Special.Contains(name[i + 1]))
+            {
+                // Metadata, and most people, have the name without a backslash. Only between arguments it is needed.
+                if (name[++i] is ',' && depth > 0)
+                    key.Append('\\');
+                key.Append(name[i] is '+' ? '.' : name[i]);
+                continue;
+            }
+            depth += c is '<' ? 1 : c is '>' ? -1 : 0;
             if (c is '<' or '>' or ',' or '[' or ']' or '*')
             {
                 EndWord();
@@ -487,10 +533,12 @@ internal static class ObjectsNames
         if (!key.Contains('<'))
             return key;
         var open = new StringBuilder();
-        int depth = 0, count = 0;
+        int depth = 0, count = 0, bounds = 0;
         for (int i = 0; i < key.Length; i++)
         {
             char c = key[i];
+            if (depth > 0 && c is '[' or ']')
+                bounds += c is '[' ? 1 : -1;
             if (c == '<' && (depth > 0 || (i > 0 && key[i - 1] != '.')))
             {
                 if (depth++ == 0)
@@ -505,12 +553,28 @@ internal static class ObjectsNames
             {
                 open.Append(c);
             }
-            else if (c == ',' && depth == 1)
+            else if (c == ',' && depth == 1 && bounds == 0 && key[i - 1] != '\\')
             {
                 count++;
             }
         }
         return open.ToString();
+    }
+
+    /// <summary>A part of a name as the runtime writes it.</summary>
+    public static string Escape(string part) => part.AsSpan().IndexOfAny(Special) < 0 ? part
+        : string.Concat(part.Select(c => Special.Contains(c) ? "\\" + c : c.ToString()));
+
+    /// <summary>
+    /// Whether somebody who has written this, as a key, means the type with this name: the same one, or any that was
+    /// made of the generic one that is meant with <c>Box`1</c>.
+    /// </summary>
+    public static bool IsMeant(string key, string? runtimes)
+    {
+        if (runtimes is null)
+            return false;
+        string own = Key(runtimes);
+        return own == key || (key.Contains('`') && !key.Contains('<') && OpenKey(own) == key);
     }
 
     /// <summary>

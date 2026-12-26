@@ -15,7 +15,7 @@ internal readonly record struct TargetThread(uint Id, ulong Teb, byte[]? Context
 /// A running process, read through pry. Every read costs a trip over the network, so neighbouring pages come
 /// along: the 64 KiB around a single read, and up to 4 MiB ahead of a walk.
 /// </summary>
-internal sealed class RemoteReader(IMemorySource source, Architecture architecture, int processId) : TargetReader
+internal sealed class RemoteReader(IMemorySource source, Architecture architecture, int processId) : TargetReader, IWastesMemory
 {
     private const int Block = 0x10000;
 
@@ -26,6 +26,8 @@ internal sealed class RemoteReader(IMemorySource source, Architecture architectu
     private readonly ArraySegment<byte>[] _got = new ArraySegment<byte>[Frames.MaxChunks];
     private TargetModule[] _modules = [];
     private Dictionary<uint, TargetThread> _threads = new();
+
+    public WastedMemory Wasted { get; init; } = new();
 
     public override string DisplayName => $"pid {ProcessId}";
 
@@ -100,6 +102,8 @@ internal sealed class RemoteReader(IMemorySource source, Architecture architectu
             bytes.AsSpan(skip, count).CopyTo(buffer[done..]);
             done += count;
         }
+        if (!Wasted.Allows(buffer.Length, done))
+            Stop = StopReason.HelperMemory;
         return done;
     }
 

@@ -49,13 +49,15 @@ internal sealed class HeapStat : IOp
 
     private static Row Describe(Session s, HeapKind kind)
     {
+        // After a stop nobody gives a name any more, and to ask for it can cost as much memory as before: see WastedMemory.
+        bool canAsk = !s.IsStopped;
         Row row = new Row()
-            .Text("type", s.NameOf(kind.Type))
+            .Text("type", canAsk ? s.NameOf(kind.Type) : null)
             .Text("module", kind.Type.Module?.Name is string name ? RuntimeNames.Leaf(name) : null)
             .Address("method_table", kind.Type.MethodTable)
             .Set("count", kind.Count)
             .Set("bytes", kind.Bytes);
-        return s.WhyNameless(kind.Type) is string why ? row.Set("kind", why) : row;
+        return canAsk && s.WhyNameless(kind.Type) is string why ? row.Set("kind", why) : row;
     }
 }
 

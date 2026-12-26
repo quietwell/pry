@@ -29,7 +29,7 @@ from .._runtime.response import _j
 from ..context import Context
 from ..mem.heap_open import Refused, unreadable
 from ._dac import advice, why_not
-from ._gaps import AGAIN, BY_DUMP, REASONS, gaps_of, lacks
+from ._gaps import AGAIN, BY_DUMP, HELPER_MEMORY, REASONS, gaps_of, lacks
 from ._pages import KEEP_S, Pages, Seen, place_of
 from ._text import own_words, version_of
 
@@ -253,6 +253,7 @@ class Look:
                                 f"({self.read_mb} MB): raise options={{'max_read_mb': ...}}"),
                 "channel": ("connection_lost", "the connection to the target failed: check "
                             "target_manage(action='status')"),
+                "helper_memory": ("helper_memory", HELPER_MEMORY[self.is_live]),
             }.get(stop, ("timeout", f"the time was up: raise timeout_s ({MAX_TIMEOUT_S:g} "
                          "at most)"))
             self.limits[slug] = why

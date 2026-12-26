@@ -12,14 +12,22 @@ internal sealed class ObjectsControls(ObjectsLook look, ObjectsValues values)
 {
     private const string Held = "the control has a window, and Windows holds its text: null here does not mean that it is empty";
 
-    public static bool IsControl(ClrType? type)
+    private const string Forms = "System.Windows.Forms";
+
+    public static bool IsControl(ClrType? type) => LevelOf(type, "Control") is not null;
+
+    /// <summary>
+    /// The class of WinForms among those of an object. Its fields are private, so a derived class can have others with
+    /// the same names, and usually has: <c>_text</c> of a control of one's own is not its text.
+    /// </summary>
+    private static ClrType? LevelOf(ClrType? type, string name)
     {
         for (; type is not null; type = type.BaseType)
         {
-            if (type.Name == "System.Windows.Forms.Control")
-                return true;
+            if (type.Name == $"{Forms}.{name}" && RuntimeNames.Leaf(type.Module?.Name ?? "").StartsWith(Forms, StringComparison.OrdinalIgnoreCase))
+                return type;
         }
-        return false;
+        return null;
     }
 
     /// <summary>Whether a field is the one for the text of a control.</summary>
@@ -28,7 +36,7 @@ internal sealed class ObjectsControls(ObjectsLook look, ObjectsValues values)
     /// <summary>The text of a control as far as the program itself knows it; null when this is no control.</summary>
     public Found? TextOf(Found control)
     {
-        if (control.ObjectType is not ClrType type || !IsControl(type)
+        if (LevelOf(control.ObjectType, "Control") is not ClrType type
             || values.Field(control.Address, type, "_text", "text") is not Found text)
             return null;
         if (text.IsMissing)
@@ -41,7 +49,7 @@ internal sealed class ObjectsControls(ObjectsLook look, ObjectsValues values)
         }
         if (window == 0)
         {
-            text.Note = text.Kind == Found.Null ? "the control has no window yet, and no text was set" : null;
+            text.Note = text.Kind == Found.Null ? "the control has no window yet, and no text was set" : text.Note;
             return text;
         }
         if (text.Kind != Found.Null)
@@ -62,6 +70,22 @@ internal sealed class ObjectsControls(ObjectsLook look, ObjectsValues values)
         }
     }
 
+    /// <summary>
+    /// The class of the program that has a property Text of its own, if there is one. What that shows or returns can be
+    /// something else than the text that WinForms keeps.
+    /// </summary>
+    public string? OwnTextOf(Found control)
+    {
+        for (ClrType? type = control.ObjectType; type is not null && LevelOf(type, "Control") is not null; type = type.BaseType)
+        {
+            if (RuntimeNames.Leaf(type.Module?.Name ?? "").StartsWith(Forms, StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (look.MetadataOf(type.Module)?.OtherMember(type.MetadataToken, "Text") == "property")
+                return look.NameOf(type);
+        }
+        return null;
+    }
+
     /// <summary>What to say about a control next to its fields.</summary>
     public Row? Describe(Found control)
     {
@@ -73,10 +97,12 @@ internal sealed class ObjectsControls(ObjectsLook look, ObjectsValues values)
     /// <summary>The handle of a control's window; 0 when it has none, null when that cannot be read.</summary>
     private ulong? WindowOf(Found control)
     {
-        Found? window = values.Field(control.Address, control.ObjectType!, "_window", "window");
+        Found? window = LevelOf(control.ObjectType, "Control") is ClrType type ? values.Field(control.Address, type, "_window", "window") : null;
         if (window?.Kind != Found.Object)
             return window?.Kind == Found.Null ? 0 : null;
-        Found? handle = values.Field(window.Address, window.ObjectType!, "<HWND>k__BackingField", "_handle", "handle");
+        if (LevelOf(window.ObjectType, "NativeWindow") is not ClrType native)
+            return null;
+        Found? handle = values.Field(window.Address, native, "<HWND>k__BackingField", "_handle", "handle");
         if (handle?.Kind == Found.Struct)
         {
             foreach ((_, Func<Found> read) in values.FieldsOf(handle))

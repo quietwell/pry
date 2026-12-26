@@ -31,6 +31,8 @@ _STILL = "objects_still"   # the op that reads everything again
 _UNSTABLE = "unstable"     # kind of a value that never stood still; no kind of error
 _HEAP = -2                 # among the rows that changed: objects moved, maybe none of these
 
+_ODD = {"nan": "NaN", "inf": "Infinity", "-inf": "-Infinity"}
+
 _AFTER_MOVE = ("the garbage collector moves objects, so an address is good only for now: "
                "read_path from a static field finds the object again")
 _HELD = ("the text of a WinForms control that has a window is held by Windows, not by the "
@@ -47,7 +49,10 @@ HELP: dict[str, dict] = {
         "one_liner": "the objects of one type (type=, the full name as heap_stat shows it), with "
                      "address, size and the first fields. where={'Name': 'anna', 'Corner.X': 3} "
                      "keeps those whose fields have these values; a key may be a path as in "
-                     "read_path. derived=true takes in derived types. summary.matches counts "
+                     "read_path. A value is written as the answers show it: an enum by name or "
+                     "number, a large number or an address as text ('0x1f40'); a text has to "
+                     "match in full and with its case. What a field can never hold is bad_arg. "
+                     "derived=true takes in derived types. summary.matches counts "
                      "all. Garbage that was not collected yet is found too. In a live process an "
                      "address is good only until the next garbage collection",
         "key_args": _WHERE + ", type, where, derived, limit, offset, runtime",
@@ -61,10 +66,10 @@ HELP: dict[str, dict] = {
                      "is, for all verbs about objects; null is a real null. Four kinds mean that "
                      "the value is NOT known: unreadable (note says why); unstable (it was moved "
                      "or replaced during each try, as a busy garbage collector does: call again, "
-                     "suspend the process, or use a dump); uninitialized (the program has not "
-                     "used the type yet); in_window (the text of a WinForms control on the "
-                     "screen: Windows holds it, not the program). A whole number beyond 2^53 is "
-                     "hex text. A text is cut at max_chars",
+                     "suspend the process, or use a dump); uninitialized (nothing is there yet, "
+                     "mostly because the type was not used); in_window (the text of a WinForms "
+                     "control on the screen: Windows holds it, not the program). A whole number "
+                     "beyond 2^53 is hex text. A text is cut at max_chars",
         "key_args": _WHERE + ", address, type, max_chars, limit, offset, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='object', pid=4321, address='0x1f2a3b4c5d0', "
@@ -73,8 +78,11 @@ HELP: dict[str, dict] = {
         "one_liner": "the static fields of a type with their values: the place to start when you "
                      "do not know a path. A nested type is Outer+Inner, a generic one takes its "
                      "arguments: MyApp.Cache<System.Int32>. dll!Type picks one of several "
-                     "modules or application domains. A [ThreadStatic] field has a row for each "
-                     "thread that has a value. Not read: fields whose data lies in the module's file "
+                     "modules or application domains, base!Type (0x7ff...) one of several "
+                     "copies. static_constructor says that the type's own one threw or has not "
+                     "ended, and the values are what it has left so far. A [ThreadStatic] field has "
+                     "a row for each thread that has a value. Not read: fields whose data lies in "
+                     "the module's file "
                      "(the compiler makes them for array initializers), and on .NET Framework "
                      "generic types that exist only in an NGEN image, some numbers per thread, and "
                      "what a thread has in another application domain than the one where it is now: "
@@ -335,8 +343,8 @@ def _settled(look: Look, rows: list[dict[str, Any]], changed: set[int],
         return rows
     look.limits[MOVING] = (f"{len(changed)} {what} with kind 'unstable' were replaced or moved "
                            f"during each try: {HOLD_STILL}")
-    keep = ("index", "name", "property", "declared_by", "module", "app_domain", "managed_id",
-            "tid", "path")
+    keep = ("index", "name", "property", "declared_by", "module", "module_base", "app_domain",
+            "managed_id", "tid", "path")
     return [row if i not in changed else
             {**{key: row[key] for key in keep if key in row},
              "type": row.get("declared") or row.get("type"), "kind": _UNSTABLE, "value": None}
@@ -429,7 +437,9 @@ def _where(look: Look, where: Any) -> dict[str, Any]:
         raise Refused(look.action, "bad_arg", "where= is an object of field: value, and a value "
                       "is a text, a number, true, false or null",
                       "e.g. where={'Name': 'anna', 'Corner.X': 3}")
-    return where
+    # JSON has no way to write these three, so they are texts, as in the answers
+    return {key: _ODD.get(repr(value), value) if isinstance(value, float) else value
+            for key, value in where.items()}
 
 
 def _chars(look: Look, max_chars: Any) -> int:

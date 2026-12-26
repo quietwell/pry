@@ -551,6 +551,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
             if (entry.Runtime is not null)
                 Ops.ObjectsFresh.ForgetHeap(entry.Runtime);
         }
+        (_reader as IWastesMemory)?.Wasted.Forget();
         _isStale = false;
     }
 

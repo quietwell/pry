@@ -207,7 +207,8 @@ async def test_a_dump_needs_no_connected_view(rig):
 
 # ----------------------------------------------- what it could not see --------
 
-STOPS = {"read_budget": "read_budget", "timeout": "timeout", "channel": "connection_lost"}
+STOPS = {"read_budget": "read_budget", "timeout": "timeout", "channel": "connection_lost",
+         "helper_memory": "helper_memory"}
 
 
 @pytest.mark.parametrize("stop, holes", [*((stop, 0) for stop in STOPS), ("", 2), ("timeout", 1)])
@@ -241,7 +242,7 @@ async def test_nothing_seen_is_unknown_not_empty(rig, action, stop, holes):
 
 @pytest.mark.parametrize("stop, kind", [
     ("read_budget", "bad_arg"), ("timeout", "deadline_exceeded"),
-    ("channel", "channel_unavailable")])
+    ("channel", "channel_unavailable"), ("helper_memory", "read_failed")])
 @pytest.mark.parametrize("action", LOOKS)
 async def test_no_runtime_seen_yet_is_not_no_runtime(rig, action, stop, kind):
     rig.configure(runtimes=[], open={"stop": stop})

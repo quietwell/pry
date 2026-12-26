@@ -19,7 +19,7 @@ internal sealed class ObjectInfo : IOp
         string? token = null;
         bool calm = false;
         long total = 0;
-        s.Attempt(() =>
+        ObjectsLook.Attempt(s, () =>
         {
             var look = new ObjectsLook(s, args);
             try
@@ -30,7 +30,7 @@ internal sealed class ObjectInfo : IOp
                         "the garbage collector moves objects, so an address from an earlier answer may be out of date. "
                         + "Find the object again with find_objects or read_path");
                 }
-                Expect(s, type, wanted, address);
+                Expect(look, type, wanted, address);
                 about = Describe(look, address, type, rows, out total);
             }
             catch (ObjectsRefusal e)
@@ -43,17 +43,20 @@ internal sealed class ObjectInfo : IOp
     }
 
     /// <summary>The object may be another one by now; somebody who knows its type can have that noticed.</summary>
-    public static void Expect(Session s, ClrType type, string wanted, ulong address)
+    public static void Expect(ObjectsLook look, ClrType type, string wanted, ulong address)
     {
         if (wanted.Length == 0)
             return;
-        string key = ObjectsNames.Key(wanted);
+        (string place, string name, string unknown) = ObjectsTypes.Split(wanted, look.Types.IsPlace);
+        string key = ObjectsNames.Key(name);
         for (ClrType? level = type; level is not null; level = level.BaseType)
         {
-            if (s.NameOf(level) is string name && ObjectsNames.Key(name) == key)
+            if (ObjectsNames.IsMeant(key, look.NameOf(level)) && (place.Length == 0 || (level.Module is ClrModule module && ObjectsTypes.IsNamed(module, place))))
                 return;
         }
-        throw new ObjectsRefusal("invalid_address", $"the object at {Text.Hex(address)} is a {Text.Quote(s.NameOf(type))}, not a {Text.Quote(wanted)}",
+        if (unknown.Length != 0)
+            throw ObjectsWalk.NoPlace(unknown);
+        throw new ObjectsRefusal("invalid_address", $"the object at {Text.Hex(address)} is a {Text.Quote(look.NameOf(type))}, not a {Text.Quote(wanted)}",
             "the garbage collector moves objects, so another one may be there by now. Find the object again with find_objects or read_path");
     }
 
@@ -84,7 +87,7 @@ internal sealed class ObjectInfo : IOp
             Found value = values.Expand(read());
             Row row = ObjectsValues.Name(new Row(), field);
             if (found.Kind == Found.Object && field.ContainingType.MethodTable != type.MethodTable)
-                row.Text("declared_by", look.Session.NameOf(field.ContainingType));
+                row.Text("declared_by", look.NameOf(field.ContainingType));
             rows.Add(value.Into(row));
         }
         look.Seen.Row = -1;

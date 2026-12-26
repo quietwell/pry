@@ -43,6 +43,10 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
         ("read_path", new { value = Z + "Maps.Ages[\"bert\"]" }),
         ("read_path", new { value = Z + "Calls.Several" }),
         ("find_objects", new { type = Z + "Counted", where = new { Text = "counted 1" }, derived = true, count = 50 }),
+        ("statics", new { type = Z + "Throws<int>" }),
+        ("statics", new { type = Z + "Waits" }),
+        ("read_path", new { value = Z + "Vague.Any[*]" }),
+        ("find_objects", new { type = Z + "Sample", where = new { Rights = "Read, Write", Money = "3.70" }, count = 50 }),
     ];
 
     public static TheoryData<string> Zoos => [.. Programs.ObjectVariants];
@@ -236,6 +240,69 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
                 return Helper.IsComplete(answer);
             }
         }
+    }
+
+    /// <summary>
+    /// For every name of a type the debugging DLL of .NET Framework takes as much memory as all metadata of the module
+    /// has, if a page of that is missing. The ops about objects ask it only once then; all others are stopped in time.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void A_missing_page_of_metadata_does_not_use_up_the_memory(string variant)
+    {
+        RunningProgram program = programs[variant];
+        (string[] whole, _) = Whole(program);
+        JsonElement core;
+        using (Helper helper = Open(program, new ProgramMemory(program)))
+            core = helper.Rows("modules").First(m => TextOf(m, "name") is "mscorlib.dll" or "System.Private.CoreLib.dll");
+        ulong start = Convert.ToUInt64(TextOf(core, "metadata_va"), 16), size = core.GetProperty("metadata_size").GetUInt64();
+        using Helper harmed = Open(program, new ProgramMemory(program) { Refused = [PageCache.PageOf(start + size / 2)] });
+        WastedMemory wasted = ((IWastesMemory)harmed.Session.Reader).Wasted;
+        int harmedCalls = 0;
+        for (int i = 0; i < s_calls.Length; i++)
+        {
+            wasted.Forget();
+            long before = wasted.Measure();
+            JsonElement answer = harmed.Call(s_calls[i].Op, s_calls[i].Args);
+            AssertNoFalseClaim(i, answer, whole[i], "without a page of the metadata of .NET itself");
+            harmedCalls += Helper.IsComplete(answer) ? 0 : 1;
+            Assert.InRange(wasted.Measure() - before, long.MinValue, 600 << 20);
+            // ClrMD itself asks for the type of each static field. The DLL of .NET 10 gives back what it takes.
+            Assert.True(wasted.Bytes <= 120 * (long)size || variant.StartsWith("net10", StringComparison.Ordinal), $"{s_calls[i].Op} {s_calls[i].Args}: {wasted.Bytes >> 20} MB for nothing");
+            Assert.NotEqual("helper_memory", answer.GetProperty("stop").GetString());
+        }
+        Assert.True(harmedCalls > 3, "the page was not needed: this tests nothing");
+        long first = wasted.Measure();
+        harmed.Call("heap_stat");
+        Assert.InRange(wasted.Measure() - first, long.MinValue, wasted.Most + (200 << 20));
+    }
+
+    /// <summary>
+    /// The debugging DLL takes the room for a name also when all reads fail because the call was stopped, so whoever
+    /// goes on asking for names then makes the bound useless. A program with many types has hundreds of times as many.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void After_the_stop_nobody_asks_for_more_names(string variant)
+    {
+        RunningProgram program = programs[variant];
+        ulong page;
+        using (Helper helper = Open(program, new ProgramMemory(program)))
+        {
+            JsonElement core = helper.Rows("modules").First(m => TextOf(m, "name") is "mscorlib.dll" or "System.Private.CoreLib.dll");
+            page = PageCache.PageOf(Convert.ToUInt64(TextOf(core, "metadata_va"), 16) + core.GetProperty("metadata_size").GetUInt64() / 2);
+        }
+        var grown = new Dictionary<string, long>();
+        foreach ((string op, object args) in s_calls.Concat([("heap_stat", new { }), ("stack", new { }), ("threads", new { })]))
+        {
+            using Helper harmed = Open(program, new ProgramMemory(program) { Refused = [page] });
+            WastedMemory wasted = ((IWastesMemory)harmed.Session.Reader).Wasted;
+            wasted.Most = 40 << 20;
+            long before = wasted.Measure();
+            harmed.Call(op, args);
+            grown[op] = Math.Max(grown.GetValueOrDefault(op), wasted.Measure() - before);
+        }
+        Assert.True(grown.Values.Max() < 200 << 20, string.Join(", ", grown.Select(m => $"{m.Key} {m.Value >> 20} MB")));
     }
 
     [Variants]
@@ -573,10 +640,32 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
         }
     }
 
+    /// <summary>What ClrMD throws for a damaged type is told as damage, and ends neither the call nor the helper.</summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void What_ClrMD_stumbles_over_is_told_as_damage(string variant)
+    {
+        RunningProgram program = programs[variant];
+        using Helper helper = Open(program, new ProgramMemory(program));
+        foreach (Exception error in new Exception[] { new NullReferenceException(), new InvalidOperationException(), new IndexOutOfRangeException(), new OverflowException() })
+        {
+            helper.Session.Begin(default);
+            Ops.ObjectsLook.Attempt(helper.Session, () => throw error);
+            Assert.Equal(new Dictionary<string, int> { ["inconsistent"] = 1 }, helper.Session.Reader.Gaps);
+        }
+        Assert.Throws<OpException>(() => Ops.ObjectsLook.Attempt(helper.Session, () => throw new OpException("bad_arg", "of the caller")));
+        foreach (string op in new[] { "FindObjects", "ObjectInfo", "Statics", "ReadPath" })
+            Assert.Contains("ObjectsLook.Attempt(", File.ReadAllText(Path.Combine(Programs.Root, "clrhost", "src", "Ops", op + ".cs")));
+    }
+
     [Variants]
     [MemberData(nameof(Zoos))]
     public void Damaged_memory_never_ends_in_a_crash(string variant)
     {
+        // Microsoft's debugging DLL can go round for ever in damaged data, without a read that could end it. pry ends
+        // the helper's process then. In here nothing can, and a lock of that DLL would hold all other tests as well.
+        using var patience = new System.Threading.Timer(_ => Environment.FailFast(
+            "Damaged_memory_never_ends_in_a_crash: a call did not return for a minute, most likely in Microsoft's debugging DLL"));
         RunningProgram program = programs[variant];
         (_, ulong[] pages) = Whole(program);
         JsonElement module;
@@ -596,10 +685,32 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
             using Helper helper = Open(program, memory);
             foreach ((string op, object args) in s_calls)
             {
+                patience.Change(60_000, System.Threading.Timeout.Infinite);
                 JsonElement answer = helper.Call(op, args);
-                Assert.True(answer.GetProperty("ok").GetBoolean() || answer.GetProperty("error").GetString() != "", answer.ToString());
+                Assert.True(answer.GetProperty("ok").GetBoolean() || TextOf(answer, "kind") is not (null or "clr_helper_failed"),
+                    $"trial {trial}: {op} {JsonSerializer.Serialize(args)}: {answer}");
             }
         }
+    }
+
+    /// <summary>Also the one before a gap that the garbage collector has left, which has a type without a base.</summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void Every_object_that_is_listed_is_one(string variant)
+    {
+        RunningProgram program = programs[variant];
+        using Helper helper = Open(program, new ProgramMemory(program));
+        JsonElement[] all = helper.Call("find_objects", new { type = "System.Object", derived = true, count = 100_000 })
+            .GetProperty("data").GetProperty("rows").EnumerateArray().ToArray();
+        Assert.True(all.Length > 1000, $"only {all.Length} objects");
+        var refused = new List<string>();
+        for (int i = 0; i < all.Length; i += Math.Max(1, all.Length / 4000))
+        {
+            JsonElement data = DataOf(helper.Call("object", new { address = TextOf(all[i], "address"), count = 1 }));
+            if (data.GetProperty("refusal").ValueKind != JsonValueKind.Null)
+                refused.Add($"{all[i]}: {data.GetProperty("refusal")}");
+        }
+        Assert.True(refused.Count == 0, $"{refused.Count} are none:\n{string.Join("\n", refused.Take(5))}");
     }
 }
 
@@ -625,10 +736,21 @@ public sealed class ObjectsNamesTests
     {
         ObjectsPath path = ObjectsPath.Parse("@0x1A2b.Next[2]");
         Assert.Equal((0x1A2bUL, ".Next", "@0x1a2b.Next"), (path.Address, path.Steps[0].Text, path.UpTo(1)));
-        path = ObjectsPath.Parse("My App.exe!A.B");
+        path = ObjectsPath.Parse("My App.exe!A.B", p => p == "My App.exe");
         Assert.Equal(("My App.exe", "A", "My App.exe!A.B"), (path.Module, path.Steps[0].Name, path.UpTo(2)));
-        Assert.Equal("", ObjectsPath.Parse("A.B[\"x!y\"]").Module);
+        Assert.Equal("", ObjectsPath.Parse("A.B[\"x!y\"]", p => p == "x").Module);
     }
+
+    /// <summary>An application domain can be called anything, and an exclamation mark can be in the name of a type.</summary>
+    [Theory]
+    [InlineData("app.dll!A.B", "app.dll", "A.B", "")]
+    [InlineData("one!two!A.B", "one!two", "A.B", "")]
+    [InlineData("Odd!Name.B", "", "Odd!Name.B", "Odd")]
+    [InlineData("nope.dll!A.B", "", "nope.dll!A.B", "nope.dll")]
+    [InlineData("A.B[\"app.dll!x\"]", "", "A.B[\"app.dll!x\"]", "")]
+    [InlineData("A.B", "", "A.B", "")]
+    public void Only_what_is_there_can_be_a_place(string text, string place, string name, string unknown) =>
+        Assert.Equal((place, name, unknown), ObjectsTypes.Split(text, p => p is "app.dll" or "one!two"));
 
     [Theory]
     [InlineData("")]
@@ -667,6 +789,12 @@ public sealed class ObjectsNamesTests
     [InlineData("A.Two`2[[System.Int32, mscorlib],[B.Box`1[[System.String, mscorlib]], b]]", "A.Two<System.Int32,B.Box<System.String>>", "A.Two`2")]
     [InlineData("A+<>c__DisplayClass1_0", "A.<>c__DisplayClass1_0", "A.<>c__DisplayClass1_0")]
     [InlineData("A.Printer", "A.Printer", "A.Printer")]            // no 'int' in the middle of a word
+    [InlineData("A.Trio<int[,], long, int[,,][]>", "A.Trio<System.Int32[,],System.Int64,System.Int32[,,][]>", "A.Trio`3")]
+    [InlineData("A.Box`1[[System.Int32[,], mscorlib]]", "A.Box<System.Int32[,]>", "A.Box`1")]
+    [InlineData("A.Comma\\,Type", "A.Comma,Type", "A.Comma,Type")]
+    [InlineData("A.Comma,Type", "A.Comma,Type", "A.Comma,Type")]
+    [InlineData("A.Box<A.Comma\\,Type>", "A.Box<A.Comma\\,Type>", "A.Box`1")]
+    [InlineData("A.Plus\\+Type+In", "A.Plus.Type.In", "A.Plus.Type.In")]
     public void Names_have_one_form(string name, string key, string open)
     {
         Assert.Equal(key, ObjectsNames.Key(name));
@@ -689,7 +817,165 @@ public sealed class ObjectsNamesTests
     {
         Assert.Equal("Outer<A>+Nested<B, C>", ObjectsNames.Close("Outer`1+Nested`2", ["A", "B", "C"]));
         Assert.Equal(["A", "B<C, D>"], ObjectsNames.ArgumentsOf("X<A>+Y<B<C, D>>"));
+        Assert.Equal(["System.Int32[,]", "B", "C[,,][]"], ObjectsNames.ArgumentsOf("X<System.Int32[,], B, C[,,][]>"));
+        Assert.Equal(["A\\,B", "C"], ObjectsNames.ArgumentsOf("X<A\\,B, C>"));
         Assert.Empty(ObjectsNames.ArgumentsOf("X<A>[]"));
         Assert.Empty(ObjectsNames.ArgumentsOf("X+<>c"));
     }
+
+    [Theory]
+    [InlineData("A.Box`1", "A.Box<System.Int32>", true)]
+    [InlineData("A.Box<System.Int32>", "A.Box<System.Int32>", true)]
+    [InlineData("A.Box`1", "A.Box<System.Int32>[]", false)]
+    [InlineData("A.Box`2", "A.Box<System.Int32>", false)]
+    [InlineData("A.Box`1", null, false)]
+    public void An_open_name_means_each_that_was_made_of_it(string wanted, string? runtimes, bool isMeant) =>
+        Assert.Equal(isMeant, ObjectsNames.IsMeant(ObjectsNames.Key(wanted), runtimes));
+}
+
+/// <summary>
+/// How where= compares. Every value has to fit the way in which this program itself writes it, nothing else may fit,
+/// and what can never fit is told.
+/// </summary>
+public sealed class ObjectsWantedTests
+{
+    private static Found Of(object value) => value switch
+    {
+        bool => new Found { Kind = "bool", Value = value },
+        double.PositiveInfinity => new Found { Kind = "number", Value = "Infinity" },       // so ObjectsValues has it
+        char letter => new Found { Kind = "char", Value = letter.ToString() }.With("code", (int)letter),
+        string text => new Found { Kind = Found.Text, Value = Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(text)), Raw = text, Address = 8 }.With("length", text.Length),
+        decimal money => new Found { Kind = "decimal", Value = money.ToString(System.Globalization.CultureInfo.InvariantCulture) },
+        Guid id => new Found { Kind = "guid", Value = id.ToString("D") },
+        TimeSpan span => new Found { Kind = "timespan", Value = span.ToString("c") },
+        DateTime time => new Found { Kind = "datetime", Value = time.ToString("yyyy-MM-ddTHH:mm:ss.FFFFFFFK", System.Globalization.CultureInfo.InvariantCulture) },
+        DateTimeOffset time => new Found { Kind = "datetime", Value = time.ToString("yyyy-MM-ddTHH:mm:ss.FFFFFFFzzz", System.Globalization.CultureInfo.InvariantCulture) },
+        _ => new Found { Kind = "number", Value = value },
+    };
+
+    private static void Check(object value, string json, string fit)
+    {
+        Fit got = new ObjectsWanted(JsonDocument.Parse(json).RootElement).Compare(Of(value), null!, out string why);
+        Assert.True(fit == got.ToString(), $"{value} ({value.GetType().Name}) and {json}: {got}, not {fit}");
+        Assert.True(got != Fit.Never || why != "");
+    }
+
+    [Theory]
+    [InlineData(5, "5", "Yes")]
+    [InlineData(5, "5.0", "Yes")]
+    [InlineData(5, "0.5e1", "Yes")]
+    [InlineData(5, "\"5\"", "Yes")]
+    [InlineData(5, "\"0x5\"", "Yes")]
+    [InlineData(5, "6", "No")]
+    [InlineData(5, "5.5", "Never")]
+    [InlineData(5, "\"five\"", "Never")]
+    [InlineData(5, "true", "Never")]
+    [InlineData(5, "null", "Never")]
+    [InlineData(5, "3000000000", "Never")]
+    [InlineData((byte)5, "300", "Never")]
+    [InlineData((byte)5, "-1", "Never")]
+    [InlineData((1L << 53) + 1, "9007199254740993", "Yes")]
+    [InlineData((1L << 53) + 1, "9007199254740992", "No")]
+    [InlineData((1L << 53) + 1, "\"0x20000000000001\"", "Yes")]
+    [InlineData(long.MinValue, "\"-0x8000000000000000\"", "Yes")]
+    [InlineData(ulong.MaxValue, "\"0xFFFFFFFFFFFFFFFF\"", "Yes")]
+    [InlineData(ulong.MaxValue, "\"0x1FFFFFFFFFFFFFFFF\"", "Never")]
+    [InlineData(5, "\"0x\"", "Never")]
+    [InlineData(5, "\" 5\"", "Never")]
+    [InlineData(5, "1e999999999", "Never")]
+    [InlineData(0.7, "0.7", "Yes")]
+    [InlineData(0.7f, "0.7", "Yes")]
+    [InlineData(0.7f, "0.699999988079071", "Yes")]
+    [InlineData(0.7, "\"0.7\"", "Yes")]
+    [InlineData(0.7, "0.70001", "No")]
+    [InlineData(1e300, "1e300", "Yes")]
+    [InlineData(9007199254740992.0, "9007199254740993", "No")]          // the next double is that far away
+    [InlineData(16777216f, "16777217", "No")]
+    [InlineData(-0.0, "0", "Yes")]
+    [InlineData(double.PositiveInfinity, "1", "No")]
+    [InlineData(double.PositiveInfinity, "\"Infinity\"", "Yes")]
+    [InlineData(double.PositiveInfinity, "\"much\"", "Never")]
+    [InlineData(1.0, "\"NaN\"", "No")]
+    [InlineData(1.0, "\"nan\"", "Never")]
+    [InlineData('b', "\"b\"", "Yes")]
+    [InlineData('b', "\"B\"", "No")]
+    [InlineData('b', "98", "Yes")]
+    [InlineData('5', "5", "No")]
+    [InlineData('b', "\"bb\"", "Never")]
+    [InlineData('\ud800', "\"\\ufffd\"", "No")]
+    [InlineData(true, "true", "Yes")]
+    [InlineData(true, "\"true\"", "Yes")]
+    [InlineData(true, "\"True\"", "Never")]
+    [InlineData(true, "1", "Never")]
+    [InlineData("abc", "\"abc\"", "Yes")]
+    [InlineData("abc", "\"ABC\"", "No")]
+    [InlineData("abc", "\"ab\"", "No")]
+    [InlineData("end\ud800", "\"end\\ufffd\"", "No")]
+    [InlineData("end\ufffd", "\"end\\ufffd\"", "Yes")]
+    [InlineData("5", "5", "Never")]
+    [InlineData("", "null", "No")]
+    public void Simple_values(object value, string wanted, string fit) => Check(value, wanted, fit);
+
+    [Fact]
+    public void Values_made_of_parts()
+    {
+        Check(7.70m, "7.7", "Yes");
+        Check(7.70m, "\"7.7\"", "Yes");
+        Check(7.70m, "\"7.70\"", "Yes");
+        Check(7.70m, "7.71", "No");
+        Check(decimal.MaxValue, "\"79228162514264337593543950335\"", "Yes");
+        Check(decimal.MaxValue, "\"79228162514264337593543950335.1\"", "No");
+        Check(7.70m, "\"much\"", "Never");
+
+        var id = new Guid("01234567-89ab-cdef-0123-456789abcdef");
+        Check(id, "\"01234567-89ab-cdef-0123-456789abcdef\"", "Yes");
+        Check(id, "\"{01234567-89AB-CDEF-0123-456789ABCDEF}\"", "Yes");
+        Check(id, "\"01234567\"", "Never");
+
+        Check(TimeSpan.FromSeconds(90), "\"00:01:30\"", "Yes");
+        Check(TimeSpan.FromSeconds(90.5), "\"00:01:30.5\"", "Yes");
+        Check(TimeSpan.FromDays(5), "\"5\"", "Never");                   // .NET itself takes that for days
+        Check(TimeSpan.FromDays(5), "5", "Never");
+
+        var time = new DateTime(2026, 1, 31, 12, 30, 0);
+        Check(time, "\"2026-01-31T12:30:00\"", "Yes");
+        Check(time, "\"2026-01-31 12:30\"", "Yes");
+        Check(time, "\"2026-01-31\"", "No");
+        Check(time.Date, "\"2026-01-31\"", "Yes");
+        Check(time, "\"2026-01-31T12:30:00Z\"", "Never");                // whether it is that moment is not known
+        Check(time, "\"31.01.2026\"", "Never");
+        Check(time, "\"2026-02-31\"", "Never");
+        Check(DateTime.SpecifyKind(time, DateTimeKind.Utc), "\"2026-01-31T12:30:00Z\"", "Yes");
+        Check(DateTime.SpecifyKind(time, DateTimeKind.Utc), "\"2026-01-31T14:30:00+02:00\"", "Yes");
+        Check(DateTime.SpecifyKind(time, DateTimeKind.Utc), "\"2026-01-31T12:30:00\"", "Yes");
+        var there = new DateTimeOffset(time, TimeSpan.FromHours(-2));
+        Check(there, "\"2026-01-31T12:30:00-02:00\"", "Yes");
+        Check(there, "\"2026-01-31T14:30:00Z\"", "Yes");
+        Check(there, "\"2026-01-31T12:30:00\"", "Yes");
+        Check(there, "\"2026-01-31T12:30:00+02:00\"", "No");
+    }
+
+    [Fact]
+    public void What_is_not_known_is_no_mismatch()
+    {
+        var wanted = new ObjectsWanted(JsonDocument.Parse("\"abc\"").RootElement);
+        Assert.Equal(Fit.Unknown, wanted.Compare(ObjectsValues.Missing(null, "why"), null!, out _));
+        Assert.Equal(Fit.Unknown, wanted.Compare(new Found { Kind = Found.InWindow }, null!, out _));
+        Assert.Equal(Fit.Unknown, wanted.Compare(new Found { Kind = Found.Text, Value = "ab" }.With("length", 3), null!, out _));
+        Assert.Equal(Fit.No, wanted.Compare(new Found { Kind = Found.Text, Value = "xb" }.With("length", 3), null!, out _));
+        Assert.Equal(Fit.Null, wanted.Compare(new Found { Kind = Found.Null }, null!, out _));
+        var none = new ObjectsWanted(JsonDocument.Parse("null").RootElement);
+        Assert.Equal(Fit.Yes, none.Compare(new Found { Kind = Found.Null }, null!, out _));
+        Assert.Equal(Fit.No, none.Compare(new Found { Kind = "number", Value = 5, MayBeNull = true }, null!, out _));
+        Assert.Equal("bad_arg", Assert.Throws<OpException>(() => new ObjectsWanted(JsonDocument.Parse("\"a\\ud800\"").RootElement)).Kind);
+    }
+
+    /// <summary>A JSON reader may round a whole number, and it tells one from a fraction by the point.</summary>
+    [Theory]
+    [InlineData(9007199254740992.0, "9007199254740992.0")]
+    [InlineData(-0.0, "-0.0")]
+    [InlineData(2f, "2.0")]
+    [InlineData(1e300, "1E+300")]
+    [InlineData(0.5, "0.5")]
+    public void A_number_with_a_fraction_has_a_point(object value, string json) => Assert.Equal(json, Encoding.UTF8.GetString(Json.Write(Real.Of(value))));
 }

@@ -69,18 +69,22 @@ New-Item -ItemType Directory -Force -Path $logs | Out-Null
 $skipped = @{}
 $failed = @()
 
-# The assembly the fixture loads from memory. The same bytes for all variants.
+# The assemblies that the two programs load from memory. The same bytes for all variants.
 $csc = Find-Csc "x64"
 if (-not $csc) { $csc = Find-Csc "x86" }
 if (-not $csc) {
     Write-Host "SKIPPED all variants: no csc.exe of .NET Framework 4 in $env:SystemRoot" -ForegroundColor Yellow
     exit 0
 }
-$payload = Join-Path $build "obj\fixture\payload-$PID\Pry.Fixture.Payload.dll"
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $payload) | Out-Null
-& $csc /nologo /target:library /platform:anycpu /optimize+ /warn:4 /warnaserror+ /langversion:5 `
-    /define:PAYLOAD "/out:$payload" (Join-Path $source "Fixture.cs")
-if ($LASTEXITCODE -ne 0) { throw "the payload assembly does not compile" }
+$payloads = Join-Path $build "obj\fixture\payload-$PID"
+New-Item -ItemType Directory -Force -Path $payloads | Out-Null
+$payloadOf = @{ "Fixture.cs" = "Pry.Fixture.Payload.dll"; "ObjectsZoo.cs" = "Pry.Zoo.Plug.dll" }
+foreach ($name in @($payloadOf.Keys)) {
+    $payloadOf[$name] = Join-Path $payloads $payloadOf[$name]
+    & $csc /nologo /target:library /platform:anycpu /optimize+ /warn:4 /warnaserror+ /langversion:5 `
+        /define:PAYLOAD "/out:$($payloadOf[$name])" (Join-Path $source $name)
+    if ($LASTEXITCODE -ne 0) { throw "the payload assembly of $name does not compile" }
+}
 
 $sdk = ""
 if ($Variant -match "^net10") { $sdk = Find-Dotnet }
@@ -96,6 +100,7 @@ $queue = New-Object System.Collections.Queue
 foreach ($name in $Variant) {
     $out = Join-Path $build "fixture\$name"
     $arch = if ($name -match "x64") { "x64" } else { "x86" }
+    $payload = $payloadOf[(Get-SourceName $name)]
     if ($name -like "net48*") {
         $tool = Find-Csc $arch
         if (-not $tool) { $skipped[$name] = "no $arch csc.exe of .NET Framework 4"; continue }
@@ -141,7 +146,7 @@ while ($queue.Count -or $running) {
     }
     Start-Sleep -Milliseconds 100
 }
-Remove-Item -Recurse -Force (Split-Path -Parent $payload)
+Remove-Item -Recurse -Force $payloads
 
 foreach ($name in $skipped.Keys) {
     Write-Host "SKIPPED $name`: $($skipped[$name])" -ForegroundColor Yellow

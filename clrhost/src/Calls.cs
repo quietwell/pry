@@ -10,7 +10,7 @@ namespace Pry.ClrHost;
 /// <summary>Turns a CALL into its RESULT.</summary>
 internal sealed class Calls(Session session)
 {
-    private static readonly string[] s_stops = ["", "read_budget", "timeout", "channel", "cancelled"];
+    private static readonly string[] s_stops = ["", "read_budget", "timeout", "channel", "cancelled", "helper_memory"];
 
     private readonly OpTable _ops = new();
 

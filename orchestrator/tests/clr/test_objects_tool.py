@@ -136,6 +136,16 @@ async def test_only_the_rows_that_changed_are_withheld(rig):
         ("a", "number", 0), ("b", "unstable", None), ("c", "number", 2)], "the best of all tries"
 
 
+async def test_a_value_that_does_not_hold_still_says_whose_it_is(rig):
+    """The same field of several copies of a module differs only in the base."""
+    rows = [{"name": "a", "module": "plug.dll", "module_base": f"0x{i}0000", "type": "System.Int32",
+             "kind": "number", "value": i} for i in (1, 2)]
+    rig.says("statics", {"rows": rows, "refusal": None, "calm": True, "token": "t"},
+             still=[{**MOVED, "changed": [0, 1]}])
+    items = (await rig.ok("statics", type="App.Main"))["data"]["items"]
+    assert [(r["module_base"], r["kind"]) for r in items] == [("0x10000", "unstable"), ("0x20000", "unstable")]
+
+
 async def test_a_garbage_collection_is_waited_for(rig):
     rig.says("read_path", VALUE, still=[BUSY, BUSY, STILL])
     assert (await rig.ok("read_path", **READ))["data"]["items"] == [NAME]
@@ -330,6 +340,14 @@ async def test_find_objects(rig):
     assert body["data"]["items"] == [{"type": "App.Order", "kind": "unstable", "value": None}]
     assert "1 object(s) with kind 'unstable'" in str(body["warnings"])
     assert body["coverage"]["status"] == "partial"
+
+
+async def test_numbers_that_json_does_not_have(rig):
+    """They go to the helper as the texts that it shows for them."""
+    rig.says("find_objects", FOUND)
+    where = {"A": float("nan"), "B": float("inf"), "C": float("-inf"), "D": 2.0, "E": "nan"}
+    await rig.ok("find_objects", type="App.Order", where=where)
+    assert rig.asked[0][1]["where"] == {"A": "NaN", "B": "Infinity", "C": "-Infinity", "D": 2.0, "E": "nan"}
 
 
 async def test_find_nothing(rig):

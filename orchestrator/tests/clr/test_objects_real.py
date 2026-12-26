@@ -6,9 +6,13 @@ value is. ``scripts/build_clrhost.ps1`` and ``scripts/build_clr_fixture.ps1`` bu
 what is needed."""
 from __future__ import annotations
 
+import random
+import re
 import sys
 
 import pytest
+
+import pry.clr.host as host_module
 
 from ._fixture import VARIANTS
 from ._objects_rig import dump_of, is_same, text_of, whole, zoo
@@ -129,14 +133,38 @@ PATHS = {
     'Program.Child["Auto"]': "string:automatic", 'Program.Strange["a.b"]': "5", 'Program.Strange["with space[0]"]': "6", "Program.Strange.base": "7",
     "Program.Wide.F1499": "1499", "Rows.Buffer.Before": "5", "Rows.Buffer.Bytes.FixedElementField": "6",
     "Kinds.Raw": "0x1000", "Kinds.RawNull": "0x0", "Kinds.BoxedPair.Inside.Name": "string:deep 9",
+    # what is declared as object, an interface or Enum
+    'Vague.Any["text"]': "string:a text", 'Vague.Any["number"]': "5", 'Vague.Any["null"]': "null",
+    'Vague.Any["pair"].Inside.Name': "string:deep 7", 'Vague.Faces["a"].Legs': "4",
+    'Vague.Faces["s"].Size': "6", 'Vague.Faces["n"]': "null", "Vague.Entry.value": "string:v",
+    "Vague.Perhaps.key": "string:p", "Vague.Perhaps.value": "null", "Vague.Two.m_Item1": "string:t",
+    "Vague.Two.m_Item2": "5", "Vague.Row[0].Legs": "4", "Vague.Row[1]": "null",
+    "Vague.Object.Value": "string:held", "Vague.Struct.Value": "5", "Vague.Enum.Value": "2 Write",
+    "Vague.Delegate.Value": "delegate", "Vague.Array.Value": "array", "Vague.Grid.Value": "array",
+    "Vague.SomeEnum": "2 Write", "Vague.OtherEnum": f"{0x8000000000000001} High", "Vague.NoEnum": "null",
+    "Vague.SomeStruct": "1 Read", "Vague.AfterEnums": "11", "Vague.Enums[0]": "2 Write",
+    "Vague.Enums[1]": "null", "Vague.Enums[2]": "255 Most", "Vague.EnumList[0]": "1 Read",
+    "Vague.Structs[0]": "5", "Vague.Structs[1]": "null", "Vague.Structs[2]": "2.5",
+    # a type argument with a comma in it
+    "Vague.Commas.Second": "42", "Vague.Commas.Third": "7", "Vague.Commas.Fourth": "9",
+    "Vague.MoreCommas.Second": "0", "Vague.MoreCommas.Third": str(1 << 40), "Vague.MoreCommas.Fourth": "3",
+    "Vague.CommaStructs[0].Second": "11", "Vague.CommaStructs[0].Third": "12",
+    # pointers, which are no objects
+    "Vague.Pointers[0]": "0x10", "Vague.Pointers[1]": "0x0", "Vague.Voids[0]": "0x0", "Vague.Deep[0]": "0x20",
+    "Vague.PointerGrid[0,1]": "0x0", "Vague.Pointer": "0x30",
+    # a double is one also when it is whole
+    "Vague.MinusZero": "-0.0", "Vague.Whole": "9007199254740992.0", "Vague.Large": "1e+300",
+    "Vague.WholeF": "16777216.0", "Vague.Doubles[0]": "2.0", "Vague.Doubles[1]": "-0.0", "Vague.Doubles[2]": "0.5",
 }
+CORE_PATHS = {"Vague.NoFunction": "0x0", "Vague.InObject.Before": "1", "Vague.InObject.After": "2",
+              "Vague+Nameless.After": "13"}
 # .NET Framework has KeyValuePair<__Canon, Int32> in the native image of mscorlib, where nobody looks for it
 NATIVE = {"Program.OfText.Paired.key", "Program.OfText.Paired.value"}
 
 
 async def test_what_the_runtime_hides_well(ask):
     wrong = {}
-    for path, wanted in PATHS.items():
+    for path, wanted in {**PATHS, **(CORE_PATHS if ask.is_core else {})}.items():
         body = await ask("read_path", value=Z + path)
         rows = body["data"].get("items") or [] if body["ok"] else []
         if path in NATIVE and not ask.is_core:
@@ -147,6 +175,36 @@ async def test_what_the_runtime_hides_well(ask):
             wrong[path] = (wanted, rows and text_of(rows[0]), body.get("error") or body["warnings"][:1])
     assert not wrong
     assert ask.target.command("trapped")["trapped"] == 0
+
+
+async def test_pointers_are_shown_and_not_followed(ask):
+    """.NET Framework says that the items of a void*[] are texts."""
+    async def of(path: str) -> dict:
+        [row] = rows_of(await ask("read_path", value=f"{Z}{path}"))
+        return row
+
+    text, voids = await of("Kinds.Long"), await of("Vague.Voids")
+    assert [(i["kind"], i["type"]) for i in voids["items"]] == [("pointer", "System.Void*")] * 2
+    assert voids["items"][1]["value"] == text["address"]
+    if ask.is_core:
+        function = await of("Vague.Function")
+        assert function["kind"] == "pointer" and int(function["value"], 16) > 0x10000
+        assert (await of("Vague.InObject.Function"))["value"] == function["value"]
+        body = await ask("read_path", value=f"{Z}Vague+Nameless.Functions")
+        [row] = body["data"]["items"]
+        assert row["kind"] == "unreadable" and "arrays of function pointers" in row["note"]
+        assert body["coverage"]["limits"] == ["not_supported"]
+
+
+async def test_values_of_a_thread_that_say_little_about_their_type(ask):
+    main = ask.target.manifest["main_thread"]
+    rows = {r["name"]: r for r in rows_of(await ask("statics", type=Z + "Vague"))
+            if r.get("managed_id", main) == main}
+    assert text_of(rows["ThreadEnum"]) == "4 Run" and rows["AfterThreadEnum"]["value"] == 12
+    assert text_of(rows["SomeEnum"]) == "2 Write" and rows["NoEnum"]["kind"] == "null"
+    if ask.is_core:
+        assert rows["ThreadFunction"]["value"] == rows["Function"]["value"]
+        assert rows["NoFunction"]["value"] == "0x0"
 
 
 # (value, error kind, what the error has to name, names that data.fields has to have)
@@ -173,6 +231,11 @@ REFUSED = [
     ("Lists.Grid[1,3]", "offset_out_of_range", "0 to 2", []),
     ("Lists.Grid[1]", "bad_arg", "2 dimension(s)", []),
     ("Lists.Queue[0]", "not_supported", "Queue", ["_size: System.Int32"]),
+    ("Lists.Empty.Length", "member_not_found", "an array, which has no fields", []),
+    ("Lists.Big.Count", "member_not_found", "`length` 100000", []),
+    ("Lists.Big['7']", "bad_arg", "by a number", []),
+    ("Lists.Jagged[0].Length", "member_not_found", "an array, which has no fields", []),
+    ('Vague.Faces["zz"]', "not_found", "no such key among its 3", []),
     ("Kinds.Seven.Nope", "member_not_found", "without fields", []),
     ('Maps.Ages["bert"]', "not_found", "no such key among its 4", []),
     ('Maps.Unused["x"]', "not_found", "is empty", []),
@@ -232,6 +295,10 @@ GENERIC_STATICS = {
     "Cache<Pry.Zoo.Pair>.Number": "4", "Cache`1[[System.Int32, mscorlib]].Value": "1",
     "Outer<int>.Shared": "12", "Outer<string>.Shared": "string:shared text",
     "Outer<int>+Nested<string>.Both": "string:int and string",
+    "Held<object>.Shared": "string:of object", "Held<object>.Count": "5", "Held<Pry.Zoo.IAnimal>.Count": "6",
+    "Held<Pry.Zoo.IAnimal>.Shared.Legs": "4", "Held<int[,]>.Count": "7", "Held<int[,]>.Shared": "array",
+    "Held`1[[System.Int32[,], mscorlib]].Count": "7", "Held<System.Enum>.Shared": "4 Run",
+    "Held<System.Enum>.Count": "8",
 }
 
 
@@ -291,6 +358,77 @@ async def test_statics_say_when_there_is_no_value_yet(ask):
     assert never["error"]["kind"] == "type_not_found" and "not used it yet" in never["error"]["error"]
 
 
+async def test_a_static_constructor_that_threw_leaves_its_values(ask):
+    """That is what one looks for when a program only says TypeInitializationException."""
+    for type_name, before in (("Throws", 7), ("Throws<int>", 8), ("Throws<string>", 8)):
+        rows = {r["name"]: r for r in rows_of(await ask("statics", type=Z + type_name))}
+        assert rows["Before"]["value"] == before and rows["Text"]["value"] == "set before it threw", rows
+        assert {r["static_constructor"] for r in rows.values()} == {"threw"}
+        assert all("threw" in r["note"] for r in rows.values())
+        [row] = rows_of(await ask("read_path", value=f"{Z}{type_name}.Before"))
+        assert (row["value"], row["static_constructor"]) == (before, "threw")
+    rows = {r["name"]: r for r in rows_of(await ask("statics", type=Z + "Throws"))}
+    assert rows["Empty"]["value"] == 0
+    assert rows["Both"]["fields"][0]["value"] == 3
+    assert (rows["Mine"]["value"], rows["Mine"]["managed_id"]) == (5, ask.target.manifest["main_thread"])
+    [row] = rows_of(await ask("read_path", value=Z + "Throws.Both.Right"))
+    assert row["value"] == "right 3"
+
+
+async def test_a_static_constructor_that_still_runs(ask):
+    rows = {r["name"]: r for r in rows_of(await ask("statics", type=Z + "Waits"))}
+    assert {n: r["value"] for n, r in rows.items()} == {"Before": 5, "Text": "it runs", "After": None}
+    assert {r["static_constructor"] for r in rows.values()} == {"not_ended"}
+    assert rows["After"]["kind"] == "null" and "has not ended" in rows["After"]["note"]
+    [row] = rows_of(await ask("read_path", value=Z + "Waits.Text"))
+    assert (row["value"], row["static_constructor"]) == ("it runs", "not_ended")
+    # .NET 10 makes room just before the constructor begins, so no room proves that the type was not used.
+    # .NET Framework has room from the start: empty fields alone do not tell whether the constructor has begun.
+    why = "has made no room" if ask.is_core else "may have only just begun"
+    for row in rows_of(await ask("statics", type=Z + "LoadedOnly")):
+        assert row["kind"] == "uninitialized" and why in row["note"], row
+    # without a constructor there is nothing to wait for
+    rows = {r["name"]: r for r in rows_of(await ask("statics", type=Z + "NoConstructor"))}
+    if ask.is_core:
+        assert {r["kind"] for r in rows.values()} == {"uninitialized"}
+    else:
+        assert (rows["Number"]["value"], rows["Text"]["kind"]) == (0, "null")
+    assert "static_constructor" not in str(rows)
+    for row in rows_of(await ask("statics", type=Z + "Vague")):
+        assert "static_constructor" not in row
+
+
+async def test_the_same_assembly_three_times(ask):
+    """Each has its own statics; the third one of .NET 10 can be unloaded."""
+    plain = "Pry.Zoo.Plug.Plain"
+    body = await ask("read_path", value=plain + ".Text")
+    assert body["error"]["kind"] == "ambiguous_module"
+    there = body["data"]["candidates"]
+    assert len(set(there)) == 3 and all(re.fullmatch("0x[0-9a-f]+", base) for base in there), there
+    bases = [m["base"] for m in rows_of(await ask("modules", filter="Pry.Zoo.Plug"))]
+    assert set(there) <= set(bases)
+    texts = {base: rows_of(await ask("read_path", value=f"{base}!{plain}.Text"))[0]["value"] for base in there}
+    assert sorted(texts.values()) == ["plug 0", "plug 1", "plug 2"]
+    for base, text in texts.items():
+        number = 100 * (int(text[-1]) + 1)
+        for path, wanted in ((f"{plain}.Many[1]", f"{text} b"), ("Pry.Zoo.Plug.Variant<int>.Value", number + 1),
+                             ("Pry.Zoo.Plug.Variant<int>.Label", text), ("Pry.Zoo.Plug.Variant<string>.Value", text),
+                             ("Pry.Zoo.Plug.Variant<string>.Number", number + 2)):
+            [row] = rows_of(await ask("read_path", value=f"{base}!{path}"))
+            assert row["value"] == wanted, (path, row)
+        body = await ask("statics", type=f"{base}!{plain}")
+        rows = {r["name"]: r for r in body["data"]["items"] if r.get("managed_id") in (None, ask.target.manifest["main_thread"])}
+        assert rows["Text"]["value"] == text and "static_constructor" not in str(rows)
+        if rows["Mine"]["kind"] == "unreadable":     # an honest gap, and not "nobody has used it"
+            assert body["coverage"]["limits"] == ["not_supported"] and "unloaded" in rows["Mine"]["note"], body
+        else:
+            assert (rows["Mine"]["value"], rows["MineText"]["value"]) == (number, f"{text} of the thread")
+    rows = [r for r in (await ask("statics", type=plain))["data"]["items"] if r["name"] == "Text"]
+    assert {r["module_base"]: r["value"] for r in rows} == texts
+    wrong = await ask("read_path", value=f"nope.dll!{plain}.Text")
+    assert wrong["error"]["kind"] == "type_not_found" and '"nope.dll"' in wrong["error"]["error"]
+
+
 async def test_each_application_domain_has_its_own_statics(ask):
     rows = rows_of(await ask("statics", type="Pry.Zoo.Domains"))
     values = sorted(r["value"] for r in rows if r["name"] == "Value")
@@ -321,6 +459,46 @@ async def test_lists_and_dictionaries_come_in_pages(ask):
     assert [r["index"] for r in rows] == [5, 6, 7]
 
 
+async def test_parts_of_a_text_make_up_the_whole(ask):
+    """300 characters outside of the first plane, each of which .NET keeps as two halves."""
+    wanted = "x" + "\U0001f600" * 300
+    for step in (7, 8, 100):
+        by_step, by_length, at = "", "", 0
+        for start in range(0, 601, step):
+            [row] = rows_of(await ask("read_path", value=Z + "Program.Smileys", from_char=start, max_chars=step))
+            assert "\ufffd" not in row["value"] and "note" not in row, row
+            by_step += row["value"]
+            assert row["length"] == 601
+        while at < 601 and step > 7:
+            [row] = rows_of(await ask("read_path", value=Z + "Program.Smileys", from_char=at, max_chars=step))
+            by_length += row["value"]
+            at += len(row["value"].encode("utf-16-le")) // 2
+        assert by_step == wanted and by_length in ("", wanted), step
+    [row] = rows_of(await ask("read_path", value=Z + "Program.Smileys", from_char=2, max_chars=1))
+    assert row["value"] == "\U0001f600" and row["from_char"] == 1
+    for beyond in (601, 99999):
+        [row] = rows_of(await ask("read_path", value=Z + "Program.Smileys", from_char=beyond))
+        assert (row["value"], row["from_char"]) == ("", 601) and "truncated" not in row
+
+
+async def test_a_list_that_lies_about_its_length(ask):
+    for name, claim in (("Below", -5), ("Above", 2**31 - 1), ("Old", 100), ("Fewer", -7), ("Free", 2 - 1000)):
+        [row] = rows_of(await ask("read_path", value=f"{Z}Liars.{name}"))
+        assert "count" not in row and row["claimed_count"] == claim and "cannot be" in row["note"], row
+    for name, count in (("Honest", 3), ("Empty", 0)):
+        [row] = rows_of(await ask("read_path", value=f"{Z}Liars.{name}"))
+        assert row["count"] == count and "claimed_count" not in row
+
+
+async def test_a_row_of_items_inside_a_struct_says_so(ask):
+    """Each compiler has its own name for the type."""
+    [row] = rows_of(await ask("read_path", value=Z + "Rows.Buffer.Bytes"))
+    assert "a row of items" in row["note"]
+    if ask.is_core:
+        [row] = rows_of(await ask("read_path", value=Z + "Rows.Four"))
+        assert "a row of items" in row["note"]
+
+
 async def test_a_long_text_is_cut_and_says_how_to_go_on(ask):
     [row] = rows_of(await ask("read_path", value=Z + "Kinds.Long"))
     assert (len(row["value"]), row["length"], row["truncated"]) == (1024, 200_003, True)
@@ -347,7 +525,10 @@ COUNTED = [{"Number": i, "Text": None if i % 3 == 0 else f"counted {i % 5}", "Ri
     ({"Friend.Number": 4}, lambda c: c["Friend"] == 4),
     ({"Friend": None}, lambda c: c["Friend"] is None),
     ({"Text": "Counted 1"}, lambda c: False),
-    ({"Number": "7"}, lambda c: False),
+    ({"Number": "7"}, lambda c: c["Number"] == 7),
+    ({"Number": "0x7"}, lambda c: c["Number"] == 7),
+    ({"Rights": "Write,Read"}, lambda c: c["Rights"] == 3),
+    ({"Friend.Text": "counted 1", "Even": "true"}, lambda c: c["Even"] and c["Number"] % 5 == 2 and c["Number"] % 3 != 1),
 ])
 async def test_find_objects_by_their_values(ask, where, fits):
     exact = [c for c in COUNTED if fits(c) and c["Number"] % 10 != 9]
@@ -358,6 +539,106 @@ async def test_find_objects_by_their_values(ask, where, fits):
         assert body["summary"]["matches"] == len(rows) == len(wanted), body
         numbers = sorted(int(r["preview"].split("Number=")[1].split(",")[0]) for r in rows)
         assert numbers == [c["Number"] for c in wanted]
+
+
+async def test_where_finds_what_the_tool_shows(ask):
+    """Whatever the tool shows of an object finds it again, and all others that have the same."""
+    rows = rows_of(await ask("find_objects", type=Z + "Sample"))
+    assert len(rows) == 30
+    shown: dict[str, list] = {}
+    for row in rows:
+        for field in rows_of(await ask("object", address=row["address"], type=Z + "Sample")):
+            shown.setdefault(field["name"], []).append(field)
+    wrong, tried = {}, 0
+    for name, fields in shown.items():
+        if fields[0]["kind"] in ("object", "struct", "delegate") or name in ("Next", "Any"):
+            continue
+        for field in fields[::4]:
+            wanted = [f for f in fields if looks_same(f, field)]
+            for value in {repr(v): v for v in (field["value"], field.get("label"), field.get("code"))
+                          if v is not None or field["kind"] == "null"}.values():
+                body = await ask("find_objects", type=Z + "Sample", where={name: value})
+                tried += 1
+                if not body["ok"] or body["coverage"]["status"] != "complete" or body["summary"]["matches"] != len(wanted):
+                    wrong[f"{name}={value!r}"] = len(wanted), body.get("summary") or body["error"]
+    assert not wrong and tried > 120, (tried, wrong)
+
+
+def looks_same(one: dict, other: dict) -> bool:
+    """A text with half of a pair is shown like one with the character that stands for it."""
+    return (one["kind"], one["value"], "note" in one) == (other["kind"], other["value"], "note" in other)
+
+
+@pytest.mark.parametrize("where, said", [
+    ({"Big": "many"}, "write a whole number from -9223372036854775808"), ({"Big": 1.5}, "whole number"),
+    ({"Big": None}, "never null"), ({"UBig": -1}, "from 0 to 18446744073709551615"),
+    ({"Letter": "ab"}, "one character"), ({"Rights": "Read, Nope"}, '"Nope"; its names are None, Read, Write'),
+    ({"Rights": "read"}, "its names are"), ({"Money": "much"}, "write a number"), ({"Even": 1}, "true or false"),
+    ({"When": "yesterday"}, "2026-01-31T12:30:00"), ({"Span": "5"}, "00:01:30"), ({"Id": "5"}, "01234567-89ab"),
+    ({"Pointer": "here"}, "write an address"), ({"Pair": 3}, "name one of them"), ({"Next": 3}, "compare it with null"),
+    ({"Text": 5}, "write a text"), ({"Maybe": "five"}, "whole number"),
+    ({"Pair.Left": "x"}, "whole number"), ({"Next.Big": "x"}, "whole number"), ({"Big": -1, "Even": 7}, "true or false"),
+])
+async def test_what_can_never_fit_is_no_empty_answer(ask, where, said):
+    body = await ask("find_objects", type=Z + "Sample", where=where)
+    assert body["error"]["kind"] == "bad_arg" and said in body["error"]["error"], body
+
+
+@pytest.mark.parametrize("where, matches", [
+    ({"Any": 3}, 1), ({"Any": "any"}, 10), ({"Any": "nothing"}, 0), ({"Any": None}, 0), ({"Any.Left": 5}, 1),
+    ({"Any.Inside.Name": "deep 5"}, 1), ({"Ratio": float("nan")}, 1), ({"Ratio": 0}, 2), ({"Maybe": None}, 8),
+    ({"Maybe": 5}, 1), ({"Next": None}, 15), ({"Next.Next.Big": 2**53 + 1}, 1), ({"There": "2026-01-02T10:00:00Z"}, 1),
+    ({"When": "2026-01-02"}, 1), ({"Money": 1.7}, 1), ({"Text": "end\ufffd"}, 6),
+])
+async def test_what_may_fit_is_only_counted(ask, where, matches):
+    """A field that is declared as object can have anything the next time."""
+    body = await ask("find_objects", type=Z + "Sample", where=where)
+    rows_of(body)
+    assert body["summary"]["matches"] == matches, body
+
+
+async def test_a_wrong_name_is_told_wherever_it_is(ask):
+    for where in ({"Nope": 1}, {"Big": -5, "Nope": 1}, {"Pair.Nope": 1}, {"Next.Nope": 1}, {"Any.Nope": 1}):
+        body = await ask("find_objects", type=Z + "Sample", where=where)
+        assert body["error"]["kind"] == "member_not_found" and "Nope" in body["error"]["error"], (where, body)
+    body = await ask("find_objects", type=Z + "Sample", where={"Text": "\ud83d"})
+    assert body["error"]["kind"] == "bad_arg" and "surrogate" in body["error"]["error"], body
+
+
+async def test_marks_in_the_name_of_a_type(ask):
+    for marks in ("Comma,Type", "Comma\\,Type", "nope.dll!Type", "Plus+Type", "Plus\\+Type", "Two::Colons"):
+        text = marks.replace("\\", "")
+        [row] = rows_of(await ask("find_objects", type=Z + marks, where={"Number": len(text)}))
+        for name in (Z + marks, row["type"]):           # as people write it, and as the tool itself does
+            body = await ask("statics", type=name)
+            [static] = body["data"]["items"]
+            if ask.is_core:
+                assert (static["value"], body["coverage"]["status"]) == ("of " + text, "complete"), body
+            else:                                       # not "not used yet", which would be wrong
+                assert static["kind"] == "unreadable" and "made at run time" in static["note"], body
+                assert body["coverage"]["limits"] == ["not_supported"]
+        assert rows_of(await ask("object", address=row["address"], type=Z + marks))[0]["value"] == len(text)
+    place = ask.target.manifest["module"]
+    [row] = (await ask("find_objects", type=f"{place}!{Z}Sample", limit=1))["data"]["items"]
+    assert row["type"] == Z + "Sample"
+    rows_of(await ask("object", address=row["address"], type=f"{place}!{Z}Sample"))
+    body = await ask("object", address=row["address"], type=f"nope.dll!{Z}Sample")
+    assert body["error"]["kind"] == "type_not_found", body
+    for verb, args in (("find_objects", {"type": f"nope.dll!{Z}Sample"}), ("statics", {"type": f"nope.dll!{Z}Vague"}),
+                       ("read_path", {"value": f"nope.dll!{Z}Vague.SomeEnum"})):
+        body = await ask(verb, **args)
+        assert body["error"]["kind"] == "type_not_found" and 'is called "nope.dll"' in body["error"]["error"], body
+    for verb, args in (("find_objects", {"type": "Pry::Zoo::Sample"}), ("statics", {"type": "Pry::Zoo::Vague"}),
+                       ("read_path", {"value": "Pry::Zoo::Vague.SomeEnum"})):
+        body = await ask(verb, **args)
+        assert body["error"]["kind"] == "type_not_found" and "Pry.Zoo." in body["error"]["hint"], body
+
+
+async def test_an_object_is_checked_by_an_open_name(ask):
+    [row, *_] = (await ask("find_objects", type="Pry.Zoo.Generic`1", fields=["address"]))["data"]["items"]
+    rows_of(await ask("object", address=row["address"], type="Pry.Zoo.Generic`1"))
+    body = await ask("object", address=row["address"], type="Pry.Zoo.Generic`2")
+    assert not body["ok"], body
 
 
 async def test_find_objects_tells_a_wrong_name_from_none(ask):
@@ -425,3 +706,48 @@ async def test_object_refuses_what_is_no_object(ask):
     body = await ask("object", address=row["address"], type="Pry.Zoo.Thing")
     assert body["error"]["kind"] == "invalid_address" and "is a \"Pry.Zoo.Child\"" in body["error"]["error"]
     assert whole(row["fields"][0]["value"]) == 3
+
+
+# -------------------------------------------------------- damaged data ----
+
+DAMAGED = [("read_path", {"value": Z + path}) for path in (
+    "Program.Child.Next.Next.Name", "Program.OfText", "Program.OfPair.Slot.Held.Left", "Lists.Mixed[*]",
+    "Lists.Own[2]", 'Maps.Ages["anna"]', "Maps.Names[*]", 'Vague.Any["pair"].Inside.Name', "Vague.Enums[0]")] + [
+    ("statics", {"type": Z + "Program"}), ("statics", {"type": Z + "Generic<int>"}),
+    ("find_objects", {"type": Z + "Counted", "derived": True, "where": {"Number": 5}}),
+    ("find_objects", {"type": Z + "Sample"})]
+
+
+async def test_damaged_data_never_ends_the_helper(animals, store, monkeypatch):
+    """With real helpers, for a call can be caught in Microsoft's debugging DLL for ever,
+    and then only the end of the process ends it."""
+    monkeypatch.setattr(host_module, "CANCEL_S", 1.0)
+    dice, read, kinds = random.Random(11), animals.client.mem_read, set()
+    async with Tool(store, animals.client) as rig:
+        [child] = rows_of(await rig.call("read_path", pid=animals.pid, value=Z + "Program.Child"))
+        calls = [*DAMAGED, ("object", {"address": child["address"]})]
+        for trial in range(140):
+            rate = dice.choice([0.02, 0.1, 0.3, 0.7])
+
+            async def damaged(pid, address, size, *args, **kwargs):
+                data = bytearray(await read(pid, address, size, *args, **kwargs))
+                own = random.Random(address * 31 + trial)       # the same in every read of a call
+                for _ in range(max(1, len(data) // 4096)):
+                    if len(data) >= 8 and own.random() < rate:
+                        at = own.randrange(len(data) - 7) & ~7
+                        data[at:at + 8] = own.choice([bytes(8), b"\xff" * 8, own.randbytes(8)])
+                return bytes(data)
+
+            verb, args = dice.choice(calls)
+            monkeypatch.setattr(animals.client, "mem_read", damaged)
+            body = await rig.call(verb, pid=animals.pid, timeout_s=5, **args)
+            monkeypatch.setattr(animals.client, "mem_read", read)
+            kinds.add(body["coverage"]["status"] if body["ok"] else body["error"]["kind"])
+            if not body["ok"] and body["error"]["kind"].startswith("clr_helper"):
+                text = f"trial {trial}, {verb} {args}: {body['error']['error']}"
+                assert re.search("did not stop within|nested in itself", body["error"]["error"]), text
+        assert len(kinds) > 2, kinds                            # it did meet the damage
+        # metadata is read once and kept, for it does not change in a real program
+        assert (await rig.call("close", pid=animals.pid))["ok"]
+        [row] = rows_of(await rig.call("read_path", pid=animals.pid, value=Z + "Program.Child.Next.Next.Name"))
+        assert whole(row["value"]) == 3

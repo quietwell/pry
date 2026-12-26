@@ -12,7 +12,9 @@ internal sealed class ReadPath : IOp
 
     public object Run(Session s, JsonElement args)
     {
-        ObjectsPath path = ObjectsPath.Parse(Args.Text(args, "value"));
+        string value = Args.Text(args, "value");
+        // Whether an exclamation mark ends the name of a module takes a look at the modules.
+        ObjectsPath? path = value.Contains('!') ? null : ObjectsPath.Parse(value);
         string wanted = Args.Text(args, "type");
         var rows = new RowList(s.Reader);
         object? refusal = null;
@@ -20,17 +22,18 @@ internal sealed class ReadPath : IOp
         bool calm = false;
         long? total = null;
         ObjectsWalk? walk = null;
-        s.Attempt(() =>
+        ObjectsLook.Attempt(s, () =>
         {
             var look = new ObjectsLook(s, args);
             var values = new ObjectsValues(look);
+            path ??= ObjectsPath.Parse(value, look.Types.IsPlace);
             int from = look.FirstChar;
             look.FirstChar = 0;
             walk = new ObjectsWalk(look, values) { WantLast = () => look.FirstChar = from };
             try
             {
                 if (path.Address != 0 && look.ObjectAt(path.Address, out _) is ClrType type)
-                    ObjectInfo.Expect(s, type, wanted, path.Address);
+                    ObjectInfo.Expect(look, type, wanted, path.Address);
                 if (path.Steps.Count == 0)
                     look.FirstChar = from;
                 Found found = walk.Follow(path);

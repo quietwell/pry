@@ -34,15 +34,19 @@ internal sealed class ObjectsPath
     /// <summary>Of the start, before an exclamation mark: a module or an application domain.</summary>
     public string Module { get; private set; } = "";
 
+    /// <summary>The same when there is no such module or domain. It is then taken for a part of the type's name.</summary>
+    public string UnknownModule { get; private set; } = "";
+
     /// <summary>All steps; without an address the first ones are the name of a type.</summary>
     public List<Step> Steps { get; } = [];
 
-    public static ObjectsPath Parse(string text) => Parse(text, isRelative: false);
+    /// <param name="isPlace">Whether a module or a domain is called so. Without it no path can name one.</param>
+    public static ObjectsPath Parse(string text, Func<string, bool>? isPlace = null) => Parse(text, isRelative: false, isPlace);
 
     /// <summary>A path that starts at an object that is known already.</summary>
-    public static ObjectsPath ParseRelative(string text) => Parse(text, isRelative: true);
+    public static ObjectsPath ParseRelative(string text) => Parse(text, isRelative: true, null);
 
-    private static ObjectsPath Parse(string text, bool isRelative)
+    private static ObjectsPath Parse(string text, bool isRelative, Func<string, bool>? isPlace)
     {
         text = text.Trim();
         if (text.Length is 0 or > MaxLength)
@@ -50,8 +54,8 @@ internal sealed class ObjectsPath
         var path = new ObjectsPath(text);
         if (!isRelative && text[0] == '@')
             path.ReadAddress();
-        else if (!isRelative && FindMark(text) is > 0 and int mark)
-            (path.Module, path._at) = (text[..mark], mark + 1);
+        else if (!isRelative && isPlace is not null && ObjectsTypes.Split(text, isPlace) is var (place, rest, unknown))
+            (path.Module, path._at, path.UnknownModule) = (place, text.Length - rest.Length, unknown);
         bool isFirst = path.Address == 0;
         while (path._at < text.Length || isFirst)
         {
@@ -71,9 +75,6 @@ internal sealed class ObjectsPath
         string start = Address != 0 ? "@" + Pry.ClrHost.Text.Hex(Address) : Module.Length != 0 ? Module + "!" : "";
         return start + string.Concat(Steps.Take(steps).Select((s, i) => i == 0 && Address == 0 ? s.Text.TrimStart('.') : s.Text));
     }
-
-    /// <summary>An exclamation mark before any bracket or quote.</summary>
-    private static int FindMark(string text) => text.IndexOfAny(['!', '[', '"', '<']) is >= 0 and int at && text[at] == '!' ? at : -1;
 
     private OpException Wrong(string why) => new("bad_arg", $"the path is wrong at character {_at + 1}: {why}",
         "a path is Type.field.field[3][\"key\"], or @0x1a2b30.field for an object");

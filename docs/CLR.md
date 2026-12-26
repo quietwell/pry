@@ -281,9 +281,31 @@ Take the first call in `next`: `desktop_manage(action='capture', hwnd='0xf0916')
 
 **Other ways in:**
 
-- `find_objects(type='MyApp.Order', where={'State': 'Open', 'Customer.Name': 'anna'})` finds objects by their values. A key may be a path. `summary.matches` counts all of them.
+- `find_objects(type='MyApp.Order', where={'State': 'Open', 'Customer.Name': 'anna'})` finds objects by their values. A key may be a path. `summary.matches` counts all of them. How values are compared is [below](#how-where-compares).
 - `statics(type='MyApp.Settings')` shows the static fields of a type. A `[ThreadStatic]` field has a row for each thread that has a value; on .NET 10 that can be a 0 in a thread that never used the field. In a program with several application domains each row has its `app_domain`. A nested type is `Outer+Inner`, a generic one `Cache<System.Int32>`.
+- `app.dll!MyApp.Settings` means the type in this module, or in the application domain of this name. The same assembly can be loaded several times, for example by a plug-in system. Then the error is `ambiguous_module`, and `data.candidates` has what to put in front, mostly the base address as `modules` shows it: `0x7ff81c2a0000!MyApp.Settings.Name`.
 - `from_char=1024` gets the next part of a long text, `max_chars=65536` a longer part at once.
+
+### How `where` compares
+
+Write a value as the answers show it, and it fits. What counts is what the value means, so there are a few other ways:
+
+| The field is | These fit |
+|---|---|
+| a whole number | the number, or its digits as text, decimal or hexadecimal: `9007199254740993`, `'0x20000000000001'`. Many JSON clients round numbers beyond 2^53, so use the text there |
+| `float`, `double`, `decimal` | the number, or its digits as text; 7.7 fits 7.70. `'NaN'` and `'Infinity'` are texts |
+| `bool` | `true`, `'true'` |
+| `char` | the character with its case, or its code as a number |
+| an enum | the number, or the names with their case, in any order: `'Read, Write'` |
+| a pointer, `IntPtr` | the address, as text or number |
+| `DateTime`, `DateTimeOffset` | `'2026-01-31T12:30:00'`, or `'2026-01-31'` for midnight: what the clock shows. With `Z` or `+02:00` it is the moment, and fits only a value that has a zone, too |
+| `TimeSpan`, `Guid` | as shown |
+| a text | the whole text, with its case. Half of a character pair is shown as U+FFFD, but does not fit it |
+| anything that can be null | `null` |
+
+If a field can never hold what you ask for, the answer is the error `bad_arg` and says what it can hold, not "0 matches": a word for a number, 300 for a `byte`, `null` for an `int`. A field that is declared as `object` or as an interface can hold anything, so there it is just no match.
+
+### When there is no value
 
 **What `kind` says when there is no value.** `null` is a real null of the program. These four mean that the value is **not known**:
 
@@ -291,8 +313,10 @@ Take the first call in `next`: `desktop_manage(action='capture', hwnd='0xf0916')
 |---|---|---|
 | `unstable` | It was moved or replaced during each try. pry reads every value of a running process twice, and does not show one that changed its place in between | Call again. If it stays so, stop the process with `process_manage(action='suspend')`, or use a dump |
 | `unreadable` | `note` says it | It depends on the reason, see `coverage.limits` |
-| `uninitialized` | The program has not used the type yet, so it has no value | Call again when it has |
+| `uninitialized` | There is nothing yet. Mostly the program has not used the type; if it could also be that the static constructor has only just begun, `note` says so | Call again later |
 | `in_window` | Windows holds the text of the control | `next.capture` |
+
+**A static constructor that failed or hangs.** If a program only says `TypeInitializationException`, or does not get on, look at the static fields of the type. `static_constructor` is `threw` if its constructor ended with an exception, and `not_ended` if it still runs or waits. The values are real: they show how far it has got.
 
 **What it cannot do:**
 
@@ -301,8 +325,12 @@ Take the first call in `next`: `desktop_manage(action='capture', hwnd='0xf0916')
 - Static fields whose data lies in the file of the module are not read. The compiler makes them for the contents of arrays; the arrays themselves are read.
 - On .NET Framework, `[ThreadStatic]` fields that hold plain numbers can be read only if another field of this kind in the same assembly holds an object. Microsoft's debugging DLL does not find them otherwise. They are `unreadable`, with the limit `not_supported`; so are those of generic types.
 - On .NET Framework, a thread has a `[ThreadStatic]` value of its own in each application domain where it has been, and only the one in the domain where the thread is now can be read. For the others, `statics` has one `unreadable` row per domain, with its `app_domain`; `note` says how many threads may have a value there. In a running program, call again when the thread is back in that domain.
-- A property whose getter computes something has no value to read. The error says so.
+- On .NET 9 and later, the `[ThreadStatic]` fields of an assembly that can be unloaded are `unreadable`: Microsoft's debugging DLL does not tell where they are. So are, before .NET 9, the static fields of types that the program has made at run time (`Reflection.Emit`), and on .NET 5 to 8 those of generic types.
+- An array of function pointers (`delegate*<...>[]` in C#) is `unreadable`, because its type has no name for that DLL. A single function pointer is shown as an address.
+- The type of a function pointer is shown as `delegate*`, without its parameters.
+- A property whose getter computes something has no value to read. The error says so. A control class of the program can have a property `Text` of its own; `.Text` in a path is what WinForms itself keeps, and a warning says so.
 - A hostile program can claim that its types are derived from each other in a circle. The helper cannot follow that and ends itself at once: `read_path`, `find_objects` or `heap_stat` then answer `clr_helper_failed`, with "exited with code 3221225725" (0xC00000FD, the stack is used up) and "nested in itself" in the text. The same call ends the same way again. The next call starts a new helper, so look at another object.
+- Damaged data can also make Microsoft's debugging DLL go round in circles for ever. pry then ends the helper when the time of the call is up: the answer is `clr_helper_failed`, with "did not stop within 5 s". On a running program another moment may do, since most of such data is only in the middle of a change.
 
 ## The code: C#, saved assemblies, compiled methods
 
@@ -407,6 +435,7 @@ Three things tell what an answer is worth. Look at them before you conclude anyt
 |---|---|---|
 | `read_budget` | The call may read 256 MB of the target and has used it up | Raise it: `options={'max_read_mb': 1024}` (2048 at most) |
 | `timeout` | The time was up | Raise `timeout_s` (45 by default, 55 at most), or use a dump |
+| `helper_memory` | A part of a module's metadata could not be read, and Microsoft's debugging DLL for .NET Framework takes some megabytes on pry's PC for each name in there. The helper ends the call before that gets too much (1 GB; 256 MB for a 32-bit program) | Call again, or take a dump with full memory |
 | `unreadable_memory` | The target or the dump does not give a part of the memory | Call again: a running program frees memory meanwhile. If it stays, try the kernel view. A dump has to be taken with full memory |
 | `unreadable_metadata` | The same for the metadata of a module, so names are missing | Call again, or take a dump with full memory |
 | `gc_running` | A garbage collection was moving the objects | Call again in a moment. Of a dump, take another one |
