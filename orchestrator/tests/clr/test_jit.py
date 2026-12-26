@@ -1107,6 +1107,49 @@ async def test_the_longest_export_is_not_to_be_longer(rig, monkeypatch, late):
         assert ("no call can have more" in told) is bool(seconds)
 
 
+def bomb(size: int, start: bytes = b"") -> str:
+    return packed(start + bytes(size))
+
+
+@pytest.mark.parametrize("op", ["jit_map", "jit_read", "jit_pages"])
+async def test_what_a_helper_packs_does_not_become_endless(rig, monkeypatch, op):
+    """Code of the target may run in the helper: 16 MB of it could be 16 GB here."""
+    call, taken = ClrSession.call, []
+    inflate = zlib.decompressobj
+
+    class Watched:
+        def __init__(self) -> None:
+            self.real = inflate()
+
+        def decompress(self, data: bytes, most: int) -> bytes:
+            taken.append(len(out := self.real.decompress(data, most)))
+            return out
+
+        @property
+        def eof(self) -> bool:
+            return self.real.eof
+
+    async def packs(session, asked, args, **kw):
+        result = await call(session, asked, args, **kw)
+        if asked == op:
+            result["data"] = {**result["data"], "packed": bomb(50 << 20)}
+        return result
+
+    monkeypatch.setattr(ClrSession, "call", packs)
+    monkeypatch.setattr(_jit.zlib, "decompressobj", Watched)
+    monkeypatch.setattr(_jit._Store, "MAX_TABLE", 1 << 20)
+    body = await rig.call("export_symbols", pid=7)
+    assert (body["ok"], body["error"]["kind"]) == (False, "clr_helper_failed"), body
+    assert max(taken) <= 1 << 20
+
+
+async def test_a_table_with_too_many_rows_is_not_read(rig, monkeypatch):
+    monkeypatch.setattr(_jit, "_MAX_LISTS", 1000)
+    rig.map["packed"] = packed(b"[" + b"[]," * 2000 + b"[]]")
+    body = await rig.call("jit_snapshot", pid=7)
+    assert (body["ok"], body["error"]["kind"]) == (False, "clr_helper_failed"), body
+
+
 async def test_images_share_a_page_when_there_is_no_other_way(rig, monkeypatch):
     monkeypatch.setattr(_jit, "_MAX_NAMES", 4)
     rig.map = code_map(*(method(f"M{n}", 0x7100000 + n * 0x40, token=0x06000001 + n)

@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from ....clr.errors import quoted
+from ....clr.host import REPORT_HINT
 from ..._artifacts import flush_index, note_artifact
 from ..._envelope import _filter_rows
 from ..._envelope.paging import _looks_hex, unknown_filter_warning
@@ -48,6 +49,7 @@ _NGEN = 2
 _TIERS = {1: "minopt", 2: "optimized", 3: "tier0", 4: "tier1", 5: "r2r", 6: "osr",
           7: "tier0_instrumented", 8: "tier1_instrumented"}
 _SAME_TIERS = 4
+_MAX_LISTS = 4_000_000          # in a table: one for each method and each piece of code
 
 _WHERE = "pid | path | sha256"
 # Limits that are only about names and tiers once all code is listed.
@@ -239,7 +241,7 @@ class _Store:
     KEEP = 32
     MAX_BYTES = 256 << 20
     MAX_LINE = 16 << 20
-    MAX_TABLE = 512 << 20      # unpacked
+    MAX_TABLE = 256 << 20      # unpacked; the helper packs 10 MB at most, which were 5 times as much
 
     def __init__(self, ctx: Context) -> None:
         self.folder = Path(ctx.cfg.artifacts_dir()) / "clr" / "jit"
@@ -325,7 +327,27 @@ def _unpack(packed: bytes, most: int) -> dict[str, Any]:
     data = unpacker.decompress(packed, most)
     if not unpacker.eof:
         raise ValueError("cut short, or too large")
+    if data.count(b"[") > _MAX_LISTS:           # an empty one is 2 bytes there, and 60 here
+        raise ValueError("too many rows")
     return json.loads(data)
+
+
+def _inflated(look: Look, packed: str, size: int) -> bytes:
+    """What the helper has packed, which has to be of this size: 16 MB of an answer can
+    become 16 GB."""
+    try:
+        unpacker = zlib.decompressobj()
+        data = unpacker.decompress(base64.b64decode(packed), size + 1)
+        if unpacker.eof and len(data) == size:
+            return data
+    except (ValueError, zlib.error):
+        pass
+    raise _nonsense(look)
+
+
+def _nonsense(look: Look) -> Refused:
+    return Refused(look.action, "clr_helper_failed", "the .NET helper packed something else than "
+                   "it had named", REPORT_HINT)
 
 
 # ------------------------------------------------------------------ whose code it is ----
@@ -447,7 +469,10 @@ async def _look_at_code(look: Look, runtime: int, ngen: list[str]) -> tuple[Snap
                  "limits": sorted(look.limits), "modules": data["modules"]}
         return Snapshot(about, _unpack(packed, _Store.MAX_TABLE)), packed
 
-    taken, packed = await asyncio.to_thread(build)
+    try:
+        taken, packed = await asyncio.to_thread(build)
+    except (ValueError, RecursionError, zlib.error):
+        raise _nonsense(look) from None
     if data["left_out"]:
         look.limits["row_cap"] = (f"the answer is full: {data['left_out']} pieces of code did not "
                                   "fit" + (". Name fewer images in ngen=" if ngen else ""))
@@ -1028,9 +1053,10 @@ async def _read_code(look: Look, found: Any, rows: list[dict[str, Any]]
         sizes = answer.data["sizes"]
         if not sizes:
             break
-        packed = answer.data["packed"]
-        data = await asyncio.to_thread(lambda text=packed: zlib.decompress(
-            base64.b64decode(text)))
+        size = sum(sum(size) for size in sizes if size is not None)
+        if size > _MAX_EXPORT or len(sizes) > len(some):
+            raise _nonsense(look)
+        data = await asyncio.to_thread(_inflated, look, answer.data["packed"], size)
         start = 0
         for row, size in zip(some, sizes):
             if size is None:
@@ -1254,7 +1280,8 @@ class _Memory:
                 ": raise timeout_s" if self.look.more_time else ", and no call can have more")
 
     def _keep(self, wanted: list[int], have: str, packed: str) -> None:
-        data, at = zlib.decompress(base64.b64decode(packed)), 0
+        have, at = have[:len(wanted)], 0
+        data = _inflated(self.look, packed, have.count("1") * _PAGE)
         for page, kind in zip(wanted, have):
             self.pages[page] = data[at:at + _PAGE] if kind == "1" else None
             at += _PAGE * (kind == "1")

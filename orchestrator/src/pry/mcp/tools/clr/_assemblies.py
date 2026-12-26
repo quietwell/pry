@@ -18,7 +18,7 @@ from typing import Any, NoReturn
 
 from ....caller import current_client_id
 from ....clr.errors import ClrError, quoted
-from ....clr.host import ClrHost, cut_short
+from ....clr.host import REPORT_HINT, ClrHost, cut_short
 from ....config import _project_root
 from ..._artifacts import artifact_sha256, flush_index
 from .._runtime.breadcrumbs import _kind_from_ext
@@ -34,6 +34,8 @@ FOLDER = "clr/assemblies"      # below artifacts/
 LINES = 400                    # of C#, unless limit= says otherwise
 MAX_MEMBERS = 60               # named when the text is cut
 MAX_NAMES = 40                 # of references
+_MAX_CHARS = 32 << 20          # of a text: the helper makes no longer ones (AssemblyText)
+_MAX_PIECES = 64               # of one: the helper needs 20 at most, for 10 MB of JSON each
 _LEAST = 2000                  # bytes of text in an answer, whatever else is in it
 _FRAME = 4000                  # bytes of an answer beside its text, its row and what was asked
 _REPEATED = 5                  # what was asked, in the calls of ``next``
@@ -218,7 +220,10 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
         async def more(piece: dict[str, Any]) -> dict[str, Any]:
             return (await look.ask("decompile", piece, runtime=runtime)).data
 
-        await _complete(look, data, more)
+        try:
+            await _complete(look, data, more)
+        except ClrError as exc:
+            raise _advised(args, await look.refusal(exc)) from None
     made = data.get("row")
     if not isinstance(made, dict):
         _nothing(look, f"{quoted(module)} was not read to its end, so nothing was decompiled")
@@ -248,8 +253,9 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
                 "code, so the mark was not checked: decompile the assembly's own file")
         elif is_first:
             look.warnings.append(
-                f"{count} method(s) are machine code of a C++ compiler and have no IL, so there is "
-                "only their declaration here. That is no damage: look at them with a disassembler. "
+                f"{count} method(s) are marked as machine code of a C++ compiler, and what is there "
+                "cannot run as IL, so there is only their declaration here. That is no damage: look "
+                "at them with a disassembler. "
                 "For x86 and x64, bin_manage(action='disasm_func', func=...) takes the addresses "
                 "in native")
         row["native_count"] = count
@@ -361,18 +367,25 @@ async def _complete(look: Look, data: dict[str, Any],
                     ask: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]) -> None:
     """Get the rest of the lines in ``data``: one RESULT of the helper holds 16 MiB,
     and a text may be longer. The helper counts characters in its own way, so the
-    places in the text are always those that it gives."""
+    places in the text are always those that it gives. But damaged data of a target can
+    make it do anything, so they are believed only if they fit to what has come."""
     if data.get("text") is None or data["to_char"] >= data["end_char"]:
         return
     pieces, at, end, why = [data["text"]], data["to_char"], data["end_char"], ""
+    if not data["from_char"] <= at < end <= _MAX_CHARS:
+        raise _nonsense("a longer text than it ever makes")
     while at < end and not why:
         try:
             piece = await ask({"more_of": data["text_id"], "from_char": at, "end_char": end})
         except (Refused, ClrError) as exc:
             why = own_words(exc)
         else:
-            if piece.get("text"):
-                pieces.append(piece["text"])
+            if text := piece.get("text"):
+                # in UTF-16 units, of which a character has one or two
+                if len(pieces) == _MAX_PIECES or not at < piece["to_char"] <= end \
+                        or not len(text) <= piece["to_char"] - at <= 2 * len(text):
+                    raise _nonsense("pieces of a text that do not fit together")
+                pieces.append(text)
                 at = piece["to_char"]
             else:
                 why = "another text was asked for meanwhile, and the helper keeps only one"
@@ -383,6 +396,10 @@ async def _complete(look: Look, data: dict[str, Any],
                                    f"({why}): next.rest goes on with the first line that is not "
                                    "whole")
         data["lines"] = data["text"].count("\n")            # those that are whole
+
+
+def _nonsense(what: str) -> ClrError:
+    return ClrError("clr_helper_failed", f"the .NET helper sent {what}", REPORT_HINT)
 
 
 def _fingerprint(*of: Any) -> str:
