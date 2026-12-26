@@ -449,7 +449,9 @@ async def test_the_store_is_bounded_and_removes_only_its_own_files(rig, monkeypa
     # by size as well: the newest one stays, however large it is
     monkeypatch.setattr(_jit._Store, "MAX_BYTES", 10)
     last = await rig.take(method("Run", 0x10000))
-    assert {path.name for path in rig.snapshots.iterdir()} == {*foreign, f"{last}.jit"}
+    # with the one that it offers to be compared with
+    assert {path.name for path in rig.snapshots.iterdir()} == {
+        *foreign, f"{last}.jit", f"{taken[5]}.jit"}
 
 
 async def test_an_id_is_no_path(rig):
@@ -534,6 +536,75 @@ async def test_a_method_without_code_may_have_run(rig):
     rig.map, rig.stop = code_map(complete=False), "timeout"
     body = await rig.ok("jit_snapshot", pid=7, filter="Secret.Twice")
     assert body["coverage"]["status"] == "unknown" and "inlined" not in str(body)
+
+
+@pytest.mark.parametrize("wanted, is_told", [
+    ("Acme", True), ({"method": "Click"}, True), ({"type": "Acme"}, True),
+    ({"token": "0x06"}, False), ({"signature": "Click("}, True),
+    ({"module": "app", "method": "Click"}, True),
+    ({"module": "lib"}, False), ({"module": "lib", "method": "Click"}, False), ("0x20000", False),
+    ({"compilation": "jit"}, False), ("", False)])
+async def test_a_row_without_a_name_is_not_dropped_in_silence(rig, wanted, is_told):
+    """A page was refused, so the method that the filter looks for is there with null."""
+    known = method("Click", 0x20000, token=0x06000002, type="Acme.Form")
+    run, nameless = method("Run", 0x10000), {**known, "type": None, "name": None, "rest": None}
+    before = await rig.take(run)
+    rig.map, rig.holes = code_map(run, nameless), 1
+    now = await rig.ok("jit_diff", pid=7, before=before, filter=wanted)
+    stored = await rig.ok("jit_diff", before=before, after=now["summary"]["after"], filter=wanted)
+    for body in (now, stored):
+        told = str(body["warnings"])
+        assert "1 of the changes have null" in told
+        assert "no change matches" not in told or not is_told
+        assert body["coverage"]["limits"] == (["names_missing"] if is_told else [])
+        assert body["coverage"]["status"] == ("partial" if is_told else "complete")
+        assert ("1 row(s) are left out" in told) is is_told
+        assert not (is_told and items(body)) and body["summary"]["new"] == 1
+    assert now["next"]["again"]["args"]["before"] == before and "again" not in stored.get("next", {})
+    if is_told:
+        for action in ("jit_snapshot", "export_symbols"):
+            body = await rig.ok(action, pid=7, filter=wanted)
+            assert body["coverage"]["limits"] == ["names_missing"], action
+            assert "1 row(s) are left out" in str(body["warnings"])
+            assert "no compiled method matches" not in str(body["warnings"])
+    rig.map, rig.holes = code_map(run, known), 0
+    body = await rig.ok("jit_diff", pid=7, before=before, filter=wanted)
+    assert body["coverage"]["status"] == "complete" and "have null" not in str(body.get("warnings"))
+
+
+async def test_null_is_a_gap_only_where_there_is_a_name(rig):
+    run = method("Run", 0x10000)
+    before = await rig.take(run)
+    made = {**dict.fromkeys(APP), "id": "0x400", "assembly": "0x901"}
+    stub = method("Stub", 0x20000, type=None, rest="", token=0x06000000, module="0x400")
+    rig.map = code_map(run, stub, modules=(APP, LIB, made))
+    for wanted in ("", "Acme", {"type": "Acme"}, {"module": "nix"}):
+        body = await rig.ok("jit_diff", pid=7, before=before, filter=wanted)
+        assert body["coverage"]["status"] == "complete" and "null" not in str(body.get("warnings"))
+    # the same, but of a module whose name was not read
+    rig.map, rig.holes = code_map(run, {**stub, "module": "0x200"},
+                                  modules=(APP, {**LIB, "name": None})), 1
+    body = await rig.ok("jit_diff", pid=7, before=before, filter={"module": "lib"})
+    assert body["coverage"]["limits"] == ["names_missing"] and "no module has" not in str(body)
+
+
+async def test_what_the_answer_names_is_not_swept_away(rig, monkeypatch):
+    monkeypatch.setattr(_jit._Store, "KEEP", 2)
+    run = method("Run", 0x10000)
+    before = await rig.take(run)
+    say(rig.snapshots / f"{before}.jit", time=1_600_000_000)
+    await rig.take(run)
+    rig.map = code_map(run, *(method(f"M{n}", 0x20000 + n * 0x100, token=0x06000010 + n)
+                              for n in range(3)))
+    first = await rig.ok("jit_diff", pid=7, before=before, limit=2)
+    assert {path.stem for path in rig.snapshots.glob("*.jit")} == {before, first["summary"]["after"]}
+    rest = await rig.ok("jit_diff", pid=7, before=before, limit=2,
+                        cursor=first["summary"]["next_cursor"])
+    assert "look_age_s" in rest["data"] and len(items(first) + items(rest)) == 3
+    # also not the one that a snapshot offers to compare with, however large it is
+    monkeypatch.setattr(_jit._Store, "MAX_BYTES", 10)
+    step = (await rig.ok("jit_snapshot", pid=7))["next"]["jit_diff"]["args"]
+    assert await rig.ok("jit_diff", before=step["before"], after=step["after"])
 
 
 async def test_a_module_that_the_filter_does_not_find(rig):

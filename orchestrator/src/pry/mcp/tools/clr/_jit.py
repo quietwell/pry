@@ -23,7 +23,7 @@ import time
 import unicodedata
 import zlib
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -168,7 +168,14 @@ class Snapshot:
 
     @property
     def module_names(self) -> frozenset[str]:
-        return frozenset(str(row["name"]) for row in self.modules.values() if row.get("name"))
+        """Also "" if one could not be read. A module that the program has built at run time has
+        none, and no metadata either."""
+        names = {str(row["name"]) for row in self.modules.values() if row.get("name")}
+        if any(not row.get("name") and (row.get("metadata") or "metadata" not in row)
+               for row in self.modules.values()) \
+                or any(method.module not in self.modules for method in self.methods):
+            names.add("")
+        return frozenset(names)
 
     def current(self, index: int) -> Body | None:
         """The code that calls go to; None if that is not known."""
@@ -244,7 +251,8 @@ class _Store:
     def __init__(self, ctx: Context) -> None:
         self.folder = Path(ctx.cfg.artifacts_dir()) / "clr" / "jit"
 
-    def save(self, about: dict[str, Any], packed: bytes) -> str:
+    def save(self, about: dict[str, Any], packed: bytes, keep: Iterable[str] = ()) -> str:
+        """The id. ``keep``: others that the answer names, which stay as well."""
         self.folder.mkdir(parents=True, exist_ok=True)
         name = _new_id("jit", about["pid"])
         part = self.folder / f"{name}.part"
@@ -255,17 +263,17 @@ class _Store:
             os.replace(part, self.folder / f"{name}.jit")
         finally:
             part.unlink(missing_ok=True)
-        self._tidy(name)
+        self._tidy({name, *keep})
         return name
 
-    def _tidy(self, newest: str) -> None:
+    def _tidy(self, needed: set[str]) -> None:
         """Removes the oldest files of this store beyond its bounds, and nothing else."""
         size = 0
-        # the new one counts first: it stays, however large it is
-        files = sorted(self._files(), key=lambda file: file.path.stem != newest)
+        # these count first: they stay, however large they are
+        files = sorted(self._files(), key=lambda file: file.path.stem not in needed)
         for count, file in enumerate(files, 1):
             size += file.size
-            if file.path.stem != newest and (count > self.KEEP or size > self.MAX_BYTES):
+            if file.path.stem not in needed and (count > self.KEEP or size > self.MAX_BYTES):
                 try:
                     file.path.unlink()
                 except OSError:
@@ -521,9 +529,12 @@ class _LeftOut(str):
 
 async def _answer(look: Look, seen: Seen, page: Page, *, default_limit: int = 64) -> str:
     """With a word of warning when the filter names a method or module that has no row: that
-    reads like "it never ran"."""
+    reads like "it never ran". Rows whose name could not be read may be what the filter is
+    looking for, so the answer is not complete without them."""
+    hidden = await asyncio.to_thread(_hidden, seen.rows, seen.modules, page.filter)
+    _tell_hidden(look, hidden)
     env = await look.envelope(seen, page, default_limit=default_limit)
-    if env["summary"]["item_total"] or env["coverage"]["status"] == "unknown":
+    if hidden or env["summary"]["item_total"] or env["coverage"]["status"] == "unknown":
         return _j(env)
     if other := _no_such_module(seen.modules, page.filter):
         env["warnings"] = [*env.get("warnings", ()), other]
@@ -535,9 +546,58 @@ async def _answer(look: Look, seen: Seen, page: Page, *, default_limit: int = 64
     return _j(env)
 
 
-def _no_such_module(modules: Iterable[str], wanted: Any) -> str:
+_NAMES = frozenset({"type", "method", "signature", "module"})
+
+
+def _unread_names(row: dict[str, Any], modules: Collection[str]) -> frozenset[str]:
+    """The columns of this row that say who the method is, and could not be read. Null alone
+    does not tell: a stub of the runtime has no type, and a module made at run time no name."""
+    out = set()
+    if "method" in row:                        # else it is about a module
+        if not row["method"]:
+            out.add("method")
+        if row["type"] is None and (not row["method"] or row["token"] != "0x06000000"):
+            out.add("type")
+        if row["signature"] is None:
+            out.add("signature")
+        if row["token"] == "0x00000000":
+            out.add("token")
+    if row.get("module") is None and "" in modules:
+        out.add("module")
+    return frozenset(out)
+
+
+def _hidden(rows: list[dict[str, Any]], modules: Collection[str], wanted: Any) -> int:
+    """How many rows this filter= leaves out only because a name in them could not be read."""
+    if not wanted or isinstance(wanted, str) and _looks_hex(wanted.lower()):
+        return 0
+    groups: dict[frozenset[str], list[dict[str, Any]]] = {}
+    for row in rows:
+        if unread := _unread_names(row, modules):
+            groups.setdefault(unread, []).append(row)
+    count = 0
+    for unread, some in groups.items():
+        if isinstance(wanted, dict):
+            rest = {key: value for key, value in wanted.items() if key not in unread}
+            may_match = _filter_rows(some, rest) if len(rest) < len(wanted) else []
+        else:                                  # the signature has type and method in it
+            may_match = some if unread & {"signature", "module"} else []
+        count += len(may_match) - len(_filter_rows(may_match, wanted))
+    return count
+
+
+def _tell_hidden(look: Look, count: int) -> None:
+    if not count:
+        return
+    text = (f"{count} row(s) are left out because a name in them could not be read, and may be "
+            "what filter= is looking for. Without filter= they are listed, with null")
+    known = look.limits.get("names_missing")
+    look.limits["names_missing"] = f"{known}. {text}" if known else text
+
+
+def _no_such_module(modules: Collection[str], wanted: Any) -> str:
     """What to say when this filter= names a module, and none is called so."""
-    if not isinstance(wanted, dict) or not wanted.get("module") or _filter_rows(
+    if not isinstance(wanted, dict) or not wanted.get("module") or "" in modules or _filter_rows(
             [{"module": name} for name in modules], {"module": wanted["module"]}):
         return ""
     return (f"no module has {quoted(wanted['module'])} in its file name, which is all that this "
@@ -567,7 +627,7 @@ async def _jit_snapshot(look: Look, runtime: int, parts: list[str]) -> Seen:
     if taken.bodies:
         def save() -> list[str]:
             earlier = store.of_process(taken.about)
-            taken.id = store.save(taken.about, packed)
+            taken.id = store.save(taken.about, packed, earlier[:1])
             return earlier
 
         earlier = await asyncio.to_thread(save)
@@ -656,6 +716,17 @@ async def _jit_diff(look: Look, runtime: int, before: str, after: str) -> Seen:
                              "ready before the program started")
 
     diff = await asyncio.to_thread(_Diff, old, new)
+    modules = old.module_names | new.module_names
+    # The names decide nothing in the comparison. Whether the filter needs one is for _answer.
+    look.limits.pop("names_missing", None)
+    again = look.steps.pop("again", None)
+    nameless = sum(not _unread_names(row, modules).isdisjoint(_NAMES) for row in diff.rows)
+    if nameless:
+        look.warnings.append(f"{nameless} of the changes have null for a name (type, method, "
+                             "signature or module) that could not be read. The changes themselves "
+                             "are certain" + (": call again for the names" if again else ""))
+        if again:
+            look.steps["again"] = again
     if diff.unsure:
         is_fresh = look.is_live and not after
         look.limits["not_compared"] = f"{'; '.join(diff.doubts())}. " + (
@@ -671,7 +742,7 @@ async def _jit_diff(look: Look, runtime: int, before: str, after: str) -> Seen:
 
     # that nothing has changed is an answer, too, once something was compared
     return Seen(diff.rows, new.about["runtime"], totals=totals, source=new.about["source"],
-                learned=bool(diff.rows or diff.same), modules=old.module_names | new.module_names,
+                learned=bool(diff.rows or diff.same), modules=modules,
                 reload=partial(_changes_of, store, look.action, old.id, new.id) if new.id else None,
                 lacks="methods may be missing, and maybe_* rows are not proven"
                 if look.limits.keys() - {"not_compared"} else "a change may be missing")
@@ -708,9 +779,7 @@ async def _now(look: Look, runtime: int, old: Snapshot, store: _Store) -> Snapsh
         runtime = same[0] if same else -1
     new, packed, _ = await _look_at_code(look, runtime, list(old.about["ngen"]))
     if new.bodies and not _other_process(old.about, new.about):
-        new.id = await asyncio.to_thread(store.save, new.about, packed)
-    if look.limits.pop("names_missing", None):         # names decide nothing here
-        look.steps.pop("again", None)
+        new.id = await asyncio.to_thread(store.save, new.about, packed, (old.id,))
     return new
 
 
@@ -940,6 +1009,8 @@ async def _export_symbols(look: Look, wanted: Any, runtime: int, parts: list[str
                 for row in _filter_rows(rows, wanted)]
 
     chosen = await asyncio.to_thread(choose)
+    _tell_hidden(look, await asyncio.to_thread(
+        lambda: _hidden(taken.rows(), taken.module_names, wanted)))
     size = sum(row["native_size"] + row["cold_size"] for row in chosen)
     if size > _MAX_EXPORT:
         raise Refused(look.action, "too_wide", f"{len(chosen)} pieces of code with {size >> 20} "
