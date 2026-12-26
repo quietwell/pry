@@ -344,6 +344,142 @@ async def test_a_file_gives_nearly_the_same_text(target, program):  # noqa: F811
     assert "Items = new List<string>();" in inside and "Color = Shade.Blue;" in inside
 
 
+# ------------------------------------ names and texts that no compiler makes ----
+
+CSC = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
+HOOK = """
+internal static class StartupHook {
+    public static void Initialize() {
+        foreach (string file in System.Environment.GetEnvironmentVariable("PRY_TEST_LOAD").Split('|'))
+            System.Reflection.Assembly.Load(System.IO.File.ReadAllBytes(file));
+    }
+}"""
+PART = "P" * 400                       # the compiler takes no longer name, but any number of them
+BIG = 3_000_000                        # characters that a text shows as six each
+
+
+@pytest.fixture(scope="module")
+def made_up(tmp_path_factory) -> dict[str, Path]:
+    """Assemblies whose module is called differently, as tools that merge them leave it."""
+    folder = tmp_path_factory.mktemp("made")
+    nested = "".join(f"public class {PART}{n} {{ " for n in range(4)) \
+             + "public static int One() { return 1; } } } } }"
+    # the compiler takes no longer line, but joins these
+    literal = '" +\n"'.join(["\\u0001" * (BIG // 6)] * 6)
+    big = f'public static class Big {{ public static string Text() {{ return "{literal}"; }} }}'
+    files = {}
+    for name, source in (("Names", f"namespace Made {{ {nested} {big} }}"),
+                         ("Twice", "public class Twin { }"), ("Hook", HOOK)):
+        (folder / f"{name}.cs").write_text(source)
+        file = files[name] = folder / f"{name}.dll"
+        subprocess.run([str(CSC), "-nologo", "-target:library", f"-out:{file}",
+                        str(folder / f"{name}.cs")], check=True, timeout=60)
+        if name != "Hook":
+            data = file.read_bytes()
+            assert data.count(b"\0" + file.name.encode() + b"\0") == 1
+            file.write_bytes(data.replace(b"\0" + file.name.encode() + b"\0", b"\0mixed.dll\0"))
+    return files
+
+
+@pytest.mark.parametrize("variant", [v for v in VARIANTS if "net10" in v])
+async def test_the_name_of_the_assembly_finds_it(
+        start_target, store, made_up, monkeypatch, variant):  # noqa: F811
+    monkeypatch.setenv("DOTNET_STARTUP_HOOKS", str(made_up["Hook"]))
+    monkeypatch.setenv("PRY_TEST_LOAD", "|".join(
+        str(made_up[name]) for name in ("Names", "Twice", "Twice")))
+    made = start_target(variant)
+    async with Program(store, made.client, pid=made.pid) as tool:
+        body = await tool.call("modules", pid=made.pid, limit=256)
+        assert body["coverage"]["status"] == "complete", body["coverage"]
+        rows = body["data"]["items"]
+        mixed = [row for row in rows if row["name"] == "mixed.dll"]
+        assert sorted(row["assembly_name"] for row in mixed) == ["Names", "Twice", "Twice"]
+        # others are called like their file, so nothing is said about them
+        assert all("assembly_name" not in row for row in rows if row not in mixed)
+
+        row, data = await tool.saved("names")
+        assert (row["assembly"], row["module"]) == ("Names", "mixed.dll")
+        assert data == made_up["Names"].read_bytes()
+        twins = {row["base"] for row in mixed if row["assembly_name"] == "Twice"}
+        for name, bases in (("Twice", twins), ("mixed.dll", {row["base"] for row in mixed})):
+            body = await tool.verb("dump_assembly", module=name)
+            assert body["error"]["kind"] == "ambiguous_module", body
+            told = body["error"]["hint"].partition(". ")
+            assert set(re.findall(r"0x\w+", told[0])) == bases
+            assert '"mixed.dll" "Twice"' in told[2]
+        body = await tool.verb("decompile", module="Namess", type="A")
+        assert body["error"]["kind"] == "module_not_found" and '"Names"' in body["error"]["hint"]
+
+
+async def test_a_program_that_loads_from_bytes(store, made_up):  # noqa: F811
+    """.NET Framework calls such a module by the full name of its assembly."""
+    script = (f"foreach ($i in 1, 2) {{ $x = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes("
+              f"'{made_up['Twice']}')) }}; $x = [Reflection.Assembly]::Load("
+              f"[IO.File]::ReadAllBytes('{made_up['Names']}')); 'ready'; [Console]::ReadLine()")
+    proc = subprocess.Popen([str(POWERSHELL), "-NoProfile", "-NonInteractive", "-Command", script],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                            creationflags=0x08000000)
+    try:
+        in_job(proc)
+        assert proc.stdout.readline().strip() == "ready"
+        client = LocalClient(proc.pid)
+        async with Program(store, client, pid=proc.pid) as tool:
+            _, data = await tool.saved("Names")
+            assert data == made_up["Names"].read_bytes()
+            body = await tool.verb("dump_assembly", module="Twice")
+            assert body["error"]["kind"] == "ambiguous_module", body
+        client.close()
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+async def test_a_long_text_is_whole_in_the_artifact(
+        start_target, store, made_up, monkeypatch):  # noqa: F811
+    """18 million characters: more than one answer of the helper can hold."""
+    monkeypatch.setenv("DOTNET_STARTUP_HOOKS", str(made_up["Hook"]))
+    monkeypatch.setenv("PRY_TEST_LOAD", str(made_up["Names"]))
+    made = start_target("net10-x64")
+    literal = "\\u0001" * BIG
+
+    def artifact(body: dict) -> str:
+        return next((store / "spill").glob(body["artifact"]["sha256"] + "*")).read_bytes().decode()
+
+    async with Program(store, made.client, pid=made.pid) as tool:
+        for where in ({"module": "Names"}, {"path": put(store, made_up["Names"])}):
+            body = await tool.verb("decompile", type="Made.Big", limit=1_000_000, **where)
+            assert body["ok"] and body["coverage"]["status"] == "complete", body
+            whole = artifact(body)
+            assert f'return "{literal}";' in whole and whole.endswith("}\n")
+            assert len(whole) == body["summary"]["chars"]
+            assert whole.count("\n") == body["data"]["line_count"] == body["summary"]["lines"]
+
+            # read as it comes, the long line is cut, and the way to all of it is one that works
+            body = await tool.verb("decompile", type="Made.Big", **where)
+            while "whole_line" not in body["next"]:
+                body = await tool.call(**body["next"]["rest"]["args"])
+            assert f"of the {len(literal) + 12:,} characters of the line" in str(body["warnings"])
+            body = await tool.call(**body["next"]["whole_line"]["args"])
+            assert body["ok"] and body["coverage"]["status"] == "complete", body
+            assert artifact(body) == f'\t\treturn "{literal}";\n'
+
+
+async def test_a_long_name_is_no_obstacle(store, made_up):  # noqa: F811
+    """Four nested types of 401 characters each: 1612 with the namespace."""
+    path = put(store, made_up["Names"])
+    name = "Made." + "+".join(f"{PART}{n}" for n in range(4))
+    async with Program(store, None) as tool:
+        body = await tool.verb("decompile", path=path, type=name)
+        assert body["ok"], body
+        text = body["data"]["text"]
+        assert "public static int One()" in text and f"class {PART}3" in text
+        row, = body["data"]["items"]
+        assert name.startswith(row["name"]) and len(row["name"]) == 1024 and row["truncated"]
+        assert await tool.text(path=path, token=row["token"]) == text
+        body = await tool.verb("decompile", path=path, type=name[:-1] + "9")
+        assert body["error"]["kind"] == "type_not_found", body
+
+
 # --------------------------------------------- references, and this PC's files ----
 
 @pytest.mark.parametrize("variant", ["net48-x64", "net10-x64"])

@@ -32,17 +32,19 @@ internal sealed class AssemblyTypes
     private const int MaxNamed = 10;
 
     private readonly MetadataReader _md;
-    private readonly string?[] _names;          // by row number - 1; null when there is no telling
+    private readonly CancellationToken _cancelled;
+    private readonly string?[] _names;          // by row number - 1; null when there is no telling, and for long ones
     private Dictionary<EntityHandle, TypeDefinitionHandle>? _owners;
 
     public AssemblyTypes(MetadataReader md, CancellationToken cancelled)
     {
         _md = md;
+        _cancelled = cancelled;
         _names = new string?[md.TypeDefinitions.Count];
         for (int i = 0; i < _names.Length; i++)
         {
             cancelled.ThrowIfCancellationRequested();
-            _names[i] = Build(MetadataTokens.TypeDefinitionHandle(i + 1));
+            _names[i] = Build(MetadataTokens.TypeDefinitionHandle(i + 1), Text.MaxLength, out _);
         }
     }
 
@@ -51,10 +53,17 @@ internal sealed class AssemblyTypes
     public static string TokenOf(EntityHandle handle) => $"0x{MetadataTokens.GetToken(handle):x8}";
 
     /// <summary>
-    /// The name as reflection writes it, like "App.Outer`1+Inner". Null when it cannot be read, is longer than any
-    /// text here, or when the type is nested in itself.
+    /// The name as reflection writes it, like "App.Outer`1+Inner". Null when it cannot be read or the type is nested in
+    /// itself. Of a long one it is only the start, but more than <see cref="Text.MaxLength"/>, so that a row says that it is cut.
     /// </summary>
-    public string? NameOf(TypeDefinitionHandle type) => _names[MetadataTokens.GetRowNumber(type) - 1];
+    public string? NameOf(TypeDefinitionHandle type) => _names[MetadataTokens.GetRowNumber(type) - 1] ?? Build(type, null, out _);
+
+    /// <summary>Why <see cref="NameOf"/> is null.</summary>
+    public string WhyNoName(TypeDefinitionHandle type)
+    {
+        Build(type, null, out string why);
+        return why;
+    }
 
     public bool IsNested(TypeDefinitionHandle type) => !_md.GetTypeDefinition(type).GetDeclaringType().IsNil;
 
@@ -67,6 +76,10 @@ internal sealed class AssemblyTypes
     public TypeDefinitionHandle Find(string wanted)
     {
         string plain = Plain(wanted), dotted = Dotted(plain), bare = WithoutArity(dotted);
+        // Long names are not kept, because there may be a million of them, all of them megabytes. Written without "`1" and
+        // the like, one that is a little shorter may mean a long one as well.
+        int most = plain.Length + 4 * MaxNesting;
+        Func<int, string?> nameAt = most <= Text.MaxLength ? i => _names[i] : i => _names[i] ?? LongName(i, most);
         foreach (Func<string, bool> fits in (Func<string, bool>[])[
             name => name == wanted,
             name => name == plain,
@@ -74,7 +87,7 @@ internal sealed class AssemblyTypes
             name => WithoutArity(Dotted(name)) == bare,
             name => WithoutArity(Dotted(name)).Equals(bare, StringComparison.OrdinalIgnoreCase)])
         {
-            int[] found = Enumerable.Range(0, _names.Length).Where(i => _names[i] is string name && fits(name)).Take(MaxNamed + 1).ToArray();
+            int[] found = Enumerable.Range(0, _names.Length).Where(i => nameAt(i) is string name && fits(name)).Take(MaxNamed + 1).ToArray();
             if (found.Length == 1)
                 return MetadataTokens.TypeDefinitionHandle(found[0] + 1);
             if (found.Length > 1)
@@ -99,7 +112,17 @@ internal sealed class AssemblyTypes
     }
 
     /// <summary>A type for a sentence. Its name is quoted, which changes some characters, so the token goes with it.</summary>
-    private string Told(int index) => $"{TokenOf(MetadataTokens.TypeDefinitionHandle(index + 1))} {Text.Quote(_names[index])}";
+    private string Told(int index)
+    {
+        TypeDefinitionHandle type = MetadataTokens.TypeDefinitionHandle(index + 1);
+        return $"{TokenOf(type)} {Text.Quote(NameOf(type))}";
+    }
+
+    private string? LongName(int index, int most)
+    {
+        _cancelled.ThrowIfCancellationRequested();
+        return Build(MetadataTokens.TypeDefinitionHandle(index + 1), most, out _);
+    }
 
     /// <summary>For "App.Main.Run", which is no type: the methods and others called Run of App.Main, or of App.Main`1.</summary>
     private string MembersNamed(string type, string name)
@@ -107,7 +130,7 @@ internal sealed class AssemblyTypes
         type = WithoutArity(Dotted(type));
         int[] found = Enumerable.Range(0, _names.Length).Where(i => _names[i] is string n && WithoutArity(Dotted(n)) == type).Take(2).ToArray();
         return found.Length != 1 ? "" : string.Join(", ", MembersOf(MetadataTokens.TypeDefinitionHandle(found[0] + 1))
-            .Where(m => m.Name == name).Take(MaxNamed).Select(m => $"token='{TokenOf(m.Handle)}' ({m.Kind})"));
+            .Where(m => name.Length <= Text.MaxLength && m.Name == name).Take(MaxNamed).Select(m => $"token='{TokenOf(m.Handle)}' ({m.Kind})"));
     }
 
     /// <summary>
@@ -226,10 +249,10 @@ internal sealed class AssemblyTypes
     public string? MemberName(EntityHandle handle) => handle.Kind switch
     {
         HandleKind.TypeDefinition => NameOf((TypeDefinitionHandle)handle),
-        HandleKind.MethodDefinition => Read(_md.GetMethodDefinition((MethodDefinitionHandle)handle).Name),
-        HandleKind.FieldDefinition => Read(_md.GetFieldDefinition((FieldDefinitionHandle)handle).Name),
-        HandleKind.PropertyDefinition => Read(_md.GetPropertyDefinition((PropertyDefinitionHandle)handle).Name),
-        _ => Read(_md.GetEventDefinition((EventDefinitionHandle)handle).Name),
+        HandleKind.MethodDefinition => Read(_md.GetMethodDefinition((MethodDefinitionHandle)handle).Name, Text.MaxLength),
+        HandleKind.FieldDefinition => Read(_md.GetFieldDefinition((FieldDefinitionHandle)handle).Name, Text.MaxLength),
+        HandleKind.PropertyDefinition => Read(_md.GetPropertyDefinition((PropertyDefinitionHandle)handle).Name, Text.MaxLength),
+        _ => Read(_md.GetEventDefinition((EventDefinitionHandle)handle).Name, Text.MaxLength),
     };
 
     /// <summary>The methods that belong to the properties and events of a type.</summary>
@@ -270,33 +293,59 @@ internal sealed class AssemblyTypes
 
     // -------------------------------------------------------------- the names ----
 
-    private string? Build(TypeDefinitionHandle type)
+    /// <summary>
+    /// The name of a type with those around it. One of more than <paramref name="most"/> characters is null; without a
+    /// limit it is never null for its length, and may lack the end.
+    /// </summary>
+    private string? Build(TypeDefinitionHandle type, int? most, out string why)
     {
+        int room = most ?? int.MaxValue;
+        var parts = new List<string>();             // from the inside outwards
+        why = "";
         try
         {
-            string name = "";
-            for (int depth = 0; depth < MaxNesting; depth++)
+            while (parts.Count < MaxNesting)
             {
                 TypeDefinition definition = _md.GetTypeDefinition(type);
-                if (Read(definition.Name) is not string own || name.Length > Text.MaxLength)
-                    return null;
-                name = name.Length == 0 ? own : $"{own}+{name}";
+                parts.Add(Read(definition.Name, most ?? Text.MaxLength));
+                room -= parts[^1].Length + (parts.Count > 1 ? 1 : 0);
                 TypeDefinitionHandle outer = definition.GetDeclaringType();
+                string space = outer.IsNil ? Read(definition.Namespace, most ?? Text.MaxLength) : "";
+                room -= space.Length + (space.Length != 0 ? 1 : 0);
+                if (room < 0)
+                {
+                    why = "its name is too long";
+                    return null;
+                }
                 if (outer.IsNil)
-                    return Read(definition.Namespace) is not string space ? null : space.Length == 0 ? name : $"{space}.{name}";
+                {
+                    parts.Reverse();
+                    string name = string.Join('+', parts);
+                    return space.Length == 0 ? name : $"{space}.{name}";
+                }
                 type = outer;
             }
-            return null;
+            why = $"it is nested in itself, or more than {MaxNesting} deep";
         }
-        catch (BadImageFormatException)
+        catch (BadImageFormatException e)
         {
-            return null;
+            why = $"its name in the metadata is damaged: {Text.Quote(e.Message)}";
         }
+        return null;
     }
 
-    /// <summary>A name; null when it is longer than any that is worth showing.</summary>
-    private string? Read(StringHandle handle) =>
-        handle.IsNil ? "" : _md.GetBlobReader(handle).Length <= Text.MaxLength ? _md.GetString(handle) : null;
+    /// <summary>A name. Of a longer one only the start, which is still longer than <paramref name="most"/>.</summary>
+    private string Read(StringHandle handle, int most)
+    {
+        const int MostBytes = 3;                    // of UTF-8 for one char
+        if (handle.IsNil)
+            return "";
+        BlobReader bytes = _md.GetBlobReader(handle);
+        if (bytes.Length <= most)
+            return _md.GetString(handle);
+        string start = bytes.ReadUTF8((int)Math.Min(bytes.Length, (long)MostBytes * (most + 2)));
+        return start[..Characters.Whole(start, Math.Min(start.Length, most + 1))];
+    }
 
     /// <summary>Which type each property and event belongs to: the metadata only tells the other way round.</summary>
     private Dictionary<EntityHandle, TypeDefinitionHandle> PropertyOwners()

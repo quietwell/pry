@@ -102,15 +102,100 @@ public sealed class AssemblyDecompileTests : IDisposable
     }
 
     [Theory]
-    [InlineData("a\nbb\nccc\n", 0, 9, 100, "a\nbb\nccc\n", 3, 3, false)]
-    [InlineData("a\nbb\nccc", 1, 1, 100, "bb\n", 1, 3, false)]
-    [InlineData("a\nbb\nccc", 0, 9, 5, "a\nbb\n", 2, 3, false)]
-    [InlineData("a\nbb\nccc", 2, 9, 2, "cc", 1, 3, true)]
-    [InlineData("a\nbb\nccc", 3, 9, 9, "", 0, 3, false)]
-    [InlineData("", 0, 9, 9, "", 0, 0, false)]
-    [InlineData("x\U0001F600y", 0, 9, 2, "x", 1, 1, true)]          // no half of a character
-    public void Excerpts(string text, int first, int lines, int chars, string part, int count, int all, bool isCut) =>
-        Assert.Equal(new Excerpt(part, first, count, all, isCut), Excerpt.Of(text, first, lines, chars));
+    [InlineData("a\nbb\nccc\n", 0, 9, 100, "a\nbb\nccc\n", 3, 3, null)]
+    [InlineData("a\nbb\nccc", 1, 1, 100, "bb\n", 1, 3, null)]
+    [InlineData("a\nbb\nccc", 0, 9, 5, "a\nbb\n", 2, 3, null)]
+    [InlineData("a\nbb\nccc", 2, 9, 2, "cc", 1, 3, 3)]
+    [InlineData("a\nbbbb\nccc", 1, 9, 2, "bb", 1, 3, 4)]
+    [InlineData("a\nbb\nccc", 3, 9, 9, "", 0, 3, null)]
+    [InlineData("", 0, 9, 9, "", 0, 0, null)]
+    [InlineData("x\U0001F600y", 0, 9, 2, "x", 1, 1, 4)]          // no half of a character
+    public void Excerpts(string text, int first, int lines, int chars, string part, int count, int all, int? lineChars)
+    {
+        Excerpt found = Excerpt.Of(text, first, lines, chars);
+
+        Assert.Equal((part, first, count, all, lineChars),
+            (text.Substring(found.Start, found.Length), found.FirstLine, found.Lines, found.AllLines, found.LineChars));
+    }
+
+    [Fact]
+    public void A_piece_is_never_larger_than_it_may_be()
+    {
+        var random = new Random(7);
+        char[] all = ['a', '"', '\\', '\n', '\t', '\0', '<', '\u00E9', '\u20AC', '\uE000', '\uD83D', '\uDE00', '~', '\u007F'];
+        for (int trial = 0; trial < 500; trial++)
+        {
+            string text = string.Concat(random.GetItems(all, 200)), rest = text, joined = "";
+            int most = random.Next(12, 300);
+            while (rest.Length != 0)
+            {
+                int count = Characters.Fitting(rest, most);
+                Assert.InRange(count, 1, rest.Length);
+                Assert.True(Json.Write(rest[..count]).Length - 2 <= most);
+                Assert.False(count < rest.Length && char.IsSurrogatePair(rest[count - 1], rest[count]));
+                (joined, rest) = (joined + rest[..count], rest[count..]);
+            }
+            Assert.Equal(text, joined);
+        }
+    }
+
+    /// <summary>static string Big() => (as many characters that the text shows as "\u0001")</summary>
+    private static byte[] Long(int count)
+    {
+        var sample = new AssemblySample();
+        sample.Type("N", "T", sample.Object);
+        int text = MetadataTokens.GetToken(sample.Metadata.GetOrAddUserString(new string('\u0001', count)));
+        sample.Method("Big", [0x72, .. BitConverter.GetBytes(text), 0x2A],
+            signature: sample.Metadata.GetOrAddBlob(new byte[] { 0, 0, 0x0E }));
+        return sample.Build();
+    }
+
+    [Fact]
+    public void A_text_that_is_too_long_for_one_answer_comes_in_pieces()
+    {
+        const int Count = 3_000_000;
+        string path = Write("a.bin", Long(Count));
+        JsonElement data = Ok(new { file = path, type = "N.T" });
+
+        string text = data.GetProperty("text").GetString()!, id = data.GetProperty("text_id").GetString()!;
+        int end = data.GetProperty("end_char").GetInt32();
+        Assert.Equal((0, text.Length), (data.GetProperty("from_char").GetInt32(), data.GetProperty("to_char").GetInt32()));
+        Assert.Equal(data.GetProperty("all_chars").GetInt32(), end);
+        Assert.True(text.Length < end, "else this tests nothing");
+        for (int pieces = 1; text.Length < end; pieces++)
+        {
+            Assert.True(pieces < 10);
+            JsonElement more = Ok(new { more_of = id, from_char = text.Length, end_char = end });
+            text += more.GetProperty("text").GetString();
+            Assert.Equal(text.Length, more.GetProperty("to_char").GetInt32());
+        }
+        Assert.Contains($"return \"{string.Concat(Enumerable.Repeat("\\u0001", Count))}\";", text);
+        Assert.EndsWith("\n}\n", text);
+
+        // one line, and only as much of it as was asked for
+        int line = text.AsSpan(0, text.IndexOf("return", StringComparison.Ordinal)).Count('\n');
+        data = Ok(new { file = path, type = "N.T", first_line = line, max_chars = 5000 });
+        Assert.Equal(5000, data.GetProperty("text").GetString()!.Length);
+        Assert.Equal(6 * Count + "\t\treturn \"\";".Length, data.GetProperty("line_chars").GetInt32());
+
+        // the wrong text, or a place that is not in it
+        foreach (object args in (object[])[new { more_of = "0", from_char = 0, end_char = 9 }, new { more_of = id, from_char = 9, end_char = 3 },
+                                           new { more_of = id, from_char = 0, end_char = int.MaxValue }, new { more_of = id, from_char = -1, end_char = 9 }])
+        {
+            Assert.False(Ok(args).TryGetProperty("text", out _));
+        }
+    }
+
+    [Fact]
+    public void A_text_without_end_is_full_and_says_so()
+    {
+        using var text = new AssemblyText(10);
+        text.Write("123456");
+        Assert.False(text.IsFull);
+        Assert.Throws<AssemblyText.FullException>(() => text.Write("789\U0001F600"));       // half of it would fit
+        Assert.Equal("123456789", text.ToString());
+        Assert.True(text.IsFull);
+    }
 
     [Fact]
     public void Lines_end_with_a_line_feed_only()

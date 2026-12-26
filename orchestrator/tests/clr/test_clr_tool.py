@@ -778,6 +778,100 @@ async def test_each_reason_has_its_own_words(rig, reason, action):
     assert ("full memory" in warning) == (reason in ("refused", "metadata"))
 
 
+def _incomplete(body: dict) -> str:
+    return next(text for text in body["warnings"] if text.startswith("not complete ("))
+
+
+@pytest.mark.parametrize("action", [a for a in LOOKS if a != "runtimes"])
+async def test_destroyed_metadata_stays_away(rig, monkeypatch, action):
+    """The first answer says how to tell, and a later one that misses as much
+    tells: then nobody is sent round and round."""
+    monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
+    rig.spoil(holes=2, gaps={"metadata": 2})
+    first = await rig.ok(action)
+    assert "call again. If as much is missing then" in _incomplete(first)
+    assert "more calls do not help" in _incomplete(first) and "again" in first["next"]
+    for _ in range(2):
+        await asyncio.sleep(0.1)
+        later = await rig.ok(action)
+        text = _incomplete(later)
+        assert "as much was missing 0 s ago, so more calls do not help" in text
+        # it may as well be there and refused each time
+        assert "has destroyed it" in text and "this view may not read it" in text
+        assert "call again" not in text and "next" not in later
+        assert later["coverage"] == first["coverage"]
+    # another number: something changes, so another call may help
+    rig.spoil(holes=1, gaps={"metadata": 1})
+    assert "again" in (await rig.ok(action))["next"]
+    # a moment that passed: what comes after a whole answer is a new case
+    rig.spoil(holes=0, gaps={})
+    assert (await rig.ok(action))["coverage"]["status"] == "complete"
+    await asyncio.sleep(0.1)
+    rig.spoil(holes=1, gaps={"metadata": 1})
+    assert "again" in (await rig.ok(action))["next"]
+
+
+async def test_two_calls_at_once_prove_nothing(rig):
+    rig.spoil(holes=2, gaps={"metadata": 2})
+    for body in [await rig.ok("stack") for _ in range(3)]:
+        assert "call again" in _incomplete(body) and "again" in body["next"]
+
+
+async def test_only_the_same_question_shows_that_it_stays(rig, monkeypatch):
+    """Other threads have other methods, and miss other names."""
+    monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
+    rig.spoil(holes=2, gaps={"metadata": 2})
+    await rig.ok("stack")
+    await asyncio.sleep(0.1)
+    for args in ({"tid": 101}, {"max_frames": 7}, {"pid": 8}):
+        assert "again" in (await rig.ok("stack", **args))["next"], args
+    # filter= and limit= are applied to the same rows
+    assert "next" not in await rig.ok("stack", filter="Main", limit=2)
+
+
+async def test_another_reason_can_still_pass(rig, monkeypatch):
+    monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
+    rig.spoil(holes=3, gaps={"metadata": 2, "refused": 1})
+    await rig.ok("threads")
+    await asyncio.sleep(0.1)
+    body = await rig.ok("threads")
+    assert "as much was missing" in _incomplete(body) and "again" in body["next"]
+
+
+async def test_the_pages_of_a_list_say_the_same_of_lost_metadata(rig, monkeypatch):
+    monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
+    rig.spoil(holes=2, gaps={"metadata": 2})
+    await rig.ok("stack")
+    await asyncio.sleep(0.1)
+    first = await rig.ok("stack", limit=1)
+    second = await rig.ok("stack", limit=1, cursor=first["summary"]["next_cursor"])
+    assert _incomplete(first) == _incomplete(second) and "next" not in second
+
+
+async def test_no_dump_has_destroyed_metadata(rig):
+    """Another call never helps there, and a full dump may be what was asked."""
+    rig.spoil(holes=2, gaps={"metadata": 2})
+    for _ in range(2):
+        body = await rig.ok("stack", path=rig.dump().name)
+        text = _incomplete(body)
+        assert "take one with full memory" in text and "another dump lacks it, too" in text
+        assert "call again" not in text and "next" not in body
+
+
+def test_how_long_something_is_missing(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(_pages.time, "monotonic", lambda: clock[0])
+    pages, seconds = _pages.Pages(), []
+    for at, count in ((0, 2), (5, 2), (9, 2), (10, 3), (12, 3), (13, 0), (14, 3), (15, 3),
+                      (15 + _pages.REMEMBER_S, 3), (16 + 2 * _pages.REMEMBER_S, 3)):
+        clock[0] = 100.0 + at
+        seconds.append(pages.missing_for("question", count))
+    assert seconds == [0, 5, 9, 0, 2, 0, 0, 1, 1 + _pages.REMEMBER_S, 0]
+    for n in range(2 * _pages.MAX_REMEMBERED):
+        pages.missing_for(n, 1)
+    assert len(pages._missing) == _pages.MAX_REMEMBERED
+
+
 async def test_reasons_add_up(rig):
     """One that this version does not know is still something that is missing."""
     rig.spoil(holes=12, gaps={"gc": 1, "metadata": 1, "new": 7, "refused": 3})

@@ -21,21 +21,52 @@ internal static class AssemblyModules
         if (wanted.Length == 0)
             throw new OpException("bad_arg", "'module' has to say which module", "action='modules' lists them");
         ClrModule[] all = List(s, runtime);
-        ClrModule[] found = Match(all, wanted);
+        if (wanted.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            ulong address = Args.Address(JsonSerializer.SerializeToElement(wanted), "module");
+            if (all.FirstOrDefault(m => address != 0 && m.ImageBase == address) is ClrModule there)
+                return there;
+        }
+        // What an assembly calls itself counts as much as what its module is called. Reading that is a try: what is
+        // missing for one module is no gap in an answer about another one.
+        var assemblies = new Dictionary<ClrModule, string>();
+        bool isUntold = false;
+        s.Reader.Trial(() =>
+        {
+            foreach (ClrModule[] some in all.Chunk(AssemblyNames.AtOnce))
+            {
+                foreach ((ClrModule module, OwnName own) in some.Zip(AssemblyNames.Read(s, some)))
+                {
+                    isUntold |= !own.IsTold;
+                    if (own.Name is not null)
+                        assemblies[module] = own.Name;
+                }
+            }
+            return false;
+        });
+        ClrModule[] found = all.Where(m => IsCalled(m, assemblies.GetValueOrDefault(m), wanted)).ToArray();
         if (s.IsStopped)
             throw new InvalidOperationException("reading was stopped before all modules had a name");      // so there is no telling
         if (found.Length == 1)
             return found[0];
         if (found.Length != 0)
         {
-            throw new OpException("ambiguous_module", $"{found.Length} modules are called {Text.Quote(wanted)}",
-                "pass the base address of one as module=: " + string.Join(", ", found.Take(MaxNamed).Select(m =>
-                    m.ImageBase == 0 ? "(one without, built at run time)" : Text.Hex(m.ImageBase))));
+            ClrModule[] named = found.Take(MaxNamed).ToArray();
+            string more = found.Length > MaxNamed ? ", ..." : "";
+            // What tells them from each other comes last: a long hint may be cut.
+            string others = !named.Any(m => assemblies.TryGetValue(m, out string? own) && IsOtherName(m, own)) ? ""
+                : ". Module and assembly, in this order: " + string.Join(", ", named.Select(m =>
+                    $"{Text.Quote(NameOf(m))} {Text.Quote(assemblies.GetValueOrDefault(m))}"));
+            throw new OpException("ambiguous_module", $"{found.Length} modules or assemblies are called {Text.Quote(wanted)}",
+                "pass the base address of one as module=: " + string.Join(", ", named.Select(m =>
+                    m.ImageBase == 0 ? "(one without, built at run time)" : Text.Hex(m.ImageBase))) + more + others);
         }
         int built = all.Count(m => m.IsDynamic && m.Name is null && s.IsUnloaded(m) == false);
-        string[] near = Near.To(wanted, all.Select(NameOf).OfType<string>().Distinct(), MaxNamed, Path.GetFileNameWithoutExtension);
+        IEnumerable<string> names = all.Select(NameOf).OfType<string>()
+            .Concat(assemblies.Where(a => IsOtherName(a.Key, a.Value)).Select(a => a.Value));
+        string[] near = Near.To(wanted, names.Distinct(), MaxNamed, Path.GetFileNameWithoutExtension);
         throw new OpException("module_not_found", $"no module {Text.Quote(wanted)} is loaded"
-            + (s.Reader.Incomplete ? ", or the target does not give its name" : "")
+            + (s.Reader.Incomplete || isUntold ? ", or the target does not give its name" : "")
             + (built != 0 ? $"; {built} more without a name {BuiltAtRunTime}" : ""),
             near.Length != 0 ? "similar names: " + string.Join(", ", near.Select(Text.Quote)) : "action='modules' lists them");
     }
@@ -64,17 +95,13 @@ internal static class AssemblyModules
             : new OpException("read_failed", $"the target does not say where {name} lies");
     }
 
-    private static ClrModule[] Match(ClrModule[] all, string wanted)
-    {
-        if (wanted.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-        {
-            ulong address = Args.Address(JsonSerializer.SerializeToElement(wanted), "module");
-            return all.Where(m => address != 0 && m.ImageBase == address).ToArray();
-        }
-        ClrModule[] found = all.Where(m => Is(NameOf(m), wanted) || Is(m.Name, wanted) || Is(m.AssemblyName, wanted)).ToArray();
-        return found.Length != 0 ? found
-            : all.Where(m => NameOf(m) is string name && Is(Path.GetFileNameWithoutExtension(name), wanted)).ToArray();
-    }
+    /// <summary>Whether what an assembly calls itself tells more than the name of its module. "App" and "App.dll" are the same.</summary>
+    public static bool IsOtherName(ClrModule module, string assembly) =>
+        !(NameOf(module) is string name && (Is(name, assembly) || Is(Path.GetFileNameWithoutExtension(name), assembly)));
+
+    private static bool IsCalled(ClrModule module, string? assembly, string wanted) =>
+        Is(NameOf(module), wanted) || Is(module.Name, wanted) || Is(module.AssemblyName, wanted) || Is(assembly, wanted)
+        || (NameOf(module) is string name && Is(Path.GetFileNameWithoutExtension(name), wanted));
 
     /// <summary>.NET Framework calls an assembly that never was a file by its full name.</summary>
     private static bool IsDisplayName(string name) => name.Contains(", Version=", StringComparison.Ordinal);
