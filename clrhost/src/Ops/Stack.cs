@@ -82,7 +82,7 @@ internal sealed class Stack : IOp
         bool isUnknown = false;
         s.Reader.Trial(() =>
         {
-            isUnknown = finder.Find(frame.InstructionPointer).Kind == CodeKind.None;
+            isUnknown = finder.Find(frame.InstructionPointer) is { Kind: CodeKind.None } or { Kind: CodeKind.Helper, Helper: null };
             return false;
         });
         return !s.IsStopped && isUnknown;

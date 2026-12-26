@@ -37,8 +37,8 @@ public sealed class CodeTests(RunningPrograms programs)
         public ClrRuntime Runtime { get; }
 
         public (ReadyToRunImage Image, ulong Header)? TablesOf(ClrModule module) =>
-            module.Layout != ModuleLayout.Flat && PortableExecutable.TryFindNativeHeader(Session.Reader, module.ImageBase, out ulong header)
-            && ReadyToRunImage.Read(Session.Reader, module.ImageBase, header, isComposite: false) is ReadyToRunImage image ? (image, header) : null;
+            module.Layout != ModuleLayout.Flat && PortableExecutable.FindNativeHeader(Session.Reader, module.ImageBase, module.Size, out ulong header) == NativeHeader.Found
+            && ReadyToRunImage.Read(Session.Reader, module.ImageBase, module.Size, header, isComposite: false, ReadyToRunImage.MaxTables, out _) is ReadyToRunImage image ? (image, header) : null;
 
         public void Dispose()
         {
@@ -84,8 +84,7 @@ public sealed class CodeTests(RunningPrograms programs)
                 if (whole!.IndexOf(") ", StringComparison.Ordinal) is > 0 and int end && whole.EndsWith("()", StringComparison.Ordinal))
                     whole = name + "()";
                 Assert.Equal((session.NameOf(method.Type), whole), (named.Type, named.Signature));
-                if (at < 0 || !named.Type.Contains('<', StringComparison.Ordinal))
-                    Assert.Equal(session.NameOf(method), named.Name);
+                Assert.Equal(session.NameOf(method), named.Name);
                 compared++;
                 generic += found.Instance >= 0 ? 1 : 0;
             }
@@ -332,8 +331,9 @@ public sealed class CodeTests(RunningPrograms programs)
     }
 
     /// <summary>
-    /// Between the sections of an image there is no memory, and nothing will ever be there. The debugging DLL gets no answer for
-    /// such an address, just as for one whose page is only refused: that one may have something.
+    /// Between the sections of an image there is no memory, and nothing will ever be there. In .NET Framework the debugging DLL gets no
+    /// answer for such an address, just as for one whose page is only refused: that one may have something. .NET 10 notes for each image
+    /// whether it has code, and an image with IL only has none, whatever is missing in it.
     /// </summary>
     [Variants]
     [MemberData(nameof(Variants))]
@@ -369,7 +369,11 @@ public sealed class CodeTests(RunningPrograms programs)
             JsonElement answer = helper.Call("method_at", new { addresses = there });
             memory.Refused.Clear();
             helper.Call("refresh", program.LiveArgs());
-            Assert.True(Rows(answer)[0].GetProperty("status").GetString() == "unknown" && answer.GetProperty("holes").GetInt32() != 0, $"{page:x}: {answer}");
+            string status = Rows(answer)[0].GetProperty("status").GetString()!;
+            ulong image = onlyIl.Single(i => page >= i.Start && page < i.End).Start, directories = image + Number(program, image + 0x3C) + 24 + (Programs.X86 ? 96u : 112u);
+            bool hasHeader = page == PageCache.PageOf(image + Number(program, directories + 14 * 8));       // which says that there is IL only
+            Assert.True(variant.StartsWith("net10", StringComparison.Ordinal) && !hasHeader ? status == "not_managed" && Helper.IsComplete(answer)
+                : status == "unknown" && answer.GetProperty("holes").GetInt32() != 0, $"{page:x}: {answer}");
             refused++;
         }
         Assert.Equal(onlyIl.Length != 0, refused != 0);
@@ -434,6 +438,225 @@ public sealed class CodeTests(RunningPrograms programs)
             Assert.Equal(asked.Length, Rows(answer).Length);
             Assert.True(!answer.ToString().Contains("\"unknown\"", StringComparison.Ordinal) || answer.GetProperty("holes").GetInt32() != 0);
         }
+    }
+
+    private static uint Number(RunningProgram program, ulong at) => Overwriting.Number(program, at);
+
+    private static void Put(ProgramMemory memory, RunningProgram program, ulong at, params byte[] bytes) => Overwriting.Put(memory, program, at, bytes);
+
+    /// <summary>
+    /// Protectors overwrite the headers of an image, so that nobody can save it out of the memory, and the runtime goes on without
+    /// them. Then nobody can tell whose code it is that was not used yet, but the debugging DLL still knows that it is code. So it is
+    /// unknown, for a reason, and never "not_managed"; and no method gets the name of another one. test_helper_real.py
+    /// has programs that do it to themselves; this one has more parts, and an image that Windows did not map.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void Overwritten_headers_and_tables_hide_no_code(string variant)
+    {
+        RunningProgram program = programs[variant];
+        ulong[] asked;
+        ulong image;
+        using (var open = new Opened(program, new ProgramMemory(program)))
+        {
+            ulong[] anywhere = Sample(open, 3000, out ClrModule core);
+            ReadyToRunImage tables = open.TablesOf(core)!.Value.Image;
+            // Generic methods have a table of their own. Without it their code looks like a part of the method before.
+            asked = [.. anywhere.Take(300), .. anywhere.Where(a => tables.Find(a) is { Instance: >= 0 }).Take(100)];
+            image = core.ImageBase;
+        }
+        JsonElement[] right;
+        using (var helper = new Helper(new ProgramMemory(program)))
+        {
+            helper.Rows("open", program.LiveArgs(), "runtimes");
+            right = helper.Rows("method_at", new { addresses = asked.Select(Text.Hex) });
+        }
+        Assert.True(right.Count(r => r.GetProperty("status").GetString() == "method") > 50);
+
+        foreach ((string part, ulong at, int size) in Overwriting.PartsOf(program, image))
+        {
+            var memory = new ProgramMemory(program);
+            Put(memory, program, at, new byte[size]);
+            using var helper = new Helper(memory);
+            helper.Call("open", program.LiveArgs());
+            JsonElement answer = helper.Call("method_at", new { addresses = asked.Select(Text.Hex) });
+            JsonElement[] rows = Rows(answer);
+            int unknown = 0;
+            foreach ((JsonElement was, JsonElement row) in right.Zip(rows))
+            {
+                string status = row.GetProperty("status").GetString()!;
+                if (status == "unknown")
+                {
+                    unknown++;
+                    Assert.NotEmpty(row.GetProperty("note").GetString()!);
+                    continue;
+                }
+                Assert.True(status == was.GetProperty("status").GetString() && row.GetProperty("token").ToString() == was.GetProperty("token").ToString(),
+                    $"without {part}: {row}, and it is {was}");
+            }
+            Assert.Equal(unknown, answer.GetProperty("gaps").TryGetProperty("unsupported", out JsonElement count) ? count.GetInt32() : 0);
+            Assert.True(part == "sections" ? unknown == 0 : unknown > 20, $"without {part}: {unknown}");       // nobody needs the sections
+        }
+    }
+
+    /// <summary>
+    /// The same for an assembly without precompiled code: nobody can tell any more that it has none. And tables that claim a function where the
+    /// debugging DLL knows that there is none are not those that the runtime uses.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void What_headers_and_debugging_dll_do_not_agree_on_is_unknown(string variant)
+    {
+        RunningProgram program = programs[variant];
+        ulong onlyIl, image, first, section;
+        using (var open = new Opened(program, new ProgramMemory(program)))
+        {
+            onlyIl = open.Runtime.EnumerateModules().FirstOrDefault(m => m.ImageBase != 0 && m.Layout != ModuleLayout.Flat && open.TablesOf(m) is null)?.ImageBase ?? 0;
+            image = open.Runtime.BaseClassLibrary.ImageBase;
+            section = Overwriting.PartsOf(program, image).Single(p => p.Part == "functions").At;
+            first = Number(program, image + Number(program, section + 4));
+        }
+        (string Status, string? Note) At(ulong address, params (ulong At, byte[] Bytes)[] changes)
+        {
+            var memory = new ProgramMemory(program);
+            foreach ((ulong at, byte[] bytes) in changes)
+                Put(memory, program, at, bytes);
+            using var helper = new Helper(memory);
+            helper.Call("open", program.LiveArgs());
+            JsonElement row = Rows(helper.Call("method_at", new { addresses = new[] { Text.Hex(address) } })).Single();
+            return (row.GetProperty("status").GetString()!, row.TryGetProperty("note", out JsonElement note) ? note.GetString() : null);
+        }
+
+        string status;
+        string? why;
+        Assert.Equal(!variant.EndsWith("-single", StringComparison.Ordinal), onlyIl != 0);          // there they lie in memory as in their files
+        if (onlyIl != 0)
+        {
+            Assert.Equal(("not_managed", null), At(onlyIl + 0x1010));
+            (status, why) = At(onlyIl + 0x1010, (onlyIl, new byte[2]));
+            Assert.Equal("unknown", status);
+            Assert.Contains("has overwritten", why);
+        }
+
+        // A copy of the table of functions, in which the first one starts too early, and the way there.
+        uint copy = (uint)first + 0x100000;
+        byte[] table = Bytes(program, image + Number(program, section + 4), (int)Number(program, section + 8));
+        BitConverter.GetBytes((uint)first - 0x40).CopyTo(table, 0);
+        Assert.Equal(("not_managed", null), At(image + first - 0x20));
+        (status, why) = At(image + first - 0x20, (image + copy, table), (section + 4, BitConverter.GetBytes(copy)));
+        Assert.Equal("unknown", status);
+        Assert.Contains("has overwritten", why);
+    }
+
+    /// <summary>
+    /// Before the first method in use the debugging DLL comes to the start of the table of functions, and takes what lies before it for entries, too. One of them
+    /// can by chance begin where a method in use does; the rest of it leads to where nothing is. In the plain WinForms program of
+    /// .NET 10 this is so. The image tells the method all the same, and nothing is missing.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void Before_the_first_method_in_use_nothing_is_missing(string variant)
+    {
+        RunningProgram program = programs[variant];
+        uint entry = Programs.X86 ? 8u : 12u;
+        var memory = new ProgramMemory(program);
+        var asked = new List<string>();
+        using (var open = new Opened(program, new ProgramMemory(program)))
+        {
+            using var dac = new JitDac(open.Runtime);
+            foreach (ClrModule module in open.Runtime.EnumerateModules().Where(m => m.ImageBase != 0 && m.Layout != ModuleLayout.Flat && open.TablesOf(m) is not null))
+            {
+                ulong image = module.ImageBase, table = image + Number(program, Overwriting.PartsOf(program, image).Single(p => p.Part == "functions").At + 4);
+                var used = new List<uint>();                // from the last one to the first
+                for (ulong at = image + module.Size - 1; ;)
+                {
+                    JitCode code = default;
+                    open.Session.Reader.Trial(() => dac.TryGetCode(at, out code) && false);
+                    if (code.Start < image || code.Start > at || !code.IsPrecompiled)
+                        break;
+                    used.Add((uint)(code.Start - image));
+                    at = code.Start - 1;
+                }
+                if (used.Count == 0)
+                    continue;
+                string[] before = Enumerable.Range(0, 300).Select(i => Number(program, table + (uint)i * entry)).TakeWhile(begin => begin < used[^1])
+                    .Select(begin => Text.Hex(image + begin + 1)).ToArray();
+                if (before.Length == 0)
+                    continue;                               // the first function is in use, so it never comes to the start
+                asked.AddRange(before);
+                uint nowhere = Enumerable.Range(0x20, 0x60).Select(i => (uint)i << 24)
+                    .First(rva => program.Page(PageCache.PageOf(Programs.X86 ? (uint)(image + rva) : image + rva)).Length == 0);
+                uint[] planted = Programs.X86 ? [used[0], nowhere] : [used[0], used[0] + 1, nowhere];
+                Put(memory, program, table - 3 * entry, [.. planted.SelectMany(BitConverter.GetBytes)]);
+            }
+        }
+        Assert.True(asked.Count > 20, $"only {asked.Count} functions before the first one in use: this tests nothing");
+
+        string[][] calls = [.. asked.Chunk(1000), .. asked.Where((_, i) => i % (asked.Count / 10) == 0).Select(a => new[] { a })];
+        foreach (string[] addresses in calls)
+        {
+            using var helper = new Helper(memory);          // the DLL has read nothing yet
+            helper.Rows("open", program.LiveArgs(), "runtimes");
+            JsonElement answer = helper.Call("method_at", new { addresses });
+            Assert.All(Rows(answer), r => Assert.True(r.GetProperty("status").GetString() == "method" || r.TryGetProperty("note", out _), r.ToString()));
+            Assert.True(Helper.IsComplete(answer), $"{addresses.Length} addresses: {answer.GetProperty("gaps")}");
+        }
+    }
+
+    /// <summary>
+    /// The tables are bounded: by the image, which the runtime has measured itself, by a sum for all images together, and by the
+    /// work that they make. 20,000 generic methods that share one signature of 100 KB would take a minute.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void Tables_that_are_made_to_cost_time_or_memory_are_refused(string variant)
+    {
+        RunningProgram program = programs[variant];
+        using var open = new Opened(program, new ProgramMemory(program));
+        ulong[] asked = Sample(open, 40, out ClrModule core);
+        (ReadyToRunImage image, ulong header) = open.TablesOf(core)!.Value;
+        ImageDamage Damage(TargetReader reader, int room)
+        {
+            Assert.Null(ReadyToRunImage.Read(reader, core.ImageBase, core.Size, header, isComposite: false, room, out ImageDamage damage));
+            return damage;
+        }
+        Assert.Equal(ImageDamage.TooLarge, Damage(open.Session.Reader, image.Size - 1));
+
+        ulong instances = Enumerable.Range(0, (int)Number(program, header + 12)).Select(i => header + 16 + (uint)i * 12).Single(at => Number(program, at) == 109);
+        ulong table = core.ImageBase + Number(program, instances + 4);
+        uint size = Number(program, instances + 8);
+        Assert.True(size > 150_000);
+        foreach ((string what, byte[] entry) in ((string, byte[])[])
+            [("longer than the image", BitConverter.GetBytes((uint)core.Size)), ("4 GB", BitConverter.GetBytes(uint.MaxValue))])
+        {
+            var larger = new ProgramMemory(program);
+            Put(larger, program, instances + 8, entry);
+            using var changed = new Opened(program, larger);
+            Assert.True(ImageDamage.Inconsistent == Damage(changed.Session.Reader, int.MaxValue), what);
+        }
+
+        // One bucket of entries of 6 bytes: a part of the hash, and the way to the signature, which is a method with 60 arguments of 60 arguments each...
+        const int Entries = 8000;
+        var forged = new List<byte> { 2 };
+        forged.AddRange(BitConverter.GetBytes(8));
+        forged.AddRange(BitConverter.GetBytes(8 + 6 * Entries));
+        int signature = forged.Count + 6 * Entries;
+        for (int i = 0; i < Entries; i++)
+            forged.AddRange([0, 0x0F, .. BitConverter.GetBytes(signature - (forged.Count + 1))]);
+        IEnumerable<byte> Type(int depth) => depth == 0 ? [0x08] : [0x15, 0x12, 0x04, 60, .. Enumerable.Repeat(Type(depth - 1), 60).SelectMany(t => t)];
+        byte[] arguments = Type(2).ToArray();
+        forged.AddRange([0x04, 0x01, 20, .. Enumerable.Repeat(arguments, 20).SelectMany(t => t), 0x02]);
+        Assert.True(forged.Count < size, $"{forged.Count} bytes for {size}");
+        var memory = new ProgramMemory(program);
+        Put(memory, program, table, [.. forged]);
+        using (var changed = new Opened(program, memory))
+            Assert.Equal(ImageDamage.Inconsistent, Damage(changed.Session.Reader, int.MaxValue));
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+        var watch = Stopwatch.StartNew();
+        JsonElement answer = helper.Call("method_at", new { addresses = asked.Select(Text.Hex) });
+        Assert.True(watch.ElapsedMilliseconds < 5000, $"it took {watch.ElapsedMilliseconds} ms");
+        Assert.True(answer.GetProperty("gaps").GetProperty("unsupported").GetInt32() > 10, answer.ToString());
     }
 
     private static byte[] Bytes(RunningProgram program, ulong at, int count) =>
@@ -538,5 +761,72 @@ public sealed class CodeTests(RunningPrograms programs)
             }
         }
         Assert.True(found > 20, $"only {found} stubs: this tests nothing");
+    }
+
+    /// <summary>
+    /// The runtime has more kinds of small pieces of code than are known here: they find the method of an interface, or change an
+    /// argument for a delegate. Who comes to one of them by a call is not told that there is no .NET; and what is
+    /// behind the end of a method is no method all the same.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Memory_for_the_own_code_of_the_runtime_is_said_to_be_that(string variant)
+    {
+        using var open = new Opened(programs[variant], new ProgramMemory(programs[variant]));
+        using var finder = new CodeFinder(open.Session, open.Runtime);
+        using var dac = new JitDac(open.Runtime);
+        int own = 0, behind = 0;
+        foreach (ClrNativeHeapInfo heap in open.Runtime.EnumerateClrNativeHeaps().Where(h => h.MemoryRange.Length != 0
+            && h.Kind is NativeHeapKind.StubHeap or NativeHeapKind.LoaderCodeHeap or NativeHeapKind.ResolveHeap or NativeHeapKind.DispatchHeap or NativeHeapKind.LookupHeap))
+        {
+            for (ulong at = heap.MemoryRange.Start; at < heap.MemoryRange.End && at < heap.MemoryRange.Start + 0x4000; at += 8)
+            {
+                ulong place = at;
+                bool isThere = false, isNearCode = false;
+                open.Session.Reader.Trial(() =>
+                {
+                    isThere = open.Session.Reader.Read(place, out ulong _);
+                    isNearCode = dac.TryGetCode(place, out _);
+                    return false;
+                });
+                if (!isThere)
+                    break;
+                CodeOwner owner = finder.Find(place);
+                Assert.True(owner.Kind != CodeKind.None || isNearCode, $"{place:x} in {heap.Kind}");
+                own += owner is { Kind: CodeKind.Helper, Helper: null, Note.Length: > 0 } ? 1 : 0;
+                behind += owner.Kind == CodeKind.None ? 1 : 0;
+            }
+        }
+        Assert.True(own > 100 && behind > 10, $"{own} places in such memory, {behind} behind a method: this tests nothing");
+    }
+
+    /// <summary>
+    /// Types that are made at run time have no name for the debugging DLL. test_helper_real.py compares them with what the
+    /// program says; here an argument has none either.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void An_argument_without_a_name_is_seen_in_the_name(string variant)
+    {
+        using var program = new RunningProgram(variant);
+        program.Process.StandardInput.WriteLine("emit");
+        Assert.Contains("\"ok\"", program.Process.StandardOutput.ReadLine());
+        var memory = new ProgramMemory(program);
+        ulong type = 0, slot = 0, nothing = 0;
+        using (var open = new Opened(program, memory))
+        {
+            type = open.Runtime.Heap.EnumerateObjects().First(o => open.Session.NameOf(o.Type!) == "Made.Box<System.Int32>").Type!.MethodTable;
+            TargetReader reader = open.Session.Reader;
+            uint pointer = (uint)reader.PointerSize;
+            ulong dictionaries = reader.ReadPointer(type + 16 + 4 * pointer);
+            slot = reader.ReadPointer(dictionaries + (reader.Read<ushort>(dictionaries - 4) - 1u) * pointer);
+            nothing = open.Runtime.BaseClassLibrary.ImageBase;
+        }
+        Put(memory, program, slot, BitConverter.GetBytes(nothing)[..(Programs.X86 ? 4 : 8)]);
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+        string?[] names = Rows(helper.Call("heap_stat", new { min_count = 1 })).Where(r => r.GetProperty("method_table").GetString() == Text.Hex(type))
+            .Select(r => r.GetProperty("type").GetString()).ToArray();
+        Assert.Equal("Made.Box<?>", Assert.Single(names));
     }
 }

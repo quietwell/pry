@@ -61,10 +61,15 @@ internal sealed class Modules : IOp
     {
         bool hasImage = module.ImageBase != 0;
         long failures = s.Reader.Failures;
-        ulong size = hasImage ? module.Size : 0;
+        ulong size = hasImage ? Session.SizeOf(module) : 0;
         if (s.Reader.Failures != failures)
             size = 0;                               // taken from the headers, of which a part is missing
         string? pdb = hasImage ? PdbOf(s.Reader, module) : null;
+        // A program can overwrite its headers, so that nobody can save it. Then they do not tell what they told the runtime.
+        if (hasImage && (size == 0 || !PortableExecutable.IsImage(s.Reader, module.ImageBase)))
+            s.Reader.MissUnlessExplained(failures);
+        if (hasImage && module.MetadataAddress == 0 && isWhole)
+            s.MissName();                           // each assembly has metadata
         if (!isWhole && module.Layout == ModuleLayout.Unknown && IsCore(module))
             size = 0;
         string? assembly = module.AssemblyName;

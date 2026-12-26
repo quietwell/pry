@@ -59,6 +59,8 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     private uint? _tebOf;                                     // the thread whose thread block is read next
     private ulong? _goneTeb;                                  // what is read next of one that is gone
     private ulong? _decoy;                                    // the page of an address that this program made up
+    private Extent? _fence;                                   // what a search reads when it leaves its list
+    private bool _isFenceReached;
     private StopReason _stop;
     private CancellationToken _cancelled;
     private ModuleInfo[]? _modules;
@@ -183,6 +185,27 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     }
 
     /// <summary>
+    /// Does a step in which the debugging DLL searches a list towards its start, but does not know where that is. The read
+    /// of <paramref name="size"/> bytes at <paramref name="address"/>, the item before the first one, gets nothing, so the search ends
+    /// there. The target has refused nothing, so it is no hole.
+    /// </summary>
+    /// <returns>Whether the search came that far. Then it has looked at all items before.</returns>
+    public bool WithFence(ulong address, uint size, Action step)
+    {
+        _fence = new Extent(address, address + size);
+        _isFenceReached = false;
+        try
+        {
+            step();
+            return _isFenceReached;
+        }
+        finally
+        {
+            _fence = null;
+        }
+    }
+
+    /// <summary>
     /// Does a step on trial: if it returns false, nothing counts that was missing in it. This is for a look
     /// that can fail without a meaning. What stopped the reading stays.
     /// </summary>
@@ -256,7 +279,9 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     /// Whether the address lies in a loaded module that has nothing to do with .NET (true), in another module
     /// (false), or in none (null). It is false, too, when that cannot be read.
     /// </summary>
-    public bool? IsInNativeModule(ulong address)
+    /// <param name="address">The address.</param>
+    /// <param name="managed">Where the modules start that a runtime lists: whatever their headers say, they are not native.</param>
+    public bool? IsInNativeModule(ulong address, IReadOnlySet<ulong> managed)
     {
         bool? isNative = false;
         Trial(() =>
@@ -264,7 +289,7 @@ internal abstract class TargetReader : IDataReader, IThreadReader
             long failures = Failures;
             if (PlaceOf(address) is not TargetModule module)
                 isNative = Failures == failures ? null : false;
-            else if (!RuntimeNames.IsRuntime(module.Name) && !RuntimeNames.IsProgram(module.Name) && Read(module.Base + 0x3C, out uint header))
+            else if (!managed.Contains(module.Base) && !RuntimeNames.IsRuntime(module.Name) && !RuntimeNames.IsProgram(module.Name) && Read(module.Base + 0x3C, out uint header))
                 isNative = IsNative(module, header);
             return false;
         });
@@ -313,6 +338,11 @@ internal abstract class TargetReader : IDataReader, IThreadReader
                 return 0;
             if (PointerSize == 4 && address >> 32 == uint.MaxValue)
                 address = (uint)address;            // sign-extended by the debugging DLL
+            if (_fence is Extent fence && address == fence.Start && address + (uint)buffer.Length == fence.End)
+            {
+                _isFenceReached = true;
+                return 0;
+            }
 
             uint? tebOf = _tebOf;
             _tebOf = null;

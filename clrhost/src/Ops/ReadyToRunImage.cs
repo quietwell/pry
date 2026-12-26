@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using Microsoft.Diagnostics.Runtime;
 
@@ -14,6 +15,22 @@ namespace Pry.ClrHost.Ops;
 /// <param name="Row">Of the method in the metadata; 0 when the image does not tell.</param>
 /// <param name="Instance">For a generic type or method: where its signature is, see <see cref="ReadyToRunImage.Signature"/>. Otherwise -1.</param>
 internal readonly record struct ImageCode(ulong Start, uint Size, bool IsCold, int Row, int Instance);
+
+/// <summary>Why the tables of an image cannot be used.</summary>
+internal enum ImageDamage
+{
+    None,
+
+    /// <summary>They make no sense, or do not fit to what the runtime has noted: somebody has changed them.</summary>
+    Inconsistent,
+
+    /// <summary>They are larger than those of any program, all images together.</summary>
+    TooLarge,
+}
+
+/// <summary>What was found out about an image in this call.</summary>
+/// <param name="Tables">Null when it has only IL or no .NET at all, and when they cannot be used.</param>
+internal readonly record struct ImageLook(ReadyToRunImage? Tables, ImageDamage Damage);
 
 /// <summary>
 /// What a ReadyToRun image, code that was compiled before the program ran, says about its own code: where each
@@ -32,8 +49,15 @@ internal sealed class ReadyToRunImage
 {
     private const uint Magic = 0x00525452;          // "RTR\0"
     private const uint IsComponent = 0x20;          // the code is in a composite image, which has that of several assemblies
-    private const int RuntimeFunctions = 102, MethodEntries = 103, InstanceEntries = 109, HotColdMap = 120;
-    private const int MaxSections = 1000, MaxTable = 64 << 20;
+    private const int RuntimeFunctions = 102, MethodEntries = 103, ExceptionInfo = 104, InstanceEntries = 109, HotColdMap = 120;
+    private const int MaxRows = 0x00FFFFFF;        // the most methods that metadata can have
+    private const int MaxSections = 1000;
+
+    /// <summary>
+    /// The most bytes of tables in one call, for all images together. 445 images of .NET 10, those of the SDK, have 16 MB. In the
+    /// memory of this program it becomes several times as much for a moment.
+    /// </summary>
+    public static int MaxTables { get; } = Environment.Is64BitProcess ? 64 << 20 : 24 << 20;
 
     private readonly TargetReader _reader;
     private readonly ulong _base;
@@ -42,6 +66,7 @@ internal sealed class ReadyToRunImage
     private readonly byte[] _functions;
     private readonly int _count;
     private readonly byte[] _coldMap;
+    private byte[] _exceptions = [];                // pairs: where a method starts, and where the list of its handlers is
     private int[] _firsts = [];                     // the first function of each method, in ascending order
     private (int Row, int Instance)[] _methods = [];
 
@@ -65,55 +90,72 @@ internal sealed class ReadyToRunImage
     /// <summary>The section with the signatures of the generic methods.</summary>
     public byte[] Signatures { get; private set; } = [];
 
+    /// <summary>The length of its tables.</summary>
+    public int Size { get; private init; }
+
     /// <summary>
-    /// The tables of the image at an address. Null when it has no such code, and when that, or a table, cannot be
-    /// read or makes no sense: then the reader has a failure more than before.
+    /// The tables of an image. Null when it has no code of its own, because that is in a composite image, when they cannot be used,
+    /// and when something was refused or reading was stopped.
     /// </summary>
+    /// <param name="reader">The target.</param>
+    /// <param name="image">Where the image is.</param>
+    /// <param name="size">How large it is, as the runtime says; 0 when that is not known.</param>
     /// <param name="header">Where its header is.</param>
-    public static ReadyToRunImage? Read(TargetReader reader, ulong image, ulong header, bool isComposite)
+    /// <param name="isComposite">Whether it has the code of several assemblies.</param>
+    /// <param name="room">How many bytes its tables may have together.</param>
+    /// <param name="damage">Why they cannot be used, when that is not for a refused read: asking again would give the same.</param>
+    public static ReadyToRunImage? Read(TargetReader reader, ulong image, ulong size, ulong header, bool isComposite, int room, out ImageDamage damage)
     {
-        if (!reader.Read(header, out uint magic) || magic != Magic || !reader.Read(header + 8, out uint flags) || !reader.Read(header + 12, out uint sections))
+        damage = ImageDamage.None;
+        if (!reader.Read(header, out uint magic) || !reader.Read(header + 8, out uint flags) || !reader.Read(header + 12, out uint sections))
             return null;
+        if (magic != Magic)
+        {
+            damage = ImageDamage.Inconsistent;
+            return null;
+        }
         if ((flags & IsComponent) != 0)
             return null;
-        var places = new Dictionary<uint, Section>();
+        var places = new Dictionary<int, Section>();
         for (uint i = 0; i < Math.Min(sections, MaxSections); i++)
         {
             if (!reader.Read(header + 16 + i * 12, out Section section))
                 return null;
-            places.TryAdd(section.Type, section);
+            places.TryAdd((int)section.Type, section);
         }
-        if (Table(RuntimeFunctions) is not byte[] functions || Table(HotColdMap) is not byte[] coldMap)
+        // Each image has a table of functions, if only one without an entry; and all tables are parts of the image.
+        int[] needed = isComposite ? [RuntimeFunctions, HotColdMap] : [RuntimeFunctions, HotColdMap, MethodEntries, InstanceEntries, ExceptionInfo];
+        long total = needed.Sum(type => (long)places.GetValueOrDefault(type).Size);
+        if (sections > MaxSections || !places.ContainsKey(RuntimeFunctions)
+            || (size != 0 && needed.Any(type => places.TryGetValue(type, out Section part) && (ulong)part.Address + part.Size > size)))
+            damage = ImageDamage.Inconsistent;
+        else if (total > room)
+            damage = ImageDamage.TooLarge;
+        if (damage != ImageDamage.None)
             return null;
-        var made = new ReadyToRunImage(reader, image, image + places.GetValueOrDefault((uint)RuntimeFunctions).Address, functions, coldMap) { IsComposite = isComposite };
+
+        var tables = new byte[needed.Length][];
+        for (int i = 0; i < needed.Length; i++)
+        {
+            Section place = places.GetValueOrDefault(needed[i]);
+            tables[i] = new byte[place.Size];
+            if (reader.Read(image + place.Address, tables[i]) != tables[i].Length)
+                return null;
+        }
+        var made = new ReadyToRunImage(reader, image, image + places[RuntimeFunctions].Address, tables[0], tables[1]) { IsComposite = isComposite, Size = (int)total };
         if (isComposite)
             return made;
-        if (Table(MethodEntries) is not byte[] methods || Table(InstanceEntries) is not byte[] instances)
-            return null;
         try
         {
-            made.Signatures = instances;
-            made.Assign(methods, instances);
-            return made;
+            made.Signatures = tables[3];
+            made._exceptions = tables[4];
+            return made.Assign(tables[2], tables[3]) ? made : null;
         }
         catch (Exception e) when (e is IndexOutOfRangeException or ArgumentException or OverflowException or InvalidDataException)
         {
             Log.Write($"the tables of the image at 0x{image:x} are damaged: {e.GetType().Name}");
-            reader.Miss();
+            damage = ImageDamage.Inconsistent;
             return null;
-        }
-
-        byte[]? Table(uint type)
-        {
-            if (!places.TryGetValue(type, out Section section))
-                return [];
-            if (section.Size > MaxTable)
-            {
-                reader.Miss(Gap.Unsupported);
-                return null;
-            }
-            byte[] bytes = new byte[section.Size];
-            return reader.Read(image + section.Address, bytes) == bytes.Length ? bytes : null;
         }
     }
 
@@ -122,17 +164,34 @@ internal sealed class ReadyToRunImage
     /// table of functions, entry by entry, to the nearest one whose method is in use. If there is none, it does not end at the
     /// start of the table, but where the memory ends: at the first place below the image that is not there.
     /// </summary>
-    public bool IsEndOfSearch(ulong refused)
+    public static bool IsEndOfSearch(TargetReader reader, ulong image, ulong refused)
     {
         const int MaxPages = 1024;
-        if (refused >= _base || (_table - refused) % (uint)_entrySize != 0 || _base - refused > MaxPages * PageCache.PageSize)
+        if (refused >= image || image - refused > MaxPages * PageCache.PageSize)
             return false;
-        for (ulong page = PageCache.PageOf(refused) + PageCache.PageSize; page < _base; page += PageCache.PageSize)
+        for (ulong page = PageCache.PageOf(refused) + PageCache.PageSize; page < image; page += PageCache.PageSize)
         {
-            if (!_reader.Read(page, out byte _))
+            if (!reader.Read(page, out byte _))
                 return false;
         }
         return true;
+    }
+
+    /// <summary>The same, and that it went through this table.</summary>
+    public bool IsEndOfSearch(ulong refused) => (_table - refused) % (uint)_entrySize == 0 && IsEndOfSearch(_reader, _base, refused);
+
+    /// <summary>
+    /// Whether these tables can be those that the debugging DLL uses. It has its own way to them: the runtime has noted where the
+    /// table of functions is when it loaded the image. So this shows when somebody has changed the way that is used here.
+    /// </summary>
+    /// <param name="address">For the DLL a function of this image starts here or before it.</param>
+    /// <param name="near">Where the nearest method in use starts; 0 when it has found none.</param>
+    public bool FitsTo(ulong address, ulong near) => FunctionAt(checked((uint)(address - _base))) >= 0 && (near == 0 || (near >= _base && IsStart(near - _base)));
+
+    private bool IsStart(ulong at)
+    {
+        int index = at <= uint.MaxValue ? FunctionAt((uint)at) : -1;
+        return index >= 0 && Begin(index) == at && (IsComposite || Array.BinarySearch(_firsts, index) >= 0);
     }
 
     /// <summary>
@@ -146,11 +205,21 @@ internal sealed class ReadyToRunImage
         if (index < 0 || !TryGetEnd(index, out uint end) || at >= end)
             return null;
         int main = HotOf(index);
+        var nobodys = new ImageCode(0, 0, false, 0, -1);
+        if ((uint)main >= (uint)_count)
+            return nobodys;
         int found = Array.BinarySearch(_firsts, main);
         if (found < 0)
-            found = ~found - 1;                     // a funclet: it follows the main part of its method
+        {
+            // A funclet, a handler of exceptions: it follows the main part of its method. If it is none, then a table
+            // lacks its method.
+            found = ~found - 1;
+            long failures = _reader.Failures;
+            if (found >= 0 && !IsHandler(Begin(main), Begin(_firsts[found])))
+                return _reader.Failures == failures ? nobodys : null;
+        }
         if (found < 0 || IsComposite)
-            return new ImageCode(0, 0, false, 0, -1);
+            return nobodys;
         int first = _firsts[found], next = found + 1 < _firsts.Length ? _firsts[found + 1] : _count;
         int last = Math.Min(next, FirstCold()) - 1;
         if (!TryGetEnd(Math.Max(first, last), out uint methodEnd))
@@ -161,6 +230,36 @@ internal sealed class ReadyToRunImage
             return null;
         }
         return new ImageCode(_base + Begin(first), methodEnd - Begin(first), main != index, _methods[found].Row, _methods[found].Instance);
+    }
+
+    /// <summary>Whether the code of a method handles or filters exceptions at a place. False, too, when that cannot be read.</summary>
+    private bool IsHandler(uint at, uint method)
+    {
+        const int MaxClauses = 0x10000;
+        const uint IsFilter = 1;
+        ReadOnlySpan<Handlers> all = MemoryMarshal.Cast<byte, Handlers>(_exceptions);
+        int low = 0, high = all.Length - 2;             // the last one only tells the end of the one before
+        while (low <= high)
+        {
+            int middle = (low + high) / 2;
+            if (all[middle].Method == method)
+            {
+                uint end = Math.Min(all[middle + 1].List, all[middle].List + MaxClauses * (uint)Marshal.SizeOf<Clause>());
+                for (uint clause = all[middle].List; clause < end; clause += (uint)Marshal.SizeOf<Clause>())
+                {
+                    if (!_reader.Read(_base + clause, out Clause one))
+                        return false;
+                    if (method + one.Handler == at || ((one.Flags & IsFilter) != 0 && method + one.TypeOrFilter == at))
+                        return true;
+                }
+                return false;
+            }
+            if (all[middle].Method < method)
+                low = middle + 1;
+            else
+                high = middle - 1;
+        }
+        return false;
     }
 
     private uint Begin(int index) => BinaryPrimitives.ReadUInt32LittleEndian(_functions.AsSpan(index * _entrySize));
@@ -215,23 +314,34 @@ internal sealed class ReadyToRunImage
 
     // ------------------------------------------------------- which method ----
 
-    private void Assign(byte[] methods, byte[] instances)
+    /// <summary>False when reading was stopped before it was done.</summary>
+    private bool Assign(byte[] methods, byte[] instances)
     {
+        const int Often = 0x1000;
+        int added = 0;
         var owners = new Dictionary<int, (int Row, int Instance)>();
         foreach ((int function, int row) in Plain(methods))
-            Add(function, (row, -1));
+        {
+            if (!Add(function, (row, -1)))
+                return false;
+        }
         foreach ((int function, int signature) in Generic(instances))
-            Add(function, (0, signature));
+        {
+            if (!Add(function, (0, signature)))
+                return false;
+        }
         _firsts = [.. owners.Keys];
         Array.Sort(_firsts);
         _methods = Array.ConvertAll(_firsts, f => owners[f]);
+        return true;
 
-        void Add(int function, (int, int) owner)
+        bool Add(int function, (int, int) owner)
         {
             if ((uint)function >= (uint)_count)
                 throw new InvalidDataException("a method without a function");
             if (!owners.TryAdd(function, owner))
                 owners[function] = (0, -1);         // of several methods: no one of them is the right one
+            return ++added % Often != 0 || _reader.Stop == StopReason.None;
         }
     }
 
@@ -247,7 +357,7 @@ internal sealed class ReadyToRunImage
         int start = 0;
         uint head = data.Unsigned(ref start), count = head >> 2;
         int width = 1 << (int)(head & 3);
-        if (width > 4 || (ulong)count / 16 * (uint)width > (uint)table.Length)
+        if (width > 4 || (ulong)count / 16 * (uint)width > (uint)table.Length || count > MaxRows)
             throw new InvalidDataException("more methods than there is room for");
         for (uint row = 0; row < count; row++)
         {
@@ -282,6 +392,7 @@ internal sealed class ReadyToRunImage
         if (width > 4 || shift > 24 || (1L << shift) * width > table.Length)
             throw new InvalidDataException("more buckets than there is room for");
         int entries = 0;
+        long left = table.Length;                   // each entry has a signature of its own, so all together are not longer than this
         for (int bucket = 0; bucket < 1 << shift; bucket++)
         {
             int at = checked(Start + (int)data.Fixed(Start + bucket * width, width));
@@ -293,6 +404,8 @@ internal sealed class ReadyToRunImage
                 int from = ++at, entry = checked(from + data.Signed(ref at));
                 int function = entry;
                 ReadyToRunSignature.Skip(table, ref function);
+                if ((left -= function - entry) < 0)
+                    throw new InvalidDataException("the same signatures again and again");
                 yield return (Function(data, function), entry);
             }
         }
@@ -303,6 +416,25 @@ internal sealed class ReadyToRunImage
     {
         uint entry = data.Unsigned(ref at);
         return checked((int)((entry & 1) != 0 ? entry >> 2 : entry >> 1));
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly struct Handlers
+    {
+        public readonly uint Method;
+        public readonly uint List;
+    }
+
+    /// <summary>CORCOMPILE_EXCEPTION_CLAUSE; its places are counted from the start of the method.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly struct Clause
+    {
+        public readonly uint Flags;
+        public readonly uint TryStart;
+        public readonly uint TryEnd;
+        public readonly uint Handler;
+        public readonly uint HandlerEnd;
+        public readonly uint TypeOrFilter;
     }
 
     [StructLayout(LayoutKind.Sequential)]

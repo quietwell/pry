@@ -275,6 +275,73 @@ async def test_behind_the_end_of_a_precompiled_function_there_is_no_method(targe
     assert len(known) > 950 and {row["compilation"] for row in known} == {"ngen"}
 
 
+@pytest.mark.parametrize("variant", ["net10-x64", "net10-x86", "net48-x64", "net48-x86"])
+async def test_a_program_that_overwrites_its_headers_hides_no_method(start_target, store, variant):
+    """As protectors do, so that nobody can save the program out of its memory. The runtime does
+    not need the headers any more. .NET Framework can still tell every method; for .NET 10
+    those in use, and what it cannot tell is unknown, and never no method."""
+    made = start_target(variant)
+    core = made.manifest["runtime"] == "core"
+    file = "System.Private.CoreLib.dll" if core else "mscorlib.ni.dll"
+    base, size = next((m["base"], m["size"]) for m in await made.client.mem_modules(made.pid)
+                      if m["name"].lower() == file.lower())
+    async with opened(store, made) as session:
+        asked = random.Random(26).sample(range(base, base + size), 400)
+        # not ask(): the debugging DLL of .NET Framework takes a few in a thousand for a stub
+        first = await session.call(
+            "method_at", {"runtime": 0, "addresses": list(map(hex, asked))}, timeout_s=50)
+        before = {row["address"]: row for row in first["data"]["rows"]}
+        methods = {at for at, row in before.items() if row["status"] == "method"}
+        assert len(methods) > 50
+        # each of them leads to the next one, so what is behind has to be there until its turn
+        for part in ("tables", "signature", "native", "cor", "directory", "pe", "dos", "page"):
+            assert made.command(f"wipe {file} {part}")["ok"]
+            result = await session.call(
+                "method_at", {"runtime": 0, "addresses": list(before)}, timeout_s=50)
+            assert not result["stop"]
+            rows = {row["address"]: row for row in result["data"]["rows"]}
+            for at in methods:
+                row = rows[at]
+                assert row["status"] == "method" and row["token"] == before[at]["token"] \
+                    or core and row["status"] == "unknown" and "has overwritten" in row["note"], \
+                    (part, before[at], row)
+            listed = await session.call("modules", {"runtime": 0}, timeout_s=50)
+            row = next(row for row in listed["data"]["rows"] if row["base"] == hex(base))
+            assert listed["holes"] or None not in (row["size"], row["metadata_va"], row["pdb"]), part
+            lost = [row for row in rows.values() if row["status"] == "unknown"]
+            assert not lost or result["holes"], part
+            assert all(row["status"] != "method" for at, row in rows.items() if at not in methods)
+            if core:
+                assert len(lost) > len(methods) / 2 and result["gaps"]["unsupported"] == len(lost)
+    made.proc.kill()                 # it may not find the way out without its headers
+
+
+async def test_every_entry_that_reflection_gives_is_its_method(start_target, target, store):
+    """Most are not the code of the method but a small piece of code that leads there, and there
+    are a dozen kinds of them. Those of MarshalByRefObject are special on .NET Framework."""
+    made = start_target(target.variant)     # the command changes the heap of the shared one
+    entries = made.command("entries")["entries"]
+    assert len(entries) > 200 and {"System.IO.DirectoryInfo", "System.String"} <= {
+        entry["type"] for entry in entries}
+    async with opened(store, made) as session:
+        rows = await methods_at(session, [int(entry["address"], 16) for entry in entries])
+    wrong = [(entry, row) for entry, row in zip(entries, rows, strict=True)
+             if (row["status"], row["token"], row["type"]) != (
+                 "method", entry["token"], entry["type"])]
+    assert not wrong, (len(wrong), wrong[:3])
+
+
+async def test_types_made_at_run_time_are_called_by_their_arguments(start_target, store, target):
+    """The debugging DLL has no name for them, and that of the definition would be the same for all."""
+    made = start_target(target.variant)
+    counts = made.command("emit")["counts"]
+    async with opened(store, made) as session:
+        rows = (await ask(session, "heap_stat", min_count=1))["rows"]
+    seen = {row["type"]: row["count"] for row in rows if "Made." in (row["type"] or "")}
+    # those that Reflection.Emit itself has made are of the same definitions
+    assert {name: seen.get(name) for name in counts} == counts, seen
+
+
 async def test_threads(target, store):
     async with opened(store, target) as session:
         rows = (await ask(session, "threads", threads=True))["rows"]

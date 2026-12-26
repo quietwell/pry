@@ -199,6 +199,106 @@ public sealed class JitTests(RunningPrograms programs)
         Assert.All(found, r => Assert.Equal(expected, r.GetProperty("compilation").GetString()));
     }
 
+    /// <summary>The table of functions of a ReadyToRun image: where its section is described, where it starts, its size and that of an entry.</summary>
+    private static (ulong Section, ulong Start, uint Size, uint Entry) TableOf(RunningProgram program, ulong image)
+    {
+        uint Word(ulong at) => BitConverter.ToUInt32(Bytes(program, Text.Hex(at), 4));
+        ulong options = image + Word(image + 0x3C) + 24;
+        bool is64 = (Word(options) & 0xFFFF) == 0x20B;
+        ulong header = image + Word(image + Word(options + (is64 ? 224u : 208u)) + 64);
+        for (uint i = 0; i < Word(header + 12); i++)
+        {
+            ulong section = header + 16 + i * 12;
+            if (Word(section) == 102)
+                return (section, image + Word(section + 4), Word(section + 8), is64 ? 12u : 8u);
+        }
+        throw new InvalidOperationException("no table");
+    }
+
+    private static void Put(ProgramMemory memory, RunningProgram program, ulong address, params uint[] words)
+    {
+        foreach (byte b in words.SelectMany(BitConverter.GetBytes))
+        {
+            ulong page = PageCache.PageOf(address);
+            if (!memory.Changed.TryGetValue(page, out byte[]? bytes))
+                memory.Changed[page] = bytes = (byte[])program.Page(page).Clone();
+            bytes[address++ - page] = b;
+        }
+    }
+
+    private static (Map Whole, ulong Image, Body[] Used) CoreOf(RunningProgram program)
+    {
+        Map whole = WholeOf(program, new ProgramMemory(program));
+        JsonElement core = Rows(whole).Single(m => m.GetProperty("name").GetString() == "System.Private.CoreLib.dll");
+        Body[] used = whole.Bodies.Values.Where(b => b.Kind == 1 && b.Module == core.GetProperty("id").GetString()).OrderBy(b => Convert.ToUInt64(b.Start, 16)).ToArray();
+        Assert.True(used.Length > 200);
+        return (whole, Convert.ToUInt64(core.GetProperty("base").GetString(), 16), used);
+    }
+
+    public static TheoryData<string> CoreVariants => [.. Programs.Variants.Where(v => v.StartsWith("net10", StringComparison.Ordinal))];
+
+    /// <summary>
+    /// Asked for a method that was never used, the debugging DLL also takes what lies before the table of functions for entries of
+    /// it. One of them begins, by chance, where a method in use does; the rest of it leads to where nothing is. In the plain
+    /// WinForms program of .NET 10 this is so. No method is missing because of that.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void What_looks_like_a_function_before_the_table_makes_no_hole(string variant)
+    {
+        RunningProgram program = programs[variant];
+        Map whole = WholeOf(program, new ProgramMemory(program));
+        var memory = new ProgramMemory(program);
+        int planted = 0;
+        foreach (JsonElement module in Rows(whole).Where(m => m.GetProperty("image").GetString() == "r2r"))
+        {
+            ulong image = Convert.ToUInt64(module.GetProperty("base").GetString(), 16);
+            uint[] used = whole.Bodies.Values.Where(b => b.Kind == 1 && b.Module == module.GetProperty("id").GetString())
+                .Select(b => (uint)(Convert.ToUInt64(b.Start, 16) - image)).Order().ToArray();
+            (_, ulong table, _, uint entry) = TableOf(program, image);
+            if (used.Length == 0 || BitConverter.ToUInt32(Bytes(program, Text.Hex(table), 4)) == used[0])
+                continue;                       // it never gets to the start when the first function is in use
+            uint nowhere = Enumerable.Range(0x20, 0x60).Select(i => (uint)i << 24)
+                .First(rva => program.Page(PageCache.PageOf(entry == 12 ? image + rva : (uint)(image + rva))).Length == 0);
+            Put(memory, program, table - 3 * entry, entry == 12 ? [used[^1], used[^1] + 1, nowhere] : [used[^1], nowhere]);
+            planted++;
+        }
+        Assert.NotEqual(0, planted);
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+
+        JsonElement answer = helper.Call("jit_map");
+
+        Assert.True(Helper.IsComplete(answer), $"{answer.GetProperty("stop")} {answer.GetProperty("gaps")}");
+        Map map = Read(answer);
+        Assert.True(map.IsComplete);
+        Assert.Equal(whole.Bodies, map.Bodies);
+    }
+
+    /// <summary>The program has changed the header, so that the table seems to start behind the first methods in use.</summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void A_table_that_starts_too_late_hides_no_code_silently(string variant)
+    {
+        RunningProgram program = programs[variant];
+        (Map whole, ulong image, Body[] used) = CoreOf(program);
+        (ulong section, ulong table, uint size, uint entry) = TableOf(program, image);
+        uint middle = (uint)(Convert.ToUInt64(used[used.Length / 2].Start, 16) - image), skipped = 0;
+        while (BitConverter.ToUInt32(Bytes(program, Text.Hex(table + skipped), 4)) != middle)
+            skipped += entry;
+        var memory = new ProgramMemory(program);
+        Put(memory, program, section + 4, (uint)(table - image) + skipped, size - skipped);
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+
+        JsonElement answer = helper.Call("jit_map");
+
+        Map map = Read(answer);
+        AssertNoFalseClaim(map, whole, $"without {skipped / entry} functions");
+        Assert.True(map.IsComplete || !Helper.IsComplete(answer), "nothing says why it is not complete");
+        Assert.Contains(used[^1].Start, map.Bodies.Keys);
+    }
+
     [Variants]
     [MemberData(nameof(Variants))]
     public void With_refused_pages_the_map_makes_no_false_claim(string variant)
@@ -229,6 +329,109 @@ public sealed class JitTests(RunningPrograms programs)
             partial += map.IsComplete ? 0 : 1;
         }
         Assert.True(harmed > 10 && partial > 5, $"only {harmed} answers were harmed and {partial} not complete: this tests nothing");
+    }
+
+    /// <summary>
+    /// The program has overwritten a part of the headers of its images. The runtime does not need them any more, and so does not the
+    /// debugging DLL: all code is still in the map. Nor may the list of modules be complete with what is gone.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Overwritten_headers_hide_no_code_from_the_map(string variant)
+    {
+        if (!variant.StartsWith("net10", StringComparison.Ordinal))
+            return;                             // there the native images are left out, unless somebody asks for them
+        RunningProgram program = programs[variant];
+        Map whole = WholeOf(program, new ProgramMemory(program));
+        JsonElement core = Rows(whole).Single(m => m.GetProperty("name").GetString() == "System.Private.CoreLib.dll");
+        Assert.True(whole.Bodies.Values.Count(b => b.Module == core.GetProperty("id").GetString()) > 200);
+        ulong image = Convert.ToUInt64(core.GetProperty("base").GetString(), 16);
+        foreach ((string part, ulong at, int size) in Overwriting.PartsOf(program, image))
+        {
+            var memory = new ProgramMemory(program);
+            Overwriting.Put(memory, program, at, new byte[size]);
+            using var helper = new Helper(memory);
+            helper.Call("open", program.LiveArgs());
+            Map map = Read(helper.Call("jit_map"));
+            Assert.True(whole.Bodies.Keys.ToHashSet().SetEquals(map.Bodies.Keys), $"without {part}: {map.Bodies.Count} of {whole.Bodies.Count}");
+
+            JsonElement modules = helper.Call("modules");
+            JsonElement row = modules.GetProperty("data").GetProperty("rows").EnumerateArray().Single(m => m.GetProperty("base").GetString() == Text.Hex(image));
+            if (row.GetProperty("metadata_va").ValueKind == JsonValueKind.Null || row.GetProperty("pdb").ValueKind == JsonValueKind.Null)
+                Assert.True(modules.GetProperty("holes").GetInt32() != 0, $"without {part}: {row}");
+        }
+    }
+
+    /// <summary>
+    /// The same for the native images of .NET Framework. Their methods cannot be listed without the headers. That there are some has to be
+    /// said all the same, also when the headers now say that the image has only IL.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Overwritten_headers_of_a_native_image_are_a_hole(string variant)
+    {
+        if (!variant.StartsWith("net48", StringComparison.Ordinal))
+            return;
+        RunningProgram program = programs[variant];
+        ulong image = program.Modules().Single(m => m.Name.Equals("mscorlib.ni.dll", StringComparison.OrdinalIgnoreCase)).Base;
+        ulong pe = image + Overwriting.Number(program, image + 0x3C), cor = pe + 24 + (Programs.X86 ? 96u : 112u) + 14 * 8;
+        ulong native = image + Overwriting.Number(program, cor) + 64;
+        foreach ((string part, ulong at, int size) in ((string, ulong, int)[])
+            [("way to the code", native, 8), ("COR entry", cor, 8), ("COR header", native - 64, 72), ("signature", image + Overwriting.Number(program, native), 4), ("MZ", image, 2)])
+        {
+            foreach (string name in (string[])["mscorlib.ni.dll", "other.dll"])        // the program can change that, too
+            {
+                var memory = new ProgramMemory(program);
+                Overwriting.Put(memory, program, at, new byte[size]);
+                using var helper = new Helper(memory);
+                object[] modules = program.Modules().Select(m => (object)new { name = m.Base == image ? name : m.Name, @base = Text.Hex(m.Base) }).ToArray();
+                JsonElement live = JsonSerializer.SerializeToElement(program.LiveArgs());
+                helper.Call("open", new { source = "live", arch = live.GetProperty("arch"), modules, threads = live.GetProperty("threads"), dac = live.GetProperty("dac") });
+
+                JsonElement answer = helper.Call("jit_map", new { ngen = new[] { "mscorlib" } });
+
+                Map map = Read(answer);
+                Assert.False(Helper.IsComplete(answer), $"without {part}, called {name}: complete with {map.Bodies.Count} methods");
+                Assert.False(map.IsComplete, $"without {part}, called {name}");
+                if (name.Contains(".ni.", StringComparison.Ordinal))
+                {
+                    map = Read(helper.Call("jit_map"));
+                    Assert.Equal("ngen", Rows(map).Single(m => m.GetProperty("base").GetString() == Text.Hex(image)).GetProperty("image").GetString());
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// The program has changed an entry of the table of functions, which now names a method in use that is further on. There the search of
+    /// the debugging DLL ends, although it has not come to the start. What it has not looked at must not be missing silently.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void A_changed_entry_of_the_table_hides_no_code_silently(string variant)
+    {
+        RunningProgram program = programs[variant];
+        (Map whole, ulong image, Body[] used) = CoreOf(program);
+        (_, ulong table, uint size, uint entry) = TableOf(program, image);
+        byte[] functions = Bytes(program, Text.Hex(table), size);
+        uint BeginOf(int index) => BitConverter.ToUInt32(functions, index * (int)entry);
+        uint[] begins = used.Select(b => (uint)(Convert.ToUInt64(b.Start, 16) - image)).ToArray();
+        // the second function before a method in use, in the middle, that is no part of a method in use itself: the DLL finds the function before the
+        // method by halves, and from there it goes back one by one
+        int changed = Enumerable.Range(1, (int)(size / entry) - 3).First(i => BeginOf(i + 2) >= begins[begins.Length / 2] && begins.Contains(BeginOf(i + 2))
+            && begins.Zip(used).Last(p => p.First < BeginOf(i + 2)) is var (start, body) && start + body.Size <= BeginOf(i));
+        int last = Enumerable.Range(0, (int)(size / entry)).First(i => BeginOf(i) == begins[^1]);
+        var memory = new ProgramMemory(program);
+        Put(memory, program, table + (uint)changed * entry, Enumerable.Range(0, (int)entry / 4).Select(w => BitConverter.ToUInt32(functions, last * (int)entry + w * 4)).ToArray());
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+
+        JsonElement answer = helper.Call("jit_map");
+
+        Map map = Read(answer);
+        Assert.True(map.Bodies.Count < whole.Bodies.Count, "all code was found: this tests nothing");
+        AssertNoFalseClaim(map, whole, $"with a changed entry {changed}");
+        Assert.False(Helper.IsComplete(answer), $"{map.Bodies.Count} of {whole.Bodies.Count}, and nothing says so");
     }
 
     /// <summary>All goes well up to some READ, and nothing new is given after it: a name begun before must not pass for a whole one.</summary>

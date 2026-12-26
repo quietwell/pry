@@ -11,8 +11,11 @@
 //
 // Lines on stdin: an empty line ends the program, and so does the end of
 // stdin; "compile" compiles a method that was never compiled before; "heat"
-// calls it until the runtime has moved it to optimized code. Each command is
-// answered with one JSON line.
+// calls it until the runtime has moved it to optimized code; "entries" asks
+// reflection where some methods are to be called; "emit" makes objects of
+// types that are made at run time; "wipe FILE PART" overwrites a part of the
+// headers of a module in its own memory, as programs do that nobody shall save
+// to disk. Each command is answered with one JSON line.
 //
 // One source for all variants, so it has to stay C# 5: that is what the
 // compiler inside Windows accepts. scripts/build_clr_fixture.ps1 compiles it
@@ -212,6 +215,154 @@ namespace Pry.Fixture
     }
 
     // ---------------------------------------------------- code addresses ----
+
+    /// <summary>What reflection gives as the address of a method: mostly not that of its code, but
+    /// of a small piece of code that leads there. Those of classes whose objects can live in
+    /// another application domain are of a kind of their own.</summary>
+    internal static class Entries
+    {
+        private static readonly Type[] Of = { typeof(DirectoryInfo), typeof(Stream), typeof(string), typeof(Entries) };
+
+        public static Obj List(string command)
+        {
+            const BindingFlags Own = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance
+                                     | BindingFlags.DeclaredOnly;
+            List<object> found = new List<object>();
+            foreach (Type type in Of)
+            {
+                foreach (MethodInfo method in type.GetMethods(Own))
+                {
+                    MethodImplAttributes how = method.GetMethodImplementationFlags();
+                    if (method.IsAbstract || method.ContainsGenericParameters || (method.Attributes & MethodAttributes.PinvokeImpl) != 0
+                        || (how & (MethodImplAttributes.InternalCall | MethodImplAttributes.Runtime)) != 0)
+                    {
+                        continue;
+                    }
+                    found.Add(new Obj
+                    {
+                        { "type", type.FullName },
+                        { "token", "0x" + method.MetadataToken.ToString("x8", CultureInfo.InvariantCulture) },
+                        { "address", Hex(method.MethodHandle.GetFunctionPointer()) }
+                    });
+                }
+            }
+            return new Obj { { "ok", true }, { "command", command }, { "entries", found } };
+        }
+
+        public static string Hex(IntPtr address)
+        {
+            ulong value = IntPtr.Size == 4 ? unchecked((uint)address.ToInt64()) : unchecked((ulong)address.ToInt64());
+            return "0x" + value.ToString("x", CultureInfo.InvariantCulture);
+        }
+    }
+
+    /// <summary>Objects of generic types that are made at run time.</summary>
+    internal static class Emitted
+    {
+        private static readonly List<object> Kept = new List<object>();
+
+        public static Obj Make(string command)
+        {
+            AssemblyBuilder assembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Pry.Fixture.Emitted"), AssemblyBuilderAccess.Run);
+            ModuleBuilder module = assembly.DefineDynamicModule("Pry.Fixture.Emitted");
+            TypeBuilder outer = module.DefineType("Made.Box`1", TypeAttributes.Public);
+            outer.DefineGenericParameters("T");
+            outer.DefineDefaultConstructor(MethodAttributes.Public);
+            TypeBuilder inner = outer.DefineNestedType("Lid`1", TypeAttributes.NestedPublic);
+            inner.DefineGenericParameters("T", "U");
+            inner.DefineDefaultConstructor(MethodAttributes.Public);
+            Type box = outer.CreateType();
+            Type lid = inner.CreateType();
+
+            Obj counts = new Obj();
+            Add(counts, 3, box.MakeGenericType(typeof(int)), "Made.Box<System.Int32>");
+            Add(counts, 5, box.MakeGenericType(typeof(string)), "Made.Box<System.String>");
+            Add(counts, 7, box.MakeGenericType(typeof(long[,])), "Made.Box<System.Int64[,]>");
+            Add(counts, 11, lid.MakeGenericType(typeof(int), box.MakeGenericType(typeof(byte[]))), "Made.Box<System.Int32>+Lid<Made.Box<System.Byte[]>>");
+            Add(counts, 13, typeof(List<>).MakeGenericType(box.MakeGenericType(typeof(int))), "System.Collections.Generic.List<Made.Box<System.Int32>>");
+            Kept.Add(Array.CreateInstance(box.MakeGenericType(typeof(int)), 2, 2));
+            counts.Add("Made.Box<System.Int32>[,]", 1);
+            return new Obj { { "ok", true }, { "command", command }, { "counts", counts } };
+        }
+
+        private static void Add(Obj counts, int count, Type type, string name)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                Kept.Add(Activator.CreateInstance(type));
+            }
+            counts.Add(name, count);
+        }
+    }
+
+    /// <summary>What protectors do to the headers of a module, so that a copy of the memory is no program.</summary>
+    internal static class OwnImage
+    {
+        private const uint ReadWrite = 4;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr GetModuleHandleW(string name);
+
+        [DllImport("kernel32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool VirtualProtect(IntPtr address, IntPtr size, uint protection, out uint before);
+
+        public static Obj Wipe(string command)
+        {
+            string[] words = command.Split(' ');
+            IntPtr image = words.Length == 3 ? GetModuleHandleW(words[1]) : IntPtr.Zero;
+            if (image == IntPtr.Zero)
+            {
+                return new Obj { { "ok", false }, { "command", command }, { "error", "no such module" } };
+            }
+            int pe = Marshal.ReadInt32(image, 0x3C);
+            int directories = pe + 24 + (Marshal.ReadInt16(image, pe + 24) == 0x20B ? 112 : 96);
+            int cor = Marshal.ReadInt32(image, directories + 14 * 8);
+            int native = cor == 0 ? 0 : Marshal.ReadInt32(image, cor + 64);
+            switch (words[2])
+            {
+                case "page":
+                    Clear(image, 0, 0x1000);
+                    break;
+                case "dos":
+                    Clear(image, 0, 64);
+                    break;
+                case "pe":
+                    Clear(image, pe, 4);
+                    break;
+                case "directory":
+                    Clear(image, directories + 14 * 8, 8);
+                    break;
+                case "cor":
+                    Clear(image, cor, 72);
+                    break;
+                case "native":
+                    Clear(image, cor + 64, 8);
+                    break;
+                case "signature":
+                    Clear(image, native, 4);
+                    break;
+                case "tables":
+                    Clear(image, native + 12, 4);      // how many there are
+                    break;
+                default:
+                    return new Obj { { "ok", false }, { "command", command }, { "error", "no such part" } };
+            }
+            return new Obj { { "ok", true }, { "command", command }, { "base", Entries.Hex(image) } };
+        }
+
+        private static void Clear(IntPtr image, int offset, int size)
+        {
+            IntPtr at = new IntPtr(image.ToInt64() + offset);
+            uint before;
+            if (!VirtualProtect(at, new IntPtr(size), ReadWrite, out before))
+            {
+                throw new InvalidOperationException("the page cannot be changed");
+            }
+            Marshal.Copy(new byte[size], 0, at, size);
+            VirtualProtect(at, new IntPtr(size), before, out before);
+        }
+    }
 
     /// <summary>Where the code of a running method lies. Reflection does not say it, so
     /// the return addresses are taken from the stack.</summary>
@@ -1185,7 +1336,15 @@ namespace Pry.Fixture
                 case "rehearsal":
                     OnDemand.Heat(command, OnDemand.Rehearsal, 0);
                     return OnDemand.Compile(command, OnDemand.Rehearsal);
+                case "entries":
+                    return Entries.List(command);
+                case "emit":
+                    return Emitted.Make(command);
                 default:
+                    if (command.StartsWith("wipe ", StringComparison.Ordinal))
+                    {
+                        return OwnImage.Wipe(command);
+                    }
                     return new Obj { { "ok", false }, { "command", command }, { "error", "unknown command" } };
             }
         }

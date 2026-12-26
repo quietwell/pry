@@ -17,7 +17,8 @@ namespace Pry.ClrHost;
 /// <list type="bullet">
 /// <item>The debugging DLL has no name for a type that was made at run time. ClrMD looks into the metadata then, and
 /// writes a type inside of others from the inside to the outside, and most of them several times: N2+N1+N0+N0. The
-/// text doubles with each level.</item>
+/// text doubles with each level. And of a type with arguments it writes the definition alone, List&lt;T1&gt;, as if all types that are
+/// made of it were the same. So the arguments are taken from the type here.</item>
 /// <item>The text also doubles with each level of P&lt;P&lt;..., ...&gt;, P&lt;..., ...&gt;&gt;, although the runtime has each of
 /// these types only once. Thirty lines of a program make a type whose name has gigabytes, and the debugging DLL writes it
 /// to its end. Of such a name only the beginning is written here.</item>
@@ -32,6 +33,7 @@ internal sealed class TypeNames : IAbstractTypeHelpers
     private const int MaxLevels = 1024;             // of types inside of others
     private const int MaxTypes = 1024;              // in one name: with their separators they are longer than MaxLength
     private const int MaxArguments = 256;
+    private const ulong IsDescription = 2;
 
     private static readonly Func<string, string> s_parse = FindParser();
 
@@ -39,6 +41,7 @@ internal sealed class TypeNames : IAbstractTypeHelpers
     private readonly IAbstractModuleHelpers _modules;
     private readonly IAbstractMethodLocator _methods;
     private readonly TargetReader _reader;
+    private int _depth;
 
     private TypeNames(IServiceProvider services, TargetReader reader)
     {
@@ -79,13 +82,80 @@ internal sealed class TypeNames : IAbstractTypeHelpers
 
     private string? NameOf(ulong module, ulong methodTable, int token) =>
         _inner.GetTypeName(0, methodTable, 0)       // without a module ClrMD does not look into the metadata
-        ?? (NameInMetadata(module, token) is string name ? s_parse(name) : null);
+        ?? NameFromParts(module, methodTable, token);
 
     /// <summary>Null, too, for a method whose type has a name that is only written in part.</summary>
     public string? GetMethodSignature(ulong methodDesc) =>
         IsEndless(_methods.GetMethodHandleContainingType(methodDesc)) ? null : _inner.GetMethodSignature(methodDesc);
 
     // ------------------------------------------------- made at run time ----
+
+    /// <summary>
+    /// The name of a type for which the debugging DLL has none, from the metadata and its arguments. An argument that has no name
+    /// itself becomes a question mark, so that this never looks like another type. Null when not even the definition has a name, and
+    /// when something could not be read.
+    /// </summary>
+    private string? NameFromParts(ulong module, ulong methodTable, int token)
+    {
+        const uint HasComponentSize = 0x80000000, CategoryMask = 0xE0000, Vector = 0xA0000, Array = 0x80000, GenericsMask = 0x30, IsDefinition = 0x30;
+        const int MaxDepth = 64;                    // of types in types; what is deeper becomes a question mark
+        if (_depth == MaxDepth || !_reader.Read(methodTable, out uint flags))
+            return null;
+        _depth++;
+        try
+        {
+            if ((flags & HasComponentSize) != 0 && (flags & CategoryMask) is Vector or Array)
+            {
+                return HandlesOf(methodTable, isNeeded: true) is [ulong item] && NameOfHandle(item) is string of
+                    && BracketsOf(methodTable, (flags & CategoryMask) == Vector) is string brackets ? of + brackets : null;
+            }
+            if (NameInMetadata(module, token) is not string definition)
+                return null;
+            if ((flags & HasComponentSize) != 0 || (flags & GenericsMask) == 0)
+                return definition;
+            if ((flags & GenericsMask) == IsDefinition)
+                return s_parse(definition);
+            ulong[] arguments = HandlesOf(methodTable, isNeeded: true);
+            var text = new StringBuilder();
+            return arguments.Length != 0 && Write(text, definition, arguments.Length, i => text.Append(NameOfHandle(arguments[i]) ?? "?") is not null)
+                ? text.ToString() : null;
+        }
+        finally
+        {
+            _depth--;
+        }
+    }
+
+    /// <summary>What a type is called that is a part of another one: given by its method table or, for some arrays in .NET Framework, by a description.</summary>
+    private string? NameOfHandle(ulong handle)
+    {
+        const byte Array = 0x14, Vector = 0x1D;
+        const int MaxLevels = 32;
+        uint pointer = (uint)_reader.PointerSize;
+        string brackets = "";
+        for (int level = 0; (handle & IsDescription) != 0; level++)
+        {
+            ulong at = handle & ~IsDescription;     // its kind, the method table that all such arrays share, and the type of the items
+            if (level == MaxLevels || !_reader.Read(at, out byte kind) || kind is not (Array or Vector) || !_reader.ReadPointer(at + pointer, out ulong shared)
+                || BracketsOf(shared, kind == Vector) is not string own || !_reader.ReadPointer(at + 2 * pointer, out handle))
+                return null;
+            brackets = own + brackets;
+        }
+        return _inner.GetTypeInfo(handle, out TypeInfo type) && NameOf(type.ModuleAddress, handle, type.MetadataToken) is string name ? name + brackets : null;
+    }
+
+    /// <summary>[], [,] and so on, or [*] for one dimension with a lower bound. Such an object has room for the length and the lower bound of each dimension.</summary>
+    private string? BracketsOf(ulong methodTable, bool isVector)
+    {
+        const uint MaxRank = 32;
+        if (isVector)
+            return "[]";
+        uint others = 3 * (uint)_reader.PointerSize;
+        if (!_reader.Read(methodTable + 4, out uint size) || size < others + 8 || (size - others) / 8 > MaxRank)
+            return null;
+        uint rank = (size - others) / 8;
+        return rank == 1 ? "[*]" : $"[{new string(',', (int)rank - 1)}]";
+    }
 
     /// <summary>Outer+Inner. Null when a part of it cannot be read.</summary>
     private string? NameInMetadata(ulong module, int token)
@@ -141,6 +211,20 @@ internal sealed class TypeNames : IAbstractTypeHelpers
     /// </summary>
     private ulong[] ArgumentsOf(ulong methodTable)
     {
+        ulong[] found = HandlesOf(methodTable, isNeeded: false);
+        _reader.Trial(() =>
+        {
+            found = Array.ConvertAll(found, Resolve);
+            return false;
+        });
+        return found;
+    }
+
+    /// <summary>The same as the runtime has them.</summary>
+    /// <param name="methodTable">The type.</param>
+    /// <param name="isNeeded">Whether it is a hole when they cannot be read.</param>
+    private ulong[] HandlesOf(ulong methodTable, bool isNeeded)
+    {
         const uint HasComponentSize = 0x80000000, CategoryMask = 0xC0000, IsArray = 0x80000, GenericsMask = 0x30;
         uint pointer = (uint)_reader.PointerSize;
         ulong place = methodTable + 16 + 4 * pointer;
@@ -148,26 +232,25 @@ internal sealed class TypeNames : IAbstractTypeHelpers
         _reader.Trial(() =>
         {
             if (!_reader.Read(methodTable, out uint flags))
-                return false;
+                return isNeeded;
             if ((flags & HasComponentSize) != 0)
             {
                 if ((flags & CategoryMask) == IsArray && _reader.ReadPointer(place, out ulong item) && item != 0)
-                    found = [Resolve(item)];
-                return false;
+                    found = [item];
+                return isNeeded;
             }
             if ((flags & GenericsMask) == 0 || !_reader.ReadPointer(place, out ulong dictionaries)
                 || !_reader.Read(dictionaries - 4, out ushort levels) || !_reader.Read(dictionaries - 2, out ushort count)
                 || levels == 0 || count is 0 or > MaxArguments || !_reader.ReadPointer(dictionaries + (levels - 1u) * pointer, out ulong own))
-                return false;
+                return isNeeded;
             var arguments = new ulong[count];
             for (uint i = 0; i < count; i++)
             {
                 if (!_reader.ReadPointer(own + i * pointer, out arguments[i]) || arguments[i] == 0)
-                    return false;
-                arguments[i] = Resolve(arguments[i]);
+                    return isNeeded;
             }
             found = arguments;
-            return false;
+            return isNeeded;
         });
         return found;
     }
@@ -175,7 +258,6 @@ internal sealed class TypeNames : IAbstractTypeHelpers
     /// <summary>.NET Framework describes an array that is an argument in another way, which leads to the type of its items.</summary>
     private ulong Resolve(ulong handle)
     {
-        const ulong IsDescription = 2;
         uint pointer = (uint)_reader.PointerSize;
         for (int depth = 0; (handle & IsDescription) != 0 && depth < MaxTypes; depth++)
         {
@@ -207,7 +289,12 @@ internal sealed class TypeNames : IAbstractTypeHelpers
             return Write(text, arguments[0], known);        // an array: its brackets come after the end
         if (NameInMetadata(type.ModuleAddress, type.MetadataToken) is not string definition)
             return false;
-        // Outer`1+Inner`1 with two arguments is Outer<A>+Inner<B>
+        return Write(text, definition, arguments.Length, i => Write(text, arguments[i], known));
+    }
+
+    /// <summary>Outer`1+Inner`1 with two arguments is Outer&lt;A&gt;+Inner&lt;B&gt;. False when it does not fit, or when an argument cannot be written.</summary>
+    private static bool Write(StringBuilder text, string definition, int arguments, Func<int, bool> writeArgument)
+    {
         string[] parts = definition.Split('+');
         int used = 0;
         for (int i = 0; i < parts.Length; i++)
@@ -215,14 +302,14 @@ internal sealed class TypeNames : IAbstractTypeHelpers
             int tick = parts[i].LastIndexOf('`');
             int count = tick > 0 && int.TryParse(parts[i].AsSpan(tick + 1), out int own) ? own : 0;
             if (i == parts.Length - 1)
-                count = arguments.Length - used;            // a type that was made at run time need not say how many
-            if (count < 0 || count > arguments.Length - used)
+                count = arguments - used;                   // a type that was made at run time need not say how many
+            if (count < 0 || count > arguments - used)
                 return false;
             text.Append(i == 0 ? "" : "+").Append(tick > 0 ? parts[i][..tick] : parts[i]);
             for (int j = 0; j < count; j++)
             {
                 text.Append(j == 0 ? "<" : ", ");
-                if (!Write(text, arguments[used++], known))
+                if (!writeArgument(used++))
                     return false;
             }
             text.Append(count == 0 ? "" : ">");

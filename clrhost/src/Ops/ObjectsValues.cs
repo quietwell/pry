@@ -763,8 +763,8 @@ internal sealed class ObjectsValues(ObjectsLook look)
         else
         {
             row.Set("method", null).Address("code", isFree ? real : code);
-            row.Text("call_note", owner.Kind is CodeKind.Unknown or CodeKind.Method ? owner.Note ?? "which method it calls could not be read"
-                : "no .NET method is at this address; it may be native code");
+            row.Text("call_note", owner.Note ?? (owner.Kind is CodeKind.Unknown or CodeKind.Method ? "which method it calls could not be read"
+                : "no .NET method is at this address; it may be native code"));
         }
         if (!isFree && target != 0)
         {

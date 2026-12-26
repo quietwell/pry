@@ -29,6 +29,9 @@ itself; Fixture.cs builds it. Addresses are hex strings.
   ``method``, ``argument``, ``result``); ``dynamic_method``
 * ``on_demand``: ``method``, and the ``command()`` that compiles it, or that calls it
   until .NET 10 has moved it to optimized code; both answer with ``code_address``
+* more commands: ``entries`` (what reflection gives as the address of some 400 methods),
+  ``emit`` (makes objects of types that are made at run time, and gives their ``counts`` by
+  name) and ``wipe FILE PART`` (overwrites a part of the headers of a module of its own)
 * ``churn``: null, or with '--churn' the thread and a ``static`` field that always has
   this value but never stays at its address
 * ``winforms``: null, or in the winforms variants the thread, the ``form`` and its

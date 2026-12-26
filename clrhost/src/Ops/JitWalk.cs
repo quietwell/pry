@@ -147,65 +147,123 @@ internal sealed class JitWalk(Session session, ClrRuntime runtime, JitDac dac)
         ulong image = module.ImageBase;
         // An assembly that lies in memory as in its file has no such code, and nothing is where its headers say.
         // .NET Framework does not tell the two forms apart, but it loads its NGEN images as Windows modules.
-        bool isMapped = runtime.ClrInfo.Flavor == ClrFlavor.Core ? module.Layout != ModuleLayout.Flat : _reader.IsLoadedModule(image);
-        if (image == 0 || !isMapped || !PortableExecutable.TryFindNativeHeader(_reader, image, out ulong header) || !_reader.Read(header, out uint signature))
+        bool isCore = runtime.ClrInfo.Flavor == ClrFlavor.Core;
+        if (image == 0 || !(isCore ? module.Layout != ModuleLayout.Flat : _reader.IsLoadedModule(image)))
             return [];
-        switch (signature)
+        long failures = _reader.Failures;
+        NativeHeader found = PortableExecutable.FindNativeHeader(_reader, image, module.Size, out ulong header);
+        uint signature = 0;
+        if (_reader.Failures != failures || (found == NativeHeader.Found && !_reader.Read(header, out signature)))
+            return [];
+        if (isCore)
+            return OfReadyToRun(module, found, signature == ReadyToRun ? header : 0);
+        if (signature == Ngen)
         {
-            case ReadyToRun:
-                if (!_reader.Read(header + 8, out uint flags))
-                    return [];
-                if ((flags & ComponentOfComposite) == 0)
-                {
-                    _images[module.Address] = JitImage.ReadyToRun;
-                    return OfReadyToRun(image, header);
-                }
-                _images[module.Address] = JitImage.Composite;       // the code is in an image that several modules share
-                return [];
-            case Ngen:
-                _images[module.Address] = JitImage.Ngen;
-                return withNgen ? OfNgen(image, header) : [];
-            default:
-                return [];
+            _images[module.Address] = JitImage.Ngen;
+            return withNgen ? OfNgen(image, header) : [];
+        }
+        // The program can overwrite them, also so that they say that there is only IL. All the same it is not said that nothing is missing.
+        bool isNative = _reader.NameOfModule(image)?.Contains(".ni.", StringComparison.OrdinalIgnoreCase) == true || (withNgen && HasNgenCode(module));
+        if (isNative)
+            _images[module.Address] = JitImage.Ngen;
+        if (withNgen && (isNative || found != NativeHeader.None))
+            _reader.Miss();
+        return [];
+    }
+
+    /// <summary>
+    /// Whether the debugging DLL knows methods in an image of .NET Framework. It needs no header for that, but cannot list them. A native image
+    /// consists of methods for the most part, so a few places tell it.
+    /// </summary>
+    private bool HasNgenCode(ClrModule module)
+    {
+        const uint Places = 64;
+        ulong size = Session.SizeOf(module);
+        bool isFound = size == 0;                                   // then it is not known where to look
+        _reader.Trial(() =>
+        {
+            for (uint i = 0; i < Places && !isFound && !session.IsStopped; i++)
+                isFound = dac.TryGetCode(module.ImageBase + size * (2 * i + 1) / (2 * Places), out JitCode code) && code.IsPrecompiled;
+            return false;
+        });
+        return isFound;
+    }
+
+    /// <summary>
+    /// The methods in use of an image, from the last one to the first. Where they are is asked of the debugging DLL alone, which goes by
+    /// what the runtime noted when it loaded the image: the program can overwrite its headers and tables, as protectors do. They
+    /// only have to agree when it says that there is no code.
+    /// </summary>
+    /// <param name="module">The module.</param>
+    /// <param name="found">What its headers say.</param>
+    /// <param name="header">Where the header of the precompiled code is; 0 when there is none that can be used.</param>
+    private IEnumerable<JitCode> OfReadyToRun(ClrModule module, NativeHeader found, ulong header)
+    {
+        ulong last = module.ImageBase + module.Size - 1;
+        // The DLL keeps what it has read. So it must never be asked without this, or it knows what lies before the table.
+        TableStart? start = header == 0 ? null : TableStart.Of(_reader, dac, module.ImageBase, header);
+        bool hasCode = false;
+        _reader.Trial(() =>
+        {
+            long failures = _reader.Failures;
+            hasCode = TryGetCode(start, last, out _, out bool isAtStart) || isAtStart || _reader.Failures != failures;     // or it looked, and found none in use
+            return false;
+        });
+        if (header != 0)
+        {
+            if (!_reader.Read(header + 8, out uint flags))
+                yield break;
+            // The code of a component is in an image that several modules share.
+            _images[module.Address] = !hasCode && (flags & ComponentOfComposite) != 0 ? JitImage.Composite : JitImage.ReadyToRun;
+        }
+        if (!hasCode)
+        {
+            if (found != NativeHeader.None && (header == 0 || (_images[module.Address] == JitImage.ReadyToRun && HasFunctions(header))))
+                _reader.Miss();                                     // they do not agree, or cannot be used
+            yield break;
+        }
+
+        // When it is not known where the table starts, the search goes on until it hits memory that is not there, below the image.
+        // That refused read says nothing about the target, unless the page is one that should be there: then it
+        // may be the reason why a method was not found. One in the image is a hole in any case.
+        ulong nothing = FirstUnreadableBelow(module.ImageBase);
+        for (ulong at = last; at >= module.ImageBase && !session.IsStopped;)
+        {
+            JitCode method = default;
+            bool isCode = false, isAtStart = false;
+            ulong ip = at;
+            long failures = _reader.Failures;
+            _reader.WithDecoy(nothing, () => isCode = TryGetCode(start, ip, out method, out isAtStart));
+            if (!isCode)
+            {
+                if (!isAtStart && _known.Any(e => e.Start <= nothing && nothing < e.End))
+                    _reader.Miss(Gap.Refused);
+                yield break;
+            }
+            if (method.Start > ip || !method.IsPrecompiled || method.Size is 0 or >= MaxCodeSize)
+            {
+                _reader.MissUnlessExplained(failures);              // an entry led it elsewhere, so it has not looked at those before
+                yield break;
+            }
+            _images[module.Address] = JitImage.ReadyToRun;
+            yield return method;
+            at = method.Start - 1;
         }
     }
 
-    private IEnumerable<JitCode> OfReadyToRun(ulong image, ulong header)
+    /// <summary>Whether an image says that it has functions; true, too, when it does not say it clearly.</summary>
+    private bool HasFunctions(ulong header)
     {
         if (!_reader.Read(header + 12, out uint sections))
-            yield break;
-        Region table = default;
-        for (uint i = 0; i < Math.Min(sections, 1000) && table.End == 0; i++)
+            return true;
+        for (uint i = 0; i < Math.Min(sections, 1000); i++)
         {
             if (!_reader.Read(header + 16 + i * 12, out DirectoryEntry section))
-                yield break;
+                return true;
             if (section.Type == RuntimeFunctions)
-                table = new Region(image + section.Address, image + section.Address + section.Size);
+                return section.Size > 2 * sizeof(uint);             // a table without functions has an entry that marks its end
         }
-        uint entry = _reader.PointerSize == 8 ? 12u : 8u;
-        ulong count = (table.End - table.Start) / entry;
-        if (count == 0)
-            yield break;
-        if (!_reader.Read(table.Start, out uint first) || !_reader.Read(table.Start + (count - 1) * entry, out uint last))
-            yield break;
-
-        // Asked about a method that was never used, the debugging DLL looks for the next one before it that was,
-        // and does not stop at the start of the table: it goes on until it hits memory that is not there.
-        // That refused read says nothing about the target, unless the page is one that should be there: then it
-        // may be the reason why a method was not found.
-        ulong nothing = FirstUnreadableBelow(table.Start);
-        if (nothing >= image || _known.Any(e => e.Start <= nothing && nothing < e.End))
-            _reader.Miss(Gap.Refused);
-        for (ulong at = image + last; at >= image + first && !session.IsStopped;)
-        {
-            JitCode? code = null;
-            ulong ip = at;
-            _reader.WithDecoy(nothing, () => code = InImage(ip));
-            if (code is not JitCode found)
-                yield break;
-            yield return found;
-            at = found.Start - 1;
-        }
+        return true;
     }
 
     /// <summary>The start of the first page below an address that the target does not give.</summary>
@@ -220,12 +278,10 @@ internal sealed class JitWalk(Session session, ClrRuntime runtime, JitDac dac)
         return page;
     }
 
-    private JitCode? InImage(ulong address)
+    private bool TryGetCode(TableStart? start, ulong address, out JitCode code, out bool isAtStart)
     {
-        if (!dac.TryGetCode(address, out JitCode code))
-            return null;
-        // what lies before the table may look like an entry of it
-        return code.Start <= address && code.IsPrecompiled && code.Size is > 0 and < MaxCodeSize ? code : null;
+        isAtStart = false;
+        return start is TableStart known ? known.TryGetCode(_reader, dac, address, out code, out isAtStart) : dac.TryGetCode(address, out code);
     }
 
     private IEnumerable<JitCode> OfNgen(ulong image, ulong header)
@@ -238,10 +294,13 @@ internal sealed class JitWalk(Session session, ClrRuntime runtime, JitDac dac)
             _reader.Miss();
             yield break;
         }
+        uint all = 0;
         for (uint i = 0; i < 3; i++)
         {
             if (!_reader.Read(image + table + i * 8, out uint start) || !_reader.Read(image + table + i * 8 + 4, out uint length))
                 yield break;
+            if ((all |= length) == 0 && i == 2)
+                _reader.Miss();                                     // no such image is made without code
             for (ulong at = image + start + length; at > image + start && !session.IsStopped;)
             {
                 // It would check the type of the method first, which may not have been made yet.

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Diagnostics.Runtime;
 
@@ -33,6 +34,9 @@ internal sealed record CodeOwner(CodeKind Kind)
 
     /// <summary>Why it could not be told, or not all of it, when that is more than memory which was not there.</summary>
     public string? Note { get; init; }
+
+    /// <summary>For one that could not be told: the note is the only reason, whatever was refused on the way.</summary>
+    public bool IsExplained { get; init; }
 }
 
 /// <summary>A method in a ReadyToRun image that the program has not used yet.</summary>
@@ -59,10 +63,14 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
     private const string OfOther = "it is code of a generic method of another assembly, made for certain types; which method is not read";
     private const string NoArguments = "it is made for certain types, and what these are is not read";
     private const string Unclear = "the image does not give this code to one method";
+    private const string Changed = "the program has overwritten headers or tables of this image, as protectors do: only a method that it has used is found in there";
+    private const string TooLarge = "the tables that say which method is where are larger than those of any usual program, and are not read: ask for fewer addresses at once";
+    private const string OwnCode = "a small piece of code of the runtime itself (a stub), or data beside one; it can lead to a method";
     private const string NoStub = "the debugging DLL of the runtime takes it for the entry of a method, but the bytes there do not lead to one";
 
     private readonly TargetReader _reader = session.Reader;
     private readonly JitDac _dac = new(runtime);
+    private readonly Dictionary<ulong, TableStart?> _starts = new();        // by the place of the image
 
     private bool IsCore => runtime.ClrInfo.Flavor == ClrFlavor.Core;
 
@@ -88,8 +96,10 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
                 found = new CodeOwner(CodeKind.Unknown);
             if (found.Kind == CodeKind.Unknown && _reader.Failures == failures)
                 _reader.Miss(session.PlacesOf(runtime).IsWhole ? Gap.Inconsistent : Gap.Refused);
-            return found is { Kind: CodeKind.Unknown } or { Image.Names: null, Method: null, Kind: CodeKind.Method } or { Image.MayBeUsed: true };
+            return found is { Kind: CodeKind.Unknown, IsExplained: false } or { Image.Names: null, Method: null, Kind: CodeKind.Method } or { Image.MayBeUsed: true };
         });
+        if (found.IsExplained)
+            _reader.Miss(Gap.Unsupported);
         return found;
     }
 
@@ -99,20 +109,23 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
     /// </summary>
     private bool HasNothingAt(ulong address)
     {
-        ClrModule? module = session.PlacesOf(runtime).At(address);
-        ulong image = module?.ImageBase ?? _reader.PlaceOf(address)?.Base ?? 0;
+        ulong image = ImageAt(address, out ClrModule? module);
         return image != 0 && PortableExecutable.HasNothingAt(_reader, image, module?.MetadataAddress ?? 0, address) && !_reader.Read(address, out byte _);
     }
 
     private CodeOwner Look(ulong address)
     {
         long failures = _reader.Failures;
-        bool isNearCode = _dac.TryGetCode(address, out JitCode code);
+        bool isNearCode = TryGetCode(address, out JitCode code, out bool isAtStart);
         if (isNearCode && code.Contains(address))
             return Known(code);
         bool isAsked = _reader.Failures == failures;
-        if (IsCore && InImage(address) is CodeOwner inImage)
-            return inImage.Image is null || isAsked ? inImage : AskAgain(inImage, inImage.Image, address);
+        if (IsCore && InImage(address, isNearCode ? code : null, isAtStart, isAsked ? null : _reader.LastShort, out bool isAnswered) is CodeOwner inImage)
+        {
+            if (inImage.Image is null)
+                return inImage with { IsExplained = isAnswered && inImage is { Kind: CodeKind.Unknown, Note: not null } };
+            return isAsked ? inImage : AskAgain(inImage, inImage.Image, address);
+        }
         if (isNearCode)
         {
             // Behind the end of a method, and before the next one. But a ReadyToRun image has to say so itself.
@@ -125,11 +138,97 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
                 return new CodeOwner(CodeKind.Method) { Method = method };
             return _reader.Failures == failures ? Unreadable(NoStub) : new CodeOwner(CodeKind.Unknown);
         }
+        if (!IsCore && BehindProxy(address) is ClrMethod behind)
+            return new CodeOwner(CodeKind.Method) { Method = behind };
         if (runtime.GetJitHelperFunctionName(address) is { Length: > 0 } helper)
             return new CodeOwner(CodeKind.Helper) { Helper = helper };
         // "None" is a claim about everything that the runtime has compiled: it finds nothing, too, when a list
         // that leads to the method cannot be read.
-        return new CodeOwner(_reader.Failures == failures ? CodeKind.None : CodeKind.Unknown);
+        if (_reader.Failures != failures)
+            return new CodeOwner(CodeKind.Unknown);
+        return IsForOwnCode(address) switch
+        {
+            true => new CodeOwner(CodeKind.Helper) { Note = OwnCode },
+            false => new CodeOwner(CodeKind.None),
+            null => new CodeOwner(CodeKind.Unknown),
+        };
+    }
+
+    /// <summary>
+    /// The method behind an entry that the debugging DLL does not know; null when there is none. It has to know the method at least, and
+    /// say that the entry jumps to it.
+    /// </summary>
+    private ClrMethod? BehindProxy(ulong address)
+    {
+        ClrMethod? method = null;
+        _reader.Trial(() =>
+        {
+            if (Stubs.IsForProxies(_reader, address, out ulong start, out ulong methodDesc) && IsEntry(start, methodDesc))
+                method = runtime.GetMethodByHandle(methodDesc);
+            return false;
+        });
+        return method;
+    }
+
+    /// <summary>Whether the debugging DLL says that the code of a method starts here, or a stub for it.</summary>
+    private bool IsEntry(ulong address, ulong methodDesc) =>
+        _dac.TryGetCode(address, out JitCode code) ? code.Start == address && code.MethodDesc == methodDesc
+            : runtime.GetMethodByInstructionPointer(address) is ClrMethod method && method.MethodDesc == methodDesc && Stubs.LeadsTo(_reader, address, methodDesc);
+
+    /// <summary>
+    /// Whether the runtime keeps small pieces of code of its own around an address: those that find the method of an
+    /// interface, that take an argument away for a delegate, or that hand over a struct in a box. The debugging DLL lists such memory,
+    /// but does not know what is in there. Null when a part of the list is missing.
+    /// </summary>
+    private bool? IsForOwnCode(ulong address)
+    {
+        const ulong Reserved = 0x10000;             // Windows gives memory in such blocks, so what lies in the same one is of the same owner
+        if (session.PlacesOf(runtime).At(address) is not null || _reader.PlaceOf(address) is not null)
+            return false;
+        if (session.HeapsOf(runtime) is not ClrNativeHeapInfo[] heaps)
+            return null;
+        ClrNativeHeapInfo[] here = heaps.Where(h => h.MemoryRange.Contains(address)).ToArray();
+        if (here.Length != 0)
+        {
+            return here.Any(h => h.Kind is NativeHeapKind.StubHeap or NativeHeapKind.FixupPrecodeHeap or NativeHeapKind.NewStubPrecodeHeap or NativeHeapKind.LookupHeap
+                or NativeHeapKind.ResolveHeap or NativeHeapKind.DispatchHeap or NativeHeapKind.VtableHeap or NativeHeapKind.ThunkHeap or NativeHeapKind.ExecutableHeap
+                or NativeHeapKind.LoaderCodeHeap or NativeHeapKind.HostCodeHeap);
+        }
+        // .NET Framework has a heap for code beside the others that the debugging DLL does not list.
+        return heaps.Any(h => h.Kind is NativeHeapKind.StubHeap or NativeHeapKind.LowFrequencyHeap or NativeHeapKind.HighFrequencyHeap
+            && address / Reserved >= h.MemoryRange.Start / Reserved && address / Reserved <= (h.MemoryRange.End - 1) / Reserved);
+    }
+
+    /// <summary>The nearest code that is at an address or before it, as the debugging DLL says, but in a ReadyToRun image not beyond the first function.</summary>
+    /// <param name="address">The address.</param>
+    /// <param name="code">The code.</param>
+    /// <param name="isAtStart">Whether it has looked at all functions of the image before the address, and none of them is in use.</param>
+    private bool TryGetCode(ulong address, out JitCode code, out bool isAtStart)
+    {
+        isAtStart = false;
+        ClrModule? module = null;
+        ulong image = IsCore ? ImageAt(address, out module) : 0;
+        if (image == 0)
+            return _dac.TryGetCode(address, out code);
+        // The DLL keeps what it has read. So this has to be known before it is asked for the first time.
+        if (!_starts.TryGetValue(image, out TableStart? start))
+        {
+            _reader.Trial(() =>
+            {
+                if (HeaderOf(image, module, out ulong header) == NativeHeader.Found)
+                    start = TableStart.Of(_reader, _dac, image, header);
+                return false;
+            });
+            _starts[image] = start;
+        }
+        return start is TableStart known ? known.TryGetCode(_reader, _dac, address, out code, out isAtStart) : _dac.TryGetCode(address, out code);
+    }
+
+    /// <summary>The image around an address; 0 when there is none.</summary>
+    private ulong ImageAt(ulong address, out ClrModule? module)
+    {
+        module = session.PlacesOf(runtime).At(address);
+        return module?.ImageBase ?? _reader.PlaceOf(address)?.Base ?? 0;
     }
 
     private CodeOwner Known(JitCode code) => runtime.GetMethodByHandle(code.MethodDesc) is ClrMethod owner
@@ -148,8 +247,8 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
         _reader.Trial(() =>
         {
             long failures = _reader.Failures;
-            isUsed = _dac.TryGetCode(odd, out code) && code.Contains(odd);
-            isUnused = !isUsed && (_reader.Failures == failures || session.Images[owner.Module.ImageBase]!.IsEndOfSearch(_reader.LastShort));
+            isUsed = TryGetCode(odd, out code, out bool isAtStart) && code.Contains(odd);
+            isUnused = !isUsed && (isAtStart || _reader.Failures == failures || session.Images[owner.Module.ImageBase].Tables!.IsEndOfSearch(_reader.LastShort));
             return false;
         });
         if (isUsed && code.Contains(address))
@@ -165,37 +264,80 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
 
     // ----------------------------------------------- ReadyToRun images ----
 
-    /// <summary>What an image says about its code; null when the address is in none.</summary>
-    private CodeOwner? InImage(ulong address)
+    /// <summary>
+    /// What an image says about its code; null when the address is in none, or in one that has only IL.
+    /// <para>
+    /// The program can overwrite the headers and tables of its images. The debugging DLL does not need them: it goes by what the
+    /// runtime noted when it loaded the image. It cannot say whose code it is that has not been used, but that there is
+    /// some. So "no method" needs both of them.
+    /// </para>
+    /// </summary>
+    /// <param name="address">The address.</param>
+    /// <param name="near">The nearest method before it that the debugging DLL found; null for none.</param>
+    /// <param name="isAtStart">Whether it came to the start of the table, so that there are only methods that were not used.</param>
+    /// <param name="refused">Where it was refused something; null when it was not.</param>
+    /// <param name="isAnswered">Whether it could say all the same that there is code, or that there is none.</param>
+    private CodeOwner? InImage(ulong address, JitCode? near, bool isAtStart, ulong? refused, out bool isAnswered)
     {
+        isAnswered = false;
         long failures = _reader.Failures;
-        ClrModule? module = session.PlacesOf(runtime).At(address);
-        ulong image = module?.ImageBase ?? _reader.PlaceOf(address)?.Base ?? 0;
+        ulong image = ImageAt(address, out ClrModule? module);
         if (image == 0)
             return null;
-        if (!session.Images.TryGetValue(image, out ReadyToRunImage? tables))
+        if (!session.Images.TryGetValue(image, out ImageLook look))
         {
-            tables = Open(image, module);
-            if (_reader.Failures != failures)
+            look = Open(image, module);
+            if (_reader.Failures != failures || session.IsStopped)
                 return new CodeOwner(CodeKind.Unknown);     // it is not kept, so that the next one who asks has a hole, too
-            session.Images[image] = tables;
+            session.Images[image] = look;
         }
-        if (tables is null)
-            return null;                                    // only IL, or no .NET at all
+        // Whether the debugging DLL knows code of this image that starts at the address or before it; null when it was refused something else.
+        bool? isBehindCode = near is JitCode found ? found.IsPrecompiled ? true : null : isAtStart ? true : refused is not ulong at ? false : IsEndOfSearch(image, at) ? true : null;
+        isAnswered = isBehindCode is not null;
+        if (look.Damage == ImageDamage.TooLarge)
+            return Unreadable(TooLarge);
+        if (look.Damage != ImageDamage.None || (isBehindCode == true && look.Tables?.FitsTo(address, near?.Start ?? 0) != true))
+            return Unreadable(Changed);
+        if (look.Tables is not ReadyToRunImage tables)
+            return module is not null && isBehindCode == false ? new CodeOwner(CodeKind.None) : null;
         ImageCode? code = tables.Find(address);
         if (_reader.Failures != failures)
             return new CodeOwner(CodeKind.Unknown);
         if (code is not ImageCode part)
             return new CodeOwner(CodeKind.None);
+        if (module is not null && isBehindCode == false)
+            return Unreadable(Changed);
         return module is null || tables.IsComposite ? Unreadable(OfSeveral) : Name(tables, part, module);
     }
 
-    private ReadyToRunImage? Open(ulong image, ClrModule? module)
+    private ImageLook Open(ulong image, ClrModule? module)
+    {
+        NativeHeader found = HeaderOf(image, module, out ulong header);
+        if (found != NativeHeader.Found)
+            return new ImageLook(null, found == NativeHeader.None ? ImageDamage.None : ImageDamage.Inconsistent);
+        int room = ReadyToRunImage.MaxTables - session.Images.Values.Sum(i => i.Tables?.Size ?? 0);
+        ReadyToRunImage? tables = ReadyToRunImage.Read(_reader, image, module?.Size ?? 0, header, isComposite: module is null, room, out ImageDamage damage);
+        return new ImageLook(tables, damage);
+    }
+
+    private NativeHeader HeaderOf(ulong image, ClrModule? module, out ulong header)
     {
         if (module is not null)
-            return PortableExecutable.TryFindNativeHeader(_reader, image, out ulong header) ? ReadyToRunImage.Read(_reader, image, header, isComposite: false) : null;
+            return PortableExecutable.FindNativeHeader(_reader, image, module.Size, out header);
         // A composite image is no assembly, so the runtime does not list it.
-        return _reader.ExportOf(image, "RTR_HEADER") is ulong found and not 0 ? ReadyToRunImage.Read(_reader, image, found, isComposite: true) : null;
+        header = _reader.ExportOf(image, "RTR_HEADER");
+        return header == 0 ? NativeHeader.None : NativeHeader.Found;
+    }
+
+    private bool IsEndOfSearch(ulong image, ulong refused)
+    {
+        bool isEnd = false;
+        _reader.Trial(() =>
+        {
+            isEnd = ReadyToRunImage.IsEndOfSearch(_reader, image, refused);
+            return false;
+        });
+        return isEnd;
     }
 
     private CodeOwner Name(ReadyToRunImage tables, ImageCode code, ClrModule module)
@@ -254,6 +396,34 @@ internal static class Stubs
         Span<byte> code = stackalloc byte[MaxLength];
         return reader.Read(address, code) == code.Length
             && (reader.PointerSize == 8 ? LeadsTo64(reader, address, code, methodDesc) : LeadsTo32(reader, address, code, methodDesc));
+    }
+
+    /// <summary>
+    /// The entry that .NET Framework gives to a method of a class whose objects can live elsewhere (MarshalByRefObject), when somebody asks
+    /// for its address: it jumps to the method, except for an object that only stands for another one. The debugging DLL does
+    /// not know this kind, so that it names a method is no proof yet.
+    /// </summary>
+    /// <param name="reader">The target.</param>
+    /// <param name="address">Where the entry may be.</param>
+    /// <param name="start">Where it jumps to.</param>
+    /// <param name="methodDesc">The method that it names.</param>
+    public static bool IsForProxies(TargetReader reader, ulong address, out ulong start, out ulong methodDesc)
+    {
+        // test rcx, rcx; je +12h; mov rax, [rcx]; mov r10, type of those objects; cmp rax, r10; je +0Ch; mov rax, start; jmp rax;
+        // mov r10, method; mov rax, where all of them go; jmp rax
+        const int Length = 57;
+        start = methodDesc = 0;
+        if (reader.PointerSize != 8 || !reader.Read(address, out ulong first) || (first & 0xFFFFFFFFFF) != 0x12_74C9_8548)
+            return false;
+        Span<byte> code = stackalloc byte[Length];
+        if (reader.Read(address, code) != Length || !code[5..10].SequenceEqual((ReadOnlySpan<byte>)[0x48, 0x8B, 0x01, 0x49, 0xBA])
+            || !code[18..25].SequenceEqual((ReadOnlySpan<byte>)[0x49, 0x3B, 0xC2, 0x74, 0x0C, 0x48, 0xB8])
+            || !code[33..37].SequenceEqual((ReadOnlySpan<byte>)[0xFF, 0xE0, 0x49, 0xBA]) || !code[45..47].SequenceEqual((ReadOnlySpan<byte>)[0x48, 0xB8])
+            || !code[55..57].SequenceEqual((ReadOnlySpan<byte>)[0xFF, 0xE0]))
+            return false;
+        start = BitConverter.ToUInt64(code[25..]);
+        methodDesc = BitConverter.ToUInt64(code[37..]);
+        return true;
     }
 
     private static bool LeadsTo64(TargetReader reader, ulong address, ReadOnlySpan<byte> code, ulong methodDesc)

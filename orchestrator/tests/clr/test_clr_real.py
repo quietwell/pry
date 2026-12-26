@@ -661,6 +661,43 @@ async def test_a_program_with_net_files_mapped_for_their_resources(store):
         proc.wait()
 
 
+MAP_AS_PROGRAM = """import ctypes, sys
+kernel32, whole = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.c_void_p
+kernel32.CreateFileW.restype = kernel32.CreateFileMappingW.restype = whole
+kernel32.MapViewOfFile.restype = whole
+SEC_IMAGE, READ_ONLY, GENERIC_READ, FILE_MAP_READ = 0x1000000, 2, 0x80000000, 4
+file = whole(kernel32.CreateFileW(sys.argv[1], GENERIC_READ, 5, None, 3, 0, None))
+section = whole(kernel32.CreateFileMappingW(file, None, SEC_IMAGE | READ_ONLY, 0, 0, None))
+print(bool(kernel32.MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0)), flush=True)
+input()"""
+
+
+@pytest.mark.parametrize("flavor", ["framework", "core"])
+async def test_a_program_that_maps_a_runtime_only_to_look_at_it(store, flavor):
+    """SEC_IMAGE, as viewers and scanners do. Code could run there, unlike above, and the
+    runtime can be inspected; but nothing was ever started in it."""
+    file = BUILD / "net10-x64" / "coreclr.dll" if flavor == "core" else \
+        Path(os.environ["SystemRoot"], "Microsoft.NET", "Framework64", "v4.0.30319", "clr.dll")
+    if not file.is_file():
+        pytest.skip(f"there is no {file}")
+    proc = subprocess.Popen(
+        [getattr(sys, "_base_executable", sys.executable), "-c", MAP_AS_PROGRAM, str(file)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, creationflags=0x08000000)
+    try:
+        in_job(proc)
+        assert proc.stdout.readline().strip() == "True"
+        client = LocalClient(proc.pid)
+        async with Tool(store, client) as tool:
+            for action in ("runtimes", "stack", "runtimes"):
+                body = await tool.call(action, pid=proc.pid)
+                assert body["error"]["kind"] == "no_clr", body
+                assert f'"{file.name}" is mapped into its memory' in body["error"]["error"]
+        client.close()
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 async def test_a_symbol_server_that_is_still_sending(start_target, tmp_path):
     """The words for that come from the helper, and pry goes by them."""
     async def trickle(reader, writer):

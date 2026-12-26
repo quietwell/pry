@@ -264,7 +264,7 @@ public sealed class DumpTests(RunningPrograms programs) : IDisposable
             var memory = new ProgramMemory(program);
             memory.Changed[page] = new byte[PageCache.PageSize];
             using var helper = new Helper(memory);
-            helper.Call("open", program.LiveArgs());
+            AssertIsSeenOrAHole(helper.Call("open", program.LiveArgs()));
             JsonElement answer = helper.Call("heap_stat");
             if (answer.GetProperty("ok").GetBoolean())
                 continue;
@@ -281,12 +281,30 @@ public sealed class DumpTests(RunningPrograms programs) : IDisposable
             dump.AsSpan(PlaceOf(dump, page), PageCache.PageSize).Clear();
             File.WriteAllBytes(_path, dump);
             using var other = new Helper();
-            Assert.Equal("ready", other.Rows("open", Dumps.Args(_path, variant), "runtimes").Single().GetProperty("status").GetString());
+            Assert.Equal("ready", AssertIsSeenOrAHole(other.Call("open", Dumps.Args(_path, variant))).GetProperty("status").GetString());
             answer = other.Call("heap_stat");
             Assert.Equal("clr_unsupported", answer.GetProperty("kind").GetString());
             Assert.EndsWith("take another one", answer.GetProperty("hint").GetString(), StringComparison.Ordinal);
         }
         Assert.True(found > 0, $"none of {pages.Length} pages matters: this tests nothing");
+    }
+
+    /// <summary>
+    /// The page can also be the one that leads to the threads, the domains and the heap. When all three are empty and everything was read, the
+    /// runtime is in the state of one that has not started, and that is said: false. When something leads to nowhere it is not certain: null,
+    /// and a hole. Nothing was refused, so a process may be asked again.
+    /// </summary>
+    private static JsonElement AssertIsSeenOrAHole(JsonElement open)
+    {
+        JsonElement runtime = open.GetProperty("data").GetProperty("runtimes").EnumerateArray().Single();
+        if (!runtime.TryGetProperty("started", out JsonElement started) || started.ValueKind == JsonValueKind.False)
+        {
+            Assert.True(Helper.IsComplete(open), open.ToString());
+            return runtime;
+        }
+        Assert.Equal(JsonValueKind.Null, started.ValueKind);
+        Assert.True(open.GetProperty("gaps").TryGetProperty("inconsistent", out _) && !open.GetProperty("gaps").TryGetProperty("refused", out _), open.ToString());
+        return runtime;
     }
 
     /// <summary>Those that heap_stat needs.</summary>

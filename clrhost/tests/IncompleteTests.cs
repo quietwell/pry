@@ -145,9 +145,11 @@ public sealed class IncompleteTests(RunningPrograms programs)
 
     /// <summary>
     /// A row of modules has the name of the assembly only when the name of the module does not tell it already. It has null
-    /// when it cannot be read, and the name when that of the module cannot be read.
+    /// when it cannot be read, and the name when that of the module cannot be read. A row of open has "started" only when the
+    /// runtime is not seen running; for one that runs, that can only be null.
     /// </summary>
-    private static bool IsLeftOut(JsonProperty field, JsonElement right) => field.Name == "assembly_name"
+    private static bool IsLeftOut(JsonProperty field, JsonElement right) => field.Name == "started" ? field.Value.ValueKind == JsonValueKind.Null
+        : field.Name == "assembly_name"
         && (field.Value.ValueKind == JsonValueKind.Null || field.Value.GetString() == Path.GetFileNameWithoutExtension(TextOf(right, "name")));
 
     private static string? TextOf(JsonElement row, string column) =>

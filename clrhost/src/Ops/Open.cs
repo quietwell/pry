@@ -38,7 +38,14 @@ internal sealed class Open : IOp
         return new { runtimes };
     }
 
-    private static Row Describe(RuntimeEntry entry, int index) => new Row()
+    /// <summary>"started" is only there for one in which nothing is seen running: false when that is certain, otherwise null.</summary>
+    private static Row Describe(RuntimeEntry entry, int index)
+    {
+        Row row = Facts(entry, index);
+        return entry.Runtime is null || entry.HasStarted == true ? row : row.Set("started", entry.HasStarted);
+    }
+
+    private static Row Facts(RuntimeEntry entry, int index) => new Row()
         .Set("index", index)
         .Set("flavor", entry.Flavor)
         .Set("version", entry.Version)

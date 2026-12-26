@@ -32,6 +32,10 @@ _RUNTIMES = ("clr.dll", "coreclr.dll")
 # a status that only the bridge gives: part of the runtime's own module cannot be read
 _UNREADABLE = "unreadable"
 
+# the reason of a runtime that can be inspected, but in which there is nothing to see
+NOT_STARTED = "nothing has started in it yet: it has no application domain, no thread and no heap"
+NOT_SEEN = "nothing is seen running in it, but not all that could show it was readable"
+
 _UNSEEN_HINT = ("a program can change its module list, and which files are in its memory could not "
                 "be seen; the other view may show it")
 _SMALL_HINT = ("a program can change its module list, and this dump does not hold what else was in "
@@ -263,7 +267,8 @@ class ClrSession:
 
     def _is_provisional(self) -> bool:
         return bool(self.opened.get("stop")) or not any(
-            row.get("status") in ("ready", "unsupported") for row in self.runtimes)
+            row.get("status") in ("ready", "unsupported") for row in self.runtimes) \
+            or any(row.get("reason") in (NOT_STARTED, NOT_SEEN) for row in self.runtimes)
 
     def _renumbered(self, args: dict[str, Any], meant: list[dict[str, Any]]) -> dict[str, Any]:
         """``args`` with the index that the runtime has now, when the caller took
@@ -331,8 +336,28 @@ class ClrSession:
                 row["module"] = it.shown
                 if it.listed_as.lower() != it.shown.lower():
                     row["listed_as"] = it.listed_as
+        result["data"]["runtimes"] = runtimes = self._that_run(runtimes)
         self.opened, self.runtimes = result, runtimes
         self._loaded = _runtime_modules(modules, runtimes)
+
+    def _that_run(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """``rows`` without files that a program has only mapped: a runtime that the
+        module list does not show, and in which nothing was ever started. Where that is
+        not certain, or where the program may start the runtime that it has loaded, the
+        ``reason`` says what is not seen."""
+        only_files = [row for row in rows if "listed_as" in row and row.get("started", True) is False]
+        if only_files and len(only_files) == len(rows):
+            self._hidden = {}
+            names = ", ".join(quoted(row.get("module")) for row in only_files[:3])
+            raise ClrError("no_clr", f"{self._what} has no .NET runtime that runs: {names} is mapped "
+                           "into its memory, but nothing was ever started in it (no application "
+                           "domain, no thread and no heap)",
+                           "programs map such a file to look into it, as scanners and viewers do. "
+                           "If this one starts .NET later, call again")
+        for row in rows:
+            if "started" in row:
+                row["reason"] = NOT_STARTED if row.pop("started") is False else NOT_SEEN
+        return [row for row in rows if row not in only_files]
 
     @property
     def _what(self) -> str:

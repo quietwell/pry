@@ -577,6 +577,35 @@ async def test_a_runtime_that_the_module_list_does_not_show(rig, listed_as):
     assert "warnings" not in await rig.ok("modules")
 
 
+@pytest.mark.parametrize("started", [False, None])
+@pytest.mark.parametrize("is_listed", [False, True])
+async def test_a_runtime_in_which_nothing_runs(rig, started, is_listed):
+    """A scanner maps the file of a runtime as Windows does with a program, and it can be
+    inspected, but there is nothing in it. No word that somebody hides it."""
+    if not is_listed:
+        rig.client.hide("coreclr.dll", listed_as="")
+    rig.configure(runtimes=[{**CORE, "started": started}], needs_module=True)
+    if started is False and not is_listed:
+        error = await rig.refused("no_clr", "runtimes", pid=7)
+        assert '"coreclr.dll" is mapped into its memory, but nothing was ever started in it' \
+            in error["error"]
+        assert "call again" in error["hint"]
+        assert (await rig.refused("no_clr", "stack", pid=7))["error"].startswith("stack: pid 7 has")
+    else:
+        body = await rig.ok("runtimes")
+        row, = items(body)
+        assert "started" not in row and row["status"] == "ready" and "listed_as" in row or is_listed
+        said = "nothing has started in it yet" if started is False else "nothing is seen running in it"
+        assert row["reason"].startswith(said)
+        assert len(body["warnings"]) == (1 if is_listed else 2) and said in body["warnings"][0]
+        assert all("hide" not in warning for warning in body["warnings"])
+    # it starts, and pry does not stay with what it saw before
+    rig.configure(needs_module=True)
+    body = await rig.ok("runtimes")
+    assert not items(body)[0].get("reason") and items(body)[0]["status"] == "ready"
+    assert "hide" in body["warnings"][0] if not is_listed else "warnings" not in body
+
+
 async def test_a_false_name_in_the_module_list_is_quoted(rig):
     rig.client.hide("coreclr.dll", listed_as=EVIL)
     rig.configure(needs_module=True)

@@ -8,7 +8,7 @@ from ..mem.heap_open import Refused
 from ._common import KIND_OF, MAX_TOLD, Look, Page, dump_file
 from ._dac import why_not
 from ._pages import Seen
-from ._text import version_of
+from ._text import own_words, version_of
 
 
 async def runtimes(look: Look, page: Page) -> str:
@@ -25,14 +25,21 @@ async def runtimes(look: Look, page: Page) -> str:
         if len(not_ready) > MAX_TOLD:
             look.warnings.append(f"{len(not_ready) - MAX_TOLD} more runtime(s) cannot be "
                                  "inspected: see status and reason in the rows")
+        idle = [row for row in session.runtimes if row.get("status") == "ready" and row.get("reason")]
+        for row in idle[:MAX_TOLD]:
+            look.warnings.append(f"runtime {row.get('index')} ({quoted(row.get('module'))}): "
+                                 f"{own_words(row['reason'])}. The other verbs find nothing in it")
         for row in [row for row in session.runtimes if "listed_as" in row][:MAX_TOLD]:
             other = row["listed_as"]
+            why = ("Somebody may want to hide it, or the program was only packed that way"
+                   if row not in idle and not why_not(row) else
+                   "It is not seen running, so the program may only have mapped the file to look "
+                   "into it, as scanners do")
             look.warnings.append(
                 f"runtime {row.get('index')} ({quoted(row.get('module'))}) was found in the "
                 "memory of the process, but its module list "
                 + (f"calls it {quoted(other)}" if other else "does not have it")
-                + ". Tools that go by that list do not find it under this name: use base. "
-                  "Somebody may want to hide it, or the program was only packed that way")
+                + f". Tools that go by that list do not find it under this name: use base. {why}")
         return Seen(session.runtimes)
 
     return await look.answer(await look.seen(page, see), page)

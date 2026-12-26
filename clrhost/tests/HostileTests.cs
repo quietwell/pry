@@ -104,8 +104,66 @@ public sealed class HostileTests(RunningPrograms programs)
 
         Assert.Equal(["ready", "ready"], runtimes.Select(r => r.GetProperty("status").GetString()!));
         Assert.Equal(Text.Hex(Below), runtimes[1].GetProperty("base").GetString());
+        Assert.False(runtimes[0].TryGetProperty("started", out _));
+        Assert.Equal(JsonValueKind.False, runtimes[1].GetProperty("started").ValueKind);
         Assert.NotEmpty(helper.Rows("threads", new { runtime = 0 }));
         Assert.NotEqual(0, helper.Call("threads", new { runtime = 1 }).GetProperty("holes").GetInt32());
+    }
+
+    /// <summary>
+    /// That nothing was ever started in a runtime is only said when all was read that could show something. So whatever is
+    /// missing of one that runs, it is not taken for a mere file.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void With_a_missing_page_no_running_runtime_is_taken_for_a_file(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        using (var whole = new Helper(memory))
+            Assert.False(whole.Rows("open", program.LiveArgs(), "runtimes").Single().TryGetProperty("started", out _));
+        int untold = 0;
+        foreach (ulong page in memory.Served.ToArray())
+        {
+            memory.Refused.Clear();
+            memory.Refused.Add(page);
+            using var helper = new Helper(memory);
+            JsonElement opened = helper.Call("open", program.LiveArgs());
+            foreach (JsonElement runtime in opened.GetProperty("data").GetProperty("runtimes").EnumerateArray())
+            {
+                if (!runtime.TryGetProperty("started", out JsonElement started))
+                    continue;
+                Assert.True(started.ValueKind == JsonValueKind.Null, $"without the page {page:x} it has not started");
+                Assert.True(opened.GetProperty("holes").GetInt32() != 0, $"without the page {page:x} nothing says why that is not known");
+                untold++;
+            }
+        }
+        Assert.True(untold > 0, "it was always seen running: this tests nothing");
+
+        // Nothing at all is given from some moment on. Then there is neither a thread nor a domain nor a heap to be seen.
+        memory.Refused.Clear();
+        int all = 0;
+        for (int after = 0; after <= all; after++)
+        {
+            memory.Restart();
+            memory.NothingNewAfter = int.MaxValue;
+            if (after == 0)
+            {
+                using var counted = new Helper(memory);
+                counted.Call("open", program.LiveArgs());
+                all = memory.Reads;
+                memory.Restart();
+            }
+            memory.NothingNewAfter = after;
+            using var helper = new Helper(memory);
+            JsonElement answer = helper.Call("open", program.LiveArgs());
+            if (answer.GetProperty("ok").GetBoolean())
+            {
+                Assert.All(answer.GetProperty("data").GetProperty("runtimes").EnumerateArray(),
+                           r => Assert.False(r.TryGetProperty("started", out JsonElement started) && started.ValueKind == JsonValueKind.False, $"after {after} READs: {r}"));
+            }
+        }
+        Assert.True(all > 5);
     }
 
     /// <summary>

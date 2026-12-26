@@ -499,8 +499,9 @@ Names, messages and paths in an answer come from the inspected program. They are
   - .NET 10 compiles a busy method again. An address in the old code gets `native_start`, `native_size` and `offset` of that old code. Which code the calls go to now is in `jit_snapshot`: `current: true`.
   - `il_offset` is `null` in such old code, in `r2r` code that the program has not used yet, and where .NET has none, as at the start and the end of a method.
   - At the entry of a method, a stub that leads to its code, `native_start`, `native_size`, `offset` and `compilation` are `null` as well.
+  - A `jit_helper` without a name, but with a `note`, lies in memory where the runtime keeps small pieces of code of its own: those that find the method of an interface, or that change an argument for a delegate. It is no method, but it can lead to one. Disassemble it to see where it goes.
 - **`modules`, `in_memory`** is `null` when it cannot be told. That is so for the assemblies of a single-file app: its own look the same as hidden ones. A filter such as `{'in_memory': true}` leaves these rows out and says so in `warnings`.
-- **`heap_stat` and `find_objects`** count garbage too that was not collected yet. `min_count` of `heap_stat` hides rare types, so leave it out when you look for one with `filter`.
+- **`heap_stat` and `find_objects`** count garbage too that was not collected yet. `min_count` of `heap_stat` hides rare types, so leave it out when you look for one with `filter`. A `?` in the name of a type, as in `Box<?>`, stands for a type argument that has no name; that is only so for types made with Reflection.Emit.
 - **`object`** needs an address of now. Pass `type` as well: then pry checks that this object is still there, and not another one.
 - **Several runtimes** in one process: pass `runtime=` with the `index` from `runtimes`.
 - **`close`** is rarely needed. Helpers are shared between chats and end by themselves after ten idle minutes, when the view disconnects, and with pry. But the helper of a dump keeps the file open. To delete or replace the file before that, call `clr_manage(action='close', path='dumps/app.dmp')`.
@@ -541,7 +542,9 @@ Names, messages and paths in an answer come from the inspected program. They are
 | `unsupported` | `clr_unsupported` |
 | `unreadable` | `read_failed` |
 
-**`listed_as`** is in a row only if the program's own module list does not show the runtime under its name: `""` means that it is not in the list, anything else is what the list calls it. pry looks into the memory of a running process when the list shows no runtime, finds it there and inspects it as usual. A file of .NET that a program has mapped only for its resources, to read a version or an icon, is no runtime: Windows lets no code run there. If the list shows one runtime, pry does not look for another. So a second one that is hidden beside it is not found, and the answer does not say so. Some programs hide .NET this way, but a packer can cause it, too, so by itself it proves nothing. Tools that go by the module list do not find the runtime under its name; use `base`.
+**`listed_as`** is in a row only if the program's own module list does not show the runtime under its name: `""` means that it is not in the list, anything else is what the list calls it. pry looks into the memory of a running process when the list shows no runtime, finds it there and inspects it as usual. A file of .NET that a program has mapped only to look into it, as scanners and viewers do, is no runtime: either Windows lets no code run there, or nothing was ever started in it, which means that it has no application domain, no thread and no heap. Then the error is `no_clr`. If something that could show it was not readable, so that this is not certain, the row stays, and `reason` says that nothing is seen running. If the list shows one runtime, pry does not look for another. So a second one that is hidden beside it is not found, and the answer does not say so. Some programs hide .NET this way, but a packer can cause it, too, so by itself it proves nothing. Tools that go by the module list do not find the runtime under its name; use `base`.
+
+**A runtime that is `ready` and has a `reason`** can be inspected, but there is nothing in it: the program has loaded it and not started it yet, or started nothing that could be seen. The other verbs find nothing then.
 
 ## Microsoft's debugging DLL
 
@@ -657,6 +660,11 @@ This does not work for assemblies with `in_memory: true` or `layout: "flat"`, be
 - **`jit_snapshot` and `jit_diff`** cannot show methods that were inlined into their caller. That one is not listed does not prove that it never ran.
 - **`jit_snapshot`** leaves out the methods of NGEN images unless you ask for them, and cannot list the code of composite images.
 - **`method_at`** in a composite image, which has the code of several assemblies: a method that the program has used is named, a place in no function is `not_managed`, and everything else is `unknown` with a `note`. This was tested with a made-up image only, not with a program that has one.
+- **Overwritten headers:** a program can overwrite the headers of its own images in memory, as protectors do, so that nobody can save them. The runtime goes on without them. pry then answers with what the runtime itself knows, and says what is missing:
+  - `method_at` in such an image of .NET 10 finds a method that the program has used as before. For any other address in there pry cannot tell whose code it is, so it is `unknown` with a `note`. .NET Framework does not need these headers, and all methods are found.
+  - `jit_snapshot` still has all methods in use. Only the methods of an NGEN image cannot be listed without its headers; if you asked for them, the answer is `partial`. `modules` can lack `size`, `metadata_va` or `pdb`, and names of methods can be `null`.
+  - `dump_assembly` cannot save such an image: `pe_parse`.
+  - If it is the DLL of the runtime itself, the process cannot be inspected: `read_failed` or `dac_missing`, but never `no_clr`.
 - **Ghidra:** pry's own way to open an export is not proven, and it needs a second call for functions.
 
 ## For developers
