@@ -18,12 +18,13 @@ namespace Pry.ClrHost.Tests;
 /// Windows PowerShell with things in it that the test programs of clrhost/fixture lack: .NET threads that run
 /// native code only, an exception without a text, an array with a lower bound, what is left of an unloaded
 /// AppDomain, a module without types that was made at run time in another one, threads that have been in both of
-/// them, a thread that Windows has ended without the runtime, and one that was never started. It has the bitness of this process, and runs on .NET Framework.
+/// them, a thread that Windows has ended without the runtime, and one that was never started, types with very long
+/// names. It has the bitness of this process, and runs on .NET Framework.
 /// </summary>
 public sealed class OddProgram : IDisposable
 {
     private const string Source = """
-        using System; using System.Reflection; using System.Reflection.Emit; using System.Runtime.InteropServices; using System.Threading;
+        using System; using System.Collections.Generic; using System.Reflection; using System.Reflection.Emit; using System.Runtime.InteropServices; using System.Threading;
         public class Odd : MarshalByRefObject {
             static object[] kept = new object[600];
             [DllImport("kernel32")] static extern IntPtr GetCurrentThread();
@@ -49,7 +50,21 @@ public sealed class OddProgram : IDisposable
                 try { if (text == null) throw new OddError(); throw new OddError((string)text); }
                 catch (Exception) { Thread.Sleep(Timeout.Infinite); }
             }
+            static object Nested(int levels) {
+                TypeBuilder type = AppDomain.CurrentDomain.DefineDynamicAssembly(new AssemblyName("Nested"), AssemblyBuilderAccess.Run).DefineDynamicModule("Nested").DefineType("Made.N0", TypeAttributes.Public);
+                List<TypeBuilder> all = new List<TypeBuilder>(); all.Add(type);
+                for (int i = 1; i < levels; i++) all.Add(type = type.DefineNestedType("N" + i, TypeAttributes.NestedPublic));
+                Type made = null;
+                foreach (TypeBuilder each in all) made = each.CreateType();
+                return Activator.CreateInstance(made);
+            }
+            static object Pairs(int levels) {
+                Type type = typeof(OddError);
+                for (int i = 0; i < levels; i++) type = typeof(Pair<,>.Of<>).MakeGenericType(type, type, typeof(int));
+                return Activator.CreateInstance(type);
+            }
             public static void Make(string file) {
+                kept[3] = Nested(30); kept[4] = Pairs(3); kept[5] = Pairs(20);
                 kept[0] = Array.CreateInstance(typeof(short), new int[] { 4 }, new int[] { 5 });
                 kept[1] = Array.CreateInstance(typeof(OddError), new int[] { 1 }, new int[] { 1 });
                 foreach (string text in new string[] { null, "", "a text" }) {
@@ -67,6 +82,7 @@ public sealed class OddProgram : IDisposable
             }
         }
         public class LeftBehind { public int Number = 7; }
+        public class Pair<A, B> { public class Of<C> { public int Number = 7; } }
         public class OddError : Exception {
             public OddError() : base(null) { }
             public OddError(string text) : base(text) { }
@@ -185,6 +201,50 @@ public sealed class OddTests(OddProgram program) : IClassFixture<OddProgram>, ID
         Assert.Contains("System.Int16[*]", types);
         Assert.Contains("OddError[*]", types);
         Assert.DoesNotContain(types, t => t is not null && t.Contains("<*>", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// The name of the first one doubled with each level, because it was put together the wrong way. That of the second one really
+    /// is that long, 20 million characters here and gigabytes with some more levels. Neither may keep the others from
+    /// being counted.
+    /// </summary>
+    [Fact]
+    public void Types_inside_of_others_have_their_right_name_or_the_beginning_of_it()
+    {
+        using Helper helper = Open();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        JsonElement[] rows = helper.Rows("heap_stat");
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(allocated < 100 << 20, $"it took {allocated >> 20} MB");
+        string?[] types = rows.Select(r => r.GetProperty("type").GetString()).ToArray();
+
+        Assert.Contains("Made." + string.Join('+', Enumerable.Range(0, 30).Select(i => $"N{i}")), types);
+        Assert.Single(types, t => t?.Contains("N0+", StringComparison.Ordinal) == true);
+        Assert.Contains(NameOf(3), types);
+        JsonElement cut = Assert.Single(rows, r => r.TryGetProperty("truncated", out _));
+        Assert.Equal(NameOf(20)[..1024], cut.GetProperty("type").GetString());
+
+        static string NameOf(int levels)
+        {
+            var text = new StringBuilder();
+            void Write(int level)
+            {
+                if (text.Length > 1024)
+                    return;                     // what follows is not looked at
+                if (level == 0)
+                {
+                    text.Append("OddError");
+                    return;
+                }
+                text.Append("Pair<");
+                Write(level - 1);
+                text.Append(", ");
+                Write(level - 1);
+                text.Append(">+Of<System.Int32>");
+            }
+            Write(levels);
+            return text.ToString();
+        }
     }
 
     /// <summary>Their names are gone for good. That is no gap: nothing can be read again.</summary>

@@ -702,17 +702,17 @@ internal sealed class ObjectsValues(ObjectsLook look)
             return null;
         // Without an object to call it for, .NET calls a piece of code that drops the first argument, and that has the method.
         bool isFree = real != 0;
-        long failures = look.Reader.Failures;
-        ClrMethod? method = look.Runtime.GetMethodByInstructionPointer(isFree ? real : code);
+        using var finder = new CodeFinder(look.Session, look.Runtime);
+        CodeOwner owner = finder.Find(isFree ? real : code);
         var row = new Row();
-        if (method is not null && Methods.SignatureOf(look.Session, method) is string signature)
+        if (Methods.SignatureOf(look.Session, owner) is string signature)
         {
-            row.Text("method", signature).Text("module", method.Type is null ? null : Methods.ModuleOf(method));
+            row.Text("method", signature).Text("module", Methods.ModuleOf(owner));
         }
         else
         {
             row.Set("method", null).Address("code", isFree ? real : code);
-            row.Text("call_note", !look.IsWholeSince(failures) ? "which method it calls could not be read"
+            row.Text("call_note", owner.Kind is CodeKind.Unknown or CodeKind.Method ? owner.Note ?? "which method it calls could not be read"
                 : "no .NET method is at this address; it may be native code");
         }
         if (!isFree && target != 0)

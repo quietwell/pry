@@ -24,7 +24,9 @@ public class SourceTests
     [InlineData("Process.Start")]
     public void Nothing_loads_or_starts_code(string what)
     {
-        string[] found = Sources.Where(f => File.ReadAllText(f).Contains(what, StringComparison.Ordinal))
+        // A member of an interface of ClrMD, which has to be there: it reads where the target has its own one.
+        const string Reads = "GetAssemblyLoadContextAddress";
+        string[] found = Sources.Where(f => File.ReadAllText(f).Replace(Reads, "", StringComparison.Ordinal).Contains(what, StringComparison.Ordinal))
             .Select(f => Path.GetFileName(f)).ToArray();
 
         Assert.Equal(what == "Activator.CreateInstance" ? ["OpTable.cs"] : [], found);

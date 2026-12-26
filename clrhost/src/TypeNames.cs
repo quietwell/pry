@@ -1,0 +1,268 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Reflection;
+using System.Text;
+using Microsoft.Diagnostics.Runtime;
+using Microsoft.Diagnostics.Runtime.AbstractDac;
+using FieldInfo = Microsoft.Diagnostics.Runtime.AbstractDac.FieldInfo;
+using MethodInfo = Microsoft.Diagnostics.Runtime.AbstractDac.MethodInfo;
+using TypeInfo = Microsoft.Diagnostics.Runtime.AbstractDac.TypeInfo;
+
+namespace Pry.ClrHost;
+
+/// <summary>
+/// Names types where ClrMD names them wrong or knows no limit. It stands between ClrMD and the part of ClrMD that asks the
+/// debugging DLL, because ClrMD uses names itself, long before somebody here asks for one.
+/// <list type="bullet">
+/// <item>The debugging DLL has no name for a type that was made at run time. ClrMD looks into the metadata then, and
+/// writes a type inside of others from the inside to the outside, and most of them several times: N2+N1+N0+N0. The
+/// text doubles with each level.</item>
+/// <item>The text also doubles with each level of P&lt;P&lt;..., ...&gt;, P&lt;..., ...&gt;&gt;, although the runtime has each of
+/// these types only once. Thirty lines of a program make a type whose name has gigabytes, and the debugging DLL writes it
+/// to its end. Of such a name only the beginning is written here.</item>
+/// </list>
+/// </summary>
+internal sealed class TypeNames : IAbstractTypeHelpers
+{
+    /// <summary>More than is ever shown of a name.</summary>
+    public const int MaxLength = 2 * Text.MaxLength;
+
+    private const string Cut = "...0x";
+    private const int MaxLevels = 1024;             // of types inside of others
+    private const int MaxTypes = 1024;              // in one name: with their separators they are longer than MaxLength
+    private const int MaxArguments = 256;
+
+    private static readonly Func<string, string> s_parse = FindParser();
+
+    private readonly IAbstractTypeHelpers _inner;
+    private readonly IAbstractModuleHelpers _modules;
+    private readonly IAbstractMethodLocator _methods;
+    private readonly TargetReader _reader;
+
+    private TypeNames(IServiceProvider services, TargetReader reader)
+    {
+        _inner = Get<IAbstractTypeHelpers>(services);
+        _modules = Get<IAbstractModuleHelpers>(services);
+        _methods = Get<IAbstractMethodLocator>(services);
+        _reader = reader;
+    }
+
+    /// <summary>
+    /// Takes the place in a new runtime. Two private fields of ClrMD lead there, which is why its version is pinned; the
+    /// interfaces are public. A test notices when they have changed.
+    /// </summary>
+    public static void Install(ClrRuntime runtime, TargetReader reader)
+    {
+        const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+        var services = (IServiceProvider?)typeof(ClrRuntime).GetField("_services", Private)?.GetValue(runtime);
+        System.Reflection.FieldInfo? place = services?.GetType().GetField("_typeHelper", Private);
+        if (services is null || place is null)
+            throw new NotSupportedException("this ClrMD keeps its helpers for types somewhere else");
+        place.SetValue(services, new TypeNames(services, reader));
+    }
+
+    /// <summary>
+    /// Whether a name is only the beginning of one. It ends with the address of the type, so that no other type has the same;
+    /// that is never shown.
+    /// </summary>
+    public static bool IsCut(string name) => name.Length > MaxLength && name.AsSpan(MaxLength).StartsWith(Cut, StringComparison.Ordinal);
+
+    public string? GetTypeName(ulong module, ulong methodTable, int token)
+    {
+        if (!IsEndless(methodTable))
+            return NameOf(module, methodTable, token);
+        var text = new StringBuilder();
+        return Write(text, methodTable, new Dictionary<ulong, int>()) && text.Length > MaxLength
+            ? $"{text.ToString(0, MaxLength)}{Cut}{methodTable:x}" : null;
+    }
+
+    private string? NameOf(ulong module, ulong methodTable, int token) =>
+        _inner.GetTypeName(0, methodTable, 0)       // without a module ClrMD does not look into the metadata
+        ?? (NameInMetadata(module, token) is string name ? s_parse(name) : null);
+
+    /// <summary>Null, too, for a method whose type has a name that is only written in part.</summary>
+    public string? GetMethodSignature(ulong methodDesc) =>
+        IsEndless(_methods.GetMethodHandleContainingType(methodDesc)) ? null : _inner.GetMethodSignature(methodDesc);
+
+    // ------------------------------------------------- made at run time ----
+
+    /// <summary>Outer+Inner. Null when a part of it cannot be read.</summary>
+    private string? NameInMetadata(ulong module, int token)
+    {
+        if (module == 0 || _modules.GetMetadataReader(module) is not IAbstractMetadataReader metadata)
+            return null;
+        var names = new List<string>();
+        for (int enclosing = token; enclosing != 0;)
+        {
+            if (names.Count == MaxLevels || !metadata.GetTypeDefInfo(enclosing, out TypeDefInfo type) || string.IsNullOrWhiteSpace(type.Name))
+                return null;
+            names.Add(type.Name);
+            if (!metadata.GetNestedClassToken(enclosing, out int next) || next == enclosing)
+                break;
+            enclosing = next;
+        }
+        if (names.Count == 0)
+            return null;
+        var text = new StringBuilder();
+        for (int i = names.Count - 1; i >= 0 && text.Length <= MaxLength; i--)
+            text.Append(text.Length == 0 ? "" : "+").Append(names[i]);
+        return text.ToString();
+    }
+
+    // ----------------------------------------------- types of many types ----
+
+    private bool IsEndless(ulong methodTable)
+    {
+        if (methodTable == 0 || ArgumentsOf(methodTable).Length == 0)
+            return false;
+        return Count(methodTable, new Dictionary<ulong, int>(), 0) > MaxTypes;
+    }
+
+    /// <summary>How many types there are in the name of a type, up to a little more than the limit.</summary>
+    private int Count(ulong methodTable, Dictionary<ulong, int> known, int depth)
+    {
+        const int TooMany = MaxTypes + 1;
+        if (known.TryGetValue(methodTable, out int count))
+            return count;
+        if (depth > MaxTypes || known.Count > MaxTypes)
+            return TooMany;
+        known[methodTable] = TooMany;               // for a type inside of itself
+        count = 1;
+        foreach (ulong argument in ArgumentsOf(methodTable))
+            count = Math.Min(TooMany, count + Count(argument, known, depth + 1));
+        return known[methodTable] = count;
+    }
+
+    /// <summary>
+    /// The type arguments of a type, or the type of the items of an array; none for all other types, and when they cannot be
+    /// read. The runtime has kept them in these places since .NET Framework 4; that they are not there makes no
+    /// hole, because then the debugging DLL is asked for the name as usual.
+    /// </summary>
+    private ulong[] ArgumentsOf(ulong methodTable)
+    {
+        const uint HasComponentSize = 0x80000000, CategoryMask = 0xC0000, IsArray = 0x80000, GenericsMask = 0x30;
+        uint pointer = (uint)_reader.PointerSize;
+        ulong place = methodTable + 16 + 4 * pointer;
+        ulong[] found = [];
+        _reader.Trial(() =>
+        {
+            if (!_reader.Read(methodTable, out uint flags))
+                return false;
+            if ((flags & HasComponentSize) != 0)
+            {
+                if ((flags & CategoryMask) == IsArray && _reader.ReadPointer(place, out ulong item) && item != 0)
+                    found = [Resolve(item)];
+                return false;
+            }
+            if ((flags & GenericsMask) == 0 || !_reader.ReadPointer(place, out ulong dictionaries)
+                || !_reader.Read(dictionaries - 4, out ushort levels) || !_reader.Read(dictionaries - 2, out ushort count)
+                || levels == 0 || count is 0 or > MaxArguments || !_reader.ReadPointer(dictionaries + (levels - 1u) * pointer, out ulong own))
+                return false;
+            var arguments = new ulong[count];
+            for (uint i = 0; i < count; i++)
+            {
+                if (!_reader.ReadPointer(own + i * pointer, out arguments[i]) || arguments[i] == 0)
+                    return false;
+                arguments[i] = Resolve(arguments[i]);
+            }
+            found = arguments;
+            return false;
+        });
+        return found;
+    }
+
+    /// <summary>.NET Framework describes an array that is an argument in another way, which leads to the type of its items.</summary>
+    private ulong Resolve(ulong handle)
+    {
+        const ulong IsDescription = 2;
+        uint pointer = (uint)_reader.PointerSize;
+        for (int depth = 0; (handle & IsDescription) != 0 && depth < MaxTypes; depth++)
+        {
+            if (!_reader.ReadPointer((handle & ~IsDescription) + 2 * pointer, out ulong item) || item == 0)
+                break;
+            handle = item;
+        }
+        return handle;
+    }
+
+    /// <summary>
+    /// Writes a name as ClrMD does, from the left to the right, until there is enough of it. What comes later does not
+    /// matter, and so not either that only the beginning is right. False when a part of it has no name.
+    /// </summary>
+    private bool Write(StringBuilder text, ulong methodTable, Dictionary<ulong, int> known)
+    {
+        if (text.Length > MaxLength)
+            return true;
+        if (!_inner.GetTypeInfo(methodTable, out TypeInfo type))
+            return false;
+        ulong[] arguments = ArgumentsOf(methodTable);
+        if (arguments.Length == 0 || Count(methodTable, known, 0) <= MaxTypes)
+        {
+            string? name = NameOf(type.ModuleAddress, methodTable, type.MetadataToken);
+            text.Append(name);
+            return name is not null;
+        }
+        if (type.ComponentSize != 0)
+            return Write(text, arguments[0], known);        // an array: its brackets come after the end
+        if (NameInMetadata(type.ModuleAddress, type.MetadataToken) is not string definition)
+            return false;
+        // Outer`1+Inner`1 with two arguments is Outer<A>+Inner<B>
+        string[] parts = definition.Split('+');
+        int used = 0;
+        for (int i = 0; i < parts.Length; i++)
+        {
+            int tick = parts[i].LastIndexOf('`');
+            int count = tick > 0 && int.TryParse(parts[i].AsSpan(tick + 1), out int own) ? own : 0;
+            if (i == parts.Length - 1)
+                count = arguments.Length - used;            // a type that was made at run time need not say how many
+            if (count < 0 || count > arguments.Length - used)
+                return false;
+            text.Append(i == 0 ? "" : "+").Append(tick > 0 ? parts[i][..tick] : parts[i]);
+            for (int j = 0; j < count; j++)
+            {
+                text.Append(j == 0 ? "<" : ", ");
+                if (!Write(text, arguments[used++], known))
+                    return false;
+            }
+            text.Append(count == 0 ? "" : ">");
+        }
+        return true;
+    }
+
+    // -------------------------------------------------------- the rest ----
+
+    public bool GetTypeInfo(ulong methodTable, out TypeInfo info) => _inner.GetTypeInfo(methodTable, out info);
+
+    public ulong GetLoaderAllocatorHandle(ulong mt) => _inner.GetLoaderAllocatorHandle(mt);
+
+    public ulong GetAssemblyLoadContextAddress(ulong mt) => _inner.GetAssemblyLoadContextAddress(mt);
+
+    public bool GetObjectArrayInformation(ulong objRef, out ObjectArrayInformation data) => _inner.GetObjectArrayInformation(objRef, out data);
+
+    public IEnumerable<MethodInfo> EnumerateMethodsForType(ulong methodTable) => _inner.EnumerateMethodsForType(methodTable);
+
+    public IEnumerable<FieldInfo> EnumerateFields(TypeInfo type, int baseFieldCount) => _inner.EnumerateFields(type, baseFieldCount);
+
+    public ImmutableArray<ILToNativeMap> GetILMap(ulong ip, in HotColdRegions hotCold) => _inner.GetILMap(ip, hotCold);
+
+    public ulong GetILForModule(ulong address, uint rva) => _inner.GetILForModule(address, rva);
+
+    public ulong GetStaticFieldAddress(in AppDomainInfo appDomain, in ClrModuleInfo module, in TypeInfo typeInfo, in FieldInfo field) =>
+        _inner.GetStaticFieldAddress(appDomain, module, typeInfo, field);
+
+    public ulong GetThreadStaticFieldAddress(ulong threadAddress, in ClrModuleInfo module, in TypeInfo typeInfo, in FieldInfo field) =>
+        _inner.GetThreadStaticFieldAddress(threadAddress, module, typeInfo, field);
+
+    public IEnumerable<AdditionalRootInfo> EnumerateAdditionalRoots(ulong moduleAddress, ulong[] threadAddresses) =>
+        _inner.EnumerateAdditionalRoots(moduleAddress, threadAddresses);
+
+    private static T Get<T>(IServiceProvider services) where T : class =>
+        (T?)services.GetService(typeof(T)) ?? throw new NotSupportedException($"this ClrMD has no {typeof(T).Name}");
+
+    /// <summary>What makes List&lt;System.Int32&gt; of List`1[[System.Int32, mscorlib]], and List&lt;T1&gt; of List`1.</summary>
+    private static Func<string, string> FindParser() =>
+        typeof(ClrRuntime).Assembly.GetType("Microsoft.Diagnostics.Runtime.Implementation.DacNameParser")
+            ?.GetMethod("Parse", BindingFlags.Static | BindingFlags.Public)?.CreateDelegate<Func<string, string>>()
+        ?? throw new NotSupportedException("this ClrMD has no parser for names");
+}

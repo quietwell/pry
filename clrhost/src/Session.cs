@@ -83,6 +83,9 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     /// <summary>The holes by reason, see <see cref="Gap"/>.</summary>
     public IReadOnlyDictionary<string, int> Gaps => _reader?.Gaps ?? new Dictionary<string, int>();
 
+    /// <summary>The tables of ReadyToRun images that were read in this call, by the place of the image; null for one without.</summary>
+    public Dictionary<ulong, Ops.ReadyToRunImage?> Images { get; } = new();
+
     /// <summary>Starts a new call.</summary>
     public void Begin(CancellationToken cancelled)
     {
@@ -91,6 +94,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         _nameless.Clear();
         _managed.Clear();
         _signatures.Clear();
+        Images.Clear();
         _reader?.Begin(cancelled);
         if (_lacksMetadata)
             _reader?.Miss(Gap.Metadata);
@@ -138,9 +142,35 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         _reader = reader;
         reader.Begin(_cancelled);
         _target = new DataTarget(reader, Options());
-        Attempt(() => _runtimes.AddRange(FindRuntimes(_target, reader)));
+        Attempt(() => _runtimes.AddRange(FindRuntimes(_target, reader, Options())));
         foreach (RuntimeEntry entry in _runtimes.Where(r => r.Info is not null && r.Reason.Length == 0))
             FindDac(entry, dacs);
+        PutCopiesLast();
+    }
+
+    /// <summary>
+    /// A copy of the runtime that a program has only loaded looks like the one that runs, and may lie before it. Who does not
+    /// say which one he means gets the first.
+    /// </summary>
+    private void PutCopiesLast()
+    {
+        if (_runtimes.Where(r => r.Runtime is not null).GroupBy(r => r.Module, StringComparer.OrdinalIgnoreCase).All(g => g.Count() == 1))
+            return;
+        RuntimeEntry[] inOrder = _runtimes.OrderBy(r => r.Runtime is not null && !IsRunning(r.Runtime)).ToArray();
+        _runtimes.Clear();
+        _runtimes.AddRange(inOrder);
+    }
+
+    /// <summary>What is missing in this look does not count: the next call looks again.</summary>
+    private bool IsRunning(ClrRuntime runtime)
+    {
+        bool isRunning = false;
+        Reader.Trial(() =>
+        {
+            AttemptOne(() => isRunning = runtime.Threads.Length != 0);
+            return false;
+        });
+        return isRunning;
     }
 
     /// <remarks>
@@ -171,7 +201,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
             _lacksMetadata |= _reader?.MissMetadata() == false;
     }
 
-    private static IEnumerable<RuntimeEntry> FindRuntimes(DataTarget target, TargetReader reader)
+    private static IEnumerable<RuntimeEntry> FindRuntimes(DataTarget target, TargetReader reader, DataTargetOptions options)
     {
         var known = new HashSet<ulong>();
         foreach (ClrInfo info in target.ClrVersions)
@@ -184,9 +214,9 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
                 Base = info.ModuleInfo.ImageBase,
                 Version = info.Version.Major == 0 ? null : info.Version.ToString(),
                 SingleFile = info.IsSingleFile,
-                Info = info,
+                Info = RuntimeView.Of(info, reader, options),
                 Arch = ArchOf(info.ModuleInfo, reader),
-                Reason = OtherBitness(ArchOf(info.ModuleInfo, reader)),
+                Reason = OtherBitness(ArchOf(info.ModuleInfo, reader), reader is DumpReader),
             };
         }
         foreach (ModuleInfo module in target.EnumerateModules())
@@ -230,8 +260,8 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     /// Why no debugging DLL can be loaded for a runtime: a dump that a 64-bit program wrote of a 32-bit process
     /// claims to be from a 64-bit one, and has the registers of the emulation instead of those of the program.
     /// </summary>
-    private static string OtherBitness(string? arch) => arch is null || arch == Architecture ? ""
-        : arch == "x86" ? "it is 32-bit code in a dump that a 64-bit program wrote; a dump written by a 32-bit one can be inspected"
+    private static string OtherBitness(string? arch, bool isDump) => arch is null || arch == Architecture ? ""
+        : arch == "x86" && isDump ? "it is 32-bit code in a dump that a 64-bit program wrote; a dump written by a 32-bit one can be inspected"
         : $"it is {arch} code, and this helper inspects {Architecture}";
 
     private void FindDac(RuntimeEntry entry, DacSources dacs)
@@ -266,7 +296,13 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     private ClrRuntime Load(RuntimeEntry entry)
     {
         _isStale = true;
-        return entry.Runtime ??= entry.Info!.CreateRuntime(entry.Dac!.Path, ignoreMismatch: false);
+        if (entry.Runtime is null)
+        {
+            ClrRuntime runtime = entry.Info!.CreateRuntime(entry.Dac!.Path, ignoreMismatch: false);
+            TypeNames.Install(runtime, Reader);
+            entry.Runtime = runtime;
+        }
+        return entry.Runtime;
     }
 
     // ------------------------------------------------------------ for the ops ----
@@ -438,6 +474,8 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         if (_signatures.TryGetValue(method.MethodDesc, out (string? Whole, string? Name) known))
             return known;
         long failures = Reader.Failures;
+        if (NameOf(method.Type) is string type && TypeNames.IsCut(type))
+            return _signatures[method.MethodDesc] = NameInMetadata(method) is string name ? ($"{type}.{name}(...)", $"{type}.{name}") : (null, null);
         string? text = method.Signature;
         int end = text?.IndexOf('(', StringComparison.Ordinal) ?? -1;
         if (end > 0 && Reader.Failures == failures && !IsStopped)
@@ -453,6 +491,16 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
                 known = (null, text![..end]);
         }
         return _signatures[method.MethodDesc] = known;
+    }
+
+    /// <summary>The name of a method alone, without type arguments; null, and that is counted, when it cannot be read.</summary>
+    private string? NameInMetadata(ClrMethod method)
+    {
+        long failures = Reader.Failures;
+        string? name = Ops.ObjectsMetadata.Read(this, method.Type.Module)?.MethodName(method.MetadataToken);
+        if (name is null && Reader.Failures == failures)
+            MissName();
+        return name;
     }
 
     /// <summary>

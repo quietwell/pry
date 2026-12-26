@@ -169,12 +169,14 @@ internal sealed unsafe class RunningProgram : IDisposable
     /// <summary>What the program says about itself; see tests/clr/_fixture.py.</summary>
     public JsonElement Manifest { get; }
 
-    public object LiveArgs(string? dac = null) => new
+    /// <param name="dac">The debugging DLL, if it is not the right one.</param>
+    /// <param name="more">Modules that the program does not have.</param>
+    public object LiveArgs(string? dac = null, IEnumerable<object>? more = null) => new
     {
         source = "live",
         pid = _process.Id,
         arch = Programs.X86 ? "x86" : "x64",
-        modules = _modules,
+        modules = _modules.Concat(more ?? []),
         threads = _threads,
         dac = new { path = dac ?? Programs.Dac(Variant), allow_download = false, servers = Array.Empty<string>(), cache_dir = "" },
     };

@@ -43,8 +43,8 @@ internal sealed record Signature(ShapeKind Kind, string Name, ClrElementType Ele
 internal sealed class ObjectsMetadata
 {
     private const int MaxBytes = 128 << 20;
-    private const int MaxSignature = 1024;          // a longer one nests types to no purpose but to exhaust the stack
-    private const int MaxArguments = 64;
+    public const int MaxSignature = 1024;           // a longer one nests types to no purpose but to exhaust the stack
+    private const int MaxArguments = 64;             // and levels of types inside of others
     private const int HeaderSize = 0x400;           // where the parts of the metadata are and how many rows they have
 
     private static readonly ConditionalWeakTable<Session, Dictionary<ulong, ObjectsMetadata>> s_kept = new();
@@ -243,6 +243,12 @@ internal sealed class ObjectsMetadata
         return null;
     }) is not null;
 
+    /// <summary>The name of a method, without its type and its parameters.</summary>
+    public string? MethodName(int token) => Try(() => _reader.GetString(_reader.GetMethodDefinition((MethodDefinitionHandle)MetadataTokens.EntityHandle(token)).Name));
+
+    /// <summary>For questions that only one place has. Null, and a failure is noted, when the metadata is damaged.</summary>
+    public T? Ask<T>(Func<MetadataReader, T?> question) where T : class => Try(() => question(_reader));
+
     // -------------------------------------------------------------- inside ----
 
     private T? Try<T>(Func<T?> read) where T : class
@@ -275,8 +281,10 @@ internal sealed class ObjectsMetadata
     {
         TypeDefinition type = _reader.GetTypeDefinition(handle);
         string name = _reader.GetString(type.Name);
-        for (int depth = 0; depth < MaxArguments && !type.GetDeclaringType().IsNil; depth++)
+        for (int depth = 0; !type.GetDeclaringType().IsNil; depth++)
         {
+            if (depth == MaxArguments)
+                return $"...+{name}";               // no type is called so
             type = _reader.GetTypeDefinition(type.GetDeclaringType());
             name = $"{_reader.GetString(type.Name)}+{name}";
         }
@@ -287,8 +295,10 @@ internal sealed class ObjectsMetadata
     {
         TypeReference type = _reader.GetTypeReference(handle);
         string name = _reader.GetString(type.Name);
-        for (int depth = 0; depth < MaxArguments && type.ResolutionScope.Kind == HandleKind.TypeReference; depth++)
+        for (int depth = 0; type.ResolutionScope.Kind == HandleKind.TypeReference; depth++)
         {
+            if (depth == MaxArguments)
+                return $"...+{name}";
             type = _reader.GetTypeReference((TypeReferenceHandle)type.ResolutionScope);
             name = $"{_reader.GetString(type.Name)}+{name}";
         }

@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
@@ -23,8 +24,7 @@ public sealed class HostileTests(RunningPrograms programs)
     {
         RunningProgram program = programs[variant];
         JsonElement args = JsonSerializer.SerializeToElement(program.LiveArgs(dac: ""));     // so no debugging DLL runs in here
-        string runtime = variant.StartsWith("net48", StringComparison.Ordinal) ? "clr.dll"
-            : variant.EndsWith("-single", StringComparison.Ordinal) ? "pry-clr-fixture.exe" : "coreclr.dll";
+        string runtime = RuntimeOf(variant);
         ulong image = Convert.ToUInt64(args.GetProperty("modules").EnumerateArray()
             .Single(m => m.GetProperty("name").GetString() == runtime).GetProperty("base").GetString(), 16);
 
@@ -62,6 +62,66 @@ public sealed class HostileTests(RunningPrograms programs)
         }
     }
 
+    /// <summary>
+    /// The debugging DLL of .NET Framework asks for its runtime by name, and ClrMD gave it the first module that is called so: a
+    /// DLL next to the program, or the program itself, when that is called clr.exe.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Another_module_with_the_name_of_the_runtime_does_not_lead_astray(string variant)
+    {
+        const ulong Below = 0x2000_0000;
+        RunningProgram program = programs[variant];
+        string runtime = Path.GetFileNameWithoutExtension(RuntimeOf(variant));
+        using var usual = new Helper(new ProgramMemory(program));
+        usual.Rows("open", program.LiveArgs(), "runtimes");
+        string known = string.Join("\n", usual.Rows("threads").Concat(usual.Rows("modules")));
+        foreach (string name in (string[])[runtime + ".dll", runtime.ToUpperInvariant() + ".exe"])
+        {
+            var memory = new ProgramMemory(program) { Changed = { [Below] = MakeImage(null) } };
+            using var helper = new Helper(memory);
+            JsonElement[] runtimes = helper.Rows("open", program.LiveArgs(more: [new { name, @base = Text.Hex(Below) }]), "runtimes");
+            int index = Array.FindIndex(runtimes, r => r.GetProperty("status").GetString() == "ready");
+
+            Assert.Equal(known, string.Join("\n", helper.Rows("threads", new { runtime = index }).Concat(helper.Rows("modules", new { runtime = index }))));
+        }
+    }
+
+    /// <summary>A program can load the DLL of its runtime a second time without starting it. Who asks for no special one gets the one that runs.</summary>
+    [Fact]
+    public void A_copy_of_the_runtime_that_does_not_run_is_not_the_first_one()
+    {
+        const uint Below = 0x2000_0000;
+        string variant = Programs.X86 ? "net48-x86" : "net48-x64";
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        byte[] file = File.ReadAllBytes(Path.Combine(Path.GetDirectoryName(Programs.Dac(variant))!, "clr.dll"));
+        foreach ((ulong page, byte[] bytes) in Map(file, Below))
+            memory.Changed[page] = bytes;
+        using var helper = new Helper(memory);
+
+        JsonElement[] runtimes = helper.Rows("open", program.LiveArgs(more: [new { name = "clr.dll", @base = Text.Hex(Below) }]), "runtimes");
+
+        Assert.Equal(["ready", "ready"], runtimes.Select(r => r.GetProperty("status").GetString()!));
+        Assert.Equal(Text.Hex(Below), runtimes[1].GetProperty("base").GetString());
+        Assert.NotEmpty(helper.Rows("threads", new { runtime = 0 }));
+        Assert.NotEqual(0, helper.Call("threads", new { runtime = 1 }).GetProperty("holes").GetInt32());
+    }
+
+    /// <summary>The pages of a file as Windows maps it, without relocations.</summary>
+    private static IEnumerable<(ulong Page, byte[] Bytes)> Map(byte[] file, ulong at)
+    {
+        using var headers = new System.Reflection.PortableExecutable.PEReader(new MemoryStream(file));
+        byte[] image = new byte[headers.PEHeaders.PEHeader!.SizeOfImage];
+        file.AsSpan(0, headers.PEHeaders.PEHeader.SizeOfHeaders).CopyTo(image);
+        foreach (System.Reflection.PortableExecutable.SectionHeader section in headers.PEHeaders.SectionHeaders)
+            file.AsSpan(section.PointerToRawData, Math.Min(section.SizeOfRawData, section.VirtualSize)).CopyTo(image.AsSpan(section.VirtualAddress));
+        return image.Chunk(PageCache.PageSize).Select((bytes, i) => (at + (ulong)i * PageCache.PageSize, bytes)).ToArray();
+    }
+
+    private static string RuntimeOf(string variant) => variant.StartsWith("net48", StringComparison.Ordinal) ? "clr.dll"
+        : variant.EndsWith("-single", StringComparison.Ordinal) ? "pry-clr-fixture.exe" : "coreclr.dll";
+
     [Fact]
     public void A_module_that_is_no_image_is_a_hole_and_not_the_absence_of_a_runtime()
     {
@@ -82,7 +142,7 @@ public sealed class HostileTests(RunningPrograms programs)
     }
 
     /// <summary>A module of one page, with one export if it gets a name for it.</summary>
-    private static byte[] MakeImage(string? export)
+    internal static byte[] MakeImage(string? export)
     {
         const int Header = 0x80, Optional = Header + 24, Exports = 0x400;
         byte[] image = new byte[0x1000];

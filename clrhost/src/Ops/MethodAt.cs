@@ -20,53 +20,30 @@ internal sealed class MethodAt : IOp
 
         ClrRuntime? runtime = null;
         s.Attempt(() => runtime = s.Runtime(args));
+        using CodeFinder? finder = runtime is null ? null : new CodeFinder(s, runtime);
         var rows = new RowList(s.Reader);
         foreach (ulong address in addresses)
-            rows.Add(Look(s, runtime, address));
+            rows.Add(InOrder(Look(s, finder, address), address));
         return new { rows };
     }
 
-    private static Row Look(Session s, ClrRuntime? runtime, ulong address)
+    private static Row Look(Session s, CodeFinder? finder, ulong address)
     {
+        CodeOwner found = finder?.Find(address) ?? new CodeOwner(s.IsStopped || s.Reader.CanExist(address) ? CodeKind.Unknown : CodeKind.None);
         var row = new Row();
-        if (!s.IsStopped && !s.Reader.CanExist(address))        // ClrMD would cut it to 32 bits and find what is there
-            return InOrder(row.Set("status", "not_managed"), address);
-        if (runtime is not null && !s.IsStopped)
+        if (found.Kind == CodeKind.Method)
+            s.AttemptOne(() => Methods.Describe(s, row, found, address));
+        if (s.IsStopped)                // what was read last may be wrong
+            return new Row().Set("status", "unknown");
+        if (found.Note is not null)
+            row.Set("note", found.Note);
+        return found.Kind switch
         {
-            // "Not managed" is a claim about everything that the runtime has compiled: ClrMD finds nothing,
-            // too, when a list that leads to the method cannot be read. But the debugging DLL also takes the
-            // bytes at the address for pointers and follows them; where no method can be, that says nothing.
-            bool isWhole = false;
-            s.Reader.Trial(() =>
-            {
-                long failures = s.Reader.Failures;
-                bool ok = s.AttemptOne(() => Find(s, row, runtime, address));
-                bool isFound = row.ContainsKey("status");
-                isWhole = ok && (isFound || s.Reader.Failures == failures);
-                bool isStray = !isWhole && !isFound && !s.IsStopped && s.CannotBeManaged(runtime, address);
-                isWhole |= isStray;
-                return !isStray;
-            });
-            if (isWhole && !s.IsStopped)
-            {
-                row.TryAdd("status", "not_managed");
-                return InOrder(row, address);
-            }
-        }
-        return InOrder(new Row().Set("status", "unknown"), address);
-    }
-
-    private static void Find(Session s, Row row, ClrRuntime runtime, ulong address)
-    {
-        if (runtime.GetMethodByInstructionPointer(address) is ClrMethod method)
-        {
-            row.Set("status", "method");
-            Methods.Describe(s, row, method, address);
-        }
-        else if (runtime.GetJitHelperFunctionName(address) is { Length: > 0 } helper)
-        {
-            row.Set("status", "jit_helper").Text("method", helper);
-        }
+            CodeKind.Method => row.Set("status", "method"),
+            CodeKind.Helper => row.Set("status", "jit_helper").Text("method", found.Helper),
+            CodeKind.None => row.Set("status", "not_managed"),
+            _ => row.Set("status", "unknown"),
+        };
     }
 
     private static Row InOrder(Row row, ulong address)
@@ -75,7 +52,7 @@ internal sealed class MethodAt : IOp
         foreach (string key in (string[])["status", "method", "signature", "type", "module", "token", "il_offset",
                                           "native_start", "native_size", "offset", "compilation"])
             ordered.Set(key, row.GetValueOrDefault(key));
-        foreach (string key in (string[])["kind", "truncated"])
+        foreach (string key in (string[])["kind", "note", "truncated"])
         {
             if (row.TryGetValue(key, out object? value))
                 ordered.Set(key, value);

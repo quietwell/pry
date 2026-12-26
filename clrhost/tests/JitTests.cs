@@ -185,8 +185,18 @@ public sealed class JitTests(RunningPrograms programs)
             {
                 Assert.True(row.GetProperty("native_start").GetString() == body.Start, $"{row} instead of {body}, {map.Names[body.Start]}");
                 Assert.Equal((body.Size, body.Size - 1), (row.GetProperty("native_size").GetUInt32(), row.GetProperty("offset").GetUInt32()));
+                Assert.Equal(((string[])["jit", "r2r", "ngen"])[body.Kind], row.GetProperty("compilation").GetString());
             }
         }
+
+        // The native images of .NET Framework are in the map only when they are asked for; not everything in there has a name.
+        map = Read(helper.Call("jit_map", new { ngen = new[] { "mscorlib" } }));
+        Body[] native = map.Bodies.Values.Where(b => b.Kind != 0).Take(500).ToArray();
+        JsonElement[] found = helper.Call("method_at", new { addresses = native.Select(b => b.Start).ToArray() }).GetProperty("data").GetProperty("rows")
+            .EnumerateArray().Where(r => r.GetProperty("status").GetString() == "method").ToArray();
+        Assert.True(found.Length > 450, $"only {found.Length} of {native.Length}");
+        string expected = variant.StartsWith("net10", StringComparison.Ordinal) ? "r2r" : "ngen";
+        Assert.All(found, r => Assert.Equal(expected, r.GetProperty("compilation").GetString()));
     }
 
     [Variants]
