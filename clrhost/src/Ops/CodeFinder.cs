@@ -371,7 +371,7 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
         }
         else if (_reader.Failures == failures)
         {
-            session.MissName();                             // there is code of it, so it has metadata
+            session.MissName(module);                             // there is code of it, so it has metadata
         }
         if (_reader.Failures != failures)
             names = null;                                   // a part of them may be missing or another one

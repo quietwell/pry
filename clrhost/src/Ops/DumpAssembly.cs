@@ -32,7 +32,7 @@ internal sealed class DumpAssembly : IOp
         {
             ClrModule module = AssemblyModules.Find(s, s.Runtime(args), args);
             image = AssemblyImage.FromTarget(s, module);
-            row.Text("module", AssemblyModules.NameOf(module)).Address("base", module.ImageBase)
+            row.Text("module", AssemblyModules.NameOf(s, module)).Address("base", module.ImageBase)
                .Text("target_path", Path.IsPathFullyQualified(module.Name ?? "") ? module.Name : null);
         });
         if (image is null)

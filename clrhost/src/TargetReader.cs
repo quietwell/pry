@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Threading;
 using Microsoft.Diagnostics.Runtime;
 using Microsoft.Diagnostics.Runtime.DataReaders.Implementation;
@@ -53,6 +54,8 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     private readonly HashSet<ulong> _refused = new();         // pages that somebody needed
     private readonly HashSet<ulong> _metadata = new();        // pages that belong to the metadata of a module
     private readonly int[] _gaps = new int[Enum.GetValues<Gap>().Length];     // those that are not a refused page
+    private readonly HashSet<ulong> _nameless = new();        // the modules whose metadata does not say what it should, though no read was refused
+    private bool _isUntold;                                   // the same of a module that nobody named
     private List<ulong>? _onTrial;                            // the pages that Trial has added to _refused
     private ulong? _lastRefused;
     private readonly HashSet<uint> _ended = new();
@@ -127,6 +130,22 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     }
 
     /// <summary>
+    /// What it is that <see cref="Gap.Metadata"/> counts, in a few letters: the same in two calls, also of two helpers, when
+    /// the same is missing in both. Null when nothing is, or when nobody can say what.
+    /// </summary>
+    public string? Lost
+    {
+        get
+        {
+            ulong[] pages = [.. _refused.Where(_metadata.Contains).Order()];
+            if (_isUntold || _refused.Count >= MaxNoted || pages.Length + _nameless.Count == 0)
+                return null;
+            ulong[] all = [.. pages, 0, .. _nameless.Order()];
+            return Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes<ulong>(all)).AsSpan(0, 8));
+        }
+    }
+
+    /// <summary>
     /// How often something was missing in this call, the same thing twice counted twice. A step was complete
     /// only if this is the same before and after it: <see cref="Holes"/> stays, too, when a step runs into a
     /// hole that is known already.
@@ -139,6 +158,13 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     /// <summary>Whether an answer of this call may leave something out.</summary>
     public bool Incomplete => Stop != StopReason.None || Holes != 0;
 
+    /// <summary>
+    /// Whether something was missing that a look at another moment, or in another dump, may well give. What does not fit into
+    /// an answer, and what this program cannot read at all, says nothing about the rest.
+    /// </summary>
+    public bool HasHoles => Stop != StopReason.None || _refused.Count + _gaps[(int)Gap.Refused] + _gaps[(int)Gap.Metadata]
+        + _gaps[(int)Gap.Gc] + _gaps[(int)Gap.Inconsistent] != 0;
+
     /// <summary>What is being walked, in ascending order; in whole pages.</summary>
     protected Extent[] Walked { get; private set; } = [];
 
@@ -147,6 +173,8 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     {
         _refused.Clear();
         Array.Clear(_gaps);
+        _nameless.Clear();
+        _isUntold = false;
         Failures = 0;
         _lastRefused = null;
         _stop = StopReason.None;
@@ -215,6 +243,8 @@ internal abstract class TargetReader : IDataReader, IThreadReader
         ulong? lastRefused = _lastRefused;
         long failures = Failures;
         int[] gaps = (int[])_gaps.Clone();
+        ulong[] nameless = [.. _nameless];
+        bool isUntold = _isUntold;
         _onTrial = [];
         bool counts = true;
         try
@@ -231,6 +261,8 @@ internal abstract class TargetReader : IDataReader, IThreadReader
             {
                 _refused.ExceptWith(_onTrial);
                 gaps.CopyTo(_gaps, 0);
+                _nameless.IntersectWith(nameless);
+                _isUntold = isUntold;
                 Failures = failures;
                 _lastRefused = lastRefused;
             }
@@ -242,11 +274,18 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     /// Notes that something is missing that no refused read tells of. After a stop it is only counted as a
     /// failure: what is missing then was not read, which is no gap.
     /// </summary>
-    public void Miss(Gap gap = Gap.Inconsistent)
+    /// <param name="gap">Why it is missing.</param>
+    /// <param name="module">For <see cref="Gap.Metadata"/>: the module whose metadata it is; 0 when that is not known.</param>
+    public void Miss(Gap gap = Gap.Inconsistent, ulong module = 0)
     {
         Failures++;
-        if (Stop == StopReason.None)
-            _gaps[(int)gap]++;
+        if (Stop != StopReason.None)
+            return;
+        _gaps[(int)gap]++;
+        if (gap == Gap.Metadata && module != 0)
+            _nameless.Add(module);
+        else if (gap == Gap.Metadata)
+            _isUntold = true;
     }
 
     /// <summary>

@@ -69,7 +69,7 @@ internal sealed class Modules : IOp
         if (hasImage && (size == 0 || !PortableExecutable.IsImage(s.Reader, module.ImageBase)))
             s.Reader.MissUnlessExplained(failures);
         if (hasImage && module.MetadataAddress == 0 && isWhole)
-            s.MissName();                           // each assembly has metadata
+            s.MissName(module);                           // each assembly has metadata
         if (!isWhole && module.Layout == ModuleLayout.Unknown && IsCore(module))
             size = 0;
         string? assembly = module.AssemblyName;
@@ -79,7 +79,7 @@ internal sealed class Modules : IOp
         string? domain = isWhole || IsCore(module) ? module.AppDomain.Name : null;
 
         Row row = new Row()
-            .Text("name", module.Name is string name ? RuntimeNames.Leaf(name) : null)
+            .Text("name", s.NameOf(module))
             .Text("assembly", assembly);
         // Tools that merge or hide assemblies leave modules that are all called the same.
         if (!own.IsTold)

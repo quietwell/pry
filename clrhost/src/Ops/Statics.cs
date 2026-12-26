@@ -29,7 +29,7 @@ internal sealed class Statics : IOp
             }
             catch (ObjectsRefusal e)
             {
-                refusal = e.ToAnswer();
+                refusal = look.Refuse(e, isByName: true);
             }
             (token, calm) = (look.Token, look.Heap.CanWalkHeap);
         });
@@ -77,7 +77,7 @@ internal sealed class Statics : IOp
             {
                 Row row = ObjectsValues.Name(new Row(), field);
                 if (types.Count > 1)
-                    row.Text("module", RuntimeNames.Leaf(type.Module.Name ?? "")).Text("module_base", ObjectsTypes.BaseOf(type.Module));
+                    row.Text("module", look.Session.NameOf(type.Module)).Text("module_base", ObjectsTypes.BaseOf(type.Module));
                 more(row);
                 rows.Add(values.Expand(value).Into(row));
             }

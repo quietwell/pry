@@ -64,7 +64,9 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     private readonly Dictionary<ClrRuntime, ClrNativeHeapInfo[]?> _heaps = new();
     private readonly HashSet<ClrRuntime> _listed = new();               // those whose list of modules was read whole
     private readonly Dictionary<ClrRuntime, ModulePlaces> _places = new();
+    private readonly HashSet<ClrRuntime> _cut = new();                  // those whose list of threads was not read whole
     private readonly Dictionary<ulong, (string? Whole, string? Name)> _signatures = new();
+    private readonly List<TypeNames> _typeNames = [];           // of the runtimes that are loaded
     private TargetReader? _reader;
     private DataTarget? _target;
     private DataTarget? _dump;
@@ -91,12 +93,19 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     /// <summary>The holes by reason, see <see cref="Gap"/>.</summary>
     public IReadOnlyDictionary<string, int> Gaps => _reader?.Gaps ?? new Dictionary<string, int>();
 
+    /// <summary>What of the metadata is missing, see <see cref="TargetReader.Lost"/>.</summary>
+    public string? Lost => _reader?.Lost;
+
     /// <summary>The tables of ReadyToRun images that were read in this call, by the place of the image; null for one without.</summary>
     public Dictionary<ulong, Ops.ImageLook> Images { get; } = new();
+
+    /// <summary>How many calls there were, this one included.</summary>
+    public long Calls { get; private set; }
 
     /// <summary>Starts a new call.</summary>
     public void Begin(CancellationToken cancelled)
     {
+        Calls++;
         _cancelled = cancelled;
         _names.Clear();
         _nameless.Clear();
@@ -104,10 +113,12 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         _signatures.Clear();
         _listed.Clear();
         _places.Clear();
+        _cut.Clear();
         Images.Clear();
+        _typeNames.ForEach(n => n.Begin());
         _reader?.Begin(cancelled);
         if (_lacksMetadata)
-            _reader?.Miss(Gap.Metadata);
+            _reader?.Miss(Gap.Metadata, ulong.MaxValue);        // it stays so, whichever module that is
     }
 
     // ---------------------------------------------------------------- opening ----
@@ -344,7 +355,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         if (entry.Runtime is null)
         {
             ClrRuntime runtime = entry.Info!.CreateRuntime(entry.Dac!.Path, ignoreMismatch: false);
-            TypeNames.Install(runtime, Reader);
+            _typeNames.Add(TypeNames.Install(runtime, Reader));
             entry.Runtime = runtime;
         }
         return entry.Runtime;
@@ -438,6 +449,16 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     }
 
     /// <summary>
+    /// Notes a hole when a module may be missing in the list, or what it is called. This is for an answer that depends on it,
+    /// like that something is in none of them.
+    /// </summary>
+    public void CheckModules(ClrRuntime runtime)
+    {
+        if (!PlacesOf(runtime).IsWhole && !Reader.Incomplete)
+            Reader.Miss(Gap.Refused);
+    }
+
+    /// <summary>
     /// Whether the name of a module and its place could be read, or that it has none. Somebody can have asked for them before, so
     /// that no read is refused now. The assembly is told after the place, and the layout with the size; .NET Framework
     /// tells no layout.
@@ -459,11 +480,21 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         return null;
     }
 
+    /// <summary>The threads that a runtime knows. For whoever needs all of them: see <see cref="HasAllThreads"/>.</summary>
     public IReadOnlyList<ClrThread> ThreadsOf(ClrRuntime runtime)
     {
+        long failures = Reader.Failures;
         CheckCount(runtime.Threads.Length, TargetReader.Limits.MaxThreads);
+        if (Reader.Failures != failures || IsStopped)
+            _cut.Add(runtime);
         return runtime.Threads;
     }
+
+    /// <summary>
+    /// Whether nothing was missing when the list of threads was read. ClrMD does that once in a call and stays with what it
+    /// got, so whoever asks for the list again sees no refused read.
+    /// </summary>
+    public bool HasAllThreads(ClrRuntime runtime) => ThreadsOf(runtime).Count != 0 && !_cut.Contains(runtime);
 
     /// <summary>
     /// Notes a hole when a list has nothing in it, or as much as ClrMD hands out at most. It is for the things
@@ -486,6 +517,8 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     {
         if (_names.TryGetValue(type, out string? name))
             return name;
+        if (IsStopped)
+            return null;            // and that is nothing to remember: it says nothing about the type
         bool mayBeUnloaded = MayBeUnloaded(type.Module);
         if (mayBeUnloaded)
         {
@@ -499,7 +532,9 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         }
         long failures = Reader.Failures;
         name = type.Name;
-        if (Reader.Failures != failures || IsStopped)
+        if (IsStopped)
+            return null;
+        if (Reader.Failures != failures)
             name = null;        // or ClrMD has made up another one
         else if (name is null && (type.MetadataToken & 0xFFFFFF) == 0)
             _nameless[type] = "dynamic";
@@ -519,7 +554,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         if (isUnloaded == true)
             _nameless[type] = "unloaded";
         else if (isUnloaded == false)
-            MissName();             // otherwise nobody knows, which is counted already
+            MissName(type.Module);  // otherwise nobody knows, which is counted already
     }
 
     /// <summary>
@@ -527,7 +562,8 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     /// destroy that, or the headers that lead to it, so that nobody can dump it. The thing itself was found, so
     /// nothing else is missing.
     /// </summary>
-    public void MissName() => Reader.Miss(Gap.Metadata);
+    /// <param name="module">Where the name should be; without it nobody can say later whether the same is missing again.</param>
+    public void MissName(ClrModule? module = null) => Reader.Miss(Gap.Metadata, module?.Address ?? 0);
 
     /// <summary>
     /// The name of a method without its type; null when the target does not give it. ClrMethod.Name reads the
@@ -640,21 +676,25 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     {
         if (_signatures.TryGetValue(method.MethodDesc, out (string? Whole, string? Name) known))
             return known;
+        if (IsStopped)
+            return default;
         long failures = Reader.Failures;
         if (NameOf(method.Type) is string type && TypeNames.IsCut(type))
             return _signatures[method.MethodDesc] = NameInMetadata(method) is string name ? ($"{type}.{name}(...)", $"{type}.{name}") : (null, null);
         string? text = method.Signature;
         int end = text?.IndexOf('(', StringComparison.Ordinal) ?? -1;
-        if (end > 0 && Reader.Failures == failures && !IsStopped)
+        if (IsStopped)
+            return default;
+        if (end > 0 && Reader.Failures == failures)
         {
             known = (text, text![..end]);
         }
         else
         {
             if (Reader.Failures == failures)
-                MissName();
+                MissName(method.Type.Module);
             // Type arguments are read separately, like parameters, and may be missing or wrong as well.
-            if (end > 0 && !IsStopped && !text.AsSpan(0, end).ContainsAny('[', '<', '`'))
+            if (end > 0 && !text.AsSpan(0, end).ContainsAny('[', '<', '`'))
                 known = (null, text![..end]);
         }
         return _signatures[method.MethodDesc] = known;
@@ -666,7 +706,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         long failures = Reader.Failures;
         string? name = Ops.ObjectsMetadata.Read(this, method.Type.Module)?.MethodName(method.MetadataToken);
         if (name is null && Reader.Failures == failures)
-            MissName();
+            MissName(method.Type.Module);
         return name;
     }
 

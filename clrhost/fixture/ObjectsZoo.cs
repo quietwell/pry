@@ -685,6 +685,9 @@ namespace Pry.Zoo
         public static Dictionary<string, int> Unused = new Dictionary<string, int>();
         public static Dictionary<string, int> Loose = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { { "Key", 1 } };
         public static Dictionary<string, int> Colliding = new Dictionary<string, int>(new Backwards()) { { "one", 1 }, { "two", 2 }, { "three", 3 } };
+        public static Dictionary<object, int> Mixed = new Dictionary<object, int> { { 5, 2 }, { "text", 1 }, { Rights.Write, 3 }, { new int[1], 4 } };
+        public static Dictionary<IComparable, int> Compared = new Dictionary<IComparable, int> { { "text", 1 }, { 5, 2 } };
+        public static Dictionary<object, int> NoTexts = new Dictionary<object, int> { { 5, 2 }, { Rights.Write, 3 } };
         public static Dictionary<int, string> Removed = Remove();
         public static Dictionary<string, int> Many = Enumerable.Range(0, 3000).ToDictionary(i => "key " + i.ToString(CultureInfo.InvariantCulture));
         public static IDictionary<string, int> Face = Ages;
@@ -848,6 +851,120 @@ namespace Pry.Zoo
         }
     }
 
+    /// <summary>
+    /// Objects of one type whose values are of different kinds: whether a time has a zone, what an object is, how long an
+    /// array is. One of nine is the odd one, and in each class it is another one.
+    /// </summary>
+    public class Visit
+    {
+        public int Number;
+        public DateTime When;
+        public DateTime? Maybe;
+        public DateTime Plain;                      // without a zone in all of them
+        public object Any;
+        public IComparable Face;
+        public Enum Flag;
+        public ValueType Small;
+        public int[] Items;
+        public string Text;
+        public Visit Next;
+        public Counted Holds;
+
+        public static Visit[] All;
+
+        /// <summary>No initializer: .NET Framework runs those before the first line of the method that uses the type.</summary>
+        public static void Fill()
+        {
+            All = Make<OddFirst>(0).Concat(Make<OddMiddle>(4)).Concat(Make<OddLast>(8)).ToArray();
+        }
+
+        private static IEnumerable<Visit> Make<T>(int odd) where T : Visit, new()
+        {
+            for (int i = 0; i < 9; i++)
+            {
+                T made = new T();
+                bool isOdd = i == odd;
+                made.Number = i;
+                made.When = new DateTime(2026, 3, 4, 0, 0, 0, isOdd ? DateTimeKind.Unspecified : DateTimeKind.Utc);
+                made.Maybe = isOdd ? (DateTime?)null : made.When;
+                made.Plain = new DateTime(2026, 3, 4);
+                made.Any = isOdd ? (object)new int[1] : made.When;
+                made.Face = isOdd ? (IComparable)5 : "five";
+                made.Flag = isOdd ? (Enum)Tiny.Most : Rights.Write;
+                made.Small = isOdd ? (ValueType)2.5 : 7;
+                made.Items = isOdd ? new int[] { 1 } : new int[] { 1, 2, 3 };
+                made.Text = isOdd ? null : "text";
+                made.Next = isOdd ? null : made;
+                made.Holds = Program.Counted[isOdd ? 0 : 1];
+                yield return made;
+            }
+        }
+    }
+
+    public class OddFirst : Visit { }
+
+    public class OddMiddle : Visit { }
+
+    public class OddLast : Visit { }
+
+    /// <summary>Fields of which three threads have a value each.</summary>
+    public static class Own
+    {
+        [ThreadStatic]
+        public static int Number;
+        [ThreadStatic]
+        public static string Text;
+        [ThreadStatic]
+        public static Pair Pair;
+        [ThreadStatic]
+        public static long Long;
+        [ThreadStatic]
+        public static object Thing;
+        [ThreadStatic]
+        public static DateTime When;
+
+        /// <summary>Two threads that keep theirs for as long as the program runs.</summary>
+        public static void Start()
+        {
+            Fill(1);
+            OwnOfMain.Pair = Kinds.MakePair(1);
+            OwnOfMain.Text = "of the main thread";
+            for (int i = 2; i <= 3; i++)
+            {
+                int number = i;
+                ManualResetEvent filled = new ManualResetEvent(false);
+                Thread thread = new Thread(() =>
+                {
+                    Fill(number);
+                    filled.Set();
+                    Thread.Sleep(Timeout.Infinite);
+                });
+                thread.IsBackground = true;
+                thread.Start();
+                filled.WaitOne();
+            }
+        }
+
+        private static void Fill(int number)
+        {
+            Number = number;
+            Text = "of thread " + number.ToString(CultureInfo.InvariantCulture);
+            Pair = Kinds.MakePair(number);
+            Long = number * 5000000000L;
+            Thing = number;
+            When = new DateTime(2026, 1, number, 0, 0, 0, DateTimeKind.Utc);
+        }
+    }
+
+    /// <summary>The same assembly and another type, which only one of these threads uses.</summary>
+    public static class OwnOfMain
+    {
+        [ThreadStatic]
+        public static Pair Pair;
+        [ThreadStatic]
+        public static string Text;
+    }
+
     /// <summary>Counts for find_objects: how many there are is known exactly.</summary>
     public class Counted
     {
@@ -982,7 +1099,9 @@ namespace Pry.Zoo
             Domains.Value = "of the first domain";
             Domains.Number = 1;
             Vague.Fill();
+            Own.Start();
             GC.KeepAlive(Sample.All);
+            Visit.Fill();
             GC.KeepAlive(Liars.Honest);
             Fail(Throws.Touch);
             Fail(Throws<int>.Touch);

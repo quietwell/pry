@@ -35,7 +35,7 @@ internal sealed class ObjectInfo : IOp
             }
             catch (ObjectsRefusal e)
             {
-                refusal = e.ToAnswer();
+                refusal = look.Refuse(e);
             }
             (token, calm) = (look.Token, look.Heap.CanWalkHeap);
         });
@@ -51,11 +51,11 @@ internal sealed class ObjectInfo : IOp
         string key = ObjectsNames.Key(name);
         for (ClrType? level = type; level is not null; level = level.BaseType)
         {
-            if (ObjectsNames.IsMeant(key, look.NameOf(level)) && (place.Length == 0 || (level.Module is ClrModule module && ObjectsTypes.IsNamed(module, place))))
+            if (ObjectsNames.IsMeant(key, look.NameOf(level)) && (place.Length == 0 || (level.Module is ClrModule module && look.Types.IsNamed(module, place))))
                 return;
         }
         if (unknown.Length != 0)
-            throw ObjectsWalk.NoPlace(unknown);
+            throw look.Types.NoPlace(unknown);
         throw new ObjectsRefusal("invalid_address", $"the object at {Text.Hex(address)} is a {Text.Quote(look.NameOf(type))}, not a {Text.Quote(wanted)}",
             "the garbage collector moves objects, so another one may be there by now. Find the object again with find_objects or read_path");
     }

@@ -112,8 +112,12 @@ internal sealed class ObjectsValues(ObjectsLook look)
             case ShapeKind.Primitive:
                 Span<byte> bytes = stackalloc byte[8];
                 bytes = bytes[..SizeOf(shape.Element, look.PointerSize)];
-                return bytes.IsEmpty ? Fail(shape.Name, "values of this type are not read", Gap.Unsupported)
-                    : _seen.Read(address, bytes, isNumber: true) ? Primitive(shape, bytes) : Fail(shape.Name, "its memory could not be read");
+                if (bytes.IsEmpty)
+                    return Fail(shape.Name, "values of this type are not read", Gap.Unsupported);
+                if (!_seen.Read(address, bytes, isNumber: true))
+                    return Fail(shape.Name, "its memory could not be read");
+                _seen.AddWhole(address, bytes.Length);
+                return Primitive(shape, bytes);
             case ShapeKind.Pointer:
                 return _seen.ReadPointer(address, out ulong pointer)
                     ? new Found { Kind = "pointer", Type = shape.Name, Value = Text.Hex(pointer) } : Fail(shape.Name, "its memory could not be read");
@@ -122,7 +126,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
             case ShapeKind.Struct:
                 return ReadStruct(address, shape);
             default:
-                return Fail(shape.Name, shape.Problem, shape.Reason);
+                return Fail(shape.Name, shape.Problem, shape.Reason, shape.Module);
         }
     }
 
@@ -289,11 +293,11 @@ internal sealed class ObjectsValues(ObjectsLook look)
         return ok && length >= 0;
     }
 
-    private Found Fail(string? type, string why, Gap? gap = null)
+    private Found Fail(string? type, string why, Gap? gap = null, ulong module = 0)
     {
         // Whatever the reason, a part of the answer is missing. A refused read is counted already.
         if (gap is Gap reason)
-            look.Reader.Miss(reason);
+            look.Reader.Miss(reason, module);
         else
             look.Reader.MissUnlessExplained(_failures);
         return Missing(type, why);
@@ -328,6 +332,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
         byte[] bytes = new byte[size];
         if (!_seen.Read(address, bytes, isNumber: true))
             return Fail(shape.Name, "its memory could not be read");
+        _seen.AddWhole(address, size);
         try
         {
             return new Found { Kind = kind, Type = shape.Name, Value = write(bytes) };
@@ -360,6 +365,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
         byte[] bytes = new byte[8];
         if (date is null || offset is null || offset.IsMissing || !_seen.Read(address + (uint)date.Offset, bytes, isNumber: true))
             return Fail(shape.Name, "its memory could not be read");
+        NoteWhole(address, shape);
         try
         {
             var utc = new DateTimeOffset((long)(BitConverter.ToUInt64(bytes) & 0x3FFF_FFFF_FFFF_FFFF), TimeSpan.Zero);
@@ -385,9 +391,17 @@ internal sealed class ObjectsValues(ObjectsLook look)
             return new Found { Kind = Found.Null, Type = shape.Name };
         if (Field(address, shape, "value") is not Found found)
             return Fail(shape.Name, "the value could not be read");
+        NoteWhole(address, shape);
         found.Type = shape.Name;
         found.MayBeNull = true;
         return found;
+    }
+
+    /// <summary>Notes a struct all of whose parts will be in the answer, or in a part of it that stands for all.</summary>
+    private void NoteWhole(ulong address, Shape shape)
+    {
+        if (shape.Type is { IsValueType: true } type)
+            _seen.AddWhole(address, type.StaticSize - 2 * (int)look.PointerSize);
     }
 
     private Found ReadEnum(ulong address, Shape shape)
@@ -530,6 +544,8 @@ internal sealed class ObjectsValues(ObjectsLook look)
                 found.Note ??= "it is nested too deeply to be shown here: read_path goes on";
                 return found;
             }
+            if (found.Kind == Found.Struct)
+                NoteWhole(found.Data, found.Shape!);
             var parts = new List<Row>();
             int left = 0;
             foreach ((ClrInstanceField field, Func<Found> read) in FieldsOf(found))
@@ -581,20 +597,29 @@ internal sealed class ObjectsValues(ObjectsLook look)
         }
     }
 
-    /// <summary>The first simple fields of an object: <c>Id=5, Name="widget-5"</c>.</summary>
+    /// <summary>
+    /// The first simple fields of an object: <c>Id=5, Name="widget-5"</c>. One that does not fit is left out whole: a part
+    /// of a number looks like another number.
+    /// </summary>
     public string Words(Found found, int depth = 0)
     {
+        int most = MaxPreview >> depth;
+        if (found.Kind == Found.Struct)
+            NoteWhole(found.Data, found.Shape!);
         var text = new StringBuilder();
         foreach ((ClrInstanceField field, Func<Found> read) in FieldsOf(found).Take(16))
         {
-            if (text.Length > MaxPreview)
-                break;
+            string next = $"{Text.Cut(PropertyOf(field.Name) ?? field.Name ?? "?")}={Preview(read(), depth)}";
             if (text.Length != 0)
-                text.Append(", ");
-            text.Append(Text.Cut(PropertyOf(field.Name) ?? field.Name ?? "?")).Append('=').Append(Preview(read(), depth));
+                next = ", " + next;
+            if (text.Length + next.Length > most)
+            {
+                // so long are only names that the target has made up
+                text.Append(text.Length != 0 ? ", " : next[..most]).Append('…');
+                break;
+            }
+            text.Append(next);
         }
-        if (text.Length > MaxPreview)
-            text.Remove(MaxPreview, text.Length - MaxPreview).Append('…');
         return depth == 0 ? text.ToString() : $"{{{text}}}";
     }
 

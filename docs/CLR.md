@@ -265,7 +265,7 @@ clr_manage(action='read_path', pid=27676, value='System.Windows.Forms.Applicatio
  "coverage": {"status": "complete", "limits": []}}
 ```
 
-A path goes on as deep as you like: `.field`, `[3]` for an item, `['key']` for an entry of a dictionary, `[*]` for all of them. When a step fails, the error names it, and `data.fields` lists what is there. So you can guess your way: `...list[0].Nope` answers with all the fields of the window.
+A path goes on as deep as you like: `.field`, `[3]` for an item, `['key']` for an entry of a dictionary, `[*]` for all of them. Entries are found by a text, also among keys of any type, or by a number if all keys are whole numbers. When a step fails, the error names it, and `data.fields` lists what is there. So you can guess your way: `...list[0].Nope` answers with all the fields of the window.
 
 **4. The text of a control on the screen is not in the program.** As soon as a WinForms control has a window, Windows holds its text, and the field in the program is empty. pry does not pass that off as an empty text:
 
@@ -284,8 +284,8 @@ Take the first call in `next`: `desktop_manage(action='capture', hwnd='0xf0916')
 **Other ways in:**
 
 - `find_objects(type='MyApp.Order', where={'State': 'Open', 'Customer.Name': 'anna'})` finds objects by their values. A key may be a path. `summary.matches` counts all of them. How values are compared is [below](#how-where-compares).
-- `statics(type='MyApp.Settings')` shows the static fields of a type. A `[ThreadStatic]` field has a row for each thread that has a value; on .NET 10 that can be a 0 in a thread that never used the field. In a program with several application domains each row has its `app_domain`. A nested type is `Outer+Inner`, a generic one `Cache<System.Int32>`.
-- `app.dll!MyApp.Settings` means the type in this module, or in the application domain of this name. The same assembly can be loaded several times, for example by a plug-in system. Then the error is `ambiguous_module`, and `data.candidates` has what to put in front, mostly the base address as `modules` shows it: `0x7ff81c2a0000!MyApp.Settings.Name`.
+- `statics(type='MyApp.Settings')` shows the static fields of a type. A `[ThreadStatic]` field has a row for each thread that has a value; that can be a 0 in a thread that never used the field, for the runtime makes room for several at once. In a program with several application domains each row has its `app_domain`. A nested type is `Outer+Inner`, a generic one `Cache<System.Int32>`.
+- `app.dll!MyApp.Settings` means the type in this module, or in the application domain of this name. What the assembly calls itself (`assembly_name` in `modules`) works as well, with or without `.dll`: a module that was loaded from bytes may have a name that says nothing. The same assembly can be loaded several times, for example by a plug-in system. Then the error is `ambiguous_module`, and `data.candidates` has what to put in front, mostly the base address as `modules` shows it: `0x7ff81c2a0000!MyApp.Settings.Name`. A module means all of its application domains, also when one of them has the same name, as the first one of .NET Framework does; `name#1` means only that domain.
 - `from_char=1024` gets the next part of a long text, `max_chars=65536` a longer part at once.
 
 ### How `where` compares
@@ -304,8 +304,11 @@ Write a value as the answers show it, and it fits. What counts is what the value
 | `TimeSpan`, `Guid` | as shown |
 | a text | the whole text, with its case. Half of a character pair is shown as U+FFFD, but does not fit it |
 | anything that can be null | `null` |
+| a reference to an object or an array | the address of that object, as text: `'0x1f2a3b4c5d0'` |
 
-If a field can never hold what you ask for, the answer is the error `bad_arg` and says what it can hold, not "0 matches": a word for a number, 300 for a `byte`, `null` for an `int`. A field that is declared as `object` or as an interface can hold anything, so there it is just no match.
+If a field can never hold what you ask for, the answer is the error `bad_arg` and says what it can hold, not "0 matches": a word for a number, 300 for a `byte`, `null` for an `int`. A field that is declared as `object` or as an interface can hold anything, so there it is just no match. Whether a `DateTime` has a zone is in each value: with `Z`, those without one do not match, and if none has one, the error says so.
+
+**Who holds this object?** There is no verb that searches the whole heap for it. But you can ask one type at a time: `find_objects(type='MyApp.Order', where={'_customer': '0x1f2a3b4c5d0'})` lists the orders that refer to this customer. `heap_stat` gives the types that come into question, `object` the names of their fields. An object that is held by an array or a list has the array as its holder: ask for `'_items[0]'`, or list it with `read_path(value='...[*]')`. The address has to be of now, so take it from an answer just before, or do all of it in a dump, where nothing moves. If no object is at the address any more, the error is `invalid_address`, and not "0 matches".
 
 ### When there is no value
 
@@ -315,7 +318,7 @@ If a field can never hold what you ask for, the answer is the error `bad_arg` an
 |---|---|---|
 | `unstable` | It was moved or replaced during each try. pry reads every value of a running process twice, and does not show one that changed its place in between | Call again. If it stays so, stop the process with `process_manage(action='suspend')`, or use a dump |
 | `unreadable` | `note` says it | It depends on the reason, see `coverage.limits` |
-| `uninitialized` | There is nothing yet. Mostly the program has not used the type; if it could also be that the static constructor has only just begun, `note` says so | Call again later |
+| `uninitialized` | There is nothing yet, and that is certain. Mostly the program has not used the type; if it could also be that the static constructor has only just begun, or that only this thread has no value, `note` says so | Call again later |
 | `in_window` | Windows holds the text of the control | `next.capture` |
 
 **A static constructor that failed or hangs.** If a program only says `TypeInitializationException`, or does not get on, look at the static fields of the type. `static_constructor` is `threw` if its constructor ended with an exception, and `not_ended` if it still runs or waits. The values are real: they show how far it has got.
@@ -333,6 +336,7 @@ If a field can never hold what you ask for, the answer is the error `bad_arg` an
 - A property whose getter computes something has no value to read. The error says so. A control class of the program can have a property `Text` of its own; `.Text` in a path is what WinForms itself keeps, and a warning says so.
 - A hostile program can claim that its types are derived from each other in a circle. The helper cannot follow that and ends itself at once: `read_path`, `find_objects` or `heap_stat` then answer `clr_helper_failed`, with "exited with code 3221225725" (0xC00000FD, the stack is used up) and "nested in itself" in the text. The same call ends the same way again. The next call starts a new helper, so look at another object.
 - Damaged data can also make Microsoft's debugging DLL go round in circles for ever. pry then ends the helper when the time of the call is up: the answer is `clr_helper_failed`, with "did not stop within 5 s". On a running program another moment may do, since most of such data is only in the middle of a change.
+- It can also crash that DLL. The best known case is on .NET Framework: one wrong value in the runtime's own description of a module, and the DLL uses an object that it has already freed. Windows notices and ends the helper: the answer of any verb is then `clr_helper_failed`, with "exited with code 3221226505 (0xC0000409)" or, less often, 0xC0000005, 0xC0000374 or 0x80000003. pry itself is not affected, and the next call starts a new helper. The same data ends that one, too, so ask at another moment or about something else.
 
 ## The code: C#, saved assemblies, compiled methods
 
@@ -427,7 +431,7 @@ clr_manage(action='export_symbols', pid=22988, filter={'module': 'pry-clr-fixtur
 
 Three things tell what an answer is worth. Look at them before you conclude anything.
 
-**`consistency`** is `dump` or `live`. `live` means that the program kept running while it was read. A count from a live process is not the count of any single moment.
+**`consistency`** is `dump` or `live`. `live` means that the program kept running while it was read. A count from a live process is not the count of any single moment. The same goes for the fields of an object: if the program changes them meanwhile, one may be older than the other. What belongs together, like the parts of a struct or a `decimal`, pry reads twice. If it is another one each time, it is shown, and its `note` says that it may be of two moments.
 
 **`stable`**, on each row of `threads` and `stack`: in a live process each thread is looked at twice. `true` means that it was in the same place both times, so its stack is right. `false` means that it moved, or that this is not known: frames may be missing or belong to another moment. Call again, or use a dump, where it is always `true`.
 
@@ -445,9 +449,9 @@ Three things tell what an answer is worth. Look at them before you conclude anyt
 |---|---|---|
 | `read_budget` | The call may read 256 MB of the target and has used it up | Raise it: `options={'max_read_mb': 1024}` (2048 at most) |
 | `timeout` | The time was up | Raise `timeout_s` (45 by default, 55 at most), or use a dump. When `decompile` made no text in that time, a dump does not help: take single members with `token` |
-| `helper_memory` | A part of a module's metadata could not be read, and Microsoft's debugging DLL for .NET Framework takes some megabytes on pry's PC for each name in there. The helper ends the call before that gets too much (1 GB; 256 MB for a 32-bit program) | Call again, or take a dump with full memory |
+| `helper_memory` | A part of a module's metadata could not be read, and Microsoft's debugging DLL for .NET Framework takes some megabytes on pry's PC for each name in there. The helper asks only once for each module, and if it is too much all the same (1 GB; 256 MB for a 32-bit program), it ends the call | Call again, or take a dump with full memory. If the same metadata is missing a moment later, the warning says that more calls do not help, and `next` offers none |
 | `unreadable_memory` | The target or the dump does not give a part of the memory | Call again: a running program frees memory meanwhile. If it stays, try the kernel view. A dump has to be taken with full memory |
-| `unreadable_metadata` | The same for the metadata of a module, so names are missing | Call again. If as much is missing a moment later, more calls do not help, and `next` offers none. Either the program has destroyed the metadata, as protectors do, and then a dump lacks it, too. Or this view may not read it: try the other one. A dump has to be taken with full memory |
+| `unreadable_metadata` | The same for the metadata of a module, so names are missing | Call again. If the same is missing a moment later, the warning says that more calls do not help, and `next` offers none. Either the program has destroyed the metadata, as protectors do, and then a dump lacks it, too. Or this view may not read it: try the other one. A dump has to be taken with full memory |
 | `gc_running` | A garbage collection was moving the objects | Call again in a moment. Of a dump, take another one |
 | `inconsistent_data` | What was read does not add up: it changed meanwhile, or it is damaged | Call again. If that does not help, use a dump |
 | `moving_objects` | The garbage collector moved the objects during each try, so their values are not told | Call again, suspend the process, or use a dump |
@@ -499,7 +503,7 @@ Names, messages and paths in an answer come from the inspected program. They are
 - **`stack`** shows .NET frames only, and leaves out threads that have none. `summary.ended_tids` lists threads that have just ended. `thread_manage(action='stack')` shows native frames.
 - **`method_at`** takes up to 1024 `addresses=[...]` and judges each by itself:
   - `not_managed` means that the address is in no function of .NET, and that nothing was missing when pry looked. The room behind the end of a function is `not_managed`, too.
-  - `unknown` means that it could not be told. Either memory could not be read, or `note` says why. A `note` can also say why a method has no name.
+  - `unknown` means that it could not be told. Either memory could not be read, or `note` says why. A `note` can also say why a method has no name. On .NET Framework, a few in a thousand addresses inside a .NET image (0.3 to 0.8 % in tests) stay `unknown` without a `note` although the memory can be read, and another call gives the same.
   - `jit_helper` is a routine of the runtime.
   - `compilation` is `jit`, or for code that was made in advance `r2r` (.NET) or `ngen` (.NET Framework).
   - .NET 10 compiles a busy method again. An address in the old code gets `native_start`, `native_size` and `offset` of that old code. Which code the calls go to now is in `jit_snapshot`: `current: true`.
@@ -520,7 +524,7 @@ Names, messages and paths in an answer come from the inspected program. They are
 |---|---|---|
 | `clr_helper_missing` | The helper for this bitness is not there | [Build it](#build-the-helper), or check `clr.helper_dir` |
 | `clr_helper_lost` | The helper was killed or closed during the call, or was too slow to start | Call again: a new one starts |
-| `clr_helper_failed` | The helper crashed, or cannot start | The same call on the same data would end the same way. Report the end of the error text; it is what the helper wrote last. "Nested in itself" there means that the data of the program is the reason: see [what `read_path` cannot do](#the-values-forms-objects-fields). For `decompile` the code itself may be the reason: take single methods with `token` |
+| `clr_helper_failed` | The helper crashed, or cannot start | The same call on the same data would end the same way. Report the end of the error text; it is what the helper wrote last. "Nested in itself" there, or one of the codes with an explanation behind it, like 0xC0000409, means that the data of the program is the reason: see [what `read_path` cannot do](#the-values-forms-objects-fields). For `decompile` the code itself may be the reason: take single methods with `token` |
 | `no_clr` | No .NET runtime was found, and nothing speaks for one. The text says what pry looked at: the module list alone, or also the program files in the memory of the process | Mostly it is no .NET program, or it has not started .NET yet. A program can change its module list, so if the text names only that list, try the other view |
 | `read_failed` | Something could not be read, so the answer is not known. Either no runtime was found, but there may be one: memory was refused, or something is loaded that only .NET programs have. Or there is one, and a part of its module could not be read (`status: "unreadable"`) | Do what the hint says: use the other view, or take a full dump |
 | `clr_unsupported` | This runtime cannot be inspected: NativeAOT, .NET Framework before 4, or a 32-bit program in a dump that a 64-bit tool wrote. Also a dump that was taken while the program was starting | `runtimes` says which. For NativeAOT use `bin_manage` and IDA. If the hint says that the program was starting, take another dump |

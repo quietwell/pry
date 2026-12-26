@@ -55,6 +55,8 @@ internal sealed class ObjectsMetadata
     private readonly Session _session;
     private readonly GCHandle _pin;
     private Dictionary<string, List<int>>? _tokens;
+    private long _doubted;              // the call in which something in it made no sense; 0 for none
+    private long _settled;              // until this call nobody has to read it once more: it was still the same in the target
 
     private unsafe ObjectsMetadata(Session session, byte[] bytes)
     {
@@ -66,14 +68,9 @@ internal sealed class ObjectsMetadata
 
     ~ObjectsMetadata() => _pin.Free();
 
-    /// <summary>For those who do not need to know where it ends.</summary>
-    public static ObjectsMetadata? Read(Session session, ClrModule module) => Read(session, module, out _);
-
     /// <summary>Null when the module has none, as one made at run time, or when it cannot be read.</summary>
-    /// <param name="missing">The first address of it that cannot be read; 0 when that is not the reason.</param>
-    public static ObjectsMetadata? Read(Session session, ClrModule module, out ulong missing)
+    public static ObjectsMetadata? Read(Session session, ClrModule module)
     {
-        missing = 0;
         ulong address = module.MetadataAddress, size = module.MetadataLength;
         if (module.IsDynamic || address == 0 || size == 0)
             return null;
@@ -88,21 +85,25 @@ internal sealed class ObjectsMetadata
             return null;
         }
         Dictionary<ulong, ObjectsMetadata> kept = s_kept.GetOrCreateValue(session);
-        if (kept.TryGetValue(address, out ObjectsMetadata? known))
+        if (kept.TryGetValue(address, out ObjectsMetadata? known) && !known.IsStillThere(address, size))
         {
-            if (known.IsStillThere(address, size))
-                return known;
             kept.Remove(address);
+            known = null;
         }
+        // If something in it makes no sense, it may have been read at a bad moment: what is there now is the truth.
+        if (known is not null && (known._doubted == 0 || known._doubted == session.Calls || session.Calls < known._settled))
+            return known;
         byte[] bytes = new byte[size];
-        if (session.Reader.Read(address, bytes) is int got && got != bytes.Length)
+        if (session.Reader.Read(address, bytes) != bytes.Length)
         {
             if (!session.IsStopped)
-            {
                 session.Reader.MissMetadata();
-                missing = address + (uint)got;
-            }
             return null;
+        }
+        if (known is not null && bytes.AsSpan().SequenceEqual(known._bytes))
+        {
+            known._settled = session.Calls + 4;     // for the next question; a program can also unpack its metadata later
+            return known;
         }
         try
         {
@@ -272,6 +273,12 @@ internal sealed class ObjectsMetadata
     /// <summary>For questions that only one place has. Null, and a failure is noted, when the metadata is damaged.</summary>
     public T? Ask<T>(Func<MetadataReader, T?> question) where T : class => Try(() => question(_reader));
 
+    /// <summary>
+    /// Notes that something in here makes no sense, or cannot be used, so that the next call reads it again. Without that one
+    /// bad moment would last as long as the session: only the header is compared in each call.
+    /// </summary>
+    public void Doubt() => _doubted = _session.Calls;
+
     // -------------------------------------------------------------- inside ----
 
     /// <summary>An array has no row among the types. That is no damage: there is nothing to say about it.</summary>
@@ -287,6 +294,7 @@ internal sealed class ObjectsMetadata
                                     or OverflowException or IndexOutOfRangeException or InvalidOperationException)
         {
             Log.Write($"damaged metadata: {e.Message}");
+            Doubt();
             _session.Reader.Miss();
             return null;
         }

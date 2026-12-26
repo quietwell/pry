@@ -27,6 +27,7 @@ MAX_ROWS = 1000            # objects or items per look
 MAX_PATH = 4096
 MAX_COMPARED = 2_000_000   # objects of one type that the helper remembers
 _TRIES = 8                 # for a moment without a garbage collection in it
+_CALMER = 3                # tries for a value that the program changes all the time
 _STILL = "objects_still"   # the op that reads everything again
 _UNSTABLE = "unstable"     # kind of a value that never stood still; no kind of error
 _HEAP = -2                 # among the rows that changed: objects moved, maybe none of these
@@ -35,6 +36,8 @@ _ODD = {"nan": "NaN", "inf": "Infinity", "-inf": "-Infinity"}
 
 _AFTER_MOVE = ("the garbage collector moves objects, so an address is good only for now: "
                "read_path from a static field finds the object again")
+_MIXED = ("the program changed it while it was read, so its parts may be of two moments, and it may "
+          "never have had this value")
 _HELD = ("the text of a WinForms control that has a window is held by Windows, not by the "
          "program: it is NOT known here, and null does not say that it is empty ({}). "
          "desktop_manage shows the window: capture what is on the screen; window_tree the "
@@ -51,7 +54,9 @@ HELP: dict[str, dict] = {
                      "keeps those whose fields have these values; a key may be a path as in "
                      "read_path. A value is written as the answers show it: an enum by name or "
                      "number, a large number or an address as text ('0x1f40'); a text has to "
-                     "match in full and with its case. What a field can never hold is bad_arg. "
+                     "match in full and with its case. A field that refers to an object is "
+                     "compared with its address, so this tells which objects of a type hold it: "
+                     "where={'_owner': '0x1f2a3b4c5d0'}. What a field can never hold is bad_arg. "
                      "derived=true takes in derived types. summary.matches counts "
                      "all. Garbage that was not collected yet is found too. In a live process an "
                      "address is good only until the next garbage collection",
@@ -141,6 +146,12 @@ async def _find_objects(look: Look, page: Page, runtime: int, name: str,
                                f"may be missing or counted twice: {HOLD_STILL}")
     if look.is_live and rows:
         look.warnings.append(_AFTER_MOVE)
+    for there in data.get("named") or ():
+        look.warnings.append(
+            f"where= was compared with the object at {there.get('address')}, which is a "
+            f"{quoted(there.get('type'))}" + (" now. It has to be the one that you mean: the "
+                                              "garbage collector may have moved another one away"
+                                              if look.is_live else ""))
     undecided = data.get("undecided") or 0
     if data.get("in_windows"):
         look.limits[IN_WINDOWS] = (
@@ -197,7 +208,7 @@ async def _object_info(look: Look, page: Page, runtime: int, va: str, wanted: st
                                 "it still is"))
     _tell_held(look, [about, *rows])
     seen = Seen(rows, found.runtime, about={"object": about}, learned=True,
-                lacks="fields may be missing or have kind 'unreadable'")
+                lacks=_lacking(look, rows, "fields may be missing or have kind 'unreadable'"))
     if about.get("kind") == "array":
         return _windowed(look, seen, page, found.data.get("total") or 0)
     return seen
@@ -218,7 +229,7 @@ async def statics(look: Look, page: Page, *, runtime: int, type: str,
                                  "compiler puts them where they are used")
         _tell_held(look, rows)
         return Seen(rows, found.runtime, learned=bool(rows) or not look.limits,
-                    lacks="fields may be missing or have kind 'unreadable'")
+                    lacks=_lacking(look, rows, "fields may be missing or have kind 'unreadable'"))
 
     return await look.answer(await look.seen(page, see, runtime=runtime, type=name,
                                              max_chars=max_chars), page)
@@ -264,12 +275,27 @@ async def _read_path(look: Look, page: Page, runtime: int, path: str, wanted: st
     _tell_held(look, rows)
     seen = Seen(rows, found.runtime, about={"way": data.get("way") or []},
                 lacks="the text is not known" if look.limits.keys() == {IN_WINDOWS}
-                else "the value or parts of it could not be read")
+                else _lacking(look, rows[0].get("fields") if len(rows) == 1 else rows,
+                              "the value or parts of it could not be read"))
     total = data.get("total")
     if total is None:
         return seen
     seen.learned = True                 # an empty list is an answer, too
     return _windowed(look, seen, page, total)
+
+
+def _lacking(look: Look, fields: list[dict[str, Any]] | None, otherwise: str) -> str:
+    """What is missing. One field of a kind that cannot be read does not take the others
+    with it, and nobody should have to look for it. With any other reason fields may be
+    missing that are not even listed."""
+    def is_lost(row: dict[str, Any]) -> bool:
+        return (row.get("kind") == "unreadable" or "=unreadable" in str(row.get("preview") or "")
+                or any(is_lost(part) for part in row.get("fields") or ()))
+
+    lost = [quoted(row.get("name")) for row in fields or () if is_lost(row)]
+    if look.limits.keys() != {UNSUPPORTED} or not 0 < len(lost) < min(len(fields or ()), 5):
+        return otherwise
+    return f"only the value of {', '.join(lost)}; the other fields are complete"
 
 
 # ------------------------------------------------- an answer that holds ----
@@ -280,6 +306,7 @@ async def _steady(look: Look, op: str, args: dict[str, Any], runtime: int,
     all of them. An answer about a process is asked for again until what it was
     read from is the same afterwards, as long as there is time."""
     limits, best = dict(look.limits), None
+    is_search = op == "find_objects"            # which is a look at the whole heap each time
     for turn in range(tries):
         started = time.monotonic()
         look.limits = dict(limits)
@@ -294,44 +321,63 @@ async def _steady(look: Look, op: str, args: dict[str, Any], runtime: int,
             return found, {-1}
         if not token:                  # it ended before anything could be kept
             return found, set() if look.limits else {-1}
-        changed = await _changed(look, str(token), runtime)
+        changed, mixed = await _changed(look, str(token), runtime)
         # a hole while objects were moving is one in the attempt, not in the process
-        if op != "find_objects" and not look.limits.keys() & HOLES:
+        holes = look.limits.keys() & HOLES
+        if not is_search and not holes:
             changed.discard(_HEAP)
-        if not changed:
-            return found, changed
-        if best is None or _badness(changed) < _badness(best[1]):
-            best = found, changed, dict(look.limits)
+        badness = _badness(changed), len(holes), len(mixed)
+        if best is None or badness < best[0]:
+            best = badness, found, changed, mixed, dict(look.limits)
+        # A program frees memory and ends threads all the time, and the next look does not meet
+        # that any more. If it does, or a value never stands still, then it is so.
+        if not changed and (is_search or not (holes and turn == 0 or mixed and turn + 1 < _CALMER)):
+            break
         took = time.monotonic() - started
         if turn + 1 < tries and ("connection_lost" in look.limits or look.left < 3 * took + 1):
             break
     assert best is not None
-    look.limits = best[2]
-    if _HEAP in best[1] and op != "find_objects":
+    _, found, changed, mixed, look.limits = best
+    if _HEAP in changed and not is_search:
         look.limits[MOVING] = ("objects were moved during each try, which may be why something "
                                f"could not be read: {HOLD_STILL}")
-    return best[0], best[1] if op == "find_objects" else best[1] - {_HEAP}
+    _tell_mixed(look, found, mixed)
+    return found, changed if is_search else changed - {_HEAP}
 
 
 def _badness(changed: set[int]) -> int:
     return 1 << 30 if -1 in changed else len(changed) + (1 << 20 if _HEAP in changed else 0)
 
 
-async def _changed(look: Look, token: str, runtime: int) -> set[int]:
+def _tell_mixed(look: Look, found: Answer, mixed: set[int]) -> None:
+    """Notes it in the rows; -1 is what belongs to all of them, or to ``data.object``."""
+    rows = [row for i, row in enumerate(found.rows) if i in mixed or -1 in mixed]
+    about = found.data.get("object")
+    if -1 in mixed and isinstance(about, dict):
+        rows = [about]
+    for row in rows:
+        row["note"] = f"{row['note']}; {_MIXED}" if row.get("note") else _MIXED
+    if rows:
+        look.warnings.append(f"{len(rows)} value(s) may be a mix of two moments: their note says "
+                             "so. A dump, or a suspended process, has them as they are at one")
+
+
+async def _changed(look: Look, token: str, runtime: int) -> tuple[set[int], set[int]]:
     """The rows of the answer with this token that are not the same any more, and
-    ``_HEAP`` if any object at all may have moved."""
+    ``_HEAP`` if any object at all may have moved. Then those that may be of two moments."""
     limits = dict(look.limits)         # what is refused now is no gap in the answer
     try:
         for _ in range(4):
             look.limits = {}
             data = (await look.ask(_STILL, {"token": token}, runtime=runtime)).data
             if look.limits.keys() - {*HOLES, UNSUPPORTED} or not data.get("known"):    # not looked at to the end
-                return {-1}
+                return {-1}, set()
             if data.get("calm"):
                 return ({int(row) for row in data.get("changed") or ()}
-                        | ({_HEAP} if data.get("moved") else set()))
+                        | ({_HEAP} if data.get("moved") else set()),
+                        {int(row) for row in data.get("mixed") or ()})
             await asyncio.sleep(0.005)      # a garbage collection is moving things right now
-        return {-1}
+        return {-1}, set()
     finally:
         look.limits = limits
 

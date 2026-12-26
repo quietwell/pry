@@ -54,7 +54,7 @@ internal sealed class Decompile : IOp
                 ClrModule module = AssemblyModules.Find(s, runtime, args);
                 references = AssemblyReferences.Of(s, runtime);
                 image = AssemblyImage.FromTarget(s, module);
-                row.Text("module", AssemblyModules.NameOf(module)).Address("base", module.ImageBase);
+                row.Text("module", AssemblyModules.NameOf(s, module)).Address("base", module.ImageBase);
             });
         }
         if (image is null)

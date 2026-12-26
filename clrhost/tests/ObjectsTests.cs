@@ -6,6 +6,7 @@ using System.Reflection.PortableExecutable;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
+using Microsoft.Diagnostics.Runtime;
 using Pry.ClrHost.Ops;
 using Xunit;
 
@@ -47,6 +48,7 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
         ("statics", new { type = Z + "Waits" }),
         ("read_path", new { value = Z + "Vague.Any[*]" }),
         ("find_objects", new { type = Z + "Sample", where = new { Rights = "Read, Write", Money = "3.70" }, count = 50 }),
+        ("statics", new { type = Z + "Own" }),
     ];
 
     public static TheoryData<string> Zoos => [.. Programs.ObjectVariants];
@@ -159,10 +161,32 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
             ? value.GetString() == right.GetString() : value.GetRawText() == right.GetRawText());
     }
 
-    /// <summary>In a preview "unreadable" can stand for any value.</summary>
+    /// <summary>
+    /// In a preview "unreadable" can stand for any value. It is as long as a preview can be, so with that the fields after it
+    /// may be some more or less.
+    /// </summary>
     private static bool PreviewsAgree(string preview, string right)
     {
-        string[] parts = preview.TrimEnd('…').Split("unreadable");
+        string[] known = FieldsOf(right);
+        int next = 0;
+        foreach (string field in FieldsOf(preview))
+        {
+            string name = field[..(field.IndexOf('=') + 1)];
+            int at = Array.FindIndex(known, next, f => f.StartsWith(name, StringComparison.Ordinal));
+            if (at < 0)
+                return right.EndsWith('…') && !known.Any(f => f.StartsWith(name, StringComparison.Ordinal));
+            if (field != known[at] && !ValuesAgree(field, known[at]))
+                return false;
+            next = at + 1;
+        }
+        return preview.Contains("unreadable") || preview.EndsWith('…');
+
+        static string[] FieldsOf(string text) => System.Text.RegularExpressions.Regex.Split(text.TrimEnd('…').TrimEnd(',', ' '), @", (?=[\w.<>]+=)");
+    }
+
+    private static bool ValuesAgree(string preview, string right)
+    {
+        string[] parts = preview.Split("unreadable");
         int at = 0;
         foreach (string part in parts)
         {
@@ -200,6 +224,180 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
             }
         }
         Assert.True(harmed > 60, $"only {harmed} answers were harmed: this tests nothing");
+    }
+
+    /// <summary>
+    /// ClrMD reads the list of threads once in a call and stays with what it got: the next field of a type sees no refused
+    /// read, but fewer threads, or none. So each page that the call needs is refused, one after the other.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void While_threads_cannot_be_read_no_field_is_said_to_be_empty(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        using Helper helper = Open(program, memory);
+        object args = new { type = Z + "Own" };
+        helper.Call("refresh", program.LiveArgs());
+        memory.Served.Clear();
+        JsonElement whole = helper.Call("statics", args);
+        Assert.True(Helper.IsComplete(whole));
+        string right = Lasting(whole);
+        string[] names = DataOf(whole).GetProperty("rows").EnumerateArray().Select(r => TextOf(r, "name")!).Distinct().ToArray();
+        Assert.Equal(["Long", "Number", "Pair", "Text", "Thing", "When"], names.Order());
+        int harmed = 0, cut = 0;
+        foreach (ulong[] group in memory.Served.Order().Chunk(8))
+        {
+            if (Ask(group) is null)
+                continue;
+            foreach (ulong page in group)
+            {
+                if (Ask(page) is not JsonElement answer)
+                    continue;
+                harmed++;
+                AssertNoFalseClaim(s_calls.Length - 1, answer, right, $"without {page:x}");
+                if (!answer.GetProperty("ok").GetBoolean() || DataOf(answer).GetProperty("refusal").ValueKind == JsonValueKind.Object)
+                    continue;
+                JsonElement[] rows = DataOf(answer).GetProperty("rows").EnumerateArray().ToArray();
+                bool isCut = rows.Any(r => TextOf(r, "note")?.Contains("list of threads", StringComparison.Ordinal) == true);
+                cut += isCut ? 1 : 0;
+                Assert.True(!isCut || rows.Select(r => TextOf(r, "name")).Distinct().Count() == names.Length, $"a field is missing without a word, without {page:x}");
+            }
+        }
+        Assert.True(harmed > 20 && cut > 2, $"only {harmed} answers were harmed, and {cut} by a cut list of threads: this tests nothing");
+
+        // null when nothing was missing
+        JsonElement? Ask(params ulong[] pages)
+        {
+            memory.Refused.UnionWith(pages);
+            helper.Call("refresh", program.LiveArgs());
+            JsonElement answer = helper.Call("statics", args);
+            memory.Refused.Clear();
+            if (!Helper.IsComplete(answer))
+                return answer;
+            Assert.Equal(right, Lasting(answer));
+            return null;
+        }
+    }
+
+    /// <summary>The parts of a struct belong together: if they are others in the second look, they may be of two moments in the first.</summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void A_struct_that_changes_may_be_of_two_moments(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        using Helper helper = Open(program, memory);
+        ulong of = Convert.ToUInt64(DataOf(helper.Call("read_path", new { value = Z + "Program.OfPair" })).GetProperty("rows")[0].GetProperty("address").GetString(), 16);
+        ulong left = PlaceOf("Plain", "Left"), money = PlaceOf("Plain", "Inside", "Money"), mark = PlaceOf("Slot", "Mark");
+
+        foreach ((string path, ulong changes, bool isMixed) in new[]
+        {
+            ("Plain", left, true), ("Plain", money, true), ("Plain", mark, false), ("Plain.Left", left, false), ("Plain.Left", money, false),
+            ("Plain.Inside.Money", money, true), ("Plain.Inside.Money", left, false), ("Slot.Held", mark, false), ("Slot", mark, true),
+        })
+        {
+            JsonElement said = DataOf(Look("read_path", new { value = $"{Z}Program.OfPair.{path}" }, changes, out JsonElement still));
+            Assert.Equal((isMixed ? "[-1]" : "[]", "[]"), (still.GetProperty("mixed").GetRawText(), still.GetProperty("changed").GetRawText()));
+            Assert.False(still.GetProperty("moved").GetBoolean());
+            Assert.Single(said.GetProperty("rows").EnumerateArray());
+        }
+        // each row by itself
+        Look("object", new { address = Text.Hex(of) }, left, out JsonElement rows);
+        int plain = Array.FindIndex(helper.Rows("object", new { address = Text.Hex(of) }), r => TextOf(r, "name") == "Plain");
+        Assert.Equal(($"[{plain}]", "[]"), (rows.GetProperty("mixed").GetRawText(), rows.GetProperty("changed").GetRawText()));
+
+        JsonElement Look(string op, object args, ulong changes, out JsonElement still)
+        {
+            helper.Call("refresh", program.LiveArgs());
+            JsonElement answer = helper.Call(op, args);
+            Assert.True(Helper.IsComplete(answer), answer.GetRawText());
+            byte[] page = new byte[PageCache.PageSize];
+            helper.Session.Reader.Read(PageCache.PageOf(changes), page);
+            page[(int)(changes - PageCache.PageOf(changes))]++;
+            memory.Changed[PageCache.PageOf(changes)] = page;
+            helper.Call("refresh", program.LiveArgs());
+            still = DataOf(helper.Call("objects_still", new { token = DataOf(answer).GetProperty("token").GetString() }));
+            memory.Changed.Clear();
+            helper.Call("refresh", program.LiveArgs());
+            return answer;
+        }
+
+        ulong PlaceOf(params string[] names)
+        {
+            helper.Session.Begin(default);
+            ClrType type = helper.Session.Runtime(JsonSerializer.SerializeToElement(new { })).Heap.GetObjectType(of)!;
+            ulong at = of + (uint)IntPtr.Size;
+            foreach (string name in names)
+            {
+                ClrInstanceField field = type.Fields.Single(f => f.Name == name);
+                (at, type) = (at + (uint)field.Offset, field.Type!);
+                if (type.Name == Z + "Pair" || type.Fields.Length == 0 || name is "Plain" or "Held")
+                    type = helper.Session.Runtime(JsonSerializer.SerializeToElement(new { })).Heap.EnumerateObjects().First(o => o.Type?.Name == Z + "Pair").Type!;
+            }
+            return at;
+        }
+    }
+
+    /// <summary>
+    /// What was read at a bad moment does not stay: when something in the metadata makes no sense, the next call reads it again.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void Metadata_that_was_damaged_for_a_moment_is_read_again(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        using Helper helper = Open(program, memory);
+        object args = new { type = Z + "Kinds" };
+        string right = Lasting(helper.Call("statics", args));
+        helper.Session.Begin(default);
+        ClrModule own = helper.Session.Runtime(JsonSerializer.SerializeToElement(new { })).Heap.EnumerateObjects().First(o => o.Type?.Name == Z + "Counted").Type!.Module!;
+        (ulong start, ulong size) = (own.MetadataAddress, own.MetadataLength);
+        var random = new Random(41);
+        int harmed = 0;
+        for (int trial = 0; trial < 150; trial++)
+        {
+            // Behind the header, which is compared in each call anyway.
+            ulong at = (start + 0x400 + (ulong)random.NextInt64((long)size - 0x500)) & ~7UL, page = PageCache.PageOf(at);
+            byte[] content = new byte[PageCache.PageSize];
+            helper.Call("refresh", program.LiveArgs());
+            Assert.Equal(content.Length, helper.Session.Reader.Read(page, content));
+            random.NextBytes(content.AsSpan((int)(at - page), 8));
+            memory.Changed[page] = content;
+            // Another session has read it already, so this one has to begin anew.
+            using Helper fresh = Open(program, memory);
+            JsonElement damaged = fresh.Call("statics", args);
+            memory.Changed.Clear();
+            if (Helper.IsComplete(damaged) && Lasting(damaged) == right)
+                continue;
+            if (Helper.IsComplete(damaged))
+                continue;               // a letter in a name: nothing in it makes no sense
+            harmed++;
+            fresh.Call("refresh", program.LiveArgs());
+            JsonElement again = fresh.Call("statics", args);
+            if (!Helper.IsComplete(again))
+            {
+                fresh.Call("refresh", program.LiveArgs());
+                again = fresh.Call("statics", args);
+            }
+            Assert.True(right == Lasting(again), $"trial {trial}, {at:x} stays: {again.GetRawText()[..Math.Min(1500, again.GetRawText().Length)]}");
+        }
+        Assert.True(harmed > 2, $"only {harmed} answers were harmed: this tests nothing");
+    }
+
+    /// <summary>A part of a number looks like another number, and one of "unreadable" like nothing at all.</summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void A_preview_has_only_whole_values(string variant)
+    {
+        RunningProgram program = programs[variant];
+        using Helper helper = Open(program, new ProgramMemory(program));
+        string[] previews = DataOf(helper.Call("find_objects", new { type = Z + "Sample", count = 50 })).GetProperty("rows")
+            .EnumerateArray().Select(r => r.GetProperty("preview").GetString()!).ToArray();
+        Assert.Contains(previews, p => p.EndsWith(", …", StringComparison.Ordinal));
+        Assert.All(previews, p => Assert.Matches(@"^(\w+=(""[^""]*""|[^=]*[^=…]), )+(\w+=[^=…]+|…)$", p));
+        Assert.All(previews, p => Assert.InRange(p.Length, 100, 203));
     }
 
     /// <summary>
@@ -244,7 +442,7 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
 
     /// <summary>
     /// For every name of a type the debugging DLL of .NET Framework takes as much memory as all metadata of the module
-    /// has, if a page of that is missing. The ops about objects ask it only once then; all others are stopped in time.
+    /// has, if a page of that is missing. It is asked only once then.
     /// </summary>
     [Variants]
     [MemberData(nameof(Zoos))]
@@ -252,10 +450,7 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
     {
         RunningProgram program = programs[variant];
         (string[] whole, _) = Whole(program);
-        JsonElement core;
-        using (Helper helper = Open(program, new ProgramMemory(program)))
-            core = helper.Rows("modules").First(m => TextOf(m, "name") is "mscorlib.dll" or "System.Private.CoreLib.dll");
-        ulong start = Convert.ToUInt64(TextOf(core, "metadata_va"), 16), size = core.GetProperty("metadata_size").GetUInt64();
+        (ulong start, ulong size) = CoreOf(program);
         using Helper harmed = Open(program, new ProgramMemory(program) { Refused = [PageCache.PageOf(start + size / 2)] });
         WastedMemory wasted = ((IWastesMemory)harmed.Session.Reader).Wasted;
         int harmedCalls = 0;
@@ -266,43 +461,196 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
             JsonElement answer = harmed.Call(s_calls[i].Op, s_calls[i].Args);
             AssertNoFalseClaim(i, answer, whole[i], "without a page of the metadata of .NET itself");
             harmedCalls += Helper.IsComplete(answer) ? 0 : 1;
-            Assert.InRange(wasted.Measure() - before, long.MinValue, 600 << 20);
+            Assert.InRange(wasted.Measure() - before, long.MinValue, 100 << 20);
             // ClrMD itself asks for the type of each static field. The DLL of .NET 10 gives back what it takes.
             Assert.True(wasted.Bytes <= 120 * (long)size || variant.StartsWith("net10", StringComparison.Ordinal), $"{s_calls[i].Op} {s_calls[i].Args}: {wasted.Bytes >> 20} MB for nothing");
-            Assert.NotEqual("helper_memory", answer.GetProperty("stop").GetString());
+            Assert.Equal("", answer.GetProperty("stop").GetString());
         }
         Assert.True(harmedCalls > 3, "the page was not needed: this tests nothing");
-        long first = wasted.Measure();
-        harmed.Call("heap_stat");
-        Assert.InRange(wasted.Measure() - first, long.MinValue, wasted.Most + (200 << 20));
+    }
+
+    /// <summary>The place and the size of the metadata of .NET itself.</summary>
+    private static (ulong Start, ulong Size) CoreOf(RunningProgram program)
+    {
+        using Helper helper = Open(program, new ProgramMemory(program));
+        JsonElement core = helper.Rows("modules").First(m => TextOf(m, "name") is "mscorlib.dll" or "System.Private.CoreLib.dll");
+        return (Convert.ToUInt64(TextOf(core, "metadata_va"), 16), core.GetProperty("metadata_size").GetUInt64());
     }
 
     /// <summary>
-    /// The debugging DLL takes the room for a name also when all reads fail because the call was stopped, so whoever
-    /// goes on asking for names then makes the bound useless. A program with many types has hundreds of times as many.
+    /// Without one page of the metadata of .NET itself its types and methods have no names. All else has to be there, and
+    /// must not cost more than a moment of memory.
     /// </summary>
     [Variants]
     [MemberData(nameof(Zoos))]
-    public void After_the_stop_nobody_asks_for_more_names(string variant)
+    public void A_hole_in_the_metadata_costs_only_names(string variant)
     {
         RunningProgram program = programs[variant];
-        ulong page;
+        (ulong start, ulong size) = CoreOf(program);
+        var calls = new List<(string Op, object Args)> { ("heap_stat", new { }), ("stack", new { }), ("threads", new { }) };
+        List<JsonElement[]> whole;
         using (Helper helper = Open(program, new ProgramMemory(program)))
         {
-            JsonElement core = helper.Rows("modules").First(m => TextOf(m, "name") is "mscorlib.dll" or "System.Private.CoreLib.dll");
-            page = PageCache.PageOf(Convert.ToUInt64(TextOf(core, "metadata_va"), 16) + core.GetProperty("metadata_size").GetUInt64() / 2);
+            string[] addresses = helper.Rows("stack").Where(f => TextOf(f, "kind") == "managed").Select(f => TextOf(f, "ip")!).Distinct().Take(30).ToArray();
+            calls.Add(("method_at", new { addresses }));
+            whole = calls.ConvertAll(c => helper.Rows(c.Op, c.Args));
         }
-        var grown = new Dictionary<string, long>();
-        foreach ((string op, object args) in s_calls.Concat([("heap_stat", new { }), ("stack", new { }), ("threads", new { })]))
+        int named = 0, nameless = 0;
+        foreach (double at in new[] { 0.02, 0.35, 0.7, 0.99 })
         {
-            using Helper harmed = Open(program, new ProgramMemory(program) { Refused = [page] });
+            using Helper harmed = Open(program, new ProgramMemory(program) { Refused = [PageCache.PageOf(start + (ulong)(size * at))] });
             WastedMemory wasted = ((IWastesMemory)harmed.Session.Reader).Wasted;
-            wasted.Most = 40 << 20;
-            long before = wasted.Measure();
-            harmed.Call(op, args);
-            grown[op] = Math.Max(grown.GetValueOrDefault(op), wasted.Measure() - before);
+            foreach (((string op, object args), JsonElement[] right) in calls.Zip(whole))
+            {
+                string what = $"{op}, {at:P0}";
+                long before = wasted.Measure();
+                JsonElement answer = harmed.Call(op, args);
+                Assert.True(wasted.Measure() - before < 100 << 20, $"{what}: {(wasted.Measure() - before) >> 20} MB");
+                Assert.Equal("", answer.GetProperty("stop").GetString());
+                JsonElement[] rows = DataOf(answer).GetProperty("rows").EnumerateArray().ToArray();
+                Assert.True(right.Length == rows.Length, $"{what}: {rows.Length} rows instead of {right.Length}");
+                int lost = 0;
+                foreach ((JsonElement row, JsonElement same) in rows.Zip(right))
+                {
+                    foreach (JsonProperty part in same.EnumerateObject())
+                    {
+                        bool isName = part.Name is "type" or "method" or "signature";
+                        // a frame of the runtime itself has a name of its own before that of the method: "[GCFrame] (Type.Method)"
+                        bool isLost = isName && part.Value.ValueKind != JsonValueKind.Null && (row.GetProperty(part.Name).ValueKind == JsonValueKind.Null
+                            || (TextOf(row, part.Name) is string left && left.EndsWith(']') && TextOf(same, part.Name)!.StartsWith(left + " (", StringComparison.Ordinal)));
+                        Assert.True(isLost || row.GetProperty(part.Name).GetRawText() == part.Value.GetRawText(), $"{what}: {row}\nis\n{same}");
+                        lost += isLost ? 1 : 0;
+                        named += isName && !isLost ? 1 : 0;
+                    }
+                }
+                nameless += lost;
+                Assert.Equal(lost != 0 ? ["metadata"] : [], answer.GetProperty("gaps").EnumerateObject().Select(g => g.Name));
+            }
         }
-        Assert.True(grown.Values.Max() < 200 << 20, string.Join(", ", grown.Select(m => $"{m.Key} {m.Value >> 20} MB")));
+        Assert.True(named > 100 && nameless > 100, $"{named} names, {nameless} without one: this tests nothing");
+    }
+
+    /// <summary>
+    /// After a stop all reads fail, and the debugging DLL can take the room for all metadata for each name that somebody
+    /// still asks for. ClrMD asks for names itself, so it is not enough that the ops look.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void After_a_stop_nobody_asks_for_a_name(string variant)
+    {
+        RunningProgram program = programs[variant];
+        (ulong start, ulong size) = CoreOf(program);
+        using Helper helper = Open(program, new ProgramMemory(program) { Refused = [PageCache.PageOf(start + size / 2)] });
+        Session session = helper.Session;
+        using var late = new System.Threading.CancellationTokenSource();
+        session.Begin(default);
+        ClrRuntime runtime = session.Runtime(JsonSerializer.SerializeToElement(new { }));
+        ClrType[] types = runtime.Heap.EnumerateObjects().Select(o => o.Type).OfType<ClrType>().DistinctBy(t => t.MethodTable).Take(300).ToArray();
+        ClrType own = types.First(t => t.Name == Z + "Counted");
+        ClrMethod method = types.Where(t => t.Module?.Address == own.Module.Address && !t.IsArray).SelectMany(t => t.Methods)
+            .First(m => session.SignatureOf(m).Whole is not null);
+        session.Begin(late.Token);
+        long before = ((IWastesMemory)session.Reader).Wasted.Measure();
+        late.Cancel();
+        Assert.True(types.Count(t => t.Name is null) > 200);           // ClrMD knows some of them without the DLL
+        Assert.All(types, t => Assert.Null(session.NameOf(t)));
+        Assert.Null(method.Signature);
+        Assert.Equal((null, null), session.SignatureOf(method));
+        Assert.InRange(((IWastesMemory)session.Reader).Wasted.Measure() - before, long.MinValue, 100 << 20);
+
+        session.Begin(default);         // and it says nothing about the type
+        Assert.Equal(Z + "Counted", session.NameOf(own));
+        Assert.NotNull(session.SignatureOf(method).Whole);
+    }
+
+    /// <summary>
+    /// ClrMD reads the list of the modules once in a call and stays with what it got: who asks later sees no refused read, but
+    /// a list that lacks a module, or one without a name. So each page that is read for it is refused, one after the other.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void While_the_list_of_modules_has_a_hole_nothing_is_said_not_to_be_there(string variant)
+    {
+        RunningProgram program = programs[variant];
+        object live = program.LiveArgs(), none = new { };
+        string own = program.Manifest.GetProperty("module").GetString()!;
+        (string Op, object Args)[] calls =
+        [
+            ("statics", new { type = Z + "Nope" }), ("statics", new { type = $"nope.dll!{Z}Program" }), ("statics", new { type = $"{own}!{Z}Outer" }),
+            ("statics", new { type = Z + "Domains" }), ("statics", new { type = Z + "Generic<System.DateTime>" }),
+            ("read_path", new { value = Z + "Nope.Thing" }), ("read_path", new { value = $"nope!{Z}Outer.Top" }), ("read_path", new { value = $"{own}!{Z}Outer.Top" }),
+            ("read_path", new { value = Z + "Program.Nope" }), ("read_path", new { value = "Pry.Zoo.Plug.Plain.Text" }),
+            ("find_objects", new { type = $"nope.dll!{Z}Counted" }), ("find_objects", new { type = $"{own}!{Z}Counted", count = 3 }),
+            ("modules", none), ("jit_map", none), ("dump_assembly", new { module = "nope.dll", folder = Path.GetTempPath() }),
+        ];
+        var memory = new ProgramMemory(program);
+        using Helper helper = Open(program, memory);
+        helper.Call("refresh", live);
+        memory.Restart();
+        Assert.True(ReadList());
+        ulong[] pages = memory.Served.Order().ToArray();
+        string[] right = Array.ConvertAll(calls, Ask);
+        Assert.Equal(["type_not_found", "type_not_found", "", "", "type_not_found", "type_not_found", "type_not_found", "", "member_not_found",
+            "ambiguous_module", "type_not_found", "", "", "", "module_not_found"], right.Select(KindOf));
+
+        int needed = 0;
+        var wrong = new List<string>();
+        foreach (ulong page in pages)
+        {
+            memory.Refused.Add(page);
+            helper.Call("refresh", live);
+            bool isWhole = false;
+            try
+            {
+                isWhole = ReadList();
+            }
+            catch (Exception e) when (e is not Xunit.Sdk.XunitException)
+            {
+                // without this page there is no list at all
+            }
+            needed += isWhole ? 0 : 1;
+            if (isWhole && Array.IndexOf(pages, page) % 4 != 0)
+            {
+                memory.Refused.Clear();
+                continue;                       // most of them have nothing to do with the list
+            }
+            for (int i = 0; i < calls.Length; i++)
+            {
+                helper.Call("refresh", live);
+                string said = Ask(calls[i]);
+                if (said != "?" && (said != right[i] || (!isWhole && KindOf(said).EndsWith("_not_found", StringComparison.Ordinal))))
+                    wrong.Add($"{page:x}{(isWhole ? "" : ", no whole list")}: {calls[i].Op} {JsonSerializer.Serialize(calls[i].Args)}: {said[..Math.Min(300, said.Length)]}");
+            }
+            memory.Refused.Clear();
+        }
+        Assert.True(wrong.Count == 0, $"{wrong.Count} wrong of {pages.Length} pages:\n{string.Join("\n", wrong.Take(20))}");
+        Assert.True(needed > 10, $"only {needed} of {pages.Length} pages were needed: this tests nothing");
+        helper.Call("refresh", live);
+        Assert.Equal(right, calls.Select(Ask));
+
+        bool ReadList()
+        {
+            helper.Session.Begin(default);
+            ClrRuntime runtime = helper.Session.Runtime(JsonSerializer.SerializeToElement(none));
+            return helper.Session.PlacesOf(runtime).IsWhole;
+        }
+
+        // the answer, or "?" when it says that something is missing
+        string Ask((string Op, object Args) call)
+        {
+            JsonElement answer = helper.Call(call.Op, call.Args);
+            if (answer.GetProperty("ok").GetBoolean())
+                return Helper.IsComplete(answer) ? Lasting(answer) : "?";
+            return TextOf(answer, "kind") is "read_failed" ? "?" : answer.GetRawText();
+        }
+
+        static string KindOf(string said)
+        {
+            if (said == "?")
+                return "unknown";
+            JsonElement answer = JsonDocument.Parse(said).RootElement;
+            return TextOf(answer, "kind") ?? (answer.TryGetProperty("refusal", out JsonElement refusal) && refusal.ValueKind == JsonValueKind.Object ? TextOf(refusal, "kind")! : "");
+        }
     }
 
     [Variants]
@@ -942,7 +1290,8 @@ public sealed class ObjectsWantedTests
         Check(time, "\"2026-01-31 12:30\"", "Yes");
         Check(time, "\"2026-01-31\"", "No");
         Check(time.Date, "\"2026-01-31\"", "Yes");
-        Check(time, "\"2026-01-31T12:30:00Z\"", "Never");                // whether it is that moment is not known
+        Check(time, "\"2026-01-31T12:30:00Z\"", "Other");                // whether it is that moment is not known, but the next one may have a zone
+        Check(time, "\"2026-01-31T12:30:00+99:99\"", "Never");
         Check(time, "\"31.01.2026\"", "Never");
         Check(time, "\"2026-02-31\"", "Never");
         Check(DateTime.SpecifyKind(time, DateTimeKind.Utc), "\"2026-01-31T12:30:00Z\"", "Yes");

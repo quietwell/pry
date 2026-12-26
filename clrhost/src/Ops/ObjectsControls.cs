@@ -24,7 +24,9 @@ internal sealed class ObjectsControls(ObjectsLook look, ObjectsValues values)
     {
         for (; type is not null; type = type.BaseType)
         {
-            if (type.Name == $"{Forms}.{name}" && RuntimeNames.Leaf(type.Module?.Name ?? "").StartsWith(Forms, StringComparison.OrdinalIgnoreCase))
+            // When the name of the module cannot be read, that of the type has to do: a control must not pass for something else.
+            if (type.Name == $"{Forms}.{name}" && type.Module is ClrModule module
+                && (module.Name is string file ? RuntimeNames.Leaf(file).StartsWith(Forms, StringComparison.OrdinalIgnoreCase) : !module.IsDynamic))
                 return type;
         }
         return null;
@@ -78,7 +80,7 @@ internal sealed class ObjectsControls(ObjectsLook look, ObjectsValues values)
     {
         for (ClrType? type = control.ObjectType; type is not null && LevelOf(type, "Control") is not null; type = type.BaseType)
         {
-            if (RuntimeNames.Leaf(type.Module?.Name ?? "").StartsWith(Forms, StringComparison.OrdinalIgnoreCase))
+            if (look.Session.NameOf(type.Module)?.StartsWith(Forms, StringComparison.OrdinalIgnoreCase) == true)
                 return null;
             if (look.MetadataOf(type.Module)?.OtherMember(type.MetadataToken, "Text") == "property")
                 return look.NameOf(type);

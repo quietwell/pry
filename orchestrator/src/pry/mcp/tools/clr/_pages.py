@@ -72,8 +72,8 @@ class Pages:
     def __init__(self) -> None:
         self._kept: dict[str, Seen] = {}           # by id, the oldest first
         self._too_long: dict[Hashable, float] = {}
-        # by question: how much was missing, since when, and when last; the oldest look first
-        self._missing: dict[Hashable, tuple[int, float, float]] = {}
+        # by question: what was missing, since when, and when last; the oldest look first
+        self._missing: dict[Hashable, tuple[Hashable, float, float]] = {}
 
     def get(self, look: str) -> Seen | None:
         self._purge()
@@ -106,16 +106,17 @@ class Pages:
         self._purge()
         return key in self._too_long
 
-    def missing_for(self, key: Hashable, count: int) -> float:
-        """For how many seconds now each look at the same thing has missed as much; 0
-        for the first one."""
+    def missing_for(self, key: Hashable, what: Hashable | None) -> float:
+        """For how many seconds now each look at the same thing has missed the same; 0
+        for the first one. ``what`` is missing: None for nothing, and for what nobody
+        can compare. That as much is missing as before proves nothing."""
         now = time.monotonic()
-        before, since, last = self._missing.pop(key, (0, now, now))
-        if not count:
+        before, since, last = self._missing.pop(key, (None, now, now))
+        if what is None:
             return 0.0
-        if before != count or now - last > REMEMBER_S:
+        if before != what or now - last > REMEMBER_S:
             since = now
-        self._missing[key] = count, since, now
+        self._missing[key] = what, since, now
         while len(self._missing) > MAX_REMEMBERED:
             del self._missing[next(iter(self._missing))]
         return now - since

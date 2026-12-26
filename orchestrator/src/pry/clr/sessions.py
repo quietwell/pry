@@ -18,7 +18,7 @@ from . import dac, hidden
 from .dumpfile import NO_MODULES, DumpMemory, doubt_about, look_into, unopenable
 from .errors import ClrError, quoted
 from .host import (CLOSED_HINT, KERNEL_HINT, LACKS_HINT, REFUSED, REPORT_HINT, ClrHost, cut_short,
-                   detached, set_gaps, unsure)
+                   detached, lost_in, set_gaps, unsure)
 from .memory import MemoryService
 
 # Of the time a call has left: reads end first, so that the helper can still
@@ -145,7 +145,8 @@ class ClrSession:
     async def call(self, op: str, args: dict[str, Any], *, timeout_s: float,
                    threads: bool = False, max_bytes: int = MAX_BYTES) -> dict[str, Any]:
         """The RESULT of ``op`` on the target as it is now; ClrError when refused.
-        Its ``gaps`` count what is missing by reason, and ``holes`` is their sum.
+        Its ``gaps`` count what is missing by reason, and ``holes`` is their sum;
+        ``lost`` tells whether the same metadata is missing as in another one.
 
         ``runtime`` in ``args`` is an index into :attr:`runtimes` as they are now.
         A runtime that came or went since makes the helper open the target again;
@@ -176,6 +177,7 @@ class ClrSession:
                 result = await self._ask(op, args, memory, end)
                 if threads:
                     _mark_stable(result, before, await self._threads_again(end))
+                result["lost"] = lost_in(fresh, result)
                 # what stays missing for good is counted in both
                 gaps = {reason: max(result["gaps"].get(reason, 0), fresh["gaps"].get(reason, 0))
                         for reason in result["gaps"] | fresh["gaps"]}

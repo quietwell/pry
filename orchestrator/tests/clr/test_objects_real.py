@@ -341,14 +341,22 @@ async def test_delegates_say_what_they_call(ask):
 
 # --------------------------------------------------------------- statics ----
 
+def of_main(ask, rows: list[dict]) -> dict[str, dict]:
+    """The rows by name, and of the fields that each thread has for itself only those of
+    the main thread."""
+    main = ask.target.manifest["main_thread"]
+    return {r["name"]: r for r in rows if r.get("managed_id", main) == main}
+
+
 async def test_statics_say_when_there_is_no_value_yet(ask):
-    rows = {r["name"]: r for r in rows_of(await ask("statics", type="Pry.Zoo.Thread1"))}
+    rows = of_main(ask, rows_of(await ask("statics", type="Pry.Zoo.Thread1")))
     assert (rows["PerThread"]["value"], rows["PerThread"]["managed_id"]) == (5, ask.target.manifest["main_thread"])
     assert rows["PerThreadText"]["value"] == "of the main thread"
-    # .NET 10 keeps such a number in the thread itself, where it is 0 before anybody uses it
+    # .NET 10 keeps such a number in the thread itself, and .NET Framework makes room for those of a whole
+    # assembly at once: it is 0 there before anybody uses it
     values = {r["managed_id"]: r["value"] for r in rows_of(await ask("statics", type="Pry.Zoo.Thread2"))}
     assert values.pop(ask.target.manifest["main_thread"]) == 6
-    assert set(values.values()) <= ({0} if ask.is_core else set())
+    assert set(values.values()) <= {0}
     assert rows["Ordinary"]["value"] == 8 and "managed_id" not in rows["Ordinary"]
     # its static constructor has not run: 0 and null would be no values of the program
     body = await ask("statics", type="Pry.Zoo.LoadedOnly")
@@ -361,13 +369,13 @@ async def test_statics_say_when_there_is_no_value_yet(ask):
 async def test_a_static_constructor_that_threw_leaves_its_values(ask):
     """That is what one looks for when a program only says TypeInitializationException."""
     for type_name, before in (("Throws", 7), ("Throws<int>", 8), ("Throws<string>", 8)):
-        rows = {r["name"]: r for r in rows_of(await ask("statics", type=Z + type_name))}
+        rows = of_main(ask, rows_of(await ask("statics", type=Z + type_name)))
         assert rows["Before"]["value"] == before and rows["Text"]["value"] == "set before it threw", rows
         assert {r["static_constructor"] for r in rows.values()} == {"threw"}
         assert all("threw" in r["note"] for r in rows.values())
         [row] = rows_of(await ask("read_path", value=f"{Z}{type_name}.Before"))
         assert (row["value"], row["static_constructor"]) == (before, "threw")
-    rows = {r["name"]: r for r in rows_of(await ask("statics", type=Z + "Throws"))}
+    rows = of_main(ask, rows_of(await ask("statics", type=Z + "Throws")))
     assert rows["Empty"]["value"] == 0
     assert rows["Both"]["fields"][0]["value"] == 3
     assert (rows["Mine"]["value"], rows["Mine"]["managed_id"]) == (5, ask.target.manifest["main_thread"])
@@ -718,9 +726,15 @@ DAMAGED = [("read_path", {"value": Z + path}) for path in (
     ("find_objects", {"type": Z + "Sample"})]
 
 
-async def test_damaged_data_never_ends_the_helper(animals, store, monkeypatch):
-    """With real helpers, for a call can be caught in Microsoft's debugging DLL for ever,
-    and then only the end of the process ends it."""
+# How a call may end the helper: for ever in Microsoft's debugging DLL, in a circle, or by
+# a crash of that DLL. Each says what it is; an exception of ours would be none of these.
+ENDS = (r"did not stop within|nested in itself|"
+        r"exited with code \d+ \(0x(C0000409|C0000374|C0000005|80000003)\): ")
+
+
+async def test_damaged_data_is_told_and_the_next_call_works(animals, store, monkeypatch):
+    """With real helpers, for only the end of the process ends a call that is caught in
+    the debugging DLL."""
     monkeypatch.setattr(host_module, "CANCEL_S", 1.0)
     dice, read, kinds = random.Random(11), animals.client.mem_read, set()
     async with Tool(store, animals.client) as rig:
@@ -745,9 +759,146 @@ async def test_damaged_data_never_ends_the_helper(animals, store, monkeypatch):
             kinds.add(body["coverage"]["status"] if body["ok"] else body["error"]["kind"])
             if not body["ok"] and body["error"]["kind"].startswith("clr_helper"):
                 text = f"trial {trial}, {verb} {args}: {body['error']['error']}"
-                assert re.search("did not stop within|nested in itself", body["error"]["error"]), text
-        assert len(kinds) > 2, kinds                            # it did meet the damage
+                assert body["error"]["kind"] == "clr_helper_failed", text
+                assert re.search(ENDS, body["error"]["error"]), text
+                body = await rig.call("read_path", pid=animals.pid, value=Z + "Program.Child.Name")
+                assert body["ok"] and body["coverage"]["status"] == "complete", (text, body)
+        assert kinds - {"complete"}, kinds                      # it did meet the damage
         # metadata is read once and kept, for it does not change in a real program
         assert (await rig.call("close", pid=animals.pid))["ok"]
         [row] = rows_of(await rig.call("read_path", pid=animals.pid, value=Z + "Program.Child.Next.Next.Name"))
         assert whole(row["value"]) == 3
+
+
+@pytest.mark.parametrize("animals", [v for v in VARIANTS if v.startswith("net48")], indirect=True)
+async def test_a_single_wrong_value_that_ends_the_helper(animals, store, monkeypatch):
+    """The debugging DLL of .NET Framework asks the runtime's file object of a module
+    whether it holds a reference to the metadata. When that says no, the DLL gives back
+    one that it never took, and goes on with an object that it has freed. The helper
+    cannot know which value that is, so all that may be it are tried: it crashes or not,
+    and pry says so and goes on."""
+    read, wrong, ends = animals.client.mem_read, {}, []
+    size = 8 if "x64" in animals.manifest["arch"] else 4
+
+    async def damaged(pid, address, length, *args, **kwargs):
+        data = bytearray(await read(pid, address, length, *args, **kwargs))
+        for at in range(max(address, wrong["at"]), min(address + len(data), wrong["at"] + 4)):
+            data[at - address] = 0
+        return bytes(data)
+
+    def pointer(data: bytes, at: int) -> int:
+        return int.from_bytes(data[at:at + size], "little")
+
+    async with Tool(store, animals.client) as rig:
+        found = rows_of(await rig.call("find_objects", pid=animals.pid,
+                                       type="System.Reflection.RuntimeModule", limit=1))
+        [row] = rows_of(await rig.call("read_path", pid=animals.pid,
+                                       value=f"@{found[0]['address']}.m_pData"))
+        module = await read(animals.pid, whole(row["value"]), 3 * size)
+        file = pointer(module, 2 * size)
+        data = await read(animals.pid, file, 0x40)
+        flags = [file + at for at in range(size, len(data), 4) if data[at:at + 4] == b"\1\0\0\0"]
+        assert flags
+        for wrong["at"] in flags:
+            assert (await rig.call("close", pid=animals.pid))["ok"]
+            monkeypatch.setattr(animals.client, "mem_read", damaged)
+            body = await rig.call("read_path", pid=animals.pid, value=Z + "Lists.Mixed[*]")
+            monkeypatch.setattr(animals.client, "mem_read", read)
+            if not body["ok"] and body["error"]["kind"].startswith("clr_helper"):
+                ends.append(body["error"])
+            body = await rig.call("read_path", pid=animals.pid, value=Z + "Program.Child.Name")
+            assert body["ok"] and body["coverage"]["status"] == "complete", body
+        for error in ends:                              # none, once Microsoft has mended it
+            assert error["kind"] == "clr_helper_failed" and re.search(ENDS, error["error"]), error
+            assert "Microsoft's debugging DLL" in error["hint"], error
+
+
+# ------------------------------ objects of one type that differ in kind ----
+
+DAY = "2026-03-04T00:00:00Z"
+# condition -> how many of nine objects fit it, of which one is the odd one
+VISITS = [
+    ({"When": DAY}, 8), ({"When": "2026-03-04T01:00:00+01:00"}, 8), ({"When": "2026-03-04"}, 9),
+    ({"Maybe": DAY}, 8), ({"Maybe": "2026-03-04"}, 8), ({"Maybe": None}, 1), ({"Plain": "2026-03-04"}, 9),
+    ({"Any": DAY}, 8), ({"Any[0]": 0}, 1), ({"Any": 5}, 0), ({"Face": "five"}, 8), ({"Face": 5}, 1),
+    ({"Flag": "Write"}, 8), ({"Flag": "Most"}, 1), ({"Small": 7}, 8), ({"Small": 2.5}, 1),
+    ({"Items[2]": 3}, 8), ({"Items[0]": 1}, 9), ({"Text": "text"}, 8), ({"Text": None}, 1),
+    ({"Next": None}, 1), ({"Next.Text": "text"}, 8), ({"Next.Next.When": DAY}, 8)]
+
+
+@pytest.mark.parametrize("name", ["OddFirst", "OddMiddle", "OddLast"])
+async def test_one_object_does_not_speak_for_its_type(ask, name):
+    """Whether a time has a zone, or what an object is, is in the value."""
+    wrong = {}
+    for where, wanted in VISITS:
+        for more, most in (({}, 9), ({"Number": 5}, 1)):
+            right = min(wanted, most) if not more else int(wanted >= 8)     # 5 is no odd one
+            for both in ({**where, **more}, {**more, **where}):
+                body = await ask("find_objects", type=Z + name, where=both)
+                found = len(rows_of(body)) if body["ok"] else body["error"]["error"]
+                if (found, body.get("summary", {}).get("matches")) != (right, right):
+                    wrong[str(both)] = (right, found)
+    assert not wrong
+
+
+async def test_what_no_object_can_be_is_still_a_mistake(ask):
+    async def error(**where) -> str:
+        body = await ask("find_objects", type=Z + "Visit", derived=True, where=where)
+        assert body["ok"] is False and body["error"]["kind"] == "bad_arg", body
+        return body["error"]["error"]
+
+    assert "none of the times there has a zone" in await error(Plain=DAY)
+    assert "can never be" in await error(Plain="soon") and "can never be" in await error(Number="one")
+    assert "can never be" in await error(Next=5)
+    [row, *_] = rows_of(body := await ask("find_objects", type=Z + "Visit", derived=True, where={"When": DAY}))
+    assert body["summary"]["matches"] == 24 and row["type"] == Z + "OddFirst"
+
+
+async def test_who_holds_an_object(ask):
+    [held] = rows_of(await ask("read_path", value=Z + "Program.Counted[1]"))
+    body = await ask("find_objects", type=Z + "OddLast", where={"Holds": held["address"]})
+    assert body["summary"]["matches"] == len(rows_of(body)) == 8
+    assert any(held["address"] in text and "Pry.Zoo.Counted" in text for text in body["warnings"])
+    body = await ask("find_objects", type=Z + "OddLast", where={"Holds": held["address"], "Number": 3})
+    assert body["summary"]["matches"] == 1
+    # an array is an object, too, and a number is no address
+    [items] = rows_of(await ask("read_path", value=Z + "Visit.All[3].Items"))
+    [found] = rows_of(await ask("find_objects", type=Z + "OddFirst", where={"Items": items["address"]}))
+    assert "Number=3" in found["preview"]
+    body = await ask("find_objects", type=Z + "OddLast", where={"Holds": int(held["address"], 16)})
+    assert body["error"]["kind"] == "bad_arg" and "address of an object" in body["error"]["error"]
+    # nobody holds what is not there: that is not "none"
+    for address in (hex(int(held["address"], 16) + 4), "0x10"):
+        body = await ask("find_objects", type=Z + "OddLast", where={"Holds": address})
+        assert body["error"]["kind"] == "invalid_address" and "there is none" in body["error"]["error"], body
+
+
+async def test_a_text_among_other_keys(ask):
+    for path, wanted in (("Mixed['text']", 1), ("Compared['text']", 1)):
+        [row] = rows_of(await ask("read_path", value=f"{Z}Maps.{path}"))
+        assert row["value"] == wanted
+    for path, kind, said in (
+            ("Mixed['nope']", "not_found", "no such key among its 4"),
+            ("NoTexts['text']", "not_found", "no such key among its 2"),
+            ("Mixed[5]", "not_supported", "a number among such keys cannot be looked up here"),
+            ("ByGuid['text']", "not_supported", "a text is none of them")):
+        body = await ask("read_path", value=f"{Z}Maps.{path}")
+        assert body["error"]["kind"] == kind and said in body["error"]["error"], body
+
+
+async def test_the_fields_of_three_threads(ask):
+    rows = [r for r in rows_of(await ask("statics", type=Z + "Own")) if r["kind"] != "uninitialized"]
+    threads: dict[int, dict[str, dict]] = {}
+    for row in rows:
+        threads.setdefault(row["managed_id"], {})[row["name"]] = row
+    used = {t: fields for t, fields in threads.items() if fields["Number"]["value"]}
+    assert sorted(f["Number"]["value"] for f in used.values()) == [1, 2, 3]
+    for fields in used.values():
+        n = fields["Number"]["value"]
+        pair = {f["name"]: f["value"] for f in fields["Pair"]["fields"] if "value" in f}
+        assert (fields["Text"]["value"], fields["Long"]["value"], fields["Thing"]["value"]) == (f"of thread {n}", n * 5_000_000_000, n)
+        assert fields["When"]["value"] == f"2026-01-0{n}T00:00:00Z" and (pair["Left"], pair["Right"]) == (n, f"right {n}")
+    # what one thread lacks is not what the program lacks
+    rows = [r for r in rows_of(await ask("statics", type=Z + "OwnOfMain")) if r["name"] == "Pair"]
+    assert [r["managed_id"] for r in rows if r["kind"] == "struct"] == [ask.target.manifest["main_thread"]]
+    assert {r["note"] for r in rows if r["kind"] != "struct"} <= {"this thread has no value yet"}
