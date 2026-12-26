@@ -453,13 +453,32 @@ class DotnetImage:
 
         def row(rid: int, r: tuple) -> dict[str, Any]:
             name = md.string(r[3])
+            code = _method_code(r[0], r[1], r[2])
+            if code == "native" and not self._is_machine_code(r[0]):
+                code = "marked_native"
             return {"name": name, "type": md.owner_name(rid),
                     "signature": md.method_signature(name, r[4]),
-                    "rva": r[0], "code": _method_code(r[0], r[1], r[2]),
+                    "rva": r[0], "code": code,
                     "flags": _words(_MEMBER_ACCESS[r[2] & 7], r[2],
                                     _METHOD_FLAGS)}
 
         return md.collect(T_METHOD, row)
+
+    def _is_machine_code(self, rva: int) -> bool:
+        """Whether a method that is marked as machine code can be nothing
+        else. Anybody can set that mark on a method with IL, so an image that
+        says it holds IL only does not count, and neither does a method that
+        starts with a header of IL (as 3 in 100 real ones seem to)."""
+        if self.kind != "mixed":
+            return False
+        try:
+            head = _slice(self.img, rva, 8, "a method")
+        except PeError:
+            return False
+        size = int.from_bytes(head[4:], "little")
+        return any(head) and head[0] & 3 != 2 and not (
+            head[0] & 3 == 3 and head[1] >= 0x30
+            and 0 < size <= len(self.img.data))
 
     def _list_pinvoke(self, md: "Metadata") -> Listing:
         md.starts(T_METHOD)               # damaged: no row could be right
@@ -622,12 +641,17 @@ def _type_kind(name: str, base: str, flags: int) -> str:
 
 
 def _method_code(rva: int, impl: int, flags: int) -> str:
+    # native, unmanaged and pinvoke together: so C++/CLI marks machine code
+    if rva and flags & 0x2000 and impl & 0x1007 == 5:
+        return "native"
     if flags & 0x2000:
         return "pinvoke"
     if impl & 0x1000:
         return "internal_call"
+    if impl & 3 == 1:
+        return "marked_native" if rva else "none"
     if impl & 3:
-        return ("", "native", "optil", "runtime")[impl & 3]
+        return "optil" if impl & 3 == 2 else "runtime"
     return "il" if rva else "none"
 
 

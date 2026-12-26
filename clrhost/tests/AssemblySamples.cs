@@ -60,14 +60,24 @@ internal sealed class AssemblySample
             Metadata.GetOrAddString(name), signature.IsNil ? IntToInt() : signature, body.Offset, MetadataTokens.ParameterHandle(1));
     }
 
+    /// <summary>A method "int Name(int)" with these flags, and with these bytes at its address, or so far behind them.</summary>
+    public MethodDefinitionHandle Raw(string name, byte[] code, MethodAttributes how, MethodImplAttributes impl, int offset = 0)
+    {
+        _code.Align(4);
+        offset += _code.Count;
+        _code.WriteBytes(code);
+        return Metadata.AddMethodDefinition(how, impl, Metadata.GetOrAddString(name), IntToInt(), offset, MetadataTokens.ParameterHandle(1));
+    }
+
     public BlobHandle IntToInt() => Metadata.GetOrAddBlob(new byte[] { 0, 1, 8, 8 });
 
-    public byte[] Build(bool suppressValidation = true)
+    /// <param name="kind">0 for one that also has machine code of its own.</param>
+    public byte[] Build(bool suppressValidation = true, CorFlags kind = CorFlags.ILOnly)
     {
         var file = new BlobBuilder();
         new ManagedPEBuilder(new PEHeaderBuilder(imageCharacteristics: Characteristics.ExecutableImage | Characteristics.Dll),
                              new MetadataRootBuilder(Metadata, suppressValidation: suppressValidation), _code,
-                             deterministicIdProvider: _ => new BlobContentId(Guid.Empty, 1)).Serialize(file);
+                             flags: kind, deterministicIdProvider: _ => new BlobContentId(Guid.Empty, 1)).Serialize(file);
         return file.ToArray();
     }
 

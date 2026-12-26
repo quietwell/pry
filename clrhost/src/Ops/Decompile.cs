@@ -115,7 +115,7 @@ internal sealed class Decompile : IOp
         {
             throw new OpException("pe_parse", $"its metadata is damaged: {Text.Quote(e.Message)}");
         }
-        return new Result("", what, owner, text, isFull, members, code.Problems, code.ProblemCount,
+        return new Result("", what, owner, text, isFull, members, code.Problems, code.ProblemCount, code.Native, code.NativeCount,
                           references.Used.ToArray(), references.Missing.ToArray());
     }
 
@@ -129,7 +129,8 @@ internal sealed class Decompile : IOp
         }
         row.Set("image", image.Kind)
            .Set("references_used", Names(result.Used)).Set("references_missing", Names(result.Missing))
-           .Set("problems", result.Problems.Select(p => p.ToRow())).Set("problem_count", result.ProblemCount);
+           .Set("problems", result.Problems.Select(p => p.ToRow())).Set("problem_count", result.ProblemCount)
+           .Set("native", result.Native.Select(m => m.ToRow())).Set("native_count", result.NativeCount);
 
         Excerpt? part = result.Text is null ? null : Excerpt.Of(result.Text, Math.Max(0, Args.Number(args, "first_line", 0)),
             Math.Max(1, Args.Number(args, "max_lines", int.MaxValue)), Math.Max(100, Args.Number(args, "max_chars", int.MaxValue)));
@@ -162,7 +163,8 @@ internal sealed class Decompile : IOp
 
     /// <summary>What is <c>Text</c> null for: there was no time to make it.</summary>
     private sealed record Result(string Key, Member? What, string? Owner, string? Text, bool IsFull, List<Member> Members,
-                                 List<Member> Problems, int ProblemCount, string[] Used, string[] Missing)
+                                 List<Member> Problems, int ProblemCount, List<Member> Native, int NativeCount,
+                                 string[] Used, string[] Missing)
     {
         /// <summary>The same for the same text only: parts that were asked for one after the other may be of two.</summary>
         public string? TextId { get; } = Text is null ? null

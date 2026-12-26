@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import random
 import re
 import struct
@@ -521,6 +522,76 @@ async def test_a_long_name_is_no_obstacle(store, made_up):  # noqa: F811
         assert await tool.text(path=path, token=row["token"]) == text
         body = await tool.verb("decompile", path=path, type=name[:-1] + "9")
         assert body["error"]["kind"] == "type_not_found", body
+
+
+# ----------------------------------------------------- machine code of C++/CLI ----
+
+USBVIEW = Path(r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\usbview.exe")
+
+
+async def test_native_methods_of_usbview(store):  # noqa: F811
+    """A program in C++/CLI from Microsoft's debuggers. It is only read."""
+    if not USBVIEW.exists():
+        pytest.skip("no usbview.exe (Windows SDK debuggers)")
+    net = dotnet.parse(pe.parse(USBVIEW.read_bytes()))
+    listed = {row["token"]: row for row in net.listing("methods").rows
+              if row["code"] in ("native", "marked_native")}
+    async with Program(store, None) as tool:
+        path = put(store, USBVIEW)
+        body = await tool.verb("decompile", path=path, type="<Module>")
+        assert body["ok"] and body["coverage"]["status"] == "complete", body
+        row, = body["data"]["items"]
+        assert "problems" not in row and row["native_count"] == len(listed) > 30
+        assert f"{len(listed)} method(s) are machine code" in str(body["warnings"])
+        for line in row["native"]:
+            token, _, name, *_, rva = line.split()
+            assert (listed[token]["name"], hex(listed[token]["rva"])) == (name.rstrip(","), rva)
+            body = await tool.verb("decompile", path=path, token=token)
+            assert body["coverage"]["status"] == "complete" and "extern" in body["data"]["text"]
+        # what is there is code, and the address is one that the disassembler takes
+        res = await tool.server.call_tool("bin_manage", {
+            "action": "disasm_func", "path": path, "func": rva})
+        assert res.structured_content["ok"], res.structured_content
+
+
+@pytest.mark.parametrize("arch", ["x64", "x86"])
+@pytest.mark.parametrize("ngen", [False, True])
+async def test_native_methods_of_a_loaded_module(store, arch, ngen):  # noqa: F811
+    """Windows has put it at another address, and .NET has made it ready to be called.
+    ``ngen``: .NET Framework may load a native image, which lacks the machine code."""
+    folder = CSC.parents[2] / ("Framework64" if arch == "x64" else "Framework") / "v4.0.30319"
+    shell = POWERSHELL if arch == "x64" else Path(str(POWERSHELL).replace("System32", "SysWOW64"))
+    file = folder / "Microsoft.VisualBasic.Activities.Compiler.dll"
+    script = (f"$x = [Reflection.Assembly]::LoadFrom('{file}'); $x.GetTypes().Length; "
+              "[Console]::ReadLine()")
+    proc = subprocess.Popen([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                            env={**os.environ, "COMPLUS_ZapDisable": "" if ngen else "1"},
+                            creationflags=0x08000000)
+    try:
+        in_job(proc)
+        assert int(proc.stdout.readline()) > 0
+        client = LocalClient(proc.pid)
+        async with Program(store, client, pid=proc.pid) as tool:
+            rows, limits = [], []
+            for where in ({"module": file.name}, {"path": put(store, file)}):
+                body = await tool.verb("decompile", type="<Module>", **where)
+                assert body["ok"] and "problems" not in body["data"]["items"][0], body
+                rows.append(body["data"]["items"][0])
+                limits.append(body["coverage"]["limits"])
+            live, on_disk = rows
+            assert live["native_count"] == on_disk["native_count"] > 200 and limits[1] == []
+            if live["image"] == "ngen":
+                assert ngen and limits[0] == ["native_elsewhere"]
+                assert [line.split()[0] for line in live["native"][:30]] == [
+                    line.split()[0] for line in on_disk["native"][:30]]
+            else:
+                assert live["image"] == "mixed" and limits[0] == []
+                assert live["native"] == on_disk["native"]
+        client.close()
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 # --------------------------------------------- references, and this PC's files ----

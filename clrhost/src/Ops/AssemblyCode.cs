@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
@@ -23,6 +24,7 @@ namespace Pry.ClrHost.Ops;
 internal sealed class AssemblyCode : IDisposable
 {
     private const int MaxProblems = 20;
+    private const int MaxNative = 100;
 
     private readonly AssemblyImage _image;
     private readonly PEReader _reader;
@@ -67,6 +69,14 @@ internal sealed class AssemblyCode : IDisposable
     public List<Member> Problems { get; } = [];
 
     public int ProblemCount { get; private set; }
+
+    /// <summary>
+    /// Methods that a C++ compiler has made machine code of, also those of nested types. They have no IL. Of a native image
+    /// of .NET Framework they are the methods that are marked so: it does not have their code, so nothing here proves it.
+    /// </summary>
+    public List<Member> Native { get; } = [];
+
+    public int NativeCount { get; private set; }
 
     /// <summary>
     /// The text of a type or member. The type system reads the target, so it is made on this thread; the rest needs a
@@ -140,7 +150,7 @@ internal sealed class AssemblyCode : IDisposable
     {
         var members = new List<Member>();
         if (handle.Kind == HandleKind.MethodDefinition)
-            Check(new Member(handle, "method", types.MemberName(handle)));
+            Check(new Member(handle, "method", types.MemberName(handle)), cancelled);
         if (handle.Kind != HandleKind.TypeDefinition)
             return members;
         HashSet<EntityHandle> accessors = types.AccessorsOf((TypeDefinitionHandle)handle);
@@ -151,7 +161,7 @@ internal sealed class AssemblyCode : IDisposable
             foreach (Member member in types.MembersOf(type))
             {
                 cancelled.ThrowIfCancellationRequested();
-                Member found = member.Kind == "method" ? Check(member) : member;
+                Member found = member.Kind == "method" ? Check(member, cancelled) : member;
                 if (type == handle && !accessors.Contains(member.Handle))
                     members.Add(found);
                 if (member.Kind == "type" && seen.Add((TypeDefinitionHandle)member.Handle))
@@ -167,13 +177,16 @@ internal sealed class AssemblyCode : IDisposable
         _reader.Dispose();
     }
 
-    private Member Check(Member method)
+    private Member Check(Member method, CancellationToken cancelled)
     {
         if (method.Problem is not null)
             return Note(method);
-        int address = _file.Metadata.GetMethodDefinition((MethodDefinitionHandle)method.Handle).RelativeVirtualAddress;
+        MethodDefinition definition = _file.Metadata.GetMethodDefinition((MethodDefinitionHandle)method.Handle);
+        int address = definition.RelativeVirtualAddress;
         if (address == 0)
             return method;
+        if (!definition.HasBody())                                  // the decompiler goes by this, too
+            return CheckHidden(method, definition, cancelled);
         try
         {
             MethodBodyBlock body = _reader.GetMethodBody(address);
@@ -190,6 +203,46 @@ internal sealed class AssemblyCode : IDisposable
             });
         }
     }
+
+    /// <summary>
+    /// A method that has an address but no IL, by its flags: the text has nothing but its declaration. That is all there is
+    /// when a C++ compiler has made machine code of it. But anybody can set flags, so IL that hides behind them is a problem,
+    /// and so is what cannot be told.
+    /// </summary>
+    private Member CheckHidden(Member method, MethodDefinition definition, CancellationToken cancelled)
+    {
+        const MethodImplAttributes MachineCode = MethodImplAttributes.Native | MethodImplAttributes.Unmanaged;
+        const MethodImplAttributes KindOfCode = MethodImplAttributes.CodeTypeMask | MethodImplAttributes.ManagedMask | MethodImplAttributes.InternalCall;
+        const int Header = 12;
+        const string ByItsFlags = "by its flags it has no IL, so the text has only its declaration, but ";
+        // These flags together are how C++/CLI marks its machine code.
+        bool isMarked = (definition.ImplAttributes & KindOfCode) == MachineCode && (definition.Attributes & MethodAttributes.PinvokeImpl) != 0;
+        int address = definition.RelativeVirtualAddress, offset = _image.ToOffset(address);
+        if (isMarked && _image.Kind == "ngen")
+            return NoteNative(method with { Native = address, IsElsewhere = true });
+        if (offset < 0 || offset >= _image.Bytes.Length)
+            return Note(method with { Problem = ByItsFlags + "its address is not in the file" });
+        Piece code = AssemblyIL.CodeAt(_image.Bytes, offset);
+        if (_image.Lacks(new Piece(offset, Header)) || (code.Size != 0 && _image.Lacks(code)))
+            return Note(method with { Problem = ByItsFlags + "what is at its address could not be read from the target" });
+        if (code.Size != 0 && AssemblyIL.CanRun(_image.Bytes.AsSpan(code.Offset, code.Size), cancelled))
+            return Note(method with { ILSize = code.Size, Problem = ByItsFlags + $"the {code.Size} bytes of code at its address can be read as IL" });
+        if (isMarked && _image.Kind == "mixed" && IsExecutable(address))
+            return NoteNative(method with { Native = address });
+        return Note(method with { Problem = ByItsFlags + "something is at its address, and what it is cannot be told" });
+    }
+
+    private Member NoteNative(Member method)
+    {
+        NativeCount++;
+        if (Native.Count < MaxNative)
+            Native.Add(method);
+        return method;
+    }
+
+    private bool IsExecutable(int address) =>
+        _reader.PEHeaders.GetContainingSectionIndex(address) is var index and >= 0
+        && (_reader.PEHeaders.SectionHeaders[index].SectionCharacteristics & SectionCharacteristics.MemExecute) != 0;
 
     /// <summary>How far a method reaches by its header, with the start of its exception table. What was not read is zero there.</summary>
     private int SizeOf(int offset)

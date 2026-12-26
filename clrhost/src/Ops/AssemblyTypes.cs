@@ -8,14 +8,20 @@ using System.Threading;
 
 namespace Pry.ClrHost.Ops;
 
-/// <summary>Something of an assembly that can be decompiled by itself.</summary>
-internal sealed record Member(EntityHandle Handle, string Kind, string? Name, int? ILSize = null, string? Problem = null)
+/// <summary>
+/// Something of an assembly that can be decompiled by itself. <paramref name="Native"/>: the address, from the start of the
+/// image, of a method that is machine code. <paramref name="IsElsewhere"/>: that is, of the image that this one was made of.
+/// </summary>
+internal sealed record Member(EntityHandle Handle, string Kind, string? Name, int? ILSize = null, string? Problem = null, int? Native = null,
+                              bool IsElsewhere = false)
 {
     public Row ToRow()
     {
         Row row = new Row().Set("token", AssemblyTypes.TokenOf(Handle)).Set("kind", Kind).Text("name", Name);
         if (ILSize is not null)
             row.Set("il_size", ILSize);
+        if (Native is int address)
+            row.Address("native_rva", (ulong)address).Set("is_elsewhere", IsElsewhere);
         if (Problem is not null)
             row.Text("problem", Problem);
         return row;

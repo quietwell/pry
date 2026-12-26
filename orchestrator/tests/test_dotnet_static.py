@@ -331,6 +331,39 @@ def test_methods():
 
 
 @pytest.mark.parametrize("layout", ["file", "image"])
+def test_native_methods(layout):
+    """Marked as machine code: that is only believed where nothing speaks
+    against it, for anybody can set the mark on a method with IL."""
+    prologue, tiny = bytes.fromhex("4883ec28"), b"\x12\x02\x17\x58\x2a"
+    fat = b"\x03\x30\x08\x00\x04\x00\x00\x00"
+    cases = [(prologue, 0x85, 0x2096, "native"), (tiny, 0x85, 0x2096, "marked_native"),
+             (fat, 0x85, 0x2096, "marked_native"), (bytes(8), 0x85, 0x2096, "marked_native"),
+             (b"\x33\xc0\xc3", 0x85, 0x2096, "native"),       # xor eax, eax; ret
+             (prologue, 0x81, 0x96, "marked_native"), (prologue, 0x80, 0x2096, "pinvoke"),
+             (None, 0x85, 0x2096, "marked_native"), (b"", 0x85, 0x2096, "pinvoke")]
+    m = sample()
+    first = len(m.rows[0x06])
+    probe = dotnet_pe(m.build(), flags=0)
+    code = pe.parse(probe).sections[0]
+    data, places = bytearray(probe), []
+    for number, (raw, *_rest) in enumerate(cases):
+        place = code.va + 16 * number
+        places.append(0x7000000 if raw is None else place if raw else 0)
+        at = code.raw_off + 16 * number
+        data[at:at + len(raw or b"")] = raw or b""
+    for (raw, impl, flags, _want), rva in zip(cases, places):
+        m.add(0x06, rva, impl, flags, m.s("Native"), m.b(b"\x00\x00\x01"), 1)
+    for il_only in (0, 1):
+        file = bytearray(dotnet_pe(m.build(), flags=il_only))
+        file[code.raw_off:code.raw_off + code.raw_size] = \
+            data[code.raw_off:code.raw_off + code.raw_size]
+        net = load(mapped(bytes(file)) if layout == "image" else bytes(file), layout)
+        got = [row["code"] for row in net.listing("methods").rows[first:]]
+        assert got == [want if not (il_only and want == "native")
+                       else "marked_native" for *_, want in cases]
+
+
+@pytest.mark.parametrize("layout", ["file", "image"])
 def test_the_other_categories(layout):
     data = dotnet_pe(sample().build())
     net = load(mapped(data) if layout == "image" else data, layout)
