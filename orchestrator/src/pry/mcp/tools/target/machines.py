@@ -165,16 +165,17 @@ async def do_machines_cmd(ctx, *, action: str, name: str, machine: str,
         tail = _digit_tail(alias)
         for key in ctx.session.clients:
             mi = ctx.session.machine_label(key)
-            cn = str(mi.get("computer_name") or "")
+            # Not ``cn``: that is the caller's, and it gets stored below.
+            live_cn = str(mi.get("computer_name") or "")
             m_label = str(mi.get("machine") or "")
-            if not cn:
+            if not live_cn:
                 continue
             if _looks_like_ip(alias) and alias in (
                     getattr(ctx.session.clients[key],
                             "endpoint", "") or ""):
                 live_label = m_label
                 break
-            if tail and len(tail) >= 2 and cn.lower().endswith(
+            if tail and len(tail) >= 2 and live_cn.lower().endswith(
                     tail.lower()):
                 live_label = m_label
                 break

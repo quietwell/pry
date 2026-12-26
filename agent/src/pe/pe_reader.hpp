@@ -36,6 +36,9 @@ struct ExpRow {
 
 // Both parsers pull PE headers via `read` and return true on success.
 // A malformed image or an unreadable header yields false with `out` untouched.
+// True with a non-empty `err` means the walk is incomplete: part of the table
+// could not be read (paged out, or a driver's discarded INIT section), so a
+// missing row does not mean a missing import. Pass in an empty string.
 bool ParseImports(uint64_t module_base, ReadFn read, std::vector<IatRow>& out,
                   std::string* err = nullptr);
 bool ParseExports(uint64_t module_base, ReadFn read, std::vector<ExpRow>& out,

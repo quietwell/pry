@@ -180,7 +180,7 @@ public:
         resp->set_user_read_fallback_version(1);
         // ModuleImports.hooked checks the slot against the export the
         // loader would bind (pe/iat_hook.cpp): hook_reason / expected.
-        resp->set_iat_hook_check_version(1);
+        resp->set_iat_hook_check_version(2);
         // ListWindows honours pid + include_children/include_props;
         // ListWindowProps / GetWindowTree are real (session-1 worker).
         // 2: top-level windows are the EnumWindows + FindWindowExW union,

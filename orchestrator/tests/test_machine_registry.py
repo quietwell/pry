@@ -50,6 +50,37 @@ class TestRegistryCrud:
         reg2 = MachineRegistry.load(cfg)
         assert reg2.entry("lab3")["purpose"] == "delta rig"
 
+    def test_registering_again_keeps_what_was_not_given(self, tmp_path):
+        """Adding a note used to replace the whole entry: address and token
+        were gone from targets.json after the next restart."""
+        cfg = _cfg(tmp_path)
+        reg = _registry(tmp_path, cfg)
+        reg.register("lab3", host="10.0.2.20", kernel_port=50074,
+                     user_port=50075, token="s3cr3t-value", trust="lab",
+                     purpose="delta rig", tags=["win11"],
+                     computer_name="DESKTOP-ABC", alt_hosts=["10.0.2.21"])
+        reg._entries["lab3"]["learned_hosts"] = ["10.0.2.22"]
+        before = dict(reg.entry("lab3"))
+        info = reg.register("LAB3", note="moved racks")
+        assert info["note"] == "moved racks" and info["token_set"] is True
+        after = MachineRegistry.load(cfg).entry("lab3")
+        assert after == {**before, "alias": "LAB3", "note": "moved racks"}
+        # given fields still win
+        reg.register("lab3", host="10.0.9.9")
+        assert reg.entry("lab3")["host"] == "10.0.9.9"
+        assert reg.entry("lab3")["token"] == "s3cr3t-value"
+
+    def test_registering_a_shadowed_yaml_alias_again(self, tmp_path):
+        cfg = _cfg(tmp_path)
+        reg = _registry(tmp_path, cfg)
+        reg._yaml_aliases = {"lab2"}
+        reg.register("lab2", host="10.9.9.9", kernel_port=1234, force=True)
+        reg.register("lab2", note="only a note")
+        assert reg.entry("lab2")["host"] == "10.9.9.9"
+        assert reg.entry("lab2")["shadow"] is True
+        with pytest.raises(ValueError, match="without force"):
+            reg.register("lab2", host="10.1.1.1")
+
     def test_set_partial_update(self, tmp_path):
         reg = _registry(tmp_path)
         reg.register("lab3", host="10.0.2.20", kernel_port=50074)

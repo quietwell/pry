@@ -237,7 +237,8 @@ async def test_net_list_happy_path(tmp_path, request) -> None:
     assert data["items"][0]["state"] == "LISTEN"
     # Umagent-only guard didn't fire.
     assert client.last_list_kw is not None
-    assert client.last_list_kw["limit"] == 10
+    # All connections are read; limit= only pages the answer.
+    assert client.last_list_kw["limit"] > 10_000
 
 
 async def test_net_rejects_kernel_name(tmp_path) -> None:
@@ -376,3 +377,44 @@ def test_net_trace_row_never_raises_on_empty_or_odd_input() -> None:
     assert _net_trace_row({"fields": None})["body"] == ""
     # Non-base64 text in a body field is kept verbatim.
     assert _net_trace_row({"fields": {"Data": "plain text here"}})["body"]         == "plain text here"
+
+
+async def test_net_list_reads_everything_and_admits_a_cut(tmp_path) -> None:
+    class Capping(_FakeNetClient):
+        async def net_list(self, **kw):
+            out = await super().net_list(**kw)
+            out["truncated"] = len(out["items"]) > kw["limit"]
+            out["items"] = out["items"][:kw["limit"]]
+            return out
+
+    client = Capping(list_rows=[
+        {"proto": "tcp", "pid": i, "remote": f"10.0.0.1:{i}"} for i in range(200)])
+    server = _build(_mk_ctx(tmp_path, client))
+    body = await _call_tool(server, "net_manage", {
+        "action": "list", "filter": "10.0.0.1:199"})
+    assert [r["pid"] for r in body["data"]["items"]] == [199]
+    assert body["coverage"]["status"] == "complete"
+
+    # Name lookups take seconds per row, so there only a page is read.
+    body = await _call_tool(server, "net_manage", {
+        "action": "list", "resolve_hostnames": True, "limit": 80, "offset": 10})
+    assert client.last_list_kw["limit"] == 91
+    assert body["summary"]["next_cursor"] == "offset:90"
+    assert body["coverage"]["status"] == "partial"
+    assert body["coverage"]["limits"] == ["agent_row_cap"]
+    assert any("resolve_hostnames" in w for w in body["warnings"])
+
+
+@pytest.mark.parametrize("dropped, events, limits", [
+    (0, 3, []), (17, 3, ["events_dropped"]), (0, 5, ["more_events_waiting"])])
+async def test_net_trace_pull_admits_missing_events(tmp_path, dropped, events, limits):
+    class Tail(_FakeNetClient):
+        async def etw_tail(self, *_a, **_kw):
+            return {"ok": True, "events": [{"seq": i} for i in range(events)],
+                    "last_seq": events, "dropped": dropped}
+
+    server = _build(_mk_ctx(tmp_path, Tail()))
+    body = await _call_tool(server, "net_manage", {
+        "action": "trace", "trace_op": "pull", "limit": 5})
+    assert body["coverage"]["status"] == ("partial" if limits else "complete")
+    assert body["coverage"]["limits"] == limits

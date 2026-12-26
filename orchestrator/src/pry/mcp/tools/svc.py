@@ -18,8 +18,14 @@ orchestrator stays view-agnostic here).
 from __future__ import annotations
 
 from .._coverage import coverage as _coverage
+from .._coverage import looked as _looked
+from .._envelope.paging import page_offset as _page_offset
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
+
+# More services or connections than a Windows machine has; a cap only so that
+# a broken agent cannot answer without end.
+_ALL_ROWS = 20000
 
 SVC_ACTIONS = ["list", "get", "dependencies", "drivers", "actions"]
 
@@ -273,6 +279,13 @@ def register(mcp, ctx: Context) -> None:
             c = ctx.session.require_client(resolved)
 
             if action == "list":
+                # The agent stops at the limit it is given, so give it more
+                # than any machine has: filter=, offset= and the total only
+                # mean something over the whole list. Signature checks cost
+                # too much for that and stay on the caller's page.
+                want = _ALL_ROWS
+                if verify_signatures:   # one row more shows if there is a next page
+                    want = int(limit or 128) + _page_offset(offset, cursor) + 1
                 res = await c.svc_list(
                     service_types=service_types,
                     start_types=start_types,
@@ -282,7 +295,7 @@ def register(mcp, ctx: Context) -> None:
                     # agent-side enrichment is off; orchestrator does it
                     # below so we hit the shared cache + unified path.
                     verify_signatures=False,
-                    limit=int(limit or 128),
+                    limit=want,
                 )
                 if not res.get("ok"):
                     return _j(res)
@@ -305,8 +318,17 @@ def register(mcp, ctx: Context) -> None:
                     fields=fields or (), filter=filter, summary=summary,
                     global_cap=ctx.cfg.mcp_max_items(),
                     extras=extras,
+                    warnings=([
+                        f"only the first {want} services were read, so a "
+                        "missing one may still exist. Narrow the list on the "
+                        "machine with name_contains=, states= or "
+                        "start_types="
+                        + (", raise limit=, or leave out verify_signatures"
+                           if verify_signatures else "")]
+                        if res.get("truncated") else ()),
                 )
-                env["coverage"] = _coverage("enumeration", "complete")
+                env["coverage"] = _looked(
+                    "enumeration", res.get("truncated") and "agent_row_cap")
                 return env
 
             if action == "get":

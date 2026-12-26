@@ -30,7 +30,7 @@ unit-testable without a target or a file.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, Sequence
 
 #: Filler bytes scanned when the caller names none. ``0x00`` is BSS-ish
@@ -300,6 +300,28 @@ def spans_from_image(img: Any, *, only_exec: bool = True,
     return out
 
 
+def without_holes(spans: Sequence[SectionSpan],
+                  holes: Sequence[tuple[int, int]]) -> list[SectionSpan]:
+    """Cut the ``[start, end)`` RVA ranges in *holes* out of *spans*."""
+    out: list[SectionSpan] = []
+    cuts = sorted((a, b) for a, b in holes if b > a)
+    for span in spans:
+        at, end = span.rva, span.rva + len(span.data)
+        for start, stop in cuts:
+            if stop <= at or start >= end:
+                continue
+            if start > at:
+                out.append(replace(
+                    span, rva=at,
+                    data=span.data[at - span.rva:start - span.rva]))
+            at = max(at, stop)
+        if at == span.rva:
+            out.append(span)
+        elif at < end:
+            out.append(replace(span, rva=at, data=span.data[at - span.rva:]))
+    return out
+
+
 __all__ = [
     "DEFAULT_FILL_BYTES",
     "MAX_CAVES",
@@ -308,4 +330,5 @@ __all__ = [
     "pdata_gaps",
     "scan_caves",
     "spans_from_image",
+    "without_holes",
 ]

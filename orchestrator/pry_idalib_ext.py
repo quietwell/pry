@@ -19,7 +19,7 @@ in the child env skips run_auto_analysis — the vanilla server hardcodes
 The shim sets this env var when the caller passes
 `run_auto_analysis=false` on `ida_manage(action='open'/'open_async')`.
 
-`idapro.save_database` is patched process-wide to refuse/redirect any
+`ida_loader.save_database` is patched process-wide to refuse/redirect any
 save that would overwrite the input binary (real data-loss bug: a hook
 calling `save_database(input.sys)` replaced the .sys with packed IDA2
 bytes mid-analysis). Every save is forced onto `<input>.i64`.
@@ -74,13 +74,15 @@ from idalib_ext.layout import (  # noqa: E402
 )
 from idalib_ext.main import main  # noqa: E402
 from idalib_ext.save import (  # noqa: E402
+    _install_periodic_saver,
     _patch_no_auto,
     _patch_safe_save,
     _record_input_path,
     _safe_save_target,
-    _spawn_periodic_saver,
+    _track_changes,
     exec_idapython,
     idb_save,
+    idb_shutdown,
 )
 from idalib_ext.scan import (  # noqa: E402
     _parse_hex_pattern,
@@ -161,13 +163,15 @@ __all__ = [
     "_safe_cache_component",
     "dump_layout",
     # save + exec
+    "_install_periodic_saver",
     "_patch_no_auto",
     "_patch_safe_save",
     "_record_input_path",
     "_safe_save_target",
-    "_spawn_periodic_saver",
+    "_track_changes",
     "exec_idapython",
     "idb_save",
+    "idb_shutdown",
     # status
     "ida_query_context",
     "ida_status",

@@ -280,6 +280,9 @@ def register(mcp, ctx: Context) -> None:
                 return _j(result)
             if action == "list":
                 listing = await c.watchdog_list()
+                if isinstance(listing, dict) and listing.get("ok") is False:
+                    # No driver, or the query failed: that is not "none armed".
+                    return _j(listing)
                 rows = (listing.get("entries", [])
                         if isinstance(listing, dict) else listing) or []
                 # annotate each row with owner + kicker state

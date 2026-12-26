@@ -19,9 +19,14 @@ Kernel-view only: the exec path used to drive the target is the kernel agent's.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import asyncio
+from collections.abc import Callable
+from typing import TYPE_CHECKING, NamedTuple
 
-from .._coverage import coverage as _coverage
+from .._coverage import looked as _looked
+from .._envelope.paging import _filter_rows
+from .._envelope.paging import page_offset as _page_offset
+from .._envelope.paging import resolve_limit as _resolve_limit
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
 
@@ -187,6 +192,9 @@ def startup_mitm(ctx: Context) -> None:
 
 # ---------------------------------------------------------------- flows view --
 
+# filter= on flows: rows read per step, and where it stops.
+_FILTER_BATCH = 200
+_FILTER_SCAN_MAX = 20_000
 _PREVIEW = 2048
 
 
@@ -210,6 +218,61 @@ def _flow_row(redacted: dict, verbosity: str) -> dict:
         else:
             base[k] = v
     return base
+
+
+class _FlowPage(NamedTuple):
+    rows: list[dict]     # shaped, at most one page
+    start: int           # position of the first one among the matches
+    total: int           # matches in the whole session
+    last_seq: int        # pass as since_seq= to continue after this page
+    unsearched: dict[str, str]   # what filter= could not look at: limit -> why
+
+
+async def _flow_page(store: Any, which: dict, redact: Callable[[dict], dict], *,
+                     verbosity: str, start: int, size: int, filter: str) -> _FlowPage:
+    """One page of flows plus how many there are. ``filter=`` matches the
+    redacted flow with its whole bodies, whatever ``verbosity`` shows of it,
+    so it has to walk every flow; only the page itself is kept."""
+    total = store.count(**which)
+    if not filter:
+        rows = [_flow_row(redact(r), verbosity)
+                for r in store.list(limit=size, offset=start, **which)]
+        return _FlowPage(rows, start, total,
+                         max((r.get("seq") or 0 for r in rows), default=0), {})
+    kept: list[dict] = []
+    cut = hidden = 0
+    matches = seen = last = 0
+    while seen < min(total, _FILTER_SCAN_MAX):
+        raw = store.list(limit=_FILTER_BATCH, offset=seen, **which)
+        if not raw:
+            break
+        seen += len(raw)
+        last = max(last, *(int(r.get("seq") or 0) for r in raw))
+        for r in raw:
+            red = redact(r)
+            if not _filter_rows([_flow_row(red, "full")], filter):
+                cut += bool(r.get("req_body_truncated") or r.get("resp_body_truncated"))
+                hidden += any((red.get("redactions") or {}).values())
+                continue
+            if start <= matches < start + size:
+                kept.append(_flow_row(red, verbosity))
+            matches += 1
+        await asyncio.sleep(0)      # other calls get a turn between batches
+    if start + len(kept) < matches:     # more matches: continue after these
+        last = max((r.get("seq") or 0 for r in kept), default=0)
+    unsearched = {}
+    if seen < total:
+        unsearched["filter_scan_cap"] = (
+            f"filter= looked at the first {_FILTER_SCAN_MAX} flows only; narrow with "
+            "host=, status= or since_seq=")
+    if hidden:
+        unsearched["redacted_values"] = (
+            f"{hidden} flows without a match hold redacted values, which filter= does not "
+            "see; reveal= shows them")
+    if cut:
+        unsearched["bodies_cut_at_capture"] = (
+            f"{cut} flows without a match have a body longer than was captured")
+    return _FlowPage(kept, start, matches, last, unsearched)
 
 
 def _har(flows: list[dict], session_id: str) -> dict:
@@ -374,10 +437,19 @@ def register(mcp, ctx: Context) -> None:
                     st: Any = status
                     if isinstance(st, str) and st.isdigit():
                         st = int(st)
-                    rows = store.list(session_id=None, host=host or None, status=st or None,
-                                      since_seq=int(since_seq or 0),
-                                      limit=int(limit) if act != "har" else min(int(limit or 64), 1000),
-                                      offset=int(offset or 0) if act != "har" else 0)
+                    which = {"host": host or None, "status": st or None,
+                             "since_seq": int(since_seq or 0)}
+                    if act == "flows":
+                        page = await _flow_page(
+                            store, which, lambda r: redact_flow(r, cats), verbosity=verb,
+                            start=_page_offset(offset, cursor), filter=filter,
+                            size=_resolve_limit("mitm_manage", "flows", limit, default_limit=64,
+                                                global_cap=ctx.cfg.mcp_max_items()))
+                        rows = page.rows
+                    else:
+                        rows = store.list(session_id=None, limit=min(int(limit or 64), 1000),
+                                          offset=0, **which)
+                        total = store.count(**which)
             finally:
                 if sid not in getattr(mgr, "_stores", {}):
                     try:
@@ -389,23 +461,37 @@ def register(mcp, ctx: Context) -> None:
                               {"session_id": sid, "action": act,
                                "flow_ids": [r.get("id") for r in rows][:200],
                                "categories": sorted(cats)})
+            if act == "flows":
+                env = _list_envelope(
+                    rows, tool="mitm_manage", action="flows",
+                    limit=len(rows) or 1, offset=0, fields=fields or (),
+                    summary=summary, global_cap=ctx.cfg.mcp_max_items(),
+                    extras={"session_id": sid, "revealed": sorted(cats),
+                            "last_seq": page.last_seq or int(since_seq or 0)},
+                    warnings=list(page.unsearched.values()))
+                # The rows are one page already: say what they are a page of.
+                more = page.start + len(rows) < page.total
+                env["summary"].update(item_total=page.total, truncated=more or bool(
+                    summary and page.total))
+                env["summary"].pop("next_cursor", None)
+                if more and not summary:
+                    env["summary"]["next_cursor"] = f"offset:{page.start + len(rows)}"
+                env["coverage"] = _looked("event-window", *page.unsearched)
+                return env
             red = [redact_flow(r, cats) for r in rows]
             if act == "har":
                 doc = _har(red, sid)
                 doc["log"]["_revealed"] = sorted(cats)
+                # HAR keeps unknown "_" keys, so the file says what it lacks.
+                doc["log"].update(_flows_exported=len(rows), _flows_total=total)
+                doc["coverage"] = _looked("event-window", len(rows) < total and "limit")
+                if len(rows) < total:
+                    doc["warnings"] = [
+                        f"{total - len(rows)} of {total} flows are not in this export: raise "
+                        f"limit= (at most 1000) or continue with since_seq={rows[-1]['id']}"]
                 return _j(doc)
-            if act == "flow":
-                out = _flow_row(red[0], "full")
-                out.update(ok=True, revealed=sorted(cats))
-                return _j(out)
-            shaped = [_flow_row(r, verb) for r in red]
-            env = _list_envelope(
-                shaped, tool="mitm_manage", action="flows",
-                limit=limit, offset=0, cursor=cursor, fields=fields or (), filter=filter,
-                summary=summary, global_cap=ctx.cfg.mcp_max_items(),
-                extras={"session_id": sid, "revealed": sorted(cats),
-                        "last_seq": max((r.get("seq", 0) for r in rows), default=int(since_seq or 0))})
-            env["coverage"] = _coverage("event-window", "complete")
-            return env
+            out = _flow_row(red[0], "full")
+            out.update(ok=True, revealed=sorted(cats))
+            return _j(out)
 
         return await _guard(ctx, "mitm_manage", action, args, run)

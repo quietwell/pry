@@ -25,6 +25,8 @@ log = logging.getLogger(__name__)
 _PDB_APPLY_WARN_S = 300.0
 _PDB_NAME_CHUNK = 4000
 _PDB_NAME_PAYLOAD_BYTES = 256_000
+# How long an open waits for a close of the same session to finish saving.
+_REOPEN_WAIT_S = 20.0
 
 
 def _ida_symbol_rows(rows: list[dict]) -> list[tuple[int, str, bool]]:
@@ -295,6 +297,14 @@ class IdaOpenCloseMixin:
         """
         await self.ensure_started()
         self._require_tool("idb_open")
+        closing = self._closing.get(self._sessions.get(requested_name, ""))
+        if closing is not None:
+            # Not handed out again while it is saved and taken down.
+            await asyncio.wait([closing], timeout=_REOPEN_WAIT_S)
+            if not closing.done():
+                raise IdaBridgeError(
+                    f"ida_bridge: {requested_name!r} is still being saved and "
+                    "closed; open it again when that is done")
         name, shared_sid = self._resolve_open_public_name(
             requested_name, binary_path, owner, share,
         )
@@ -435,6 +445,7 @@ class IdaOpenCloseMixin:
                 "named_functions": _safe_int(probe.get("functions_count")),
                 "pdb": state["status"],
                 "pdb_detail": state["detail"],
+                **self._shared_backend_note(name),
             }
         except asyncio.TimeoutError:
             return {"status": "pending", **envelope,
@@ -519,25 +530,30 @@ class IdaOpenCloseMixin:
         base["named_functions"] = _safe_int(probe.get("functions_count"))
         base["pdb"] = state["status"]
         base["pdb_detail"] = state["detail"]
+        base.update(self._shared_backend_note(name))
         return base
 
     async def _ensure_pdb_applied(self, name: str, binary_path: Path,
                                   *, force: bool = False) -> dict:
-        """Once per session, including ready transitions observed by polling."""
-        lock = self._pdb_locks.setdefault(name, asyncio.Lock())
+        """Once per database, including ready transitions observed by polling.
+
+        Keyed by session id: a second name for the same file is the same
+        database, and applying again would undo what was renamed since."""
+        key = self._sessions.get(name, name)
+        lock = self._pdb_locks.setdefault(key, asyncio.Lock())
         async with lock:
             if force:
-                self._pdb_state.pop(name, None)
-            if name not in self._pdb_state:
+                self._pdb_state.pop(key, None)
+            if key not in self._pdb_state:
                 try:
-                    self._pdb_state[name] = await self._apply_cached_pdb(
-                        name, binary_path)
+                    self._pdb_state[key] = await self._apply_cached_pdb(
+                        name, binary_path, force=force)
                 except Exception:  # noqa: BLE001 - open stays ready
                     log.exception("ida_bridge: PDB apply failed for %s", name)
-                    self._pdb_state[name] = {
+                    self._pdb_state[key] = {
                         "status": "failed", "detail": {"hint": "PDB apply raised; "
                                                       "check the orchestrator log"}}
-            return self._pdb_state[name]
+            return self._pdb_state[key]
 
     async def _probe_ida_status(self, name: str) -> dict[str, Any]:
         """Run ``ida_status`` against a live session; empty dict on failure.
@@ -584,6 +600,31 @@ class IdaOpenCloseMixin:
         "n.supset(0, {pdb_path})\n"
         "result = bool(ida_loader.load_and_run_plugin('pdb', 3))\n"
         "{auto_wait}"
+    )
+
+    # Applying a PDB replaces every name it knows, including ones an analyst
+    # chose. Remember those first (export names are not a choice), put back
+    # what changed afterwards. The dict lives on ida_name between the calls.
+    _PDB_KEEP_NAMES = (
+        "import ida_bytes, ida_entry, ida_name, idautils\n"
+        "exported = {}\n"
+        "for i in range(ida_entry.get_entry_qty()):\n"
+        "    o = ida_entry.get_entry_ordinal(i)\n"
+        "    exported[ida_entry.get_entry(o)] = ida_entry.get_entry_name(o)\n"
+        "kept = {ea: nm for ea, nm in idautils.Names()\n"
+        "        if ida_bytes.has_user_name(ida_bytes.get_flags(ea))\n"
+        "        and exported.get(ea) != nm}\n"
+        "ida_name._pry_kept_names = kept\n"
+        "result = len(kept)\n"
+    )
+    _PDB_RESTORE_NAMES = (
+        "import ida_name\n"
+        "result = 0\n"
+        "for ea, nm in getattr(ida_name, '_pry_kept_names', {}).items():\n"
+        "    if ida_name.get_name(ea) != nm and ida_name.set_name(\n"
+        "            ea, nm, ida_name.SN_NOWARN | ida_name.SN_NOCHECK):\n"
+        "        result += 1\n"
+        "ida_name._pry_kept_names = {}\n"
     )
 
     async def _exec_pdb_python(self, name: str, source: str) -> dict | None:
@@ -642,12 +683,17 @@ class IdaOpenCloseMixin:
             applied += _safe_int(response.get("result"))
         return applied
 
-    async def _apply_cached_pdb(self, name: str, binary_path: Path) -> dict:
+    async def _apply_cached_pdb(self, name: str, binary_path: Path,
+                                *, force: bool = False) -> dict:
         """Apply, verify against PDB canaries, and fall back to names only.
 
         A true plugin return is only a hint; `matched` requires >=75% of
         canaries newly present at the expected IDA imagebase+RVA. Existing
         names on a restored IDB cannot establish whether types were loaded.
+
+        A restored database that already carries the PDB's names is left
+        alone unless ``force``: applying again would undo the renames and
+        types someone gave it since.
         """
         if "exec_idapython" not in self._tools:
             return {"status": "unknown", "detail": {}}
@@ -680,7 +726,41 @@ class IdaOpenCloseMixin:
         # names-only fallback. If they matched *before* this plugin call,
         # the plugin's True return proves nothing about type application.
         before = await self._verify_pdb_canaries(name, canaries)
-        detail["preexisting_canaries_matched"] = _safe_int(before.get("matched"))
+        already = _safe_int(before.get("matched"))
+        detail["preexisting_canaries_matched"] = already
+        # No answer (IDA busy, or an older extension) counts as restored: the
+        # names that are there may be someone's work.
+        restored = (await self._probe_ida_status(name)).get("restored") is not False
+        if (restored and not force and already
+                and already * 4 >= _safe_int(before.get("checked")) * 3):
+            detail["canaries_checked"] = _safe_int(before.get("checked"))
+            detail["canaries_matched"] = already
+            detail["imagebase"] = before.get("imagebase")
+            detail["hint"] = (
+                "this saved database already has the PDB's names, so they "
+                "were not applied again and your own names and types are "
+                "kept. ida_manage(action='apply_pdb') applies them anyway.")
+            return {"status": "names_only", "detail": detail}
+        if not restored and not force:
+            return await self._run_pdb_apply(
+                name, binary_path, pdb, rows, canaries, auto, detail)
+        kept = await self._exec_pdb_python(name, self._PDB_KEEP_NAMES)
+        if kept is None:
+            detail["hint"] = ("could not read the existing names, so the PDB "
+                              "was not applied over them")
+            return {"status": "failed", "detail": detail}
+        try:
+            return await self._run_pdb_apply(
+                name, binary_path, pdb, rows, canaries, auto, detail)
+        finally:
+            back = await self._exec_pdb_python(name, self._PDB_RESTORE_NAMES)
+            detail["own_names_kept"] = _safe_int((back or {}).get("result"))
+
+    async def _run_pdb_apply(
+        self, name: str, binary_path: Path, pdb: Any, rows: list[dict],
+        canaries: list[tuple[int, str]], auto: bool, detail: dict[str, Any],
+    ) -> dict:
+        from .. import symbols as _sym
         plugin = await self._exec_pdb_python(
             name, self._PDB_APPLY_SNIPPET.format(
                 pdb_path=repr(str(pdb)),
@@ -791,6 +871,7 @@ class IdaOpenCloseMixin:
                 "named_functions": _safe_int(probe.get("functions_count")),
                 "pdb": state["status"],
                 "pdb_detail": state["detail"],
+                **self._shared_backend_note(name),
             }
         except asyncio.TimeoutError:
             # Re-enter async path with the already-resolved public name so
@@ -857,7 +938,11 @@ class IdaOpenCloseMixin:
           envelope; the session stays open for them.
         - Otherwise (last owner leaving, or ``force=True``, or
           ``owner=None`` legacy caller): call ``idb_close`` on the shim
-          and drop all bookkeeping.
+          and drop all bookkeeping. When another name shares the backend
+          (same file opened twice), the shim only drops this name.
+
+        A close whose save failed raises and changes nothing: the session
+        stays open and usable.
 
         The plain-text ``idb_close`` result is returned as-is in the
         actual-close case; detach/handover encode the envelope as JSON
@@ -900,26 +985,45 @@ class IdaOpenCloseMixin:
 
         # Last owner (or force=True, or legacy owner=None) -> real close.
         args = await self.resolve_database(name, current_owner=owner)
-        args["save"] = save
-        out = await self.call_tool("idb_close", args)
-        self._sessions.pop(name, None)
-        self._sessions_owner.pop(name, None)
-        self._co_owners.pop(name, None)
-        self._session_paths.pop(name, None)
-        getattr(self, "_session_auto", {}).pop(name, None)
-        self._pdb_state.pop(name, None)
-        self._pdb_locks.pop(name, None)
-        self._open_started_at.pop(name, None)
-        # rotate MRU after the session is really gone —
-        # detach/handover paths already returned above (session stays
-        # live, MRU stays the same).
-        self._rotate_mru_after_close(name)
-        # close is authoritative — drop the manifest entry
-        # so a later restart doesn't offer to re-open a session the
-        # user closed intentionally.
-        self._manifest_sessions.pop(name, None)
+        args.update(name=name, save=save, force=force)
+        # Shielded: a caller that stops waiting must not leave a session the
+        # shim has closed on our books.
+        sid = self._sessions.get(name, name)
+        closing = asyncio.ensure_future(self._close_backend(name, args))
+        self._closing[sid] = closing
+        closing.add_done_callback(lambda _: self._closing.pop(sid, None))
+        return await asyncio.shield(closing)
+
+    async def _close_backend(self, name: str, args: dict[str, Any]) -> str:
+        text = await self.call_tool("idb_close", args)
+        failed = text.startswith("ERROR:")
+        gone = failed and "unknown session" in text
+        opening = self._pending_opens.get(name)
+        if gone and opening is not None and not opening[0].done():
+            raise IdaBridgeError(
+                f"ida_bridge: {name!r} is still opening; close it once "
+                "ida_manage(action='open_status') says ready")
+        if gone and not any(name in known for known in (
+                self._sessions, self._manifest_sessions, self._session_paths)):
+            raise IdaBridgeError(f"ida_bridge: {text}")
+        if failed and not gone:
+            raise IdaBridgeError(f"ida_bridge: {text}")
+        try:
+            detached = json.loads(text).get("status") == "detached"
+        except (ValueError, AttributeError):
+            detached = False
+        # A real close ends every name on that backend, not just this one.
+        for peer in [] if detached or gone else self._backend_peers(name):
+            self._drop_session(peer)
+        self._drop_session(name)
+        # close is authoritative — persist, so a later restart doesn't
+        # offer to re-open a session the user closed intentionally.
         self._save_manifest()
-        return out
+        if gone:
+            raise IdaBridgeError(
+                f"ida_bridge: session {name!r} was no longer open in IDA; "
+                "removed it from the session list")
+        return text
 
     # --------------------------------------------------------- action mapping ----
 

@@ -77,11 +77,8 @@ bool KernelMemReadFn(void* ctx, UINT32 pid, UINT64 addr, void* dst, size_t len)
            got == len;
 }
 
-bool ListUserModules(DriverMgr* drv, UINT32 pid, std::vector<pry::ModuleEntry>* out)
+static bool SnapshotModules(UINT32 pid, std::vector<pry::ModuleEntry>* out)
 {
-    if (drv && drv->Comm().Open() && drv->Comm().UserModules(pid, *out)) {
-        return true;
-    }
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (snap == INVALID_HANDLE_VALUE) {
         return false;
@@ -100,6 +97,74 @@ bool ListUserModules(DriverMgr* drv, UINT32 pid, std::vector<pry::ModuleEntry>* 
     }
     CloseHandle(snap);
     return !out->empty();
+}
+
+// A 32-bit loader records "C:\Windows\System32\x.dll" for a file that
+// Windows takes from SysWOW64. Name the real file, or every reader of the
+// path compares 32-bit memory with the 64-bit DLL. The folders below are the
+// ones Windows does not redirect.
+static void NameSysWow64File(std::wstring* path)
+{
+    wchar_t dir[MAX_PATH]{};
+    const UINT n = GetSystemDirectoryW(dir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH || path->size() <= n + 1 || (*path)[n] != L'\\' ||
+        _wcsnicmp(path->c_str(), dir, n) != 0) {
+        return;
+    }
+    const wchar_t* rest = path->c_str() + n + 1;
+    for (const wchar_t* real : {L"catroot\\", L"catroot2\\", L"driverstore\\",
+                                L"drivers\\etc\\", L"logfiles\\", L"spool\\"}) {
+        if (_wcsnicmp(rest, real, wcslen(real)) == 0) {
+            return;
+        }
+    }
+    const UINT w = GetSystemWow64DirectoryW(dir, MAX_PATH);
+    if (w == 0 || w >= MAX_PATH) {
+        return;
+    }
+    *path = std::wstring(dir, w) + L"\\" + rest;
+}
+
+// The driver walks one loader list per call, and a 32-bit process has two: the
+// native one holds only the exe, the 64-bit ntdll and the wow64*.dll helpers.
+static void AppendWow64Modules(DriverMgr& drv, UINT32 pid, std::vector<pry::ModuleEntry>* out)
+{
+    BOOL wow64 = TRUE; // unknown (protected process): the driver can tell
+    if (HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        if (!IsWow64Process(proc, &wow64)) {
+            wow64 = TRUE;
+        }
+        CloseHandle(proc);
+    }
+    if (!wow64) {
+        return;
+    }
+    std::vector<pry::ModuleEntry> low;
+    const bool from_driver = drv.Comm().UserModules(pid, low, /*wow64=*/true);
+    if (!from_driver) {
+        low.clear();
+        SnapshotModules(pid, &low); // both lists; what is there already is skipped
+    }
+    for (auto& m : low) {
+        const bool known = std::any_of(out->begin(), out->end(), [&m](const pry::ModuleEntry& e) {
+            return e.Base == m.Base;
+        });
+        if (!known) {
+            if (from_driver) { // toolhelp names the real file already
+                NameSysWow64File(&m.Path);
+            }
+            out->push_back(std::move(m));
+        }
+    }
+}
+
+bool ListUserModules(DriverMgr* drv, UINT32 pid, std::vector<pry::ModuleEntry>* out)
+{
+    if (drv && drv->Comm().Open() && drv->Comm().UserModules(pid, *out)) {
+        AppendWow64Modules(*drv, pid, out);
+        return true;
+    }
+    return SnapshotModules(pid, out);
 }
 
 std::string WideToUtf8(const std::wstring& w)

@@ -919,6 +919,10 @@ public:
             ie->set_expected(v.expected);
         }
         FillStatus(resp, "");
+        // ok with an error text: the rows are real but not all of them.
+        if (!err.empty()) {
+            resp->mutable_status()->set_error("incomplete: " + err);
+        }
         return grpc::Status::OK;
     }
 
@@ -963,6 +967,10 @@ public:
             ee->set_forwarder(r.forwarder);
         }
         FillStatus(resp, "");
+        // ok with an error text: the rows are real but not all of them.
+        if (!err.empty()) {
+            resp->mutable_status()->set_error("incomplete: " + err);
+        }
         return grpc::Status::OK;
     }
 
@@ -1399,7 +1407,8 @@ public:
             }
             opts.Pattern.assign(pat.begin(), pat.end());
             if (msk.empty()) {
-                opts.Mask.assign(pat.size(), 0);
+                // No mask means an exact match; 0 would be a wildcard.
+                opts.Mask.assign(pat.size(), 'x');
             } else {
                 opts.Mask.assign(msk.begin(), msk.end());
             }

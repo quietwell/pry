@@ -398,3 +398,23 @@ async def test_hw_bp_add_refuses_without_hook_consent() -> None:
     assert refused["kind"] == "confirm_required" and not calls
     assert await _ensure_bp_hook(ctx, _C(), dangerous_ok=True) is None
     assert calls and calls[0]["dangerous_ok"] is True
+
+
+async def test_registering_again_keeps_the_machines_identity(tmp_path, monkeypatch):
+    """Another connected machine's computer name was stored instead."""
+    from pry.config import PryConfig
+    from pry.registry import MachineRegistry
+    ctx = _catalog._minimal_context()
+    path = tmp_path / "targets.json"
+    ctx._registry = MachineRegistry(PryConfig(), path)
+    ctx._registry.register("lab7", host="127.0.0.7", token="t0k",
+                           computer_name="DESKTOP-LAB7")
+    monkeypatch.setitem(ctx.session.clients, "other.kernel", object())
+    monkeypatch.setattr(ctx.session, "machine_label", lambda _key: {
+        "computer_name": "DESKTOP-OTHER", "machine": "other"})
+    body = await _call(build_server(ctx), "machines_manage", {
+        "action": "register", "machine": "lab7", "note": "new note"})
+    assert body["ok"] is True, body
+    stored = path.read_text(encoding="utf-8")
+    assert "DESKTOP-LAB7" in stored and "DESKTOP-OTHER" not in stored
+    assert all(kept in stored for kept in ("127.0.0.7", "t0k", "new note"))

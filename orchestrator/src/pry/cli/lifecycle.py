@@ -180,6 +180,7 @@ def stop(ctx: Ctx, force: bool) -> int:
     ep = endpoints(ctx)
     con = ctx.console()
     svc = proc.service_state()
+    saving: list[proc.Helper] = []
     if svc.installed and svc.state not in (None, "STOPPED"):
         ok, msg = proc.service_control("stop")
         if not ok:
@@ -199,7 +200,7 @@ def stop(ctx: Ctx, force: bool) -> int:
             _err(ctx, f"port {ep.mcp_port} is held by pid {pid} ({what}), "
                       "which doesn't look like pry; pass --force to stop it anyway")
             return 1
-        ok, msg = proc.kill_tree(pid)
+        ok, msg, saving = proc.stop_tree(pid)
         if not ok:
             _err(ctx, f"could not stop pid {pid}: {msg}")
             return 1
@@ -207,9 +208,14 @@ def stop(ctx: Ctx, force: bool) -> int:
         _err(ctx, f"port {ep.mcp_port} still busy after 10s")
         return 1
     if ctx.json:
-        ctx.emit({"action": "stopped"})
+        ctx.emit({"action": "stopped",
+                  **({"ida_still_saving": [h.pid for h in saving]}
+                     if saving else {})})
     else:
         con.print("[green]✓[/] stopped")
+        if saving:
+            con.print(f"[yellow]·[/] IDA (pid {', '.join(str(h.pid) for h in saving)})"
+                      " is still saving its database and exits by itself")
     return 0
 
 

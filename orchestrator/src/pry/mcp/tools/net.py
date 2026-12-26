@@ -20,8 +20,14 @@ from __future__ import annotations
 import base64
 
 from .._coverage import coverage as _coverage
+from .._coverage import looked as _looked
+from .._envelope.paging import page_offset as _page_offset
 from .common import *  # noqa: F401,F403 — closures rely on module-scope helpers
 from .context import Context
+
+# More services or connections than a Windows machine has; a cap only so that
+# a broken agent cannot answer without end.
+_ALL_ROWS = 20000
 
 NET_ACTIONS = ["list", "interfaces", "stats", "trace", "kill", "actions"]
 
@@ -290,6 +296,12 @@ def register(mcp, ctx: Context) -> None:
                                  "positive cap or omit the arg to get "
                                  "the default 64",
                     })
+                # The agent stops at the limit it is given; see svc.py. Host
+                # name lookups are per row and may take seconds each, so with
+                # them only the caller's page is read.
+                want = _ALL_ROWS
+                if resolve_hostnames:   # one row more shows if there is a next page
+                    want = int(limit or 64) + _page_offset(offset, cursor) + 1
                 res = await c.net_list(
                     families=families, protos=protos, states=states,
                     pid=int(pid or 0),
@@ -297,7 +309,7 @@ def register(mcp, ctx: Context) -> None:
                     module_resolve=bool(module_resolve),
                     include_services=bool(include_services),
                     resolve_hostnames=bool(resolve_hostnames),
-                    limit=int(limit or 64),
+                    limit=want,
                 )
                 if not res.get("ok"):
                     return _j(res)
@@ -317,8 +329,16 @@ def register(mcp, ctx: Context) -> None:
                         "dns_cache_misses": int(res.get("dns_cache_misses", 0)),
                         "dns_cache_size": int(res.get("dns_cache_size", 0)),
                     },
+                    warnings=([
+                        f"only the first {want} connections were read, so a "
+                        "missing one may still exist. Narrow the list on the "
+                        "machine with pid=, protos=, families= or states="
+                        + (", raise limit=, or leave out resolve_hostnames"
+                           if resolve_hostnames else "")]
+                        if res.get("truncated") else ()),
                 )
-                env["coverage"] = _coverage("enumeration", "complete")
+                env["coverage"] = _looked(
+                    "enumeration", res.get("truncated") and "agent_row_cap")
                 return env
 
             if action == "interfaces":
@@ -380,7 +400,11 @@ def register(mcp, ctx: Context) -> None:
                                 "dropped": int(res.get("dropped", 0)),
                                 "session": session},
                     )
-                    env["coverage"] = _coverage("event-window", "complete")
+                    env["coverage"] = _looked(
+                        "event-window",
+                        res.get("dropped") and "events_dropped",
+                        len(res.get("events", [])) >= int(limit or 64)
+                        and "more_events_waiting")
                     return env
                 return _j({"ok": False, "kind": "bad_arg",
                            "error": "trace: trace_op must be start|pull|stop"})

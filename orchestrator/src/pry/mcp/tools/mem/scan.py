@@ -42,6 +42,7 @@ def _owner_bucket(cid: str) -> str:
 # into its closure. From inside the ``mem`` package we go through
 # ``.._runtime`` directly — the symbols are the same objects either way.
 from ..._coverage import coverage as _coverage
+from ..._coverage import looked as _looked
 from .._runtime.breadcrumbs import _pattern_scan_breadcrumb
 from .._runtime.envelope import _list_envelope
 from .._runtime.response import _hexify_dict, _j
@@ -71,8 +72,8 @@ def _set_note(entry: dict[str, Any], key: str, count: int) -> None:
 
 
 def _mark_capped(entry: dict[str, Any], limit: str) -> None:
-    """Flag a value scan whose hit set was cut short by ``limit``, or with
-    ``may_be_capped`` one that may have been."""
+    """Flag a scan whose hit set was cut short by ``limit``, or with
+    ``may_be_capped`` a value scan that may have been."""
     entry["capped"] = limit
     if limit != "may_be_capped":
         entry["status"] = "capped"
@@ -106,6 +107,40 @@ def _note_agent_reply(entry: dict[str, Any], reply: dict[str, Any]) -> None:
     if skipped:     # on-target: the number of unreadable pages
         entry["coverage_status"] = "partial"
         _set_note(entry, "unreadable_pages", skipped)
+
+
+def _pattern_disclosure(entry: dict[str, Any]) -> dict[str, Any]:
+    """``coverage`` + ``warnings`` for a finished scan_start pattern job:
+    why a pattern that is not among the hits may still be in the range."""
+    progress = entry.get("progress") or {}
+    status = entry.get("status")
+    skipped = int(progress.get("chunks_skipped") or 0)
+    done = int(progress.get("bytes_scanned") or 0)
+    total = int(progress.get("bytes_total") or 0)
+    warnings: list[str] = []
+    if entry.get("capped"):
+        cap = (entry.get("args") or {}).get("max_results")
+        warnings.append(
+            f"stopped at max_results={cap} with {done} of {total} bytes "
+            "searched; start it again with a larger max_results=, or from "
+            "the last hit on")
+    if skipped:
+        warnings.append(f"{skipped} unreadable page(s) were skipped; "
+                        "coverage in data lists them")
+    if status == "done":
+        warnings += _guard_note(entry["hits"], entry.get("guarded_skipped", False))
+    if status == "error":
+        return {"coverage": _coverage("scan-window", "unknown", "scan_error")}
+    out: dict[str, Any] = {"coverage": _looked(
+        "scan-window",
+        entry.get("capped"),
+        status == "cancelled" and "cancelled",
+        skipped and "unreadable_pages",
+        entry.get("guarded_skipped") and "guard_pages_skipped",
+        status == "done" and done < total and "range_not_finished")}
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 def _scan_disclosure(entry: dict[str, Any], *,
@@ -584,7 +619,10 @@ async def _scan_start(ctx, c, *, pid: int, addr: int,
                         or len(entry["hits"]) >= max_r):
                     break
             if entry["status"] == "running":
-                entry["status"] = "done"
+                if len(entry["hits"]) >= max_r:
+                    _mark_capped(entry, "max_results_reached")
+                else:
+                    entry["status"] = "done"
             # publish the coverage map — for a single
             # span, unscanned is the complement inside [start, end);
             # multi-span (sections=) merges without it.
@@ -654,6 +692,8 @@ def _scan_status(scan_id: str) -> dict[str, Any]:
         out["generation"] = int(entry.get("generation", 0))
         out["agent_abi"] = entry.get("agent_abi", "v15")
         out.update(_scan_disclosure(entry))
+    elif entry["status"] != "running":
+        out.update(_pattern_disclosure(entry))
     return out
 
 
@@ -691,15 +731,15 @@ def _scan_result(scan_id: str, *, limit: int, offset: int,
             entry, limit=limit, offset=offset, global_cap=global_cap)
 
     addresses = [hex(a) for a in entry["hits"]]
-    return _hexify_dict(_list_envelope(
+    told = _pattern_disclosure(entry)
+    env = _list_envelope(
         addresses, tool="memory_manage", action="scan_result",
         limit=limit or 0, offset=offset,
         fields=(),
         filter="",
         summary=False,
         global_cap=global_cap,
-        warnings=(_guard_note(entry["hits"], entry.get("guarded_skipped", False))
-                  if entry["status"] == "done" else []),
+        warnings=told.get("warnings", []),
         extras={"scan_id": scan_id,
                 "scan_kind": entry.get("scan_kind", "pattern"),
                 "status": entry["status"],
@@ -709,7 +749,9 @@ def _scan_result(scan_id: str, *, limit: int, offset: int,
                 "finished_ts": entry.get("finished_ts"),
                 "owner": entry["owner"],
                 "args": entry["args"]},
-    ), add_int_mirror=True)  # already returns a JSON string envelope
+    )
+    env["coverage"] = told["coverage"]
+    return _hexify_dict(env, add_int_mirror=True)
 
 
 async def _scan_cancel(scan_id: str, c=None) -> dict[str, Any]:

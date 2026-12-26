@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import re
 
-from pry.sdk import parse_mask
+from pry.sdk import PryError, parse_mask
 
 
 def _parse_pattern(s: str) -> tuple[bytes, str]:
-    if re.fullmatch(r"([0-9A-Fa-f]{2} ?)+", s.strip()):
-        return parse_mask(s.strip())
-    return bytes.fromhex(s), ""
+    """'4D 5A ?? 00', '4D5A??00' and nibble wildcards ('6?') alike."""
+    s = s.strip()
+    if not re.search(r"\s", s) and len(s) % 2 == 0:
+        s = " ".join(re.findall("..", s))
+    pattern, mask = parse_mask(s)
+    if not pattern:
+        raise PryError("pattern is empty")
+    return pattern, mask
 
 
 def _basename(p: str) -> str:

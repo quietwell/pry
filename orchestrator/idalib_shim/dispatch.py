@@ -34,6 +34,7 @@ from .jobs import (
     _write_listing_spill,
 )
 from .listing import (
+    INTERNAL_TOOLS,
     _flat_text_from_content,
     _log_tail,
     _result_text,
@@ -195,7 +196,7 @@ async def _ida_job_start(tool: str = "", args_json: str = "{}", database: str = 
         raise RuntimeError("ida_job_start: 'tool' is required")
     if tool in ("idb_open", "idb_list", "idb_close", "ida_log",
                 "ida_job_start", "ida_job_status", "ida_result",
-                "ida_job_cancel", "ida_job_list"):
+                "ida_job_cancel", "ida_job_list", *INTERNAL_TOOLS):
         raise RuntimeError(
             f"ida_job_start: refusing to background management tool {tool!r}")
     try:
@@ -360,6 +361,8 @@ async def _call_passthrough(name: str, arguments: dict) -> list[types.Content]:
     and oversized-result auto-chunking. Returns MCP content list; the
     contents may be a `__pry_pending` or `__pry_chunked` envelope
     when the direct sync return would fail the transport."""
+    if name in INTERNAL_TOOLS:
+        raise RuntimeError(f"{name} is internal; use idb_close")
     args = dict(arguments)
     database = args.pop("database", None)
     sid, sess = _resolve(database)
@@ -493,7 +496,9 @@ async def _call_tool(name: str, arguments: dict) -> list[types.Content]:
     elif name == "idb_list":
         text = await _list()
     elif name == "idb_close":
-        text = await _close(**arguments)
+        # Shield: once the save has started it must finish and unregister the
+        # session, whether or not the caller still waits.
+        text = await asyncio.shield(asyncio.ensure_future(_close(**arguments)))
     elif name == "ida_log":
         text = await _log_tail(**arguments)
     elif name == "ida_job_start":

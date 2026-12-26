@@ -25,6 +25,7 @@ import time as _t
 from typing import Any
 
 from ....caller import current_client_id, is_foreign_owner
+from ... import _coverage
 from .._runtime.envelope import _list_envelope
 from .._runtime.response import _hexify_dict, _j
 
@@ -80,6 +81,15 @@ def _compile_matcher(pattern: str, regex: bool):
     return _substr, None
 
 
+def _kernel_only(proc: dict[str, Any]) -> bool:
+    """System, Registry, Secure System, Memory Compression: processes without
+    a user side, so there is no module list that could be missed. They run on
+    every Windows; counting them as unreadable would make every find partial."""
+    return int(proc.get("pid") or 0) in (0, 4) or (
+        int(proc.get("parent_pid") or 0) == 4
+        and "." not in str(proc.get("image_name") or "."))
+
+
 # -------------------------------------------------------- runner ----------
 
 async def _global_find_runner(entry: dict[str, Any], c,
@@ -121,7 +131,7 @@ async def _global_find_runner(entry: dict[str, Any], c,
         async with sem:
             if cancel.is_set() or len(hits) >= max_results:
                 return
-            if "module" in kinds:
+            if "module" in kinds and not _kernel_only(proc):
                 try:
                     mods = await c.mem_modules(pid, False)
                 except Exception as exc:  # noqa: BLE001 — per-pid non-fatal
@@ -141,7 +151,8 @@ async def _global_find_runner(entry: dict[str, Any], c,
                                            "base": m.get("base"),
                                            "size": m.get("size")},
                             })
-            if "handle" in kinds and len(hits) < max_results:
+            # pid 0 is the idle loop, not a process with a handle table
+            if "handle" in kinds and pid and len(hits) < max_results:
                 try:
                     handles = await c.handle_list(
                         pid, want_names=want_object_names)
@@ -274,7 +285,39 @@ def _global_find_result(ctx, find_id: str, *, limit: int,
     hits = list(entry["hits"])
     # Partial results are useful — don't block the caller while running,
     # but mark coverage so they know it's incomplete.
-    coverage_status = "complete" if status in ("done",) else "partial"
+    total = int(entry["progress"].get("pids_total") or 0)
+    scanned = int(entry["progress"].get("pids_scanned") or 0)
+    failed = len(entry["errors"])
+    cap = int((entry.get("args") or {}).get("max_results") or 0)
+    capped = bool(cap) and len(hits) >= cap
+    asked = entry.get("args") or {}
+    nameless = "handle" in (asked.get("kinds") or ()) \
+        and not asked.get("want_object_names", True)
+    limits = [
+        status != "done" and f"find_{status}",
+        capped and "max_results_reached",
+        failed and "processes_unreadable",
+        nameless and "handle_names_not_read",
+        status == "done" and not capped and scanned < total
+        and "processes_not_searched",
+    ]
+    warnings = []
+    if capped:
+        warnings.append(
+            f"stopped at max_results={cap} after {scanned} of {total} "
+            "processes; raise max_results= or narrow the pattern")
+    if nameless:
+        warnings.append("handles were matched by type only, because "
+                        "want_object_names=false leaves their names unread")
+    if failed:
+        warnings.append(
+            f"{failed} of {total} processes could not be read completely "
+            "(see errors), so a match in them would be missing here")
+    if status == "error" or (total and failed >= total and not hits):
+        cov = _coverage.coverage("enumeration", "unknown",
+                                 *(x for x in limits if x))
+    else:
+        cov = _coverage.looked("enumeration", *limits)
     extras = {
         "find_id": find_id, "scan_id": find_id, "status": status,
         "progress": dict(entry["progress"]),
@@ -291,9 +334,9 @@ def _global_find_result(ctx, find_id: str, *, limit: int,
         limit=limit or 0, offset=offset,
         fields=(), filter="", summary=False,
         global_cap=ctx.cfg.mcp_max_items(),
-        extras=extras,
+        extras=extras, warnings=warnings,
     )
-    env["coverage"] = {"status": coverage_status, "kind": "fanout"}
+    env["coverage"] = cov
     return _hexify_dict(env, add_int_mirror=True)
 
 

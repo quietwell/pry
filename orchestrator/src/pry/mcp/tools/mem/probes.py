@@ -145,6 +145,58 @@ def _pe_walk_error(action: str, module: str, pid: int, msg: str) -> dict:
     return out
 
 
+async def _table_gap(c, rows: list, *, directory: int, pid: int, module: str,
+                     kernel: bool) -> str:
+    """Why an import/export listing may miss rows; empty when it is whole.
+
+    Agents with iat_hook_check_version 2 say so themselves. Older ones answer
+    with whatever they could read (a driver's imports often sit in INIT,
+    which Windows discards); for them only "no rows" can be checked, against
+    the module's own header.
+    """
+    gap = str(getattr(rows, "incomplete", "") or "")
+    if gap:
+        return gap
+    try:
+        version = await c.feature_version("iat_hook_check_version")
+    except Exception:  # noqa: BLE001 - then it is treated as an old agent
+        version = 0
+    if version >= 2:
+        return ""
+    if rows:
+        return "this agent does not report gaps; update it to be sure"
+    try:
+        want = module.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        base = next(int(m["base"]) for m in await c.mem_modules(pid, kernel)
+                    if str(m.get("name") or "").lower() == want
+                    or str(m.get("path") or "").lower().endswith("\\" + want))
+        head = bytes(await c.mem_read(pid, base, 0x1000,
+                                      "kernel" if kernel else "user"))
+        nt = int.from_bytes(head[0x3C:0x40], "little")
+        wide = {0x20B: True, 0x10B: False}[
+            int.from_bytes(head[nt + 24:nt + 26], "little")]
+        slot = nt + 24 + (112 if wide else 96) + 8 * directory
+        entry = head[slot:slot + 8]
+        if len(entry) < 8:
+            raise ValueError("directory outside the first page")
+    except Exception:  # noqa: BLE001 - then the empty answer is unproven
+        return "could not check the header for a table"
+    if any(entry[:4]):
+        return "the header names a table, but nothing in it could be read"
+    return ""
+
+
+def _table_notes(gap: str, what: str) -> tuple[dict, list[str]]:
+    """``coverage`` and warnings for a listing with that gap."""
+    if not gap:
+        return _coverage("enumeration", "complete"), []
+    return (_coverage("enumeration", "partial", f"{what}_table_unreadable"),
+            [f"the {what} table may not have been read completely ({gap}), so a "
+             "missing row proves nothing; the file on disk has the whole "
+             "table: fetch it with file_manage(action='download') and run "
+             f"bin_manage(action='{what}s', path=...) on it"])
+
+
 async def handle_imports(ctx, c, *, pid: int, module: str, name: str,
                          kernel_lookup: bool, filter: Any, summary: bool,
                          fields: list[str] | None, limit: int, offset: int,
@@ -172,6 +224,10 @@ async def handle_imports(ctx, c, *, pid: int, module: str, name: str,
             "iat_hook_check_version) — API-set and forwarded imports are "
             "false positives; treat only resolved_module='' (outside every "
             "module) as a strong signal")
+    cov, notes = _table_notes(await _table_gap(
+        c, ents, directory=1, pid=pid, module=module, kernel=kernel_lookup),
+        "import")
+    warnings += notes
     eff_limit = limit or max_results
     env = _list_envelope(
         ents, tool="memory_manage", action="imports",
@@ -183,7 +239,7 @@ async def handle_imports(ctx, c, *, pid: int, module: str, name: str,
         extras={"module": module, "hooked": hooked},
         warnings=warnings,
     )
-    env["coverage"] = _coverage("enumeration", "complete")
+    env["coverage"] = cov
     from ..._hex_addresses import HEX_ADDRESS_KEYS as _HAK
     return _hexify_dict(env, add_int_mirror=True,
                         addr_keys=_HAK | {"iat_slot", "resolved", "expected"})
@@ -203,6 +259,9 @@ async def handle_exports(ctx, c, *, pid: int, module: str, name: str,
         ents = await c.mem_exports(pid, module, kernel_lookup)
     except RuntimeError as exc:
         return _j(_pe_walk_error("exports", module, pid, str(exc)))
+    cov, notes = _table_notes(await _table_gap(
+        c, ents, directory=0, pid=pid, module=module, kernel=kernel_lookup),
+        "export")
     eff_limit = limit or max_results
     env = _list_envelope(
         ents, tool="memory_manage", action="exports",
@@ -212,8 +271,9 @@ async def handle_exports(ctx, c, *, pid: int, module: str, name: str,
         summary=summary,
         global_cap=ctx.cfg.mcp_max_items(),
         extras={"module": module},
+        warnings=notes,
     )
-    env["coverage"] = _coverage("enumeration", "complete")
+    env["coverage"] = cov
     return _hexify_dict(env, add_int_mirror=True)
 
 

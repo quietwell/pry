@@ -22,6 +22,7 @@ async def run(sdk, params: dict) -> dict:
 
     entries = await sdk.mods.imports(pid, module, kernel=kernel, view=view)
     hooked = [e for e in entries if e.get("hooked")]
+    gap = str(getattr(entries, "incomplete", "") or "")
 
     # Trim the per-entry payload we surface for hooked rows so the finding
     # stays readable when a large binary has many hits.
@@ -38,9 +39,12 @@ async def run(sdk, params: dict) -> dict:
 
     return {
         "ok": True,
-        "severity": "high" if hooked else "info",
+        "status": "partial" if gap else "scanned",
+        "severity": "high" if hooked else "warning" if gap else "info",
         "summary": (f"{len(hooked)} hooked / {len(entries)} imports in "
-                    f"{_basename(module)} (pid {pid}, view={view})"),
+                    f"{_basename(module)} (pid {pid}, view={view})"
+                    + (f"; the import table was not read completely ({gap})"
+                       if gap else "")),
         "totals": {"imports": len(entries), "hooked": len(hooked)},
         "module": module,
         "view": view,

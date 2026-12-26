@@ -63,6 +63,7 @@ async def _locate_pdb(sdk, name: str, recipe: dict, params: dict) -> dict:
     names = list(recipe.get("pdb") or DEFAULT_PDB_NAMES[name])
     binary = params.get("binary_path") or _system32_path(str(recipe["module"]))
     rvas = sdk.symbols.resolve(binary, names)  # SymbolError if unavailable
+    rvas.pop("symbol_source", None)     # says where they came from, not an RVA
     missing = [n for n in names if n not in rvas]
     if not rvas:
         raise PryError(f"none of {names} found in the PDB for {binary}")

@@ -151,8 +151,16 @@ bool ParseImports(uint64_t base, ReadFn read, std::vector<IatRow>& out, std::str
 {
     Header h{};
     if (!ReadHeader(base, read, h, err)) return false;
-    if (!RvaInImage(h, h.import_rva, sizeof(IMAGE_IMPORT_DESCRIPTOR))) {
+    // The first gap names the reason; the walk goes on with what is readable.
+    const auto incomplete = [err](const char* what) {
+        if (err && err->empty()) *err = what;
+    };
+    if (h.import_rva == 0) {
         return true; // no imports is a legal outcome
+    }
+    if (!RvaInImage(h, h.import_rva, sizeof(IMAGE_IMPORT_DESCRIPTOR))) {
+        incomplete("import directory lies outside the image");
+        return true;
     }
 
     uint32_t desc_off = h.import_rva;
@@ -161,16 +169,18 @@ bool ParseImports(uint64_t base, ReadFn read, std::vector<IatRow>& out, std::str
         IMAGE_IMPORT_DESCRIPTOR desc{};
         if (!RvaInImage(h, desc_off, sizeof(desc))) break;
         if (!read(base + desc_off, &desc, sizeof(desc))) {
-            if (err && err->empty()) *err = "read import descriptor";
+            incomplete("read import descriptor");
             break;
         }
         if (desc.Name == 0 && desc.FirstThunk == 0) break;
         if (!RvaInImage(h, desc.Name, 1)) {
+            incomplete("import descriptor has a bad name");
             desc_off += sizeof(desc);
             continue;
         }
         std::string dll;
         if (!ReadCString(read, base + desc.Name, kMaxDllName, dll)) {
+            incomplete("read imported module name");
             desc_off += sizeof(desc);
             continue;
         }
@@ -183,6 +193,7 @@ bool ParseImports(uint64_t base, ReadFn read, std::vector<IatRow>& out, std::str
         // Thunks are pointer-width: 4 bytes in a PE32 image, 8 in PE32+.
         const uint32_t tsz = h.thunk_size();
         if (!RvaInImage(h, iat_rva, tsz)) {
+            incomplete("import descriptor has a bad address table");
             desc_off += sizeof(desc);
             continue;
         }
@@ -193,8 +204,11 @@ bool ParseImports(uint64_t base, ReadFn read, std::vector<IatRow>& out, std::str
             if (!RvaInImage(h, int_slot_rva, tsz)) break;
             if (!RvaInImage(h, iat_slot_rva, tsz)) break;
             uint64_t int_val = 0, iat_val = 0;
-            if (!read(base + int_slot_rva, &int_val, tsz)) break;
-            if (!read(base + iat_slot_rva, &iat_val, tsz)) break;
+            if (!read(base + int_slot_rva, &int_val, tsz) ||
+                !read(base + iat_slot_rva, &iat_val, tsz)) {
+                incomplete("read import thunk");
+                break;
+            }
             if (int_val == 0) break;
 
             IatRow row{};
@@ -208,13 +222,18 @@ bool ParseImports(uint64_t base, ReadFn read, std::vector<IatRow>& out, std::str
                 if (RvaInImage(h, iname_rva, 2 + 1)) {
                     // IMAGE_IMPORT_BY_NAME: WORD Hint, CHAR Name[]
                     uint64_t name_addr = base + iname_rva + 2;
-                    ReadCString(read, name_addr, kMaxFuncName, row.name);
+                    if (!ReadCString(read, name_addr, kMaxFuncName, row.name)) {
+                        incomplete("read imported function name");
+                    }
                 }
             }
             out.push_back(std::move(row));
             if (++emitted >= kMaxImports) break;
         }
-        if (emitted >= kMaxImports) break;
+        if (emitted >= kMaxImports) {
+            incomplete("more imports than the walk reads");
+            break;
+        }
         desc_off += sizeof(desc);
     }
     return true;
@@ -224,8 +243,15 @@ bool ParseExports(uint64_t base, ReadFn read, std::vector<ExpRow>& out, std::str
 {
     Header h{};
     if (!ReadHeader(base, read, h, err)) return false;
-    if (!RvaInImage(h, h.export_rva, sizeof(IMAGE_EXPORT_DIRECTORY))) {
+    const auto incomplete = [err](const char* what) {
+        if (err && err->empty()) *err = what;
+    };
+    if (h.export_rva == 0) {
         return true; // module without exports is fine
+    }
+    if (!RvaInImage(h, h.export_rva, sizeof(IMAGE_EXPORT_DIRECTORY))) {
+        incomplete("export directory lies outside the image");
+        return true;
     }
 
     IMAGE_EXPORT_DIRECTORY exp{};
@@ -234,7 +260,10 @@ bool ParseExports(uint64_t base, ReadFn read, std::vector<ExpRow>& out, std::str
         return false;
     }
     if (exp.NumberOfFunctions == 0) return true;
-    if (exp.NumberOfFunctions > kMaxExports) exp.NumberOfFunctions = kMaxExports;
+    if (exp.NumberOfFunctions > kMaxExports) {
+        exp.NumberOfFunctions = kMaxExports;
+        incomplete("more exports than the walk reads");
+    }
     if (exp.NumberOfNames > exp.NumberOfFunctions) exp.NumberOfNames = exp.NumberOfFunctions;
 
     // Build reverse index: function-slot -> exported-name (via ordinal table)
@@ -246,10 +275,10 @@ bool ParseExports(uint64_t base, ReadFn read, std::vector<ExpRow>& out, std::str
         std::vector<uint16_t> ord_slots(exp.NumberOfNames);
         if (!read(base + exp.AddressOfNames, name_rvas.data(),
                   name_rvas.size() * sizeof(uint32_t))) {
-            if (err) *err = "read AddressOfNames";
+            incomplete("read AddressOfNames");
         } else if (!read(base + exp.AddressOfNameOrdinals, ord_slots.data(),
                          ord_slots.size() * sizeof(uint16_t))) {
-            if (err) *err = "read AddressOfNameOrdinals";
+            incomplete("read AddressOfNameOrdinals");
         } else {
             for (uint32_t i = 0; i < exp.NumberOfNames; ++i) {
                 // AddressOfNameOrdinals[i] is a direct 0-based slot into
@@ -258,12 +287,16 @@ bool ParseExports(uint64_t base, ReadFn read, std::vector<ExpRow>& out, std::str
                 uint16_t slot = ord_slots[i];
                 if (slot >= exp.NumberOfFunctions) continue;
                 if (!RvaInImage(h, name_rvas[i], 1)) continue;
-                ReadCString(read, base + name_rvas[i], kMaxFuncName, names_by_slot[slot]);
+                if (!ReadCString(read, base + name_rvas[i], kMaxFuncName,
+                                 names_by_slot[slot])) {
+                    incomplete("read export name");
+                }
             }
         }
     }
 
     if (!RvaInImage(h, exp.AddressOfFunctions, exp.NumberOfFunctions * 4)) {
+        incomplete("export address table lies outside the image");
         return true;
     }
     std::vector<uint32_t> fn_rvas(exp.NumberOfFunctions);
@@ -284,7 +317,9 @@ bool ParseExports(uint64_t base, ReadFn read, std::vector<ExpRow>& out, std::str
         // Forwarder: RVA points inside the export directory itself, and the
         // string "dll.symbol" (or "dll.#ord") lives there.
         if (rva >= h.export_rva && rva < export_end) {
-            ReadCString(read, base + rva, kMaxFuncName, row.forwarder);
+            if (!ReadCString(read, base + rva, kMaxFuncName, row.forwarder)) {
+                incomplete("read export forwarder");
+            }
         }
         out.push_back(std::move(row));
     }

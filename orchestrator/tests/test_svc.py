@@ -289,3 +289,50 @@ async def test_svc_actions_lists_verbs(tmp_path) -> None:
     verbs = set((data.get("actions") or {}).keys())
     for v in ("list", "get", "dependencies", "drivers", "actions"):
         assert v in verbs, f"missing verb {v!r} in {verbs}"
+
+
+# ---------------------------------------------------------------------------
+# A list that was cut on the machine is not a complete one
+# ---------------------------------------------------------------------------
+
+
+class _CappingSvcClient(_FakeSvcClient):
+    """Stops at ``limit`` and says so, as the agent does."""
+
+    async def svc_list(self, **kw):
+        self.last_list_kw = kw
+        rows = self._list_rows[:kw["limit"]]
+        return {"ok": True, "items": rows, "total": len(rows),
+                "truncated": len(self._list_rows) > len(rows),
+                "degraded_rows": 0}
+
+
+def _many_services(n: int) -> list[dict]:
+    return [{"name": f"svc{i:04d}", "display_name": "", "state": "RUNNING",
+             "start_type": "AUTO_START", "service_type": "win32_own",
+             "image_path": "", "pid": 0} for i in range(n)]
+
+
+async def test_svc_filter_and_totals_cover_the_whole_machine(tmp_path) -> None:
+    server = _build(_mk_ctx(tmp_path, _CappingSvcClient(
+        list_rows=_many_services(700))))
+    body = await _call_tool(server, "svc_manage", {
+        "action": "list", "filter": "svc0699"})
+    assert [r["name"] for r in body["data"]["items"]] == ["svc0699"]
+    assert body["coverage"]["status"] == "complete"
+    body = await _call_tool(server, "svc_manage", {"action": "list", "limit": 5})
+    assert body["summary"]["item_total"] == 700
+    assert body["summary"]["next_cursor"] == "offset:5"
+
+
+async def test_svc_list_cut_by_the_agent_is_partial(tmp_path) -> None:
+    client = _CappingSvcClient(list_rows=_many_services(300))
+    server = _build(_mk_ctx(tmp_path, client))
+    body = await _call_tool(server, "svc_manage", {
+        "action": "list", "verify_signatures": True})
+    # One page, because checks are slow; the extra row shows there is more.
+    assert client.last_list_kw["limit"] == 129
+    assert body["summary"]["next_cursor"] == "offset:128"
+    assert body["coverage"] == {"scope": "enumeration", "status": "partial",
+                                "limits": ["agent_row_cap"]}
+    assert any("first 129 services" in w for w in body["warnings"])

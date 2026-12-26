@@ -113,6 +113,20 @@ def coverage(scope: str, status: str, *limits: str) -> dict:
             "limits": [str(x) for x in limits if x]}
 
 
+def looked(scope: str, *limits: Any) -> dict:
+    """Coverage of a producer that did its work: ``complete`` unless
+    something was left out, and then ``partial`` naming what.
+
+    Every reason to doubt the result goes in as an argument, falsy when it
+    did not apply, so a cap or a failure cannot be reported next to
+    ``complete``::
+
+        looked("enumeration", capped and "agent_row_cap")
+    """
+    left_out = [str(x) for x in limits if x]
+    return coverage(scope, "partial" if left_out else "complete", *left_out)
+
+
 def merge(*blocks: dict) -> dict:
     """Merge sibling coverage blocks (e.g. per-span scans): the weakest
     status wins (unknown > partial > complete), limits concatenate

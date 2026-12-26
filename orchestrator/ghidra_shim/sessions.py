@@ -71,13 +71,19 @@ def _sess_payload(sid: str) -> dict:
     }
 
 
+def _find_sid(key: str) -> str | None:
+    """Session id for a name or id. Only an EMPTY key may fall back to the
+    one open session: guessing for a wrong name answers from the wrong
+    program, or closes someone else's."""
+    if not key:
+        return next(iter(SESSIONS)) if len(SESSIONS) == 1 else None
+    sid = ALIASES.get(key, key)
+    return sid if sid in SESSIONS else None
+
+
 def _resolve(database: str | None) -> tuple[str, ClientSession]:
-    sid = database or ""
-    sid = ALIASES.get(sid, sid)
-    if sid not in SESSIONS and len(SESSIONS) == 1:
-        sid = next(iter(SESSIONS))
-    st = SESSIONS.get(sid)
-    if st is None:
+    sid = _find_sid(database or "")
+    if sid is None:
         known = ", ".join(SESSIONS) or "none"
         raise RuntimeError(f"unknown ghidra session {database!r}; known: {known}")
     sess = BACKEND.get("session")
@@ -389,10 +395,8 @@ async def _close(database: str = "", name: str = "", save: bool = True,
     # alias the bridge resolves. Accept both.
     key = database or name
     async with REG_LOCK:
-        sid = ALIASES.get(key, key)
-        if sid not in SESSIONS and len(SESSIONS) == 1:
-            sid = next(iter(SESSIONS))
-        st = SESSIONS.pop(sid, None)
+        sid = _find_sid(key)
+        st = SESSIONS.pop(sid) if sid is not None else None
         for k in [k for k, v in BY_PATH.items() if v == sid]:
             BY_PATH.pop(k, None)
         for k in [k for k, v in ALIASES.items() if v == sid]:

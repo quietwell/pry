@@ -95,15 +95,13 @@ static PVOID PryGetVadRoot(_In_ PEPROCESS Process, _In_ const PRY_VAD_LAYOUT* La
         fn = (PRY_GET_VAD_ROOT_FN)(ULONG_PTR)MmGetSystemRoutineAddress(&name);
         resolved = TRUE;
     }
+    // Both ways give the ADDRESS of the tree; the root node is read from it
+    // once, below. Reading the field here as well started the walk at the
+    // root's left child and lost the root and everything right of it.
     if (fn) {
         tree = fn(Process);
     } else {
-        __try {
-            tree = *(PVOID*)((PUCHAR)Process + Layout->EprocVadRootOff);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            PryLog("VAD: EPROCESS VadRoot read failed st=%x", GetExceptionCode());
-            return NULL;
-        }
+        tree = (PUCHAR)Process + Layout->EprocVadRootOff;
     }
     if (!tree) {
         return NULL;

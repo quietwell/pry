@@ -192,6 +192,9 @@ bool Driver::PoolScan(const PoolScanOptions& opts, std::vector<PoolBlockInfo>& o
     }
     if (!opts.Mask.empty()) {
         memcpy(in.Mask, opts.Mask.data(), opts.Mask.size());
+    } else {
+        // The driver reads 0 as "any byte": no mask has to mean exact.
+        memset(in.Mask, 'x', opts.Pattern.size());
     }
     UINT32 capacity = opts.MaxResults ? opts.MaxResults : PRY_POOL_MAX_ENTRIES;
     if (capacity > PRY_POOL_MAX_ENTRIES) capacity = PRY_POOL_MAX_ENTRIES;

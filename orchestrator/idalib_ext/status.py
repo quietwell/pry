@@ -29,6 +29,11 @@ def ida_status() -> dict:
       percent_done      0..100 or null when not estimable
       input_path        currently-open binary
       idb_target        <input>.i64 (where periodic saves land)
+      restored          bool; opened from an existing database, not a fresh
+                        analysis
+      unsaved_changes   bool; a tool that may change the database ran since
+                        the last save
+      last_save         outcome of the newest save, or null if none ran
       last_error        last stderr line captured by ext (best effort)
     """
     try:
@@ -57,6 +62,9 @@ def ida_status() -> dict:
         "percent_done": None,  # ida_auto doesn't expose a live percentage
         "input_path": _save._INPUT_PATH_FOR_SAVE,
         "idb_target": _save._safe_save_target(None)[0],
+        "restored": _save._RESTORED,
+        "unsaved_changes": _save._DIRTY,
+        "last_save": _save._LAST_SAVE,
     }
 
 

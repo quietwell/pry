@@ -179,19 +179,30 @@ function Set-ServiceRecovery($name) {
     sc.exe failureflag $name 1 | Out-Null
 }
 
-Remove-ServiceIfExists "PryAgent"
+function Remove-LegacyTask($name) {
+    # The task cmdlets, not schtasks.exe: a missing task is the normal case,
+    # and schtasks reports it on stderr. Redirecting a native program's
+    # stderr under $ErrorActionPreference = "Stop" throws, which ended the
+    # install right after the old service had been deleted.
+    $task = Get-ScheduledTask -TaskName $name -TaskPath "\" -ErrorAction SilentlyContinue
+    if (-not $task) { return }
+    $task | Disable-ScheduledTask | Out-Null
+    $task | Unregister-ScheduledTask -Confirm:$false
+    Write-Host "removed legacy task: $name"
+}
 
-# One canonical autostart: the SCM service above. Remove the legacy
+# One canonical autostart: the SCM service below. Remove the legacy
 # scheduled-task workarounds (onstart `cmd /c --dev` launcher + the 5-min
 # netstat watchdog that re-ran it) — they raced the service at boot and
 # left orphaned instances holding the port. The watchdog's job (revive a
 # dead endpoint) is covered by sc failure recovery + the agent's built-in
-# listener self-test/rebind.
+# listener self-test/rebind. Before the service goes, so that a failure here
+# leaves the machine as it was.
 foreach ($legacy in @("pry-agent", "pry-agent-watch")) {
-    schtasks /change /tn $legacy /disable 2>$null | Out-Null
-    schtasks /delete /tn $legacy /f 2>$null | Out-Null
-    if ($?) { Write-Host "removed legacy task: $legacy" }
+    Remove-LegacyTask $legacy
 }
+
+Remove-ServiceIfExists "PryAgent"
 
 sc.exe create PryAgent binPath= "`"$agent`" --port $Port $authArg$deleteArg --log `"$LogPath`"" type= own start= $StartMode DisplayName= "Pry Agent"
 if ($LASTEXITCODE -ne 0) {

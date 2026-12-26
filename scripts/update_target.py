@@ -102,6 +102,12 @@ KEEP = {
     "install_agent_service.ps1", "INSTALL.txt", "Start_PRY.bat",
     "PryTestSigning.cer",
     "watch", "prev", ".pry_trash",
+    # State of the installed agents, not leftovers: without the token file
+    # neither service starts again.
+    "agent.token", ".pry_driver_autoload.marker",
+    "pry_agent.log", "pry_agent.log.old",
+    "pry_umagent.log", "pry_umagent.log.old",
+    "logs", "symbols",
 }
 
 
@@ -515,31 +521,68 @@ async def _rollback_driver(c: AgentClient, exe: str, backup: str,
     return 1
 
 
+async def _service_files(c: AgentClient) -> set[str]:
+    """Top-level names in REMOTE_DIR that a pry service is started with.
+
+    The installer lets the operator name the token and log files, so KEEP
+    alone cannot know them. Matches ``C:\\pry\\<name>`` in the services'
+    command lines, quoted or not.
+    """
+    root = re.escape(REMOTE_DIR + "\\")
+    path = re.compile(rf'"{root}([^"\\]+)|{root}([^"\\\s]+)', re.IGNORECASE)
+    names: set[str] = set()
+    for service in ("PryAgent", "PryUmagent", "PryDrv"):
+        r = await c.run_shell(f"sc.exe qc {service} 8192", "cmd", "", 15000)
+        if r.get("exit_code") not in (0, 1060):         # 1060: not installed
+            raise RuntimeError(
+                f"cannot read how service {service} is started (sc.exe qc: "
+                f"{r.get('exit_code')}), so its token and log files are unknown")
+        names.update((quoted or bare).lower() for quoted, bare
+                     in path.findall(_shell_output(r)))
+    return names
+
+
+async def _names_in(c: AgentClient, path: str) -> set[str]:
+    # DirEntry.name is the FULL path on this agent
+    return {e["name"].rsplit("\\", 1)[-1]
+            for e in await c.file_list_dir(path)}
+
+
 async def sweep(c: AgentClient) -> int:
-    entries = await c.file_list_dir(REMOTE_DIR)
-    ts = int(time.time())
-    dest = f"{REMOTE_DIR}\\prev\\{ts}"
-    keep = {k.lower() for k in KEEP}
-    moved = []
-    for e in entries:
-        # DirEntry.name is the FULL path on this agent — keep-check the basename
-        base = e["name"].rsplit("\\", 1)[-1]
-        if base.lower() in keep:
-            continue
-        r = await c.run_shell(
-            f'if not exist "{dest}" mkdir "{dest}" & '
-            f'move /y "{REMOTE_DIR}\\{base}" "{dest}\\"', "cmd", "", 15000)
-        if r.get("exit_code") == 0:
-            moved.append(base)
-        else:
-            print(f"    could not move {base}: {_shell_output(r).strip()}")
-    print(f"==> quarantined {len(moved)} files -> {dest}")
-    for m in moved:
-        print(f"    {m}")
+    stamp = str(int(time.time()))
+    dest = f"{REMOTE_DIR}\\prev\\{stamp}"
+    try:
+        keep = {k.lower() for k in KEEP} | await _service_files(c)
+    except RuntimeError as exc:
+        print(f"FAIL: {exc}. Nothing was moved or deleted")
+        return 1
+    stale = sorted(n for n in await _names_in(c, REMOTE_DIR)
+                   if n.lower() not in keep)
+    failed: list[str] = []
+    if stale:
+        # Its own call: in `if not exist D mkdir D & move ...` cmd reads the
+        # move as part of the if, so every move after the first one was
+        # skipped with exit code 0.
+        if not await _shell_ok(c, f'mkdir "{dest}"', "quarantine folder"):
+            print("FAIL: nothing was moved or deleted")
+            return 1
+        for name in stale:
+            await _shell_ok(c, f'move /y "{REMOTE_DIR}\\{name}" "{dest}\\"',
+                            f"move of {name}")
+        # Trust the folder, not the exit codes.
+        moved = await _names_in(c, dest)
+        failed = [n for n in stale if n not in moved]
+        print(f"==> quarantined {len(stale) - len(failed)} files -> {dest}")
+        for name in stale:
+            print(f"    {name}" + ("  (NOT moved)" if name in failed else ""))
+    else:
+        print("==> nothing to quarantine")
     # prev\ pruning: keep exactly one rollback point — the newest .bak per
     # component — plus EVERY driver backup (pry_driver.<ts>.sys, the
     # only rollback point the driver swap has); delete everything else
-    # (updater scripts, logs, older baks, dated quarantine dirs)
+    # (updater scripts, logs, older baks, quarantine dirs of earlier runs).
+    # The one made just now stays: a quarantine that is deleted in the same
+    # run is a delete.
     prev_entries = await c.file_list_dir(REMOTE_DIR + r"\prev")
     newest_bak: dict[str, tuple[str, int]] = {}
     for e in prev_entries:
@@ -557,9 +600,10 @@ async def sweep(c: AgentClient) -> int:
         and re.fullmatch(r"pry_driver\.\d+\.sys",
                          e["name"].rsplit("\\", 1)[-1].lower()))
     pruned = 0
+    undeleted: list[str] = []
     for e in prev_entries:
         base = e["name"].rsplit("\\", 1)[-1]
-        if base.lower() in keep_prev:
+        if base.lower() in keep_prev or base == stamp:
             continue
         if e["dir"]:
             cmd = f'rmdir /s /q "{REMOTE_DIR}\\prev\\{base}"'
@@ -568,9 +612,13 @@ async def sweep(c: AgentClient) -> int:
         r = await c.run_shell(cmd, "cmd", "", 15000)
         if r.get("exit_code") == 0:
             pruned += 1
+        else:
+            undeleted.append(base)
     print(f"==> pruned {pruned} prev\\ artifacts (kept {len(keep_prev)}: newest "
           ".bak per service + every driver backup)")
-    return 0
+    for base in undeleted:
+        print(f"    prev\\{base}  (NOT deleted)")
+    return 1 if failed or undeleted else 0
 
 
 async def main() -> int:
@@ -580,7 +628,8 @@ async def main() -> int:
                     help="target address, when it moved by DHCP since the config was written")
     ap.add_argument("--component", choices=[*COMPONENTS, "all"], default="all")
     ap.add_argument("--src", default="", help="local binary path (single-component runs only)")
-    ap.add_argument("--clean", action="store_true", help="quarantine stale files in C:\\pry to prev\\<ts>")
+    ap.add_argument("--clean", action="store_true", help="move files in C:\\pry that no pry component uses to "
+                         "prev\\<ts>; they are deleted by the next --clean")
     ap.add_argument("--no-smoke", action="store_true")
     ap.add_argument("--legacy", action="store_true",
                     help="skip SelfUpdate; force the move/upload/restart path "

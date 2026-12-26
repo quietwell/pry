@@ -68,16 +68,19 @@ bool ResolveModuleAgent(DriverMgr& drv, UINT32 pid,
                         + std::to_string(pid);
         return false;
     }
-    std::string want = ToLower(module_name);
+    // The base first, over all of them: a 32-bit process has two ntdll.dll.
     for (const auto& m : mods) {
-        std::string mpath = WideToUtf8Local(m.Path);
-        std::string mname = WideToUtf8Local(m.Name);
         if (base_hint && m.Base == base_hint) {
-            *out_path = mpath;
+            *out_path = WideToUtf8Local(m.Path);
             *out_base = m.Base;
             *out_size = m.Size;
             return true;
         }
+    }
+    std::string want = ToLower(module_name);
+    for (const auto& m : mods) {
+        std::string mpath = WideToUtf8Local(m.Path);
+        std::string mname = WideToUtf8Local(m.Name);
         std::string ln = ToLower(mname);
         std::string lp = ToLower(mpath);
         if (!want.empty() && (ln == want || lp == want)) {

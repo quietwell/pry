@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import os
 import subprocess
 import sys
@@ -100,11 +101,78 @@ def proc_info(pid: int) -> ProcInfo:
     return ProcInfo(pid, image, cmdline)
 
 
-def kill_tree(pid: int) -> tuple[bool, str]:
-    r = run(["taskkill", "/PID", str(pid), "/T", "/F"])
+@dataclass(frozen=True)
+class Helper:
+    """A process the orchestrator started, directly or not."""
+    pid: int
+    started: int                 # creation time; pids are reused
+    cmdline: str = ""
+
+    @property
+    def is_ida(self) -> bool:
+        return "idalib" in self.cmdline.lower()
+
+
+def _processes() -> dict[int, tuple[Helper, int]] | None:
+    """pid -> (process, parent pid) of everything that runs."""
+    r = run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             "Get-CimInstance Win32_Process | Select-Object ProcessId,"
+             "ParentProcessId,CommandLine,@{n='T';e={$_.CreationDate.Ticks}}"
+             " | ConvertTo-Json -Compress"])
+    try:
+        rows = json.loads(r.stdout) if r is not None else None
+        return None if rows is None else {
+            p["ProcessId"]: (Helper(p["ProcessId"], p["T"] or 0,
+                                    p["CommandLine"] or ""),
+                             p["ParentProcessId"]) for p in rows}
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def helpers_of(pid: int) -> list[Helper]:
+    """Every descendant of *pid*."""
+    procs = _processes() or {}
+    found: list[Helper] = []
+    todo = [pid] if pid in procs else []
+    while todo:
+        parent = procs[todo.pop()][0]
+        for child, ppid in procs.values():
+            # A parent pid can be reused: a child is never the older one.
+            if ppid == parent.pid and child.pid != ppid \
+                    and child.started >= parent.started:
+                found.append(child)
+                todo.append(child.pid)
+    return found
+
+
+def stop_tree(pid: int, grace_s: float = 40.0) -> tuple[bool, str, list[Helper]]:
+    """End *pid*, then let what it started finish: ``(ok, message, left)``.
+
+    The IDA helpers save their open databases when the orchestrator is gone;
+    ending the whole tree at once threw that work away. Whatever else still
+    runs after *grace_s* is ended; ``left`` are IDA processes that are still
+    saving, and those exit by themselves.
+    """
+    helpers = helpers_of(pid)
+    r = run(["taskkill", "/PID", str(pid), "/F"])
     if r is None:
-        return False, "taskkill not available"
-    return r.returncode == 0, (r.stdout + r.stderr).strip()
+        return False, "taskkill not available", []
+    if r.returncode != 0:
+        return False, (r.stdout + r.stderr).strip(), []
+    deadline = time.monotonic() + grace_s
+    while helpers:
+        now = _processes()
+        if now is None:
+            break
+        helpers = [h for h in helpers if h.pid in now
+                   and now[h.pid][0].started == h.started]
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+    for h in helpers:
+        if not h.is_ida:
+            run(["taskkill", "/PID", str(h.pid), "/T", "/F"])
+    return True, "", [h for h in helpers if h.is_ida]
 
 
 def wait_port(port: int, *, free: bool, timeout_s: float) -> bool:

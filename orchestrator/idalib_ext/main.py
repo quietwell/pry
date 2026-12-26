@@ -12,12 +12,14 @@ import ida_pro_mcp.idalib_server as _core
 from .funcs import create_function, get_struct_member, resolve_offset
 from .layout import dump_layout
 from .save import (
+    _install_periodic_saver,
     _patch_no_auto,
     _patch_safe_save,
     _record_input_path,
-    _spawn_periodic_saver,
+    _track_changes,
     exec_idapython,
     idb_save,
+    idb_shutdown,
 )
 from .scan import pattern_scan, qword_value_scan
 from .status import ida_query_context, ida_status
@@ -35,6 +37,7 @@ def main() -> None:
     _core.mcp.add_tool(create_function, "create_function")
     _core.mcp.add_tool(exec_idapython, "exec_idapython")
     _core.mcp.add_tool(idb_save, "idb_save")
+    _core.mcp.add_tool(idb_shutdown, "idb_shutdown")
     _core.mcp.add_tool(ida_status, "ida_status")
     _core.mcp.add_tool(ida_query_context, "ida_query_context")
     _core.mcp.add_tool(get_struct_member, "get_struct_member")
@@ -44,5 +47,6 @@ def main() -> None:
     _core.mcp.add_tool(type_info, "type_info")
     _core.mcp.add_tool(dump_layout, "dump_layout")
     _core.mcp.add_tool(list_functions_filter, "list_functions_filter")
-    _spawn_periodic_saver()
+    _track_changes()
+    _install_periodic_saver()
     _core.main()

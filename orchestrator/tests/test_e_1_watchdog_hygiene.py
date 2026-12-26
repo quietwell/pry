@@ -432,3 +432,15 @@ def test_e_1d_disarm_releases_ownership(tmp_path):
         assert env2.get("ok") is True
 
     asyncio.run(go())
+
+
+async def test_list_failure_is_not_an_empty_list(tmp_path):
+    _ctx, server, fake = await _mk_ctx(tmp_path)
+
+    async def no_driver():
+        return {"ok": False, "kind": "driver_absent",
+                "error": "watchdog list: driver not loaded"}
+
+    fake.watchdog_list = no_driver
+    out = _flatten(await _call(server, "watchdog_manage", {"action": "list"}))
+    assert out["ok"] is False and "not loaded" in out["error"]

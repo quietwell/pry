@@ -551,3 +551,24 @@ def test_load_source_keeps_artifact_when_path_given():
     finally:
         _bin._load_memory = orig
     assert called["memory"] is False, "explicit path was hijacked to memory"
+
+
+def test_dispatch_caves_ignores_pages_it_could_not_read():
+    """An unread page is zeros in the buffer, the very shape of a cave."""
+    blob, img, _ = _img(code=b"\x90" * 0x20 + b"\x00" * 0x100 + b"\xcc" * 0x80)
+    hole = {"holes": [{"offset": 0x1020, "size": 0x100}]}
+    seen = _by_rva(_run("caves", blob, img, min_size=32)["caves"])
+    assert 0x1020 in seen
+    res = _run("caves", blob, img, min_size=32, salvage=hole)
+    assert not [c for r, c in _by_rva(res["caves"]).items()
+                if r < 0x1120 and r + _num(c["size"]) > 0x1020]
+    assert 0x1120 in _by_rva(res["caves"])          # the 0xCC run is real
+    assert res["coverage"]["status"] == "partial"
+    assert res["coverage"]["limits"] == ["memory_read_holes"]
+
+
+def test_dispatch_caves_with_nothing_read_is_unknown():
+    blob, img, _ = _img(code=b"\xcc" * 0x80)
+    res = _run("caves", blob, img, salvage={
+        "holes": [{"offset": 0, "size": 0x100000}]})
+    assert res["caves"] == [] and res["coverage"]["status"] == "unknown"

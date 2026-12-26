@@ -145,6 +145,26 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _where(
+    session_id: str | None, host: str | None, status: str | int | None, since_seq: int
+) -> tuple[str, list[Any]]:
+    """The WHERE clause shared by ``list`` and ``count``, with its values."""
+    clauses = ["id > ?"]
+    params: list[Any] = [int(since_seq)]
+    if session_id is not None:
+        clauses.append("session_id = ?")
+        params.append(session_id)
+    if host is not None:
+        clause, args = _host_clause(host)
+        clauses.append(clause)
+        params.extend(args)
+    if status is not None:
+        clause, args = _status_clause(status)
+        clauses.append(clause)
+        params.extend(args)
+    return " AND ".join(clauses), params
+
+
 def _host_clause(host: str) -> tuple[str, list[Any]]:
     """SQL for an exact (case-insensitive) host, or ``*.example.com``.
 
@@ -334,37 +354,29 @@ class FlowStore:
         offset = int(offset)
         if limit < 0 or offset < 0:
             raise ValueError("limit and offset must be >= 0")
-        clauses = ["id > ?"]
-        params: list[Any] = [int(since_seq)]
-        if session_id is not None:
-            clauses.append("session_id = ?")
-            params.append(session_id)
-        if host is not None:
-            clause, args = _host_clause(host)
-            clauses.append(clause)
-            params.extend(args)
-        if status is not None:
-            clause, args = _status_clause(status)
-            clauses.append(clause)
-            params.extend(args)
+        where, params = _where(session_id, host, status, since_seq)
         params.extend([min(limit, LIST_LIMIT_MAX), offset])
-        sql = (
-            f"SELECT * FROM flows WHERE {' AND '.join(clauses)} "
-            "ORDER BY id ASC LIMIT ? OFFSET ?"
-        )
+        sql = f"SELECT * FROM flows WHERE {where} ORDER BY id ASC LIMIT ? OFFSET ?"
         with self._lock:
             rows = self._require_open().execute(sql, params).fetchall()
         return [_row_to_dict(row) for row in rows]
 
-    def count(self, session_id: str | None = None) -> int:
+    def count(
+        self,
+        session_id: str | None = None,
+        *,
+        host: str | None = None,
+        status: str | int | None = None,
+        since_seq: int = 0,
+    ) -> int:
+        """How many flows :meth:`list` would return without a limit."""
+        where, params = _where(session_id, host, status, since_seq)
         with self._lock:
-            conn = self._require_open()
-            if session_id is None:
-                row = conn.execute("SELECT COUNT(*) FROM flows").fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT COUNT(*) FROM flows WHERE session_id = ?", (session_id,)
-                ).fetchone()
+            row = (
+                self._require_open()
+                .execute(f"SELECT COUNT(*) FROM flows WHERE {where}", params)
+                .fetchone()
+            )
         return int(row[0])
 
     def last_seq(self) -> int:
