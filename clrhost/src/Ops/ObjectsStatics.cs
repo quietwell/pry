@@ -152,6 +152,15 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
             return found;
         }
         ClrType type = field.ContainingType;
+        if (type.IsCollectible)
+        {
+            // The debugging DLL does not say that it does not know the place. In 60 runs of a program with .NET 10 for x86 a read
+            // was refused on its way in 41, in 8 it gave the right place, and in 11 it gave 0 for one field or both, which would mean
+            // that no thread has a value. The three cannot be told apart. Other versions of .NET were not tried.
+            found.Add((null, own, Fail(field, "its assembly can be unloaded, and Microsoft's debugging DLL does not tell where the threads "
+                + "keep the fields of such a one", Gap.Unsupported)));
+            return found;
+        }
         using var dac = new ObjectsDac(look.Runtime, look.Reader);
         if (!dac.KnowsAll && !look.IsFramework && type.Name?.Contains('<') == true || !dac.KnowsAll && type.Module.IsDynamic)
         {
@@ -195,12 +204,10 @@ internal sealed class ObjectsStatics(ObjectsLook look, ObjectsValues values)
             .Where(d => states[d.Address] == StaticsState.NotEnded && !filled.Contains(d.Address)).ToArray();
         found.RemoveAll(f => f.Item2 is ClrAppDomain at && notBegun.Contains(at));
         bool hasAll = look.Session.HasAllThreads(look.Runtime);
-        // If it tells of some, then one that it does not tell of has just ended, unless the type is of the kind that it never tells of.
-        if (unknown != 0 && hasAll && look.IsWholeSince(failures) && (type.IsCollectible || unknown == threads.Count))
+        // If it tells of some, then one that it does not tell of has just ended.
+        if (unknown != 0 && hasAll && look.IsWholeSince(failures) && unknown == threads.Count)
         {
-            found.Add((null, own, Fail(field, type.IsCollectible
-                ? "its assembly can be unloaded, and Microsoft's debugging DLL does not tell where the threads keep the fields of such a one"
-                : "Microsoft's debugging DLL does not tell where the threads keep it", Gap.Unsupported)));
+            found.Add((null, own, Fail(field, "Microsoft's debugging DLL does not tell where the threads keep it", Gap.Unsupported)));
             return found;
         }
         if (!hasAll || unknown != 0 || (found.Count == 0 && !look.IsWholeSince(failures)))

@@ -428,7 +428,9 @@ async def test_the_same_assembly_three_times(ask):
         body = await ask("statics", type=f"{base}!{plain}")
         rows = {r["name"]: r for r in body["data"]["items"] if r.get("managed_id") in (None, ask.target.manifest["main_thread"])}
         assert rows["Text"]["value"] == text and "static_constructor" not in str(rows)
-        if rows["Mine"]["kind"] == "unreadable":     # an honest gap, and not "nobody has used it"
+        if ask.is_core and text == "plug 2":
+            # An honest gap. The debugging DLL has an answer in some runs, but not always a right one.
+            assert {rows[n]["kind"] for n in ("Mine", "MineText")} == {"unreadable"}, body
             assert body["coverage"]["limits"] == ["not_supported"] and "unloaded" in rows["Mine"]["note"], body
         else:
             assert (rows["Mine"]["value"], rows["MineText"]["value"]) == (number, f"{text} of the thread")
