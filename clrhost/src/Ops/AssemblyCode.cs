@@ -222,11 +222,14 @@ internal sealed class AssemblyCode : IDisposable
             return NoteNative(method with { Native = address, IsElsewhere = true });
         if (offset < 0 || offset >= _image.Bytes.Length)
             return Note(method with { Problem = ByItsFlags + "its address is not in the file" });
-        Piece code = AssemblyIL.CodeAt(_image.Bytes, offset);
+        (int start, long size) = AssemblyIL.CodeAt(_image.Bytes, offset);
+        // Behind what the file has of a section, Windows fills it up with zeros.
+        (long inFile, long inMemory) = _image.ToEnd(address);
+        var code = new Piece(start, (int)Math.Max(0, Math.Min(size, Math.Min(offset + inFile, _image.Bytes.Length) - start)));
         if (_image.Lacks(new Piece(offset, Header)) || (code.Size != 0 && _image.Lacks(code)))
             return Note(method with { Problem = ByItsFlags + "what is at its address could not be read from the target" });
-        if (code.Size != 0 && AssemblyIL.CanRun(_image.Bytes.AsSpan(code.Offset, code.Size), cancelled))
-            return Note(method with { ILSize = code.Size, Problem = ByItsFlags + $"the {code.Size} bytes of code at its address can be read as IL" });
+        if (code.Size != 0 && start + size <= offset + inMemory && AssemblyIL.CanRun(_image.Bytes.AsSpan(code.Offset, code.Size), cancelled, size - code.Size))
+            return Note(method with { ILSize = (int)size, Problem = ByItsFlags + $"the {size} bytes of code at its address can be read as IL" });
         if (isMarked && _image.Kind == "mixed" && IsExecutable(address))
             return NoteNative(method with { Native = address });
         return Note(method with { Problem = ByItsFlags + "something is at its address, and what it is cannot be told" });

@@ -362,7 +362,7 @@ clr_manage(action='decompile', pid=22988, module='pry-clr-fixture.dll', type='Pr
 - `members` names the methods and fields of a type with their tokens, so that you can take them one by one.
 - Other assemblies are looked up in the same process or dump only, never on this PC or in the network. Those that are not loaded are in `references_missing`. Without them, enum values are numbers and some calls look odd.
 - `problems` lists methods whose code is damaged, or made to break decompilers, or that are marked as if they had no IL though there may be some. Nothing of the program is ever run.
-- `native` lists methods that a C++ compiler made machine code of (C++/CLI). They have no IL, so the text has only their declaration, and nothing is missing. Look at them with a disassembler: for x86 and x64, `bin_manage(action='disasm_func', func='0x1dc64')` takes the address in `native`. The mark alone does not count, for anybody can set it on a method with IL. pry also looks at what lies there.
+- `native` lists methods that a C++ compiler made machine code of (C++/CLI). They have no IL, so the text has only their declaration, and nothing is missing. Look at them with a disassembler: for x86 and x64, `bin_manage(action='disasm_func', func='0x1dc64')` takes the address in `native`. The mark alone does not count, for anybody can set it on a method with IL. If what lies there could also run as IL, the method is in `problems` instead, and the answer is `partial`.
 - It takes a .NET file too, without a process: `clr_manage(action='decompile', path='ingested/app.dll', type='App.Main')`. Then all references are missing.
 - A name that is not there leads to similar ones with their tokens. Names may be written `Outer+Inner`, ``List`1`` or `List<T>`.
 
@@ -590,12 +590,17 @@ pry ships no debugging DLL, not even the one that belongs to the .NET the helper
 
 Microsoft's DLL believes much of what it reads. Damaged data can make it use memory that it has already freed. So far that has only ended the helper, but a program that is made for it might get code of its own to run there, on pry's PC. The helper therefore gives up most of its rights before it reads the first byte of a target:
 
-- **It cannot** change your files or your registry, start a program by itself, or read or change the memory of pry and of your other programs. It can write only in its own temporary folder and in the few places that Windows keeps for programs with low rights. What it makes, pry checks and saves.
+- **It cannot** change your files or your registry, start a program by itself, or read or change the memory of pry and of your other programs. It can write only in its own temporary folder and in the few places that Windows keeps for programs with low rights. That includes the temporary folders of other helpers that run at the same time. What it makes, pry checks and saves.
 - **It still can** read every file on this PC that you can read, see the screen, use the network, and end pry or another program of yours. If pry runs as administrator, it can read what an administrator can.
 - **On a drive with FAT or exFAT** it can change files as well, because such a drive has no access rights. Keep pry on an NTFS drive.
 - **If pry, its artifacts folder or the temporary folder is on a network share**, the helper keeps the right to change files. With low rights, Windows would not let it read anything there.
 
 If Windows does not allow a part of this, the helper works without it. pry's log says once what is "not in force": `low_integrity` is the most important part, and `file_rights` stands for a drive without access rights.
+
+A program can also lie about its own code, by writing into its own images in memory:
+
+- **.NET code that was compiled before the start (ReadyToRun) and has not been used yet:** the name that `method_at` gives comes from tables in the image, because .NET itself does not know the method yet. pry compares them with a method that is in use, and answers `unknown` if they do not fit. It cannot notice when only unused methods were exchanged with each other, or when nothing of the image is in use. Once the method has run, its name comes from .NET.
+- **`native` in `decompile`** rests on the marks in the metadata, and on the bytes: if there is any way through them that could run as IL, the method is in `problems` instead. By chance that can also hit real machine code.
 
 So look at programs that you expect to be hostile from a PC that you can spare.
 
