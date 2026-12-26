@@ -227,6 +227,8 @@ class IdaLifecycleMixin:
         self._fail_pending(IdaBridgeError(
             "ida_bridge: supervisor stopped before response arrived"))
         if self._proc is not None and self._proc.returncode is None:
+            await self._let_shim_exit(self._proc)
+        if self._proc is not None and self._proc.returncode is None:
             try:
                 self._proc.terminate()
                 try:
@@ -241,6 +243,22 @@ class IdaLifecycleMixin:
             st.cancel()
         self._stderr_task = None
         self._proc = None
+
+    async def _let_shim_exit(self, proc: Any) -> None:
+        """Close the shim's stdin and give it time to finish by itself.
+
+        It saves every open database on the way out; terminating it straight
+        away loses that work and orphans the backends.
+        """
+        if getattr(proc, "stdin", None) is None:
+            return
+        try:
+            proc.stdin.close()
+            await asyncio.wait_for(
+                proc.wait(), timeout=30 if self._sessions else 5)
+        except (asyncio.TimeoutError, OSError):
+            log.warning("ida_bridge: shim did not exit by itself; "
+                        "terminating it")
 
     # ------------------------------------------------------------- MCP wire ----
 

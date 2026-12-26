@@ -28,6 +28,10 @@ BACKEND_TOOLS: list[str] = []
 BACKEND_TOOL_META: dict[str, dict] = {}
 
 
+# Backend tools only the shim itself may call.
+INTERNAL_TOOLS = frozenset({"idb_shutdown"})
+
+
 server = Server("pry-idalib-shim")
 
 
@@ -40,6 +44,8 @@ async def _maybe_populate_schemas(sess: ClientSession) -> None:
         _log(f"shim: could not fetch backend schemas: {exc}")
         return
     for t in resp.tools:
+        if t.name in INTERNAL_TOOLS:
+            continue
         BACKEND_TOOL_META[t.name] = {
             "description": t.description or f"IDA tool {t.name}",
             "inputSchema": t.inputSchema or {"type": "object",
@@ -58,7 +64,8 @@ async def _list_tools() -> list[types.Tool]:
         types.Tool(name="idb_list",
                    description="List open IDA sessions (marks backend_alive + reaps dead)",
                    inputSchema=generic),
-        types.Tool(name="idb_close", description="Close an IDA session",
+        types.Tool(name="idb_close",
+                   description="Save (save=false: discard) and close an IDA session",
                    inputSchema=generic),
         types.Tool(name="ida_log",
                    description="Last N lines of the backend log (works even if backend just died)",
@@ -113,25 +120,23 @@ async def _log_tail(database: str = "", name: str = "", lines: int = 40,
     """
     # Imported lazily to avoid the sessions <-> listing cycle at import
     # time; sessions.py itself imports from this module.
-    from .sessions import ALIASES, REG_LOCK, SESSIONS
+    from .sessions import REG_LOCK, SESSIONS, _find_sid
 
     key = database or name
     async with REG_LOCK:
-        sid = ALIASES.get(key, key)
-        if sid not in SESSIONS and len(SESSIONS) == 1:
-            sid = next(iter(SESSIONS))
-        st = SESSIONS.get(sid)
+        sid = _find_sid(key)
+        st = SESSIONS.get(sid) if sid else None
     if st is None:
         # Not tracked — try to find the log by preferred name anyway.
-        candidate = scratch_dir() / f"pry_idalib_{key or sid}.log"
+        candidate = scratch_dir() / f"pry_idalib_{key}.log"
         if candidate.exists():
-            return json.dumps({"session_id": key or sid, "backend_alive": False,
+            return json.dumps({"session_id": key, "backend_alive": False,
                                "log_path": str(candidate),
                                "log_tail": _tail_log(candidate, lines)})
         return json.dumps({"ok": False,
                            "error": f"unknown session {key!r}; "
                                     "no log file at " + str(candidate)})
-    log_path = scratch_dir() / f"pry_idalib_{sid}.log"
+    log_path = st["log_path"]
     proc = st.get("proc")
     return json.dumps({
         "session_id": sid,

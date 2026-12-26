@@ -101,17 +101,56 @@ class IdaSessionsMixin:
             if not isinstance(item, dict) or "session_id" not in item:
                 continue
             sid = str(item["session_id"])
-            name = str(item.get("preferred_session_id") or sid)
-            self._sessions[name] = sid
-            adopted += 1
-            # Adopted sessions have no orchestrator-side owner; setdefault
-            # preserves any owner already recorded from an in-process open.
-            self._sessions_owner.setdefault(name, None)
-            self._co_owners.setdefault(name, set())
+            # Several names can share one backend, and a name that left must
+            # not come back just because the session id still spells it.
+            names = item.get("names") or [
+                item.get("preferred_session_id") or sid]
             input_path = item.get("input_path")
-            if isinstance(input_path, str):
-                self._session_paths.setdefault(name, input_path)
+            for name in map(str, names):
+                self._sessions[name] = sid
+                adopted += 1
+                # Adopted sessions have no orchestrator-side owner; setdefault
+                # preserves any owner already recorded from an in-process open.
+                self._sessions_owner.setdefault(name, None)
+                self._co_owners.setdefault(name, set())
+                if isinstance(input_path, str):
+                    self._session_paths.setdefault(name, input_path)
         return adopted
+
+    def _backend_peers(self, name: str) -> list[str]:
+        """Other names on the same IDA backend: opening one file twice gives
+        two names but one database."""
+        sid = self._sessions.get(name)
+        if sid is None:
+            return []
+        return sorted(n for n, s in self._sessions.items()
+                      if s == sid and n != name)
+
+    def _shared_backend_note(self, name: str) -> dict[str, Any]:
+        """Envelope fields that say so; empty for an unshared session."""
+        peers = self._backend_peers(name)
+        if not peers:
+            return {}
+        return {"shares_database_with": peers,
+                "shares_database_note": (
+                    "same file, one IDA database: renames, comments and "
+                    "patches made under one name show up under the others. "
+                    "It stays open until the last name is closed.")}
+
+    def _drop_session(self, name: str) -> None:
+        """Forget everything recorded about a name that is gone."""
+        if not self._backend_peers(name):
+            sid = self._sessions.get(name, name)
+            self._pdb_state.pop(sid, None)
+            self._pdb_locks.pop(sid, None)
+        for table in (self._sessions, self._sessions_owner, self._co_owners,
+                      self._session_paths, getattr(self, "_session_auto", {}),
+                      self._open_started_at, self._manifest_sessions):
+            table.pop(name, None)
+        opening = self._pending_opens.get(name)
+        if opening is not None and opening[0].done():
+            self._pending_opens.pop(name)
+        self._rotate_mru_after_close(name)
 
     @property
     def mru_session(self) -> str | None:

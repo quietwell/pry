@@ -93,8 +93,8 @@ def env(tmp_path, monkeypatch):
     def kill(pid):
         state.killed.append(pid)
         state.pid = None
-        return True, "SUCCESS"
-    monkeypatch.setattr(proc, "kill_tree", kill)
+        return True, "", []
+    monkeypatch.setattr(proc, "stop_tree", kill)
 
     class Child:
         pid = 555
@@ -189,6 +189,53 @@ def test_stop_kills_pry_listener(env, capsys):
     env.pid = 17888
     assert main(["stop", "--json"]) == 0
     assert env.killed == [17888] and _json(capsys)["action"] == "stopped"
+
+
+@pytest.fixture
+def machine(monkeypatch):
+    """A process table: pid -> (parent, started, command line)."""
+    table = {10: (1, 5, "python -m pry.server"),
+             20: (10, 6, "python -m idalib_shim"),
+             21: (20, 7, "python -m pry_idalib_ext x.sys"),
+             30: (10, 8, "java ghidra"),
+             40: (10, 2, "older than its 'parent': the pid was reused"),
+             99: (1, 1, "something else")}
+    ended: list[list[str]] = []
+    clock = [0.0]
+
+    def run(argv):
+        if argv[0] == "taskkill":
+            ended.append(argv)
+            table.pop(int(argv[2]), None)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout=json.dumps([
+            {"ProcessId": p, "ParentProcessId": pp, "CommandLine": c, "T": t}
+            for p, (pp, t, c) in table.items()]))
+
+    def sleep(seconds):
+        clock[0] += seconds
+        for at, pid in list(leave.items()):
+            if clock[0] >= at:
+                table.pop(pid, None)
+    leave: dict[float, int] = {}
+    monkeypatch.setattr(proc, "run", run)
+    monkeypatch.setattr(proc.time, "sleep", sleep)
+    monkeypatch.setattr(proc.time, "monotonic", lambda: clock[0])
+    return SimpleNamespace(table=table, ended=ended, leave=leave)
+
+
+def test_stop_tree_lets_ida_save(machine):
+    machine.leave.update({3.0: 21, 4.0: 20, 5.0: 30})
+    assert proc.stop_tree(10) == (True, "", [])
+    assert machine.ended == [["taskkill", "/PID", "10", "/F"]]  # no /T
+    assert set(machine.table) == {40, 99}
+
+
+def test_stop_tree_ends_the_rest_but_never_ida(machine):
+    ok, _, left = proc.stop_tree(10, grace_s=5)
+    assert ok and {h.pid for h in left} == {20, 21}
+    assert ["taskkill", "/PID", "30", "/T", "/F"] in machine.ended
+    assert set(machine.table) == {20, 21, 40, 99}
 
 
 def test_stop_refuses_foreign_process_without_force(env, capsys):

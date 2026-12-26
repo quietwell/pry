@@ -244,3 +244,85 @@ async def test_global_find_list_and_cancel(tmp_path, monkeypatch):
         "action": "find_cancel", "scan_id": find_id})
     assert cancel["ok"] is True
     await _wait_done(server, find_id)
+
+
+async def _find_body(server, find_id) -> dict:
+    await _wait_done(server, find_id)
+    token = CLIENT_ID.set("peer-A")
+    try:
+        res = await server.call_tool("object_manage", {
+            "action": "find_result", "scan_id": find_id})
+    finally:
+        CLIENT_ID.reset(token)
+    return res.structured_content or _json.loads(res.content[0].text)
+
+
+@pytest.mark.parametrize("broken, status, limits", [
+    ((), "complete", []),
+    ((103, 105), "partial", ["processes_unreadable"]),
+    (tuple(range(100, 110)), "unknown", ["processes_unreadable"]),
+])
+async def test_find_admits_unreadable_processes(
+        tmp_path, monkeypatch, broken, status, limits):
+    real = _FanoutClient.mem_modules
+
+    async def modules(self, pid, kernel=False, **kw):
+        if pid in broken:
+            raise RuntimeError("STATUS_ACCESS_DENIED")
+        return await real(self, pid, kernel, **kw)
+
+    monkeypatch.setattr(_FanoutClient, "mem_modules", modules)
+    _ctx, server = await _server(tmp_path, monkeypatch)
+    await _call(server, "target_manage", {"action": "connect"})
+    start = await _call(server, "object_manage", {
+        "action": "find", "pattern": "not-loaded-anywhere", "kinds": ["module"]})
+    body = await _find_body(server, start["find_id"])
+    assert body["coverage"]["status"] == status, body
+    assert body["coverage"].get("limits") == limits
+    assert bool(body.get("warnings")) is bool(broken)
+
+
+async def test_find_that_hit_its_cap_is_partial(tmp_path, monkeypatch):
+    _ctx, server = await _server(tmp_path, monkeypatch)
+    await _call(server, "target_manage", {"action": "connect"})
+    start = await _call(server, "object_manage", {
+        "action": "find", "pattern": "mod", "kinds": ["module"],
+        "max_results": 5})
+    body = await _find_body(server, start["find_id"])
+    assert body["coverage"]["status"] == "partial"
+    assert "max_results_reached" in body["coverage"]["limits"]
+
+
+async def test_find_is_complete_on_a_normal_windows(tmp_path, monkeypatch):
+    """System, Registry and Memory Compression have no user modules and pid 0
+    has no handles: every PC has them, so failing there is not a gap."""
+    procs = [{"pid": 0, "parent_pid": 0, "image_name": ""},
+             {"pid": 4, "parent_pid": 0, "image_name": "System"},
+             {"pid": 172, "parent_pid": 4, "image_name": "Registry"},
+             {"pid": 600, "parent_pid": 4, "image_name": "smss.exe"}]
+
+    async def processes(self, **_kw):
+        return {"processes": procs}
+
+    async def modules(self, pid, kernel=False, **_kw):
+        if pid != 600:
+            raise RuntimeError("STATUS_INVALID_PARAMETER")
+        return []
+
+    async def handles(self, pid, want_names=False, **_kw):
+        if pid == 0:
+            raise RuntimeError("STATUS_INVALID_PARAMETER")
+        return []
+
+    monkeypatch.setattr(_FanoutClient, "mem_processes", processes)
+    monkeypatch.setattr(_FanoutClient, "mem_modules", modules)
+    monkeypatch.setattr(_FanoutClient, "handle_list", handles)
+    _ctx, server = await _server(tmp_path, monkeypatch)
+    await _call(server, "target_manage", {"action": "connect"})
+    start = await _call(server, "object_manage", {"action": "find", "pattern": "x"})
+    body = await _find_body(server, start["find_id"])
+    assert body["coverage"]["status"] == "complete", body
+    start = await _call(server, "object_manage", {
+        "action": "find", "pattern": "x", "want_object_names": False})
+    body = await _find_body(server, start["find_id"])
+    assert body["coverage"]["limits"] == ["handle_names_not_read"]

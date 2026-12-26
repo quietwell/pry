@@ -22,6 +22,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from pry.sdk.winpath import reg_value
+
+# 2: registry values are stored as {type, value}; 1 stored them empty.
+_SCHEMA_VERSION = 2
+
 
 # --- Defaults ---------------------------------------------------------------
 
@@ -182,13 +187,10 @@ async def _capture_vad_summary(sdk, pid_include: list[int],
 
 
 async def _capture_services(sdk) -> list[dict]:
-    """[{name, image_path, start, type, group}, ...]"""
+    """[{name, imagepath, start, type, group, objectname}, ...]"""
     client = sdk.mem.view("kernel").client
-    try:
-        enum = await client.reg_enum("HKLM", _SERVICES_KEY,
-                                      want_subkeys=True, want_values=False)
-    except Exception:
-        return []
+    enum = await client.reg_enum("HKLM", _SERVICES_KEY,
+                                  want_subkeys=True, want_values=False)
     out: list[dict] = []
     for name in enum.get("subkeys", []):
         key = f"{_SERVICES_KEY}\\{name}"
@@ -198,15 +200,14 @@ async def _capture_services(sdk) -> list[dict]:
                 v = await client.reg_get("HKLM", key, value)
             except Exception:
                 continue
-            row[value.lower()] = (v.get("str") or v.get("qword")
-                                   or v.get("hex") or "")
+            row[value.lower()] = reg_value(v)
         out.append(row)
     out.sort(key=lambda r: r["name"].lower())
     return out
 
 
 async def _capture_run_keys(sdk) -> list[dict]:
-    """[{hive, subkey, values: {name: {type, str, qword, hex}}}, ...]"""
+    """[{hive, subkey, values: {name: {type, value}}}, ...]"""
     client = sdk.mem.view("kernel").client
     out: list[dict] = []
     for hive, subkey in _RUN_KEYS:
@@ -214,7 +215,10 @@ async def _capture_run_keys(sdk) -> list[dict]:
             enum = await client.reg_enum(hive, subkey, want_subkeys=False,
                                           want_values=True)
         except Exception as exc:
-            out.append({"hive": hive, "subkey": subkey, "error": str(exc)})
+            row = {"hive": hive, "subkey": subkey, "values": {}}
+            if "gle=2 " not in f"{exc} ":       # 2: the key does not exist
+                row["error"] = str(exc)
+            out.append(row)
             continue
         values: dict[str, Any] = {}
         for meta in enum.get("values", []):
@@ -223,12 +227,7 @@ async def _capture_run_keys(sdk) -> list[dict]:
                 v = await client.reg_get(hive, subkey, vname)
             except Exception:
                 continue
-            values[vname] = {
-                "type": v.get("type"),
-                "str": v.get("str") or "",
-                "qword": v.get("qword") or 0,
-                "hex": v.get("hex") or "",
-            }
+            values[vname] = {"type": v.get("type"), "value": reg_value(v)}
         out.append({"hive": hive, "subkey": subkey, "values": values})
     return out
 
@@ -367,7 +366,7 @@ async def _capture(sdk, params: dict) -> dict:
 
     started = time.time()
     data: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": _SCHEMA_VERSION,
         "label": label,
         "captured_at": _now_iso(),
         "categories": list(categories),
@@ -392,9 +391,17 @@ async def _capture(sdk, params: dict) -> dict:
     if "vad_summary" in categories:
         data["vad_summary"] = await _capture_vad_summary(sdk, pid_include, max_vad)
     if "services" in categories:
-        data["services"] = await _capture_services(sdk)
+        try:
+            data["services"] = await _capture_services(sdk)
+        except Exception as exc:
+            # Saved as unread, not as "no services": a diff would report
+            # every one of them as removed.
+            data.setdefault("errors", {})["services"] = str(exc)
     if "run_keys" in categories:
         data["run_keys"] = await _capture_run_keys(sdk)
+        for row in data["run_keys"]:
+            if "error" in row:
+                data.setdefault("errors", {})[_run_key(row)] = row["error"]
     if "file_hashes" in categories:
         data["file_hashes"] = await _capture_file_hashes(sdk, file_globs)
 
@@ -406,11 +413,14 @@ async def _capture(sdk, params: dict) -> dict:
     duration = round(time.time() - started, 2)
     counts = {c: len(data.get(c, [])) for c in categories}
 
+    errors = data.get("errors") or {}
     return {
         "ok": True,
-        "severity": "info",
+        "severity": "warning" if errors else "info",
         "summary": (f"snapshot '{label}' captured in {duration}s — "
-                    + ", ".join(f"{c}={n}" for c, n in counts.items())),
+                    + ", ".join(f"{c}={n}" for c, n in counts.items())
+                    + (f"; not readable: {', '.join(errors)}" if errors else "")),
+        "errors": errors,
         "mode": "capture",
         "label": label,
         "path": str(path),
@@ -458,6 +468,23 @@ def _show(params: dict) -> dict:
             "data": data}
 
 
+def _run_key(row: dict) -> str:
+    return f"{row.get('hive')}\\{row.get('subkey')}"
+
+
+def _not_comparable(a: dict, b: dict, category: str) -> str:
+    """Why this category cannot be diffed; empty when it can."""
+    for snap in (a, b):
+        label = f"{snap.get('label')!r} ({snap.get('captured_at')})"
+        if category in (snap.get("errors") or {}):
+            return f"could not be read when {label} was captured"
+        if category in ("services", "run_keys") \
+                and int(snap.get("schema_version") or 0) < 2:
+            return (f"{label} was saved by an older pry that stored every "
+                    "registry value as empty; capture it again")
+    return ""
+
+
 def _diff(params: dict) -> dict:
     a_spec = str(params.get("label") or "")
     b_spec = str(params.get("compare_to") or "")
@@ -475,12 +502,23 @@ def _diff(params: dict) -> dict:
                         or a.get("categories")
                         or _DEFAULT_CATEGORIES)
     result: dict[str, Any] = {}
+    skipped: dict[str, str] = {}
     total_added = 0
     total_removed = 0
     total_changed = 0
     for cat in categories:
+        why = _not_comparable(a, b, cat)
+        if why:
+            skipped[cat] = why
+            continue
         a_rows = a.get(cat) or []
         b_rows = b.get(cat) or []
+        if cat == "run_keys":
+            unread = {_run_key(r): r["error"] for r in (*a_rows, *b_rows)
+                      if "error" in r}
+            skipped.update(unread)
+            a_rows, b_rows = ([r for r in rows if _run_key(r) not in unread]
+                              for rows in (a_rows, b_rows))
         d = _diff_category(a_rows, b_rows, cat)
         result[cat] = d
         total_added += len(d["added"])
@@ -488,13 +526,15 @@ def _diff(params: dict) -> dict:
         total_changed += len(d["changed"])
 
     severity = "info"
-    if total_added or total_removed or total_changed:
+    if total_added or total_removed or total_changed or skipped:
         severity = "warning"
 
     return {
         "ok": True, "severity": severity, "mode": "diff",
         "summary": (f"diff {a_spec} → {b_spec}: "
-                    f"+{total_added} -{total_removed} ~{total_changed}"),
+                    f"+{total_added} -{total_removed} ~{total_changed}"
+                    + (f"; not compared: {', '.join(skipped)}" if skipped else "")),
+        "skipped": skipped,
         "a_label": a.get("label"),
         "a_captured_at": a.get("captured_at"),
         "b_label": b.get("label"),

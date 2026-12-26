@@ -26,7 +26,8 @@ _MACHINES_ACTION_HELP = {
     "register": {"one_liner": "persist a machine (host/ports/token "
                               "+ purpose/note/trust/tags) in the "
                               "registry — usable immediately, no "
-                              "restart",
+                              "restart; on a known machine only the "
+                              "given fields change",
                  "key_args": "machine, host, port, user_port, "
                              "token, trust, purpose, note, tags",
                  "example": "machines_manage(action='register', "

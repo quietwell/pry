@@ -37,12 +37,9 @@ from typing import Any
 from pry.analysis import pe as _pe
 from pry.analysis.driver import KERNEL_PRIMITIVES as _BASE_PRIMITIVES
 from pry.sdk import Reader, parse_pe
+from pry.sdk.winpath import RegistryReader, full_path, is_under
 
 _SERVICES_KEY = r"SYSTEM\CurrentControlSet\Services"
-# NOT r"...\\" — in a raw string that is TWO trailing backslashes, which
-# would never match a normal single-backslash path. Non-raw string with
-# escaped backslashes to get exactly one trailing backslash.
-_CANONICAL_PREFIX = "c:\\windows\\system32\\drivers\\"
 _DEFAULT_DIR = r"C:\Windows\System32\drivers"
 
 # Mirrors plugin.yaml's suspect_classes default — inlined here too (same
@@ -82,70 +79,33 @@ def _primitive_catalog(classes: list[str]) -> dict[str, dict]:
 
 # --- Enumeration -------------------------------------------------------------
 
-def _resolve_image_path(raw: str) -> str:
-    r"""Normalize a service ImagePath ('\SystemRoot\...', '\??\C:\...',
-    'System32\drivers\foo.sys') to an absolute C:\ path, best-effort."""
-    if not raw:
-        return ""
-    s = raw.strip().strip('"').strip("'")
-    low = s.lower()
-    if low.startswith(r"\??\\"):
-        return s[4:]
-    if low.startswith(r"\systemroot\\"):
-        return r"C:\Windows" + s[len(r"\systemroot"):]
-    if low.startswith("system32\\"):
-        return r"C:\Windows\\" + s
-    if low.startswith(r"\\?\\"):
-        return s[4:]
-    return s
-
-
 def _is_canonical(path: str) -> bool:
-    return bool(path) and path.lower().startswith(_CANONICAL_PREFIX)
+    return is_under(path, [_DEFAULT_DIR])
 
 
 def _basename(path: str) -> str:
     return PureWindowsPath(path).name.lower() if path else ""
 
 
-async def _enumerate_services(client) -> list[dict]:
-    try:
-        enum = await client.reg_enum("HKLM", _SERVICES_KEY,
-                                      want_subkeys=True, want_values=False)
-    except Exception:
-        return []
+async def _enumerate_services(reg: RegistryReader) -> list[dict]:
     out: list[dict] = []
-    for name in enum.get("subkeys", []):
+    for name in await reg.names("HKLM", _SERVICES_KEY, values=False):
         key = f"{_SERVICES_KEY}\\{name}"
-        row: dict[str, Any] = {"name": name}
-        for value in ("ImagePath", "Start", "Type"):
-            try:
-                v = await client.reg_get("HKLM", key, value)
-            except Exception:
-                continue
-            # The default (non-raw_hex) reg_get shape is shape-driven: one
-            # canonical 'value' field holding the properly-typed data (int
-            # for REG_DWORD, str for REG_SZ/EXPAND_SZ, ...). 'str'/'qword'/
-            # 'hex' only appear with raw_hex=True — checking those alone
-            # (as this plugin and driver_hygiene both originally did)
-            # silently read "" for every value, which fails the Type
-            # filter below for every service and enumerates nothing.
-            row[value.lower()] = v.get("value") if "value" in v else (
-                v.get("str") or v.get("qword") or v.get("hex") or "")
-        svc_type = row.get("type", 0)
-        if not isinstance(svc_type, int):
-            try:
-                svc_type = int(svc_type)
-            except Exception:
-                svc_type = 0
-        if (svc_type & 0xFF) not in (0x001, 0x002):   # kernel/fs driver only
-            continue
-        row["resolved_path"] = _resolve_image_path(str(row.get("imagepath", "")))
+        kind = await reg.value("HKLM", key, "Type", 0)
+        if not isinstance(kind, int) or (kind & 0xFF) not in (0x001, 0x002):
+            continue                                  # kernel/fs driver only
+        row: dict[str, Any] = {"name": name, "type": kind}
+        for value in ("ImagePath", "Start"):
+            row[value.lower()] = await reg.value("HKLM", key, value)
+        # Without ImagePath a driver loads from the default place.
+        row["resolved_path"] = "" if row["imagepath"] is None else full_path(
+            row["imagepath"] or f"system32\\drivers\\{name}.sys")
         out.append(row)
     return out
 
 
-async def _scan_disk(client, dirs: list[str], recursive: bool) -> list[dict]:
+async def _scan_disk(client, dirs: list[str], recursive: bool,
+                     unread: list[dict]) -> list[dict]:
     out: list[dict] = []
     for i, d in enumerate(dirs):
         try:
@@ -153,7 +113,8 @@ async def _scan_disk(client, dirs: list[str], recursive: bool) -> list[dict]:
             # honor recursive_extra_dirs.
             entries = await client.file_list_dir(
                 d, recursive=(recursive and i > 0), max_entries=8192)
-        except Exception:
+        except Exception as exc:
+            unread.append({"folder": d, "error": str(exc)[:200]})
             continue
         for e in entries:
             if e.get("dir"):
@@ -279,8 +240,11 @@ async def run(sdk, params: dict) -> dict:
     scratch = Path(sdk.artifacts_dir) / "scratch" / "driver_candidates"
     scratch.mkdir(parents=True, exist_ok=True)
 
-    services = await _enumerate_services(client)
-    disk_files = await _scan_disk(client, [_DEFAULT_DIR] + extra_dirs, recursive)
+    reg = RegistryReader(client)
+    services = await _enumerate_services(reg)
+    unlisted: list[dict] = []
+    disk_files = await _scan_disk(client, [_DEFAULT_DIR] + extra_dirs, recursive,
+                                  unlisted)
     # The loaded-module list needs the pry driver (PsLoadedModuleList
     # walk); registry + disk enumeration do not. Degrade to an empty
     # loaded-set rather than aborting the whole scan when the driver
@@ -292,6 +256,16 @@ async def run(sdk, params: dict) -> dict:
         modules = await sdk.mods.list(pid=0, kernel=True)
     except Exception as exc:
         modules_coverage = {"status": "unknown", "reason": str(exc)}
+
+    coverage = {"loaded_modules": modules_coverage}
+    for source, rows, failures in (("services", services, reg.unread),
+                                   ("disk", disk_files, unlisted)):
+        coverage[source] = {
+            "status": ("complete" if not failures else
+                       "partial" if rows else "unknown"),
+            **({"reason": failures[0]["error"], "unread": failures[:20]}
+               if failures else {})}
+    gaps = [k for k, v in coverage.items() if v["status"] != "complete"]
 
     svc_by_base: dict[str, list[dict]] = {}
     for s in services:
@@ -329,9 +303,12 @@ async def run(sdk, params: dict) -> dict:
         canonical = _is_canonical(disk_path)
 
         flags: list[str] = []
-        if "loaded" in provenance and "disk" not in provenance:
+        if coverage["disk"]["status"] != "unknown" \
+                and "loaded" in provenance and "disk" not in provenance:
             flags.append("loaded_no_disk_image")
-        if "disk" in provenance and "service" not in provenance:
+        # Only news if the other list could be read at all.
+        if coverage["services"]["status"] != "unknown" \
+                and "disk" in provenance and "service" not in provenance:
             flags.append("unregistered_on_disk")
         if disk_path and not canonical:
             flags.append("uncanonical_path")
@@ -408,18 +385,19 @@ async def run(sdk, params: dict) -> dict:
         filed.append(c["name"])
 
     return {
-        "ok": True,
-        "severity": "warning" if filed else "info",
+        "ok": bool(services or disk_files or modules),
+        "severity": "warning" if filed or gaps else "info",
         "summary": (f"driver_candidates: {len(candidates)} shown "
                     f"({len(all_bases)} discovered total), "
                     f"{sum(1 for c in candidates if c['matched_imports'])} with import hits, "
-                    f"{len(filed)} filed as findings"),
+                    f"{len(filed)} filed as findings"
+                    + (f"; not fully read: {', '.join(gaps)}" if gaps else "")),
         "candidates": candidates,
         "totals": {
             "services": len(services), "loaded_modules": len(modules),
             "disk_sys_files": len(disk_files), "unique_names": len(all_bases),
         },
-        "coverage": {"loaded_modules": modules_coverage},
+        "coverage": coverage,
         "catalog_used": {"classes": sorted(catalog.keys()),
                           "custom_imports": sorted(suspect_imports)},
         "hint": ("a match means this driver imports an API a vulnerable "

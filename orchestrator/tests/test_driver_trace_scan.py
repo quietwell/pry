@@ -76,7 +76,7 @@ class _FakeSymbols:
         found = {n: table[n] for n in names if n in table}
         if not found:
             raise RuntimeError(f"SymbolError: none of {names} in {binary_path}")
-        return found
+        return {"symbol_source": "pdb", **found}
 
 
 class _FakeSDK:

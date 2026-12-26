@@ -2,7 +2,7 @@
 
 Bootstraps the stdio MCP server exactly like the pre-split
 ``idalib_stdio_shim.py`` did — same env dump, same backend tool
-inventory sample, same atexit registration for session cleanup.
+inventory sample — and saves every open database before it exits.
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from . import listing as _listing
 from .backend import _backend_names, _dump_startup_env
 from .listing import server
 from .logging import _log
-from .sessions import _cleanup
+from .sessions import _cleanup, _save_all
 
 
 atexit.register(_cleanup)
@@ -33,7 +33,11 @@ async def main() -> None:
     _listing.BACKEND_TOOLS.extend(fresh)
     _log(f"shim: backend tool inventory: {len(_listing.BACKEND_TOOLS)} tools")
     async with stdio_server() as (read, write):
-        await server.run(read, write, server.create_initialization_options())
+        try:
+            await server.run(read, write, server.create_initialization_options())
+        finally:
+            # stdin closed: the orchestrator is stopping or gone.
+            await _save_all()
 
 
 if __name__ == "__main__":

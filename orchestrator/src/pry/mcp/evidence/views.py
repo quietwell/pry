@@ -36,9 +36,12 @@ def summary_view(record: dict) -> dict:
     """Counts + provenance + coverage only — no payload rows/bytes.
 
     Shape: ``{counts: {field: len}, coverage?: {...}, provenance?: {...},
-    request: sanitized_request}``. ``coverage``/``provenance`` are the
-    Part 1 blocks copied verbatim from the complete result — a summary
-    never rewrites them."""
+    summary?: {...}, warnings?: [...], request: sanitized_request}``.
+    ``coverage``/``provenance`` and the producer's own ``summary``
+    (``item_total``, ``truncated``, ``next_cursor``) and ``warnings`` are
+    copied verbatim from the complete result — a summary never rewrites
+    them. ``counts`` only covers the rows the record holds, which is one
+    page of a paged list."""
     record = record if isinstance(record, dict) else {}
     data = record.get("data")
     counts: dict[str, Any] = {}
@@ -57,6 +60,10 @@ def summary_view(record: dict) -> dict:
         out["coverage"] = record["coverage"]
     if isinstance(record.get("provenance"), dict):
         out["provenance"] = record["provenance"]
+    if isinstance(record.get("summary"), dict):
+        out["summary"] = record["summary"]
+    if record.get("warnings"):
+        out["warnings"] = record["warnings"]
     return out
 
 

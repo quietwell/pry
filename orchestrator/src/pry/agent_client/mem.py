@@ -13,6 +13,16 @@ _PRY_MEM_WRF_STRICT_VA = 0x1
 _WRITE_PATH_NAMES = {0: "unknown", 1: "direct_va", 2: "phys_remap", 3: "foreign_cr3"}
 
 
+class ModuleRows(list):
+    """Import or export rows. ``incomplete`` says which part of the table the
+    agent could not read; empty when it read everything, and always empty
+    from agents up to 0.0.4, which did not report it."""
+
+    def __init__(self, rows: Any = (), incomplete: str = "") -> None:
+        super().__init__(rows)
+        self.incomplete = incomplete
+
+
 class MemMixin:
     # --------------------------------------------------------------- Memory ----
 
@@ -179,7 +189,8 @@ class MemMixin:
         )
         if not msg.status.ok:
             raise RuntimeError(msg.status.error)
-        return [proto_to_dict(e) for e in msg.entries]
+        return ModuleRows([proto_to_dict(e) for e in msg.entries],
+                          incomplete=msg.status.error)
 
     async def mem_exports(self, pid: int, module: str, kernel: bool = False,
                           *, limit: int = 0, offset: int = 0) -> list[dict[str, Any]]:
@@ -191,7 +202,8 @@ class MemMixin:
         )
         if not msg.status.ok:
             raise RuntimeError(msg.status.error)
-        return [proto_to_dict(e) for e in msg.entries]
+        return ModuleRows([proto_to_dict(e) for e in msg.entries],
+                          incomplete=msg.status.error)
 
     async def mem_heaps(self, pid: int) -> list[dict[str, Any]]:
         """The heaps Windows' debug API reports (pry.heap reads their blocks)."""
@@ -349,6 +361,10 @@ class MemMixin:
         ``next_cursor``; the response carries `holes`, `span_truncated`,
         `last_index`, and `next_cursor` (0 when the scan completed).
         """
+        if pattern and not mask:
+            # Agents up to 0.0.4 read a missing mask as "every byte is a
+            # wildcard" and match every allocation.
+            mask = b"x" * len(pattern)
         req_kwargs = {
             "tag_filter": tag_filter, "nonpaged_only": nonpaged_only,
             "paged_only": paged_only, "max_results": max_results,

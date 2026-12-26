@@ -41,7 +41,7 @@ async def test_pending_ready_poll_applies_once(tmp_path, monkeypatch):
     bridge._sessions["module"] = "sid"
     calls = []
 
-    async def apply(name, binary_path):
+    async def apply(name, binary_path, *, force=False):
         calls.append((name, binary_path))
         await asyncio.sleep(0)
         return {"status": "matched", "detail": {"canaries_matched": 16}}
@@ -132,8 +132,12 @@ def _fake_pdb(tmp_path, monkeypatch, *, count=16, plugin_ok=True,
                 else preexisting_matches), "imagebase": 0x500000}
         return json.dumps({"ok": True, "result": result})
 
+    async def fresh(_name):
+        return {"restored": False}
+
     monkeypatch.setattr(bridge, "resolve_database", resolve)
     monkeypatch.setattr(bridge, "call_tool", call)
+    monkeypatch.setattr(bridge, "_probe_ida_status", fresh)
     return bridge, binary, rows, calls
 
 
@@ -226,7 +230,7 @@ async def test_close_clears_state_and_reopen_reapplies(tmp_path, monkeypatch):
     await bridge._ensure_pdb_applied("module", binary)
     first = len(calls)
     await bridge.close_database("module")
-    assert "module" not in bridge._pdb_state
+    assert not bridge._pdb_state
     await bridge._ensure_pdb_applied("module", binary)
     assert len(calls) > first
 
@@ -310,3 +314,71 @@ def test_pdb_canaries_use_unique_publics_when_functions_are_demangled():
     canaries = _pdb_canaries(rows)
     assert len(canaries) == 16
     assert all(name.startswith("?Method") for _, name in canaries)
+
+
+def _restored(bridge, monkeypatch, calls, scripted):
+    """Make the fake a database that was opened from an existing .i64."""
+    real_call = bridge.call_tool
+
+    async def call(tool, args):
+        for marker, result in scripted.items():
+            if marker in args["source"]:
+                calls.append(args["source"])
+                return json.dumps({"ok": True, "result": result})
+        return await real_call(tool, args)
+
+    async def status(_name):
+        return {"ok": True, "restored": True}
+
+    monkeypatch.setattr(bridge, "_probe_ida_status", status)
+    monkeypatch.setattr(bridge, "call_tool", call)
+
+
+async def test_reopening_keeps_names_the_analyst_chose(tmp_path, monkeypatch):
+    # 13 of 16: the PDB was applied before, three functions renamed since.
+    bridge, binary, _, calls = _fake_pdb(
+        tmp_path, monkeypatch, plugin_matches=16, preexisting_matches=13)
+    _restored(bridge, monkeypatch, calls, {})
+    state = await bridge._ensure_pdb_applied("module", binary)
+    assert state["status"] == "names_only"
+    assert "your own names" in state["detail"]["hint"]
+    assert not any("load_and_run_plugin" in s for s in calls)
+
+
+async def test_applying_over_saved_work_puts_own_names_back(tmp_path, monkeypatch):
+    bridge, binary, _, calls = _fake_pdb(
+        tmp_path, monkeypatch, plugin_matches=16)
+    _restored(bridge, monkeypatch, calls, {
+        "kept = {": 5, "'_pry_kept_names', {}": 2})
+    state = await bridge._ensure_pdb_applied("module", binary)
+    assert state["status"] == "matched"
+    assert state["detail"]["own_names_kept"] == 2
+    order = [next(i for i, s in enumerate(calls) if m in s) for m in (
+        "kept = {", "load_and_run_plugin", "'_pry_kept_names', {}")]
+    assert order == sorted(order)
+
+
+async def test_second_name_does_not_apply_again(tmp_path, monkeypatch):
+    """Two names, one database: a second apply undid the first one's renames."""
+    bridge, binary, _, calls = _fake_pdb(tmp_path, monkeypatch)
+    bridge._sessions.update(a="sid", b="sid")
+    await bridge._ensure_pdb_applied("a", binary)
+    first = len(calls)
+    await bridge._ensure_pdb_applied("b", binary)
+    assert len(calls) == first
+    bridge._drop_session("a")
+    assert "sid" in bridge._pdb_state       # b still uses it
+    bridge._drop_session("b")
+    assert "sid" not in bridge._pdb_state
+
+
+async def test_unknown_status_protects_the_names(tmp_path, monkeypatch):
+    bridge, binary, _, calls = _fake_pdb(tmp_path, monkeypatch)
+
+    async def no_answer(_name):
+        return {"status": "pending"}
+
+    _restored(bridge, monkeypatch, calls, {})
+    monkeypatch.setattr(bridge, "_probe_ida_status", no_answer)
+    await bridge._ensure_pdb_applied("module", binary)
+    assert bridge._PDB_KEEP_NAMES in calls and bridge._PDB_RESTORE_NAMES in calls

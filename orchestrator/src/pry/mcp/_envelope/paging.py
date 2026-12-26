@@ -21,6 +21,12 @@ from .opts import resolve_kind, resolve_limit
 _CURSOR_RE = re.compile(r"^offset:(\d+)$")
 
 
+def page_offset(offset: Any, cursor: str) -> int:
+    """First row of the requested page. An explicit offset wins over a
+    passed-back cursor, as in :func:`apply_page_opts`."""
+    return max(0, int(offset or 0)) or decode_cursor(cursor)
+
+
 def decode_cursor(cursor: str) -> int:
     """Return the offset encoded in a ``"offset:N"`` cursor, or 0 when the
     cursor is empty/unrecognized (treated as "start from the top")."""
@@ -80,7 +86,7 @@ def apply_page_opts(
 
     # 4. Slice. An explicit offset wins; otherwise fall back to the offset
     #    encoded in a passed-back cursor ("offset:N").
-    offset = max(0, int(offset)) or decode_cursor(cursor)
+    offset = page_offset(offset, cursor)
     lim = resolve_limit(tool, action, limit,
                         default_limit=default_limit, global_cap=global_cap)
     end = offset + lim

@@ -13,8 +13,14 @@ already touches signer analysis for the kernel driver surface).
 """
 from __future__ import annotations
 
-import re
 from typing import Any
+
+from pry.sdk.winpath import (
+    RegistryReader,
+    command_program,
+    full_path,
+    is_under,
+)
 
 # --- Config ----------------------------------------------------------------
 
@@ -36,35 +42,38 @@ _WINLOGON_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
 _IFEO_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
 _APPINIT_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows"
 
-# Windows canonical prefixes — anything under here + a valid-looking name is
-# almost never a persistence surprise. Case-insensitive.
-_CANONICAL_PATH_PREFIXES = (
-    r"c:\windows\system32\\",
-    r"c:\windows\syswow64\\",
-    r"c:\windows\servicing\\",
-    r"c:\program files\windowsapps\\",
-    r"c:\programdata\microsoft\\",
+# Windows' own folders — anything in there is almost never a persistence
+# surprise.
+_CANONICAL_FOLDERS = (
+    r"c:\windows\system32",
+    r"c:\windows\syswow64",
+    r"c:\windows\servicing",
+    r"c:\program files\windowsapps",
+    r"c:\programdata\microsoft",
 )
+# Programs of Windows whose job is to run something else.
+_LAUNCHERS = {"cmd", "powershell", "pwsh", "rundll32", "regsvr32", "mshta",
+              "wscript", "cscript", "forfiles", "conhost", "explorer"}
+# What Windows itself puts in Winlogon. Shell is a bare name there.
+_WINLOGON_DEFAULTS = {
+    "shell": {"explorer.exe", r"c:\windows\explorer.exe"},
+    "userinit": {r"c:\windows\system32\userinit.exe"},
+}
 
 
 def _looks_canonical(path: str) -> bool:
-    p = path.lower().strip().strip('"').strip("'")
-    for pref in _CANONICAL_PATH_PREFIXES:
-        if p.startswith(pref):
-            return True
-    return False
+    return is_under(path, _CANONICAL_FOLDERS)
 
 
-def _resolve_command_target(cmd: str) -> str:
-    """Given a raw command string ("\"C:\\path.exe\" -flag arg"), return the
-    executable path (dequoted, first token)."""
-    cmd = cmd.strip()
-    if not cmd:
-        return ""
-    if cmd.startswith('"'):
-        end = cmd.find('"', 1)
-        return cmd[1:end] if end != -1 else cmd[1:]
-    return cmd.split(None, 1)[0]
+def _judge(command: Any) -> tuple[str, bool]:
+    """What a command line runs, and whether that is part of Windows. For a
+    launcher like rundll32 or cmd that is the whole line: the program is
+    Windows' own, what it was told to start need not be."""
+    target = command_program(command)
+    base = target.rsplit("\\", 1)[-1].lower().removesuffix(".exe")
+    if base in _LAUNCHERS and full_path(command) != target:     # has arguments
+        return str(command).strip(), False
+    return target, _looks_canonical(target)
 
 
 def _tier_for(canonical: bool) -> tuple[str, str]:
@@ -75,23 +84,14 @@ def _tier_for(canonical: bool) -> tuple[str, str]:
 
 # --- Category walkers ------------------------------------------------------
 
-async def _walk_run_keys(client) -> list[dict]:
+async def _walk_run_keys(reg: RegistryReader) -> list[dict]:
     out: list[dict] = []
     for hive, subkey in _RUN_KEYS:
-        try:
-            enum = await client.reg_enum(hive, subkey,
-                                          want_subkeys=False, want_values=True)
-        except Exception:
-            continue
-        for meta in enum.get("values", []):
-            vname = meta.get("name", "")
-            try:
-                v = await client.reg_get(hive, subkey, vname)
-            except Exception:
+        for vname in await reg.names(hive, subkey, values=True):
+            cmd = str(await reg.value(hive, subkey, vname) or "")
+            if not cmd:
                 continue
-            cmd = v.get("str") or ""
-            target = _resolve_command_target(cmd)
-            canonical = _looks_canonical(target)
+            target, canonical = _judge(cmd)
             out.append({
                 "category": "run_keys",
                 "hive": hive, "subkey": subkey, "value": vname,
@@ -101,108 +101,93 @@ async def _walk_run_keys(client) -> list[dict]:
     return out
 
 
-async def _walk_services(client) -> list[dict]:
+def _int(value: Any, default: int) -> int:
     try:
-        enum = await client.reg_enum("HKLM", _SERVICES_KEY,
-                                      want_subkeys=True, want_values=False)
-    except Exception:
-        return []
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+async def _walk_services(reg: RegistryReader) -> list[dict]:
     out: list[dict] = []
-    for name in enum.get("subkeys", []):
+    for name in await reg.names("HKLM", _SERVICES_KEY, values=False):
         key = f"{_SERVICES_KEY}\\{name}"
-        row: dict[str, Any] = {"category": "services", "name": name,
-                                "subkey": key}
-        for value in ("ImagePath", "Start", "Type", "Group", "ObjectName",
-                      "DisplayName"):
-            try:
-                v = await client.reg_get("HKLM", key, value)
-            except Exception:
-                continue
-            row[value.lower()] = (v.get("str") or v.get("qword")
-                                   or v.get("hex") or "")
-        start = row.get("start", 4)
-        svc_type = row.get("type", 0)
-        if not isinstance(start, int):
-            try: start = int(start)
-            except Exception: start = 4
-        if not isinstance(svc_type, int):
-            try: svc_type = int(svc_type)
-            except Exception: svc_type = 0
-        # Filter down to kernel/user services with Start <= 3 (Boot/System/Auto/Manual)
-        if not (svc_type & 0xFF) in (0x001, 0x002, 0x010, 0x020, 0x050, 0x060):
+        svc_type = _int(await reg.value("HKLM", key, "Type", 0), 0)
+        # Kernel/user services with Start <= 3 (Boot/System/Auto/Manual)
+        if (svc_type & 0xFF) not in (0x001, 0x002, 0x010, 0x020, 0x050, 0x060):
             continue
+        start = _int(await reg.value("HKLM", key, "Start", 4), 4)
         if start >= 4:  # disabled
             continue
-        image = str(row.get("imagepath", ""))
-        target = _resolve_command_target(image)
-        row["target"] = target
-        row["canonical"] = _looks_canonical(target)
+        row: dict[str, Any] = {"category": "services", "name": name,
+                               "subkey": key, "type": svc_type, "start": start}
+        for value in ("ImagePath", "Group", "ObjectName", "DisplayName"):
+            row[value.lower()] = await reg.value("HKLM", key, value)
+        image = row["imagepath"]
+        if image == "" and svc_type & 0x3:
+            # A driver without ImagePath loads from the default place.
+            image = f"system32\\drivers\\{name}.sys"
+        if not image:
+            continue
+        row["target"], row["canonical"] = _judge(image)
         out.append(row)
     return out
 
 
-async def _walk_winlogon(client) -> list[dict]:
+async def _walk_winlogon(reg: RegistryReader) -> list[dict]:
     out: list[dict] = []
     for value in ("Shell", "Userinit", "Taskman", "System", "GinaDLL"):
-        try:
-            v = await client.reg_get("HKLM", _WINLOGON_KEY, value)
-        except Exception:
+        cmd = str(await reg.value("HKLM", _WINLOGON_KEY, value) or "")
+        # Winlogon starts every program of a comma-separated list, and
+        # appending one is the classic trick: judge each on its own, with its
+        # arguments, because "explorer.exe x.exe" starts x.exe.
+        targets = [full_path(p) for p in cmd.split(",") if p.strip()]
+        if not targets:
             continue
-        cmd = v.get("str") or ""
-        if not cmd:
-            continue
-        target = _resolve_command_target(cmd)
+        usual = _WINLOGON_DEFAULTS.get(value.lower(), set())
+        odd = [t for t in targets if t.lower() not in usual]
         out.append({
             "category": "winlogon", "hive": "HKLM", "subkey": _WINLOGON_KEY,
-            "value": value, "command": cmd, "target": target,
-            "canonical": _looks_canonical(target),
+            "value": value, "command": cmd, "target": (odd or targets)[0],
+            "canonical": not odd,
         })
     return out
 
 
-async def _walk_ifeo(client) -> list[dict]:
-    try:
-        enum = await client.reg_enum("HKLM", _IFEO_KEY,
-                                      want_subkeys=True, want_values=False)
-    except Exception:
-        return []
+async def _walk_ifeo(reg: RegistryReader) -> list[dict]:
     out: list[dict] = []
-    for name in enum.get("subkeys", []):
-        try:
-            v = await client.reg_get("HKLM", f"{_IFEO_KEY}\\{name}", "Debugger")
-        except Exception:
-            continue
-        cmd = v.get("str") or ""
+    for name in await reg.names("HKLM", _IFEO_KEY, values=False):
+        key = f"{_IFEO_KEY}\\{name}"
+        cmd = str(await reg.value("HKLM", key, "Debugger") or "")
         if not cmd:
             continue
-        target = _resolve_command_target(cmd)
         out.append({
             "category": "ifeo", "target_image": name,
-            "hive": "HKLM", "subkey": f"{_IFEO_KEY}\\{name}",
-            "value": "Debugger", "command": cmd, "target": target,
-            "canonical": _looks_canonical(target),
-        })
-    return out
-
-
-async def _walk_appinit(client) -> list[dict]:
-    out: list[dict] = []
-    for value in ("AppInit_DLLs", "LoadAppInit_DLLs", "RequireSignedAppInit_DLLs"):
-        try:
-            v = await client.reg_get("HKLM", _APPINIT_KEY, value)
-        except Exception:
-            continue
-        content = v.get("str") or v.get("qword") or ""
-        if not content:
-            continue
-        out.append({
-            "category": "appinit", "hive": "HKLM", "subkey": _APPINIT_KEY,
-            "value": value, "command": str(content),
-            # AppInit_DLLs is dangerous by existence, not by target — no
-            # canonical-path pass here.
+            "hive": "HKLM", "subkey": key,
+            "value": "Debugger", "command": cmd,
+            "target": command_program(cmd),
+            # Windows sets none by itself, and the sticky-keys backdoor is
+            # just this with Windows' own cmd.exe.
             "canonical": False,
         })
     return out
+
+
+async def _walk_appinit(reg: RegistryReader) -> list[dict]:
+    dlls = str(await reg.value("HKLM", _APPINIT_KEY, "AppInit_DLLs") or "").strip()
+    loads = _int(await reg.value("HKLM", _APPINIT_KEY, "LoadAppInit_DLLs", 0), 0)
+    if not dlls and not loads:
+        return []       # both values exist, empty and 0, on a normal machine
+    return [{
+        "category": "appinit", "hive": "HKLM", "subkey": _APPINIT_KEY,
+        "value": "AppInit_DLLs", "command": dlls,
+        "load_enabled": bool(loads),
+        "signature_required": bool(_int(await reg.value(
+            "HKLM", _APPINIT_KEY, "RequireSignedAppInit_DLLs", 0), 0)),
+        # AppInit_DLLs is dangerous by existence, not by target — no
+        # canonical-path pass here.
+        "canonical": False,
+    }]
 
 
 # --- Entry -----------------------------------------------------------------
@@ -214,19 +199,19 @@ async def run(sdk, params: dict) -> dict:
     tier_order = {"info": 0, "warning": 1, "high": 2}
     min_tier = tier_order.get(min_severity, 1)
 
-    client = sdk.mem.view("kernel").client
+    reg = RegistryReader(sdk.mem.view("kernel").client)
 
     rows: list[dict] = []
     if "run_keys" in categories:
-        rows.extend(await _walk_run_keys(client))
+        rows.extend(await _walk_run_keys(reg))
     if "services" in categories:
-        rows.extend(await _walk_services(client))
+        rows.extend(await _walk_services(reg))
     if "winlogon" in categories:
-        rows.extend(await _walk_winlogon(client))
+        rows.extend(await _walk_winlogon(reg))
     if "ifeo" in categories:
-        rows.extend(await _walk_ifeo(client))
+        rows.extend(await _walk_ifeo(reg))
     if "appinit" in categories:
-        rows.extend(await _walk_appinit(client))
+        rows.extend(await _walk_appinit(reg))
 
     filed: list[dict] = []
     counts = {"total": len(rows), "canonical_suppressed": 0,
@@ -258,16 +243,26 @@ async def run(sdk, params: dict) -> dict:
                        "canonical": canonical,
                        "finding_id": fid})
 
-    severity_out = "info" if counts["warning"] + counts["high"] == 0 else "warning"
+    # No Windows is without services: reading none means the reads failed.
+    blind = "services" in categories and not any(
+        r["category"] == "services" for r in rows)
+    found = counts["warning"] + counts["high"]
     return {
-        "ok": True, "severity": severity_out,
+        "ok": not blind,
+        "severity": "warning" if found or reg.unread or blind else "info",
+        "status": "failed" if blind else "partial" if reg.unread else "scanned",
         "summary": (f"persistence_audit: {counts['warning']} warning, "
                     f"{counts['high']} high, {counts['canonical_suppressed']} "
-                    "canonical suppressed"),
+                    "canonical suppressed"
+                    + ("; no service could be read, so this says nothing "
+                       "about them" if blind else "")
+                    + (f"; {len(reg.unread)} registry reads failed"
+                       if reg.unread else "")),
         "mode": "audit",
         "categories": list(categories),
         "counts": counts,
         "filed": filed,
+        "unread": reg.unread[:50],
         "hint": "run with include_microsoft=true for a self-audit of canonical entries; "
                 "raw rows are in each finding's evidence blob",
     }

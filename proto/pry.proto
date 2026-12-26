@@ -150,6 +150,8 @@ message StatusResponse {
   // forwarder chain the kernel module list cannot resolve (e.g. ntoskrnl
   // forwarders) still ends in the heuristic (hook_reason "heuristic",
   // expected 0).
+  // 2: ModuleImports / ModuleExports answer ok with an "incomplete: ..."
+  // status.error when part of the table could not be read.
   uint32 iat_hook_check_version = 27;
   // ListWindows honours pid in list mode and include_children /
   // include_props; ListWindowProps returns real EnumPropsExW rows.

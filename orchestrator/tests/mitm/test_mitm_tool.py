@@ -295,3 +295,110 @@ async def test_flows_without_any_session_is_not_found(tmp_path):
     srv, _ = mk(tmp_path)
     body = await call(srv, {"action": "flows"})
     assert body["ok"] is False and kind(body) == "not_found"
+
+
+# ------------------------------------------------ flows: nothing left unsaid --
+
+def seed_many(tmp_path: Path, n: int) -> None:
+    st = FlowStore(tmp_path / "artifacts" / "mitm" / "sess-0001" / "flows.db")
+    for i in range(n):
+        st.add_flow(
+            session_id="sess-0001", ts=float(i), client_ip="10.0.0.9",
+            scheme="https", host="even.test" if i % 2 == 0 else "odd.test",
+            port=443, method="GET", path=f"/item-{i:04d}",
+            url=f"https://x.test/item-{i:04d}", status_code=200,
+            req_headers=[], resp_headers=[], req_body=b"", resp_body=b"",
+            req_content_type="", resp_content_type="")
+    st.close()
+
+
+async def test_flows_filter_searches_every_flow(tmp_path):
+    seed_many(tmp_path, 450)
+    srv, _ = mk(tmp_path)
+    body = await call(srv, {"action": "flows", "filter": "item-0449"})
+    assert [r["url"] for r in body["data"]["items"]] == ["https://x.test/item-0449"]
+    assert body["summary"]["item_total"] == 1
+    assert body["coverage"]["status"] == "complete"
+
+
+@pytest.mark.parametrize("query, want", [
+    ({}, 450), ({"host": "odd.test"}, 225), ({"filter": "item-01"}, 100)])
+async def test_flows_pages_add_up_to_the_total(tmp_path, query, want):
+    seed_many(tmp_path, 450)
+    srv, _ = mk(tmp_path)
+    seen: list[str] = []
+    cursor = ""
+    for _ in range(50):
+        body = await call(srv, {"action": "flows", "limit": 20, "fields": ["url"],
+                                "cursor": cursor, **query})
+        assert body["summary"]["item_total"] == want
+        seen += [r["url"] for r in body["data"]["items"]]
+        cursor = body["summary"].get("next_cursor", "")
+        assert body["summary"]["truncated"] is bool(cursor)
+        if not cursor:
+            break
+    assert len(seen) == len(set(seen)) == want
+
+
+async def test_flows_last_seq_never_skips_unseen_matches(tmp_path):
+    seed_many(tmp_path, 450)
+    srv, _ = mk(tmp_path)
+    seen: list[str] = []
+    seq = 0
+    for _ in range(20):
+        body = await call(srv, {"action": "flows", "limit": 20, "fields": ["url"],
+                                "filter": "item-01", "since_seq": seq})
+        if not body["data"]["items"]:
+            break
+        seen += [r["url"] for r in body["data"]["items"]]
+        seq = body["data"]["last_seq"]
+    assert len(seen) == len(set(seen)) == 100
+
+
+async def test_flows_filter_says_when_it_gave_up(tmp_path, monkeypatch):
+    seed_many(tmp_path, 450)
+    monkeypatch.setattr(mitm_tool, "_FILTER_SCAN_MAX", 200)
+    srv, _ = mk(tmp_path)
+    body = await call(srv, {"action": "flows", "filter": "item-0449"})
+    assert body["data"]["items"] == []
+    assert body["coverage"]["status"] == "partial"
+    assert body["coverage"]["limits"] == ["filter_scan_cap"]
+
+
+async def test_har_says_how_much_it_exported(tmp_path):
+    seed_many(tmp_path, 100)
+    srv, _ = mk(tmp_path)
+    body = await call(srv, {"action": "har"})
+    assert body["coverage"]["status"] == "partial"
+    assert any("36 of 100 flows are not in this export" in w
+               and "since_seq=64" in w for w in body["warnings"])
+    body = await call(srv, {"action": "har", "since_seq": 98})
+    assert body["coverage"]["status"] == "complete" and not body.get("warnings")
+
+
+@pytest.mark.parametrize("verbosity", ["compact", "normal", "full"])
+async def test_flows_filter_reads_whole_bodies(tmp_path, verbosity):
+    st = FlowStore(tmp_path / "artifacts" / "mitm" / "sess-0001" / "flows.db")
+    for body, cut in ((b"x" * 3000 + b"needle", False), (b"cut off", True)):
+        st.add_flow(
+            session_id="sess-0001", ts=1.0, client_ip="1.1.1.1", scheme="https",
+            host="h.test", port=443, method="GET", path="/", url="https://h.test/",
+            status_code=200, req_headers=[], resp_headers=[], req_body=b"",
+            resp_body=body, req_content_type="", resp_content_type="text/plain",
+            resp_body_truncated=cut)
+    st.close()
+    srv, _ = mk(tmp_path)
+    body = await call(srv, {"action": "flows", "filter": "needle",
+                            "verbosity": verbosity, "fields": ["id"]})
+    assert body["summary"]["item_total"] == 1
+    assert body["coverage"]["limits"] == ["bodies_cut_at_capture"]
+
+
+async def test_flows_filter_says_that_secrets_were_not_searched(tmp_path):
+    seed_flows(tmp_path)
+    srv, _ = mk(tmp_path)
+    body = await call(srv, {"action": "flows", "filter": "SECRETTOKEN"})
+    assert body["data"]["items"] == []
+    assert body["coverage"]["limits"] == ["redacted_values"]
+    assert any("reveal=" in w for w in body["warnings"])
+    assert "SECRETTOKEN" not in json.dumps(body["warnings"])

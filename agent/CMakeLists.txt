@@ -238,6 +238,7 @@ target_link_libraries(pry_agent PRIVATE
 add_executable(pry_unit_tests tests/unit_tests.cpp src/exec.cpp src/driver_svc.cpp
     src/driver_mgr.cpp src/exec/detached.cpp src/exec/call_user.cpp
     src/grpc/services_exec.cpp src/log_ring.cpp src/files.cpp src/pe/heap_walker.cpp
+    src/pe/pe_reader.cpp
     src/host/screen_dispatch.cpp src/host/screen_worker.cpp src/host/window_enum.cpp
     src/host/capture_wgc.cpp src/host/capture_dxgi.cpp)
 add_dependencies(pry_unit_tests pry_proto_gen pry_build_version)

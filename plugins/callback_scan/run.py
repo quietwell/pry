@@ -5,23 +5,24 @@ from pathlib import Path
 from pry.sdk import Reader, PryError
 
 # kernel callback globals resolvable in the public ntoskrnl PDB. Arrays are
-# EX_CALLBACK_ROUTINE_BLOCK* slots (low 3 bits = rundown lock); list heads are
-# LIST_ENTRY walks where the callback fn sits at node+0x00's owning struct.
+# EX_CALLBACK_ROUTINE_BLOCK* slots (an EX_FAST_REF: the low 4 bits count
+# references); list heads are LIST_ENTRY walks where the callback fn sits at a
+# fixed offset of the node. Windows 10 and later have 64 slots per array.
 CALLBACK_TARGETS = {
     "process_notify": {
-        "symbols": ["PspCreateProcessNotifyRoutine", "PspCreateProcessNotifyRoutineEx"],
+        "symbols": ["PspCreateProcessNotifyRoutine"],
         "kind": "array",
-        "count": 8,
+        "count": 64,
     },
     "thread_notify": {
-        "symbols": ["PspCreateThreadNotifyRoutine", "PspCreateThreadNotifyRoutineEx"],
+        "symbols": ["PspCreateThreadNotifyRoutine"],
         "count": 64,
         "kind": "array",
     },
     "image_notify": {
         "symbols": ["PspLoadImageNotifyRoutine"],
         "kind": "array",
-        "count": 8,
+        "count": 64,
     },
     "bugcheck_reason": {
         "symbols": ["KeBugCheckReasonCallbackListHead"],
@@ -31,10 +32,12 @@ CALLBACK_TARGETS = {
         "member_fn_offset": 0x10,
     },
     "registry_notify": {
-        "symbols": ["CmpRegisterCallbackExtraList"],
+        "symbols": ["CallbackListHead"],
         "kind": "list",
-        # node = { LIST_ENTRY Link (16B); PVOID Function (+0x10); ... }
-        "member_fn_offset": 0x10,
+        # node = { LIST_ENTRY Link (16B); ULONG; LARGE_INTEGER Cookie (+0x18);
+        # PVOID Context (+0x20); PVOID Function (+0x28); UNICODE_STRING
+        # Altitude (+0x30); ... }. Not in the PDB's types.
+        "member_fn_offset": 0x28,
     },
 }
 
@@ -45,8 +48,7 @@ def _u64(v) -> int:
 
 async def _fn_from_block(r: Reader, block: int) -> int | None:
     """EX_CALLBACK_ROUTINE_BLOCK (x64): { EX_RUNDOWN_REF RundownProtect (8B);
-    PVOID Function (+0x08); PVOID Context (+0x10) }. The low 3 bits of the
-    slot are the rundown lock, not a pointer tag — mask them off."""
+    PVOID Function (+0x08); PVOID Context (+0x10) }."""
     try:
         return await r.u64(block + 0x08)
     except Exception:
@@ -62,9 +64,14 @@ async def run(sdk, params: dict) -> dict:
         }
 
     want = [g.lower() for g in (params.get("include_lists") or [])]
+    wrong = sorted(set(want) - set(CALLBACK_TARGETS))
+    if wrong:
+        raise PryError(f"unknown callback group(s) {wrong}; "
+                       f"include_lists takes {sorted(CALLBACK_TARGETS)}")
     names = [n for grp in CALLBACK_TARGETS.values() for n in grp["symbols"]]
     try:
         rvas = sdk.symbols.resolve(binary, names)
+        rvas.pop("symbol_source", None)     # not an RVA
     except Exception as exc:
         return {
             "ok": True, "status": "no_symbols", "severity": "warning",
@@ -74,7 +81,7 @@ async def run(sdk, params: dict) -> dict:
     mod = await sdk.mods.find("ntoskrnl.exe", kernel=True)
     if mod is None:
         raise PryError("ntoskrnl.exe not found in kernel view")
-    base = mod["base"]
+    base = _u64(mod["base"])
     r = Reader(lambda addr, n: sdk.mem.read(0, addr, n, space="kernel", view="kernel"))
 
     kernel_mods = await sdk.mods.list(kernel=True)
@@ -97,7 +104,7 @@ async def run(sdk, params: dict) -> dict:
 
     resolved: dict[str, int] = {k: v for k, v in rvas.items()}
     entries: list[dict] = []
-    notes: list[str] = []
+    unread: list[str] = []      # callbacks that may exist but were not seen
 
     for group, spec in CALLBACK_TARGETS.items():
         if want and group.lower() not in want:
@@ -105,24 +112,29 @@ async def run(sdk, params: dict) -> dict:
         for sym in spec["symbols"]:
             rva = resolved.get(sym)
             if rva is None:
-                notes.append(f"{sym}: not in PDB (skipped)")
+                unread.append(f"{sym}: not in the PDB")
                 continue
             array_va = base + rva
             if spec["kind"] == "array":
                 for i in range(spec.get("count", 8)):
                     try:
                         slot = await r.u64(array_va + i * 8)
-                    except Exception:
+                    except Exception as exc:
+                        unread.append(f"{sym}: slot {i} of {spec['count']} "
+                                      f"unreadable ({exc})")
                         break
                     if not slot:
                         continue
-                    block = slot & ~0x7
-                    fn = _fn_from_block(r, block)
+                    block = slot & ~0xF
+                    fn = await _fn_from_block(r, block)
                     if fn:
                         entries.append({
                             "group": group, "symbol": sym, "index": i,
                             "callback": hex(fn), "owner": owner(fn),
                         })
+                    else:
+                        unread.append(f"{sym}: callback block {block:#x} of "
+                                      f"slot {i} unreadable")
             else:  # LIST_ENTRY walk
                 try:
                     head = array_va
@@ -141,21 +153,24 @@ async def run(sdk, params: dict) -> dict:
                             })
                         cur = await r.u64(cur)
                 except Exception as exc:
-                    notes.append(f"{sym}: walk failed ({type(exc).__name__})")
+                    unread.append(f"{sym}: walk failed ({type(exc).__name__}: {exc})")
 
     unknown = [e for e in entries if not e["owner"]]
-    severity = "warning" if unknown else "info"
+    severity = "warning" if unknown or unread else "info"
     summary = (f"callback_scan: {len(entries)} callback(s) across "
                f"{len({e['group'] for e in entries})} group(s), "
-               f"{len(unknown)} not attributed to a loaded module")
+               f"{len(unknown)} not attributed to a loaded module"
+               + (f"; {len(unread)} reads failed, so callbacks may be missing"
+                  if unread else ""))
     return {
-        "ok": True,
-        "status": "scanned",
+        "ok": bool(entries) or not unread,
+        "status": ("scanned" if not unread else
+                   "partial" if entries else "failed"),
         "nt_build": sdk.nt_build,
         "resolved_symbols": {k: hex(v + base) for k, v in resolved.items()},
         "entries": entries,
         "unattributed": len(unknown),
-        "notes": notes,
+        "notes": unread,
         "severity": severity,
         "summary": summary,
     }

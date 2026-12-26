@@ -89,3 +89,12 @@ async def test_iat_diff_view_and_kernel_pass_through() -> None:
                         "kernel": True})
     assert mods.last_call == {"pid": 0, "module": "ntdll.dll",
                               "kernel": True, "view": "kernel"}
+
+
+async def test_iat_diff_admits_an_unread_table() -> None:
+    from pry.agent_client.mem import ModuleRows
+    mod = _load_plugin()
+    sdk, _ = _sdk(ModuleRows([], incomplete="read import descriptor"))
+    result = await mod.run(sdk, {"pid": 4, "module": "x.sys"})
+    assert result["status"] == "partial" and result["severity"] == "warning"
+    assert "not read completely" in result["summary"]

@@ -10,6 +10,10 @@ from .errors import IdaBridgeError
 
 log = logging.getLogger(__name__)
 
+# Closing saves first, and packing a database of several GB takes minutes.
+# Longer than the shim's own limit, so its answer always arrives.
+_CLOSE_TIMEOUT_S = 960.0
+
 
 class IdaToolsMixin:
     """MCP tool inventory + call helpers used across the bridge."""
@@ -64,7 +68,9 @@ class IdaToolsMixin:
     async def call_tool_raw(self, name: str, arguments: dict[str, Any]) -> Any:
         await self.ensure_started()
         result = await self._call(
-            "tools/call", {"name": name, "arguments": arguments}, timeout=self.cfg.open_timeout_s
+            "tools/call", {"name": name, "arguments": arguments},
+            timeout=(_CLOSE_TIMEOUT_S if name == "idb_close"
+                     else self.cfg.open_timeout_s),
         )
         if name == "tools/list":
             for t in result.get("tools", []):

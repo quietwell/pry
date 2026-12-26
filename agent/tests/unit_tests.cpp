@@ -29,6 +29,7 @@
 #include "src/exec/detached.hpp"
 #include "src/files.hpp"
 #include "src/pe/heap_walker.hpp"
+#include "src/pe/pe_reader.hpp"
 #include "src/grpc/abi_gate.hpp"
 #include "src/grpc/upload_temp.hpp"
 #include "src/host/host_info.hpp"
@@ -1907,6 +1908,44 @@ void TestScreenTargets()
 
 } // namespace
 
+// Imports and exports of this process' own kernel32, once whole and once with
+// a hole: a table that cannot be read must not look like a short table.
+static void TestPeTablesNameWhatIsMissing()
+{
+    const auto base = (uint64_t)GetModuleHandleW(L"kernel32.dll");
+    const auto* dos = (const IMAGE_DOS_HEADER*)base;
+    const auto* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    const auto* dirs = nt->OptionalHeader.DataDirectory;
+    const uint64_t imports = base + dirs[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    const uint64_t exports = base + dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    const uint64_t names = base + ((const IMAGE_EXPORT_DIRECTORY*)exports)->AddressOfNames;
+
+    const auto reader = [](uint64_t hole) {
+        return [hole](uint64_t addr, void* dst, size_t len) {
+            if (hole && addr <= hole && hole < addr + len) return false;
+            memcpy(dst, (const void*)addr, len);
+            return true;
+        };
+    };
+    std::vector<pry::pe::IatRow> all, cut;
+    std::string err;
+    CHECK(pry::pe::ParseImports(base, reader(0), all, &err));
+    CHECK(all.size() > 100);
+    CHECK(err.empty());
+    // the second descriptor: the rows of the first one are still returned
+    CHECK(pry::pe::ParseImports(base, reader(imports + sizeof(IMAGE_IMPORT_DESCRIPTOR)), cut, &err));
+    CHECK(!cut.empty() && cut.size() < all.size());
+    CHECK(err == "read import descriptor");
+
+    std::vector<pry::pe::ExpRow> exp, unnamed;
+    err.clear();
+    CHECK(pry::pe::ParseExports(base, reader(0), exp, &err));
+    CHECK(exp.size() > 1000);
+    CHECK(err.empty());
+    CHECK(pry::pe::ParseExports(base, reader(names), unnamed, &err));
+    CHECK(err == "read AddressOfNames");
+}
+
 int main(int argc, char** argv)
 {
     // child modes: the tests start this binary to look from the inside
@@ -1931,6 +1970,7 @@ int main(int argc, char** argv)
     TestTlsRingDecode();
     TestExecTimeoutKill();
     TestWalkHeapsListsEveryHeap();
+    TestPeTablesNameWhatIsMissing();
     TestHashUpToASize();
     TestUploadTempOpensUnderMissingParents();
     TestUnloadPryService();

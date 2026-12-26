@@ -110,14 +110,12 @@ async def _log_tail(database: str = "", name: str = "", lines: int = 40,
     are invisible from the tool-call surface otherwise. Works even if
     the backend just died: we own the log file handle.
     """
-    from .sessions import ALIASES, BACKEND, REG_LOCK, SESSIONS
+    from .sessions import BACKEND, REG_LOCK, SESSIONS, _find_sid
 
     key = database or name
     async with REG_LOCK:
-        sid = ALIASES.get(key, key)
-        if sid not in SESSIONS and len(SESSIONS) == 1:
-            sid = next(iter(SESSIONS))
-        st = SESSIONS.get(sid)
+        sid = _find_sid(key)
+        st = SESSIONS.get(sid) if sid else None
     log_path = scratch_dir() / "pry_pyghidra_backend.log"
     proc = BACKEND.get("proc")
     return json.dumps({

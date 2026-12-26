@@ -200,9 +200,11 @@ def continuation(evidence_id: str, offset: int = 0, limit: int = 64) -> dict:
 
 def build_record(request: dict, data: Any, *, coverage: dict | None = None,
                  provenance: dict | None = None, tool: str = "",
-                 action: str = "") -> dict:
-    """``{request: sanitized, data: payload}`` plus optional Part 1 blocks
-    and tool/action labels — the shape ``views.*`` and the id digest read."""
+                 action: str = "", summary: dict | None = None,
+                 warnings: list | None = None) -> dict:
+    """``{request: sanitized, data: payload}`` plus optional Part 1 blocks,
+    the producer's own row totals and warnings, and tool/action labels — the
+    shape ``views.*`` and the id digest read."""
     rec: dict[str, Any] = {"request": sanitize_received_args(request),
                            "data": data}
     if tool:
@@ -213,6 +215,10 @@ def build_record(request: dict, data: Any, *, coverage: dict | None = None,
         rec["coverage"] = coverage
     if isinstance(provenance, dict):
         rec["provenance"] = provenance
+    if summary:
+        rec["summary"] = summary
+    if warnings:
+        rec["warnings"] = warnings
     return rec
 
 
@@ -252,10 +258,13 @@ class _Prepared:
 
 
 def _prepare(*, request: dict, data: Any, coverage: dict | None,
-             provenance: dict | None, tool: str, action: str) -> _Prepared:
+             provenance: dict | None, tool: str, action: str,
+             summary: dict | None = None,
+             warnings: list | None = None) -> _Prepared:
     """CPU half of retention (thread-safe, no ledger access)."""
     record = build_record(request, data, coverage=coverage,
-                          provenance=provenance, tool=tool, action=action)
+                          provenance=provenance, tool=tool, action=action,
+                          summary=summary, warnings=warnings)
     blob = _canonical(record)
     ev = _id_from_blobs(blob, _canonical(record["request"]))
     cov_json = (json.dumps(coverage, default=str)
@@ -517,6 +526,9 @@ async def stamp_result_async(ctx: Any, tool: str, action: str,
                          action=action, detail=detail, root=root)
 
 
+_ROW_TOTALS = ("item_count", "item_total", "truncated", "next_cursor")
+
+
 def _stage(tool: str, action: str, request: dict, result: Any, detail: str,
            root: Path) -> tuple | None:
     """Thread-safe half of stamping: parse the tool result once, build +
@@ -548,12 +560,26 @@ def _stage(tool: str, action: str, request: dict, result: Any, detail: str,
                   if isinstance(parsed.get("coverage"), dict) else None),
         provenance=(parsed.get("provenance")
                     if isinstance(parsed.get("provenance"), dict) else None),
-        tool=tool, action=action)
+        tool=tool, action=action,
+        # What the record's rows are a page of, and what the producer warned
+        # about: a counts-only reply without them reads as the whole answer.
+        summary={k: v for k, v in (parsed.get("summary") or {}).items()
+                 if k in _ROW_TOTALS and v is not None}
+        if already_env and isinstance(parsed.get("summary"), dict) else None,
+        warnings=(list(parsed["warnings"])
+                  if isinstance(parsed.get("warnings"), list) else None))
     save(prep.ev, prep.record, artifacts_root=root, blob=prep.blob)
     summary = None
     if detail == "summary":
         from .views import summary_view
         summary = summary_view(prep.record)
+        if already_env:
+            # Stay an envelope: these keys are its top level, not payload.
+            summary = {
+                "kind": parsed["kind"],
+                "data": {k: summary.pop(k) for k in ("counts", "request")},
+                **{k: parsed[k] for k in ("tool", "action") if k in parsed},
+                **summary}
     return prep, parsed, encoded, summary
 
 

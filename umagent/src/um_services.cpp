@@ -253,7 +253,7 @@ public:
         resp->set_user_read_fallback_version(1);
         // ModuleImports.hooked compares against the export the loader
         // would bind (pe/iat_hook.cpp) and fills hook_reason / expected.
-        resp->set_iat_hook_check_version(1);
+        resp->set_iat_hook_check_version(2);
         // ThreadInspect.Columns (batched per-thread user columns).
         resp->set_thread_columns_version(1);
         // window_walk_version stays 0: ListWindows is an agent-view RPC.
@@ -742,6 +742,10 @@ public:
             ie->set_expected(v.expected);
         }
         FillStatus(resp, "");
+        // ok with an error text: the rows are real but not all of them.
+        if (!err.empty()) {
+            resp->mutable_status()->set_error("incomplete: " + err);
+        }
         return grpc::Status::OK;
     }
 
@@ -787,6 +791,10 @@ public:
             ee->set_forwarder(r.forwarder);
         }
         FillStatus(resp, "");
+        // ok with an error text: the rows are real but not all of them.
+        if (!err.empty()) {
+            resp->mutable_status()->set_error("incomplete: " + err);
+        }
         return grpc::Status::OK;
     }
 

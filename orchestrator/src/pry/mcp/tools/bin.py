@@ -1148,6 +1148,24 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
         spans = _caves.spans_from_image(
             img, only_exec=not sec_names, names=sec_names or None,
             include_slack=bool(include_section_slack))
+        # Pages the live read could not get are zeros in this buffer, which
+        # is exactly what a cave looks like. Only scan what was really read.
+        holes = (salvage or {}).get("holes") or []
+        wanted = sum(len(s.data) for s in spans)
+        spans = _caves.without_holes(
+            spans, [(h["offset"], h["offset"] + h["size"]) for h in holes])
+        unread = wanted - sum(len(s.data) for s in spans)
+        gone = {} if not unread else {
+            "salvage": salvage,
+            "warnings": [f"{unread} bytes of the searched sections could not "
+                         "be read from memory and were left out; the file on "
+                         "disk (source=<path>) has them"]}
+        if not spans and unread:
+            return _jh({"ok": True, "kind": "caves", "caves": [],
+                        "count": 0, "origin": origin,
+                        "coverage": {"source": origin, "status": "unknown",
+                                     "limits": ["memory_read_holes"]},
+                        **gone})
         if not spans:
             return _jh({"ok": True, "kind": "caves", "caves": [],
                         "count": 0, "origin": origin,
@@ -1176,10 +1194,13 @@ def _dispatch_bin(ctx: Context, _an, action: str, data: bytes, img,
             "fill_bytes": [hex(f) for f in res["fill_bytes"]],
             "pdata_cross_referenced": gap_list is not None,
             "coverage": {"source": origin,
-                         "status": "partial" if res["truncated"]
+                         "status": "partial" if res["truncated"] or unread
                                    else "complete",
-                         **({"limits": ["max_caves"]}
-                            if res["truncated"] else {})},
+                         **({"limits": [
+                             *(["max_caves"] if res["truncated"] else []),
+                             *(["memory_read_holes"] if unread else [])]}
+                            if res["truncated"] or unread else {})},
+            **gone,
         })
         if gap_list is None:
             res["note"] = ("no .pdata in this image, so in_pdata_gap is "

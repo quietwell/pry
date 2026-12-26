@@ -85,9 +85,10 @@ from idalib_shim.sessions import (  # noqa: F401
     _list,
     _open,
     _open_locked,
-    _probe_alive,
+    _probe,
     _reap_dead,
     _resolve,
+    _save_all,
     _sess_payload,
 )
 from idalib_shim.transforms import (  # noqa: F401

@@ -237,6 +237,7 @@ def _resolve_symbols(sdk, params, recipe: dict, name: str, binary_param: str):
         list(recipe.get("pdb") or []) + list(_PDB_NAMES[name])))
     binary = params.get(binary_param) or _sys32(str(recipe["module"]))
     rvas = sdk.symbols.resolve(binary, wanted)  # SymbolError if unavailable
+    rvas.pop("symbol_source", None)     # says where they came from, not an RVA
     if not rvas:
         raise PryError(f"none of {wanted} found in the PDB for {binary}")
     return rvas
@@ -1411,9 +1412,12 @@ async def run(sdk, params: dict) -> dict:
 
     stale_total = sum(len(v.get("stale") or []) for v in results.values())
     severities = {str(v.get("severity") or "") for v in results.values()}
+    failed = [n for n, v in results.items() if v.get("status") == "error"]
+    unscanned = [n for n, v in results.items() if v.get("status") != "scanned"]
     if "high" in severities:
         severity = "high"
-    elif stale_total or "warning" in severities:
+    elif stale_total or failed or "warning" in severities \
+            or len(unscanned) == len(results):
         severity = "warning"
     else:
         severity = "info"
@@ -1427,14 +1431,20 @@ async def run(sdk, params: dict) -> dict:
                  "native_kernel_inputs": "native"}[name]
         if res.get("status") == "scanned":
             parts.append(f"{short}: {res['summary']}")
+        elif name in failed:
+            parts.append(f"{short}: error ({res['error'][:120]})")
         else:
             parts.append(f"{short}: {res.get('status')}")
     for res in results.values():
         notes.extend(res.pop("notes", None) or [])
 
     return {
-        "ok": True,
-        "status": "scanned",
+        "ok": len(failed) < len(results),
+        "status": ("scanned" if not unscanned else
+                   "failed" if len(failed) == len(results) else
+                   "not_scanned" if len(unscanned) == len(results) else "partial"),
+        "failed": failed,
+        "not_scanned": [n for n in unscanned if n not in failed],
         "build": sdk.nt_build,
         "severity": severity,
         "summary": f"driver_trace_scan [{', '.join(order)}] - "

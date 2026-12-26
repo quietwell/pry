@@ -317,3 +317,24 @@ def test_stamp_result_retention_failure_keeps_payload(tmp_path: Path,
     out = ev_store.stamp_result(ctx, "memory_manage", "read", {"action": "read"},
                                 res, "summary")
     assert json.loads(out) == legacy
+
+
+def test_summary_of_one_page_still_says_it_is_one_page(tmp_path: Path):
+    ctx = _unit_ctx(tmp_path)
+    env = {"ok": True, "kind": "modules", "tool": "module_manage",
+           "action": "list",
+           "data": {"items": [{"name": f"m{i}"} for i in range(40)]},
+           "summary": {"item_count": 40, "item_total": 900, "truncated": True,
+                       "next_cursor": "offset:40"},
+           "warnings": ["12 rows could not be read"],
+           "coverage": {"scope": "enumeration", "status": "partial"}}
+    out = ev_store.stamp_result(ctx, "module_manage", "list",
+                                {"action": "list"}, env, "summary")
+    assert out["summary"] == {"item_count": 40, "item_total": 900,
+                              "truncated": True, "next_cursor": "offset:40"}
+    assert out["warnings"] == ["12 rows could not be read"]
+    assert out["kind"] == "modules" and out["data"]["counts"]
+    rec = ev_store.load(out["evidence"]["evidence_id"],
+                        artifacts_root=Path(ctx.cfg.artifacts_dir()))
+    assert rec["summary"]["item_total"] == 900
+    assert rec["warnings"] == ["12 rows could not be read"]

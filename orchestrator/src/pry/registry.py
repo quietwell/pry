@@ -292,8 +292,14 @@ class MachineRegistry:
                  computer_name: str = "",
                  alt_hosts: list[str] | None = None,
                  force: bool = False) -> dict[str, Any]:
-        """Add (or replace) a machine entry. Refuses to shadow a YAML
-        alias's endpoints/credentials unless ``force=True``.
+        """Add a machine, or update the one already registered under this
+        alias. Refuses to shadow a YAML alias's endpoints/credentials unless
+        ``force=True``.
+
+        On an existing entry only the arguments that carry a value change
+        anything; everything else, including the token and the addresses pry
+        learned by itself, stays. Use :meth:`set` to blank a field and
+        :meth:`unregister` to start over.
 
         ``computer_name`` is the Windows NetBIOS name the agent
         reports in its phone-home beacon; stored on the entry so an
@@ -317,6 +323,14 @@ class MachineRegistry:
                     f"machine {alias!r} is defined by the reviewed YAML "
                     "config — metadata only without force=true")
             shadow = True
+        if lower in self._entries:
+            return self.set(
+                alias, host=host or None, kernel_port=kernel_port or None,
+                user_port=user_port or None, token=token or None,
+                trust=trust or None, purpose=purpose or None,
+                note=note or None, operator=operator or None,
+                tags=tags or None, computer_name=computer_name or None,
+                alt_hosts=alt_hosts or None, force=force)
         entry: dict[str, Any] = {
             "alias": alias,
             "trust": _norm_trust(trust),

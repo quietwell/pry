@@ -78,8 +78,10 @@ _IDA_ACTION_HELP = {
                                "live session; fall back to dbghelp names",
                   "key_args": "name",
                   "example": "ida_manage(action='apply_pdb', name='udwm')"},
-    "close": {"one_liner": "close an IDA session",
-              "key_args": "name, force",
+    "close": {"one_liner": "save and close an IDA session; stays open if "
+                           "the save fails",
+              "key_args": "name, force, args_json (save=false discards "
+                          "unsaved changes)",
               "example": "ida_manage(action='close', name='x')"},
     "list": {"one_liner": "list open sessions + available bridge tools",
              "key_args": "none",

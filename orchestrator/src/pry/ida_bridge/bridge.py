@@ -63,6 +63,8 @@ class IdaBridge(
         self._session_auto: dict[str, bool] = {}
         # A PDB apply is idempotent per live session; concurrent ready polls
         # share a lock and the same result.
+        # Both by session id. _closing holds closes that are still saving.
+        self._closing: dict[str, asyncio.Future[str]] = {}
         self._pdb_state: dict[str, dict[str, Any]] = {}
         self._pdb_locks: dict[str, asyncio.Lock] = {}
         # name -> (task, binary_path) for open_database_async: a caller
