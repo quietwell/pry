@@ -531,6 +531,44 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
     }
 
     /// <summary>
+    /// When the debugging DLL has no name for a type, it is put together from the parts. That has to give the same name, and must
+    /// not read where nothing is. In the native images of .NET Framework some arguments lie in another place.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void A_name_made_of_parts_is_that_of_the_debugging_DLL(string variant)
+    {
+        using Helper helper = Open(programs[variant], new ProgramMemory(programs[variant]));
+        Session session = helper.Session;
+        session.Begin(default);
+        ClrRuntime runtime = session.Runtime(JsonSerializer.SerializeToElement(new { }));
+        ClrType[] types = runtime.Heap.EnumerateObjects().Select(o => o.Type).OfType<ClrType>().DistinctBy(t => t.MethodTable).ToArray();
+        TypeNames names = TypeNames.Install(runtime, session.Reader);
+        int same = 0, elsewhere = 0;
+        foreach (ClrType type in types.Concat(types.Select(t => t.BaseType).OfType<ClrType>()).DistinctBy(t => t.MethodTable))
+        {
+            if (session.NameOf(type) is not string right || TypeNames.IsCut(right) || type.IsFree)
+                continue;
+            session.Begin(default);
+            string? made = names.NameFromParts(type.Module.Address, type.MethodTable, type.MetadataToken);
+            Assert.True(session.Holes == 0, $"{right}: {session.Holes} holes");
+            Assert.True(made == right || (made is null && right.Contains('*')), $"{right} is not {made}");    // what a pointer leads to is not looked up
+            same += made == right ? 1 : 0;
+            elsewhere += !type.IsArray && right.EndsWith('>') && IsElsewhere(type) ? 1 : 0;
+        }
+        Assert.True(same > 300, $"{same} names");
+        Assert.True(elsewhere > 0 || !variant.StartsWith("net48", StringComparison.Ordinal), "none has an argument in another place: this tests nothing");
+
+        bool IsElsewhere(ClrType type)
+        {
+            uint pointer = (uint)session.Reader.PointerSize;
+            return session.Reader.ReadPointer(type.MethodTable + 16 + 4 * pointer, out ulong all) && session.Reader.Read(all - 4, out ushort levels)
+                && session.Reader.Read(all - 2, out ushort count) && session.Reader.ReadPointer(all + (levels - 1u) * pointer, out ulong own)
+                && Enumerable.Range(0, count).Any(i => session.Reader.ReadPointer(own + (uint)i * pointer, out ulong argument) && (argument & 1) != 0);
+        }
+    }
+
+    /// <summary>
     /// After a stop all reads fail, and the debugging DLL can take the room for all metadata for each name that somebody
     /// still asks for. ClrMD asks for names itself, so it is not enough that the ops look.
     /// </summary>
