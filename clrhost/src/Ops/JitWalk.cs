@@ -156,7 +156,7 @@ internal sealed class JitWalk(Session session, ClrRuntime runtime, JitDac dac)
         if (_reader.Failures != failures || (found == NativeHeader.Found && !_reader.Read(header, out signature)))
             return [];
         if (isCore)
-            return OfReadyToRun(module, found, signature == ReadyToRun ? header : 0);
+            return Checked(module, OfReadyToRun(module, found, signature == ReadyToRun ? header : 0), signature == ReadyToRun ? header : 0);
         if (signature == Ngen)
         {
             _images[module.Address] = JitImage.Ngen;
@@ -187,6 +187,21 @@ internal sealed class JitWalk(Session session, ClrRuntime runtime, JitDac dac)
             return false;
         });
         return isFound;
+    }
+
+    /// <summary>
+    /// All of these, and a hole if somebody has written into the table of functions: the debugging DLL searches it by halves, and
+    /// finds nothing then where it is wrong, without a word. It has read the table by the end, so this reads nothing more.
+    /// </summary>
+    private IEnumerable<JitCode> Checked(ClrModule module, IEnumerable<JitCode> all, ulong header)
+    {
+        foreach (JitCode code in all)
+        {
+            if (code.Start != module.ImageBase)                     // an entry that is zero
+                yield return code;
+        }
+        if (header != 0 && !session.IsStopped && !ReadyToRunImage.Rises(_reader, module, header))
+            _reader.Miss();
     }
 
     /// <summary>

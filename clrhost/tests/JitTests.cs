@@ -434,6 +434,31 @@ public sealed class JitTests(RunningPrograms programs)
         Assert.False(Helper.IsComplete(answer), $"{map.Bodies.Count} of {whole.Bodies.Count}, and nothing says so");
     }
 
+    /// <summary>Zeros in the table: the debugging DLL finds nothing there, without a word.</summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void Zeros_in_the_table_of_functions_hide_no_code_silently(string variant)
+    {
+        RunningProgram program = programs[variant];
+        (Map whole, ulong image, _) = CoreOf(program);
+        (_, ulong table, uint size, uint entry) = TableOf(program, image);
+        uint page = PageCache.PageSize - (uint)(table % PageCache.PageSize), last = (uint)((table + size) % PageCache.PageSize) / entry * entry;
+        foreach ((ulong at, uint length) in new[] { (table, page), (table + size - last, last), (table, size) })
+        {
+            var memory = new ProgramMemory(program);
+            Put(memory, program, at, new uint[length / 4]);
+            using var helper = new Helper(memory);
+            helper.Rows("open", program.LiveArgs(), "runtimes");
+
+            JsonElement answer = helper.Call("jit_map");
+
+            Map map = Read(answer);
+            AssertNoFalseClaim(map, whole, $"{length} zeros at 0x{at - table:x}");
+            Assert.DoesNotContain(Text.Hex(image), map.Bodies.Values.Select(b => b.Start));
+            Assert.False(Helper.IsComplete(answer) || map.IsComplete, $"{length} zeros at 0x{at - table:x}: {map.Bodies.Count} of {whole.Bodies.Count}, and nothing says so");
+        }
+    }
+
     /// <summary>All goes well up to some READ, and nothing new is given after it: a name begun before must not pass for a whole one.</summary>
     [Variants]
     [MemberData(nameof(Variants))]

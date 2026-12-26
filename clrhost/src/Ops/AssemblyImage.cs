@@ -111,6 +111,12 @@ internal sealed class AssemblyImage
     /// <summary>The place of a virtual address in the file; -1 when no section has it.</summary>
     public int ToOffset(int address) => FileHeaders.ToOffset(address);
 
+    /// <summary>
+    /// How many bytes there are from a virtual address to the end of its section, in the file and in memory. Windows fills up with zeros what
+    /// the file does not have.
+    /// </summary>
+    public (long InFile, long InMemory) ToEnd(int address) => FileHeaders.ToEnd(address);
+
     // ------------------------------------------------------- where it is from ----
 
     /// <summary>A file of pry's store. Its path comes from pry, never from the target.</summary>
@@ -373,6 +379,18 @@ internal sealed class AssemblyImage
                     return section.RawOffset + (address - section.Address);
             }
             return address >= 0 && address < HeaderSize ? address : -1;
+        }
+
+        public (long InFile, long InMemory) ToEnd(int address)
+        {
+            foreach (Section section in Sections)
+            {
+                if (address < section.Address || address - section.Address >= section.RawSize)
+                    continue;
+                long inMemory = PageEnd(section.VirtualSize != 0 ? section.VirtualSize : section.RawSize) - (address - section.Address);
+                return (Math.Min(section.RawSize - (address - section.Address), inMemory), inMemory);
+            }
+            return (HeaderSize - address, HeaderSize - address);
         }
 
         private static ushort U16(byte[] bytes, int at) => BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(at));

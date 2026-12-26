@@ -445,6 +445,46 @@ async def test_pieces_that_do_not_come_are_missed(verbs, in_pieces, broken, word
     assert body["summary"]["next_cursor"].startswith("offset:5@")
 
 
+@pytest.mark.parametrize("piece", [
+    {"text": "x" * 1000, "to_char": 21},                     # more than it says
+    {"text": "x", "to_char": 80},                            # less
+    {"text": "x", "to_char": 20}, {"text": "x" * 80, "to_char": 100}])
+async def test_a_helper_that_sends_text_without_end_is_stopped(verbs, monkeypatch, piece):
+    """Code of the target may run in the helper: pry must not collect what it likes to send."""
+    verbs.configure(made={"text": "x" * 20, "to_char": 20, "end_char": 90, "all_chars": 90})
+    call, more = ClrSession.call, []
+
+    async def dealt(session, op, args, **kw):
+        if "more_of" not in args:
+            return await call(session, op, args, **kw)
+        more.append(args["from_char"])
+        return {"stop": "", "gaps": {}, "data": piece}
+
+    monkeypatch.setattr(ClrSession, "call", dealt)
+    body = await verbs.rig.call("decompile", pid=7, module="app.dll", type="App.Main",
+                                 limit=1000)
+    assert (body["ok"], body["error"]["kind"]) == (False, "clr_helper_failed") and more == [20]
+
+
+async def test_a_text_has_an_end_and_not_too_many_pieces(verbs, monkeypatch):
+    many = {"pid": 7, "module": "app.dll", "type": "App.Main", "limit": 1000}
+    verbs.configure(made={"to_char": 15, "end_char": 10 ** 15, "all_chars": 10 ** 15})
+    body = await verbs.rig.call("decompile", **many)
+    assert body["error"]["kind"] == "clr_helper_failed" and "longer text" in str(body["error"])
+    await verbs.again(made={"text": "x", "to_char": 1, "end_char": 1 << 20})
+    call, more = ClrSession.call, []
+
+    async def dealt(session, op, args, **kw):
+        if "more_of" not in args:
+            return await call(session, op, args, **kw)
+        more.append(args["from_char"])
+        return {"stop": "", "gaps": {}, "data": {"text": "x", "to_char": args["from_char"] + 1}}
+
+    monkeypatch.setattr(ClrSession, "call", dealt)
+    body = await verbs.rig.call("decompile", **many)
+    assert body["error"]["kind"] == "clr_helper_failed" and len(more) == 64
+
+
 async def test_a_text_without_end_says_what_is_missing(verbs):
     verbs.configure(made={"is_full": True})
     body = await verbs.ok("decompile", limit=1000)
@@ -534,7 +574,7 @@ async def test_machine_code_is_no_damage(verbs):
     assert shown["native_count"] == 295 and shown["members"] == [told]
     assert shown["native"] == [told] * 40 and "problems" not in shown
     warning, = body["warnings"]
-    assert warning.startswith("295 method(s) are machine code") and "disassembler" in warning
+    assert warning.startswith("295 method(s) are marked as machine code") and "disassembler" in warning
     # said once, with the first part
     await verbs.again(made={"row": row, "first_line": 3, "all_lines": 9})
     body = await verbs.ok(**body["next"]["rest"]["args"])

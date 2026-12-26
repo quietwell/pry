@@ -9,90 +9,149 @@ using System.Threading;
 namespace Pry.ClrHost.Ops;
 
 /// <summary>
-/// Whether bytes can run as IL. The flags of a method do not prove that: anybody can write them. A runtime runs a method
-/// only when every way from its first instruction on leads through instructions that exist, that find on the stack what
-/// they take, and that never run over the end. So what does not pass here is no IL that could run. What passes is most
-/// likely IL: of 1,666 methods that C++ compilers made machine code of, none did.
+/// Whether bytes can run as IL. The flags of a method do not prove that: anybody can write them.
+/// <para>
+/// What runs is one way through the method, from its first instruction to one that ends it, or round in circles. It leads through
+/// instructions that exist and that find on the stack what they take, and never over the end. If there is no such way, it is no IL that could run.
+/// That another way is broken proves nothing: the compiler of the runtime does not look at one that a constant condition
+/// rules out. What passes can also be machine code by chance, but that is rare.
+/// </para>
 /// </summary>
 internal static class AssemblyIL
 {
     private const int Unknown = -1;                 // depth of the stack, after a call
     private const int Convincing = 10_000;          // instructions; machine code does not get that far by chance
+    private const int MaxOperand = 4 * Convincing + 8;
 
     private static readonly Dictionary<int, Step> Steps = typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static)
         .Select(f => (OpCode)f.GetValue(null)!).Where(o => o.OpCodeType != OpCodeType.Nternal)
         .ToDictionary(o => (int)(ushort)o.Value, o => new Step(o.OperandType, o.FlowControl, CountOf(o.StackBehaviourPop), CountOf(o.StackBehaviourPush)));
 
-    /// <summary>The instructions of the method body that starts here, by its header; empty when there is none.</summary>
-    public static Piece CodeAt(ReadOnlySpan<byte> file, int offset)
+    /// <summary>The instructions of the method body that starts here, by its header; empty when there is none. They can end behind the file.</summary>
+    public static (int Offset, long Size) CodeAt(ReadOnlySpan<byte> file, int offset)
     {
         const int FatHeader = 12;
         ReadOnlySpan<byte> header = file[Math.Clamp(offset, 0, file.Length)..];
-        long start, size;
         if (!header.IsEmpty && (header[0] & 3) == 2)
-            (start, size) = (1, header[0] >> 2);
-        else if (header.Length >= FatHeader && (header[0] & 3) == 3 && header[1] >> 4 >= FatHeader / 4)
-            (start, size) = (4 * (header[1] >> 4), BinaryPrimitives.ReadUInt32LittleEndian(header[4..]));
-        else
-            return default;
-        return size != 0 && start + size <= header.Length ? new Piece(offset + (int)start, (int)size) : default;
+            return header[0] >> 2 == 0 ? default : (offset + 1, header[0] >> 2);
+        if (header.Length >= FatHeader && (header[0] & 3) == 3 && header[1] >> 4 >= FatHeader / 4)
+            return BinaryPrimitives.ReadUInt32LittleEndian(header[4..]) is var size and not 0 ? (offset + 4 * (header[1] >> 4), size) : default;
+        return default;
     }
 
-    public static bool CanRun(ReadOnlySpan<byte> code, CancellationToken cancelled)
+    /// <param name="code">The instructions, as far as there are any bytes.</param>
+    /// <param name="cancelled">Ends the search with an exception.</param>
+    /// <param name="zeros">How many zero bytes follow in memory: Windows fills up a section with them.</param>
+    public static bool CanRun(ReadOnlySpan<byte> code, CancellationToken cancelled, long zeros = 0)
     {
-        var seen = new HashSet<int>();
-        var open = new Stack<(int At, int Depth)>([(0, 0)]);
-        while (open.TryPop(out (int At, int Depth) way))
+        if (zeros > 0)
         {
-            (int at, int depth) = way;
-            while (seen.Add(at))
+            // Zero is the instruction that does nothing, so no way ends among them. But the operand of the last one can lie there.
+            byte[] longer = new byte[code.Length + (int)Math.Min(zeros, MaxOperand)];
+            code.CopyTo(longer);
+            code = longer;
+        }
+        // Each instruction with the depth of the stack before it, and those that lead there. What fails takes away one way from them.
+        var ways = new Dictionary<(int At, int Depth), (int Left, List<(int, int)> From)>();
+        var open = new Stack<(int At, int Depth)>();
+        var failed = new Stack<(int At, int Depth)>();
+        var next = new List<int>();
+        ways[(0, 0)] = (0, []);
+        open.Push((0, 0));
+        while (open.TryPop(out (int At, int Depth) here))
+        {
+            if (ways.Count > Convincing)
+                return true;
+            if ((ways.Count & 0xFF) == 0)
+                cancelled.ThrowIfCancellationRequested();
+            next.Clear();
+            bool isEnd = false;
+            if (!TryStep(code, here.At, here.Depth, next, out int depth, ref isEnd))
+                next.Clear();
+            else if (isEnd)
+                return true;
+            ways[here] = ways[here] with { Left = next.Count };
+            if (next.Count == 0)
+                failed.Push(here);
+            foreach (int at in next)
             {
-                if (seen.Count > Convincing)
-                    return true;
-                if ((seen.Count & 0xFF) == 0)
-                    cancelled.ThrowIfCancellationRequested();
-                if (at < 0 || at >= code.Length)
-                    return false;
-                int op = code[at++];
-                if (op == 0xFE && at < code.Length)
-                    op = op << 8 | code[at++];
-                if (op == 0xFE19)                    // the prefix "no.", which OpCodes lacks
+                if (ways.TryGetValue((at, depth), out (int, List<(int, int)> From) known))
                 {
-                    at++;
-                    continue;
+                    known.From.Add(here);
                 }
-                if (!Steps.TryGetValue(op, out Step step) || SizeOf(step.Operand, code[at..]) is not int size)
-                    return false;
-                int next = at + size;
-                if (depth != Unknown && step.Pops != Unknown && depth < step.Pops)
-                    return false;
-                depth = depth == Unknown || step.Pops == Unknown || step.Pushes == Unknown ? Unknown : depth - step.Pops + step.Pushes;
-                if (op is OpLeave or OpLeaveShort)
-                    depth = 0;
-                switch (step.Operand)
+                else
                 {
-                    case OperandType.ShortInlineBrTarget:
-                        open.Push((next + (sbyte)code[at], depth));
-                        break;
-                    case OperandType.InlineBrTarget:
-                        open.Push((next + BinaryPrimitives.ReadInt32LittleEndian(code[at..]), depth));
-                        break;
-                    case OperandType.InlineSwitch when size / 4 > Convincing:
-                        return true;
-                    case OperandType.InlineSwitch:
-                        for (int i = at + 4; i < next; i += 4)
-                            open.Push((next + BinaryPrimitives.ReadInt32LittleEndian(code[i..]), depth));
-                        break;
+                    ways[(at, depth)] = (0, [here]);
+                    open.Push((at, depth));
                 }
-                if (step.Flow is FlowControl.Branch or FlowControl.Return or FlowControl.Throw || op == OpJmp)
-                    break;
-                at = next;
             }
         }
+        // Everything is known now, and no way comes to an end. If something is left when all that failed is gone, it goes round in circles.
+        while (failed.TryPop(out (int, int) one))
+        {
+            foreach ((int, int) from in ways[one].From)
+            {
+                (int left, List<(int, int)> to) = ways[from];
+                ways[from] = (left - 1, to);
+                if (left == 1)
+                    failed.Push(from);
+            }
+            ways.Remove(one);
+        }
+        return ways.Count != 0;
+    }
+
+    /// <summary>One instruction. False when it cannot run.</summary>
+    /// <param name="code">The method.</param>
+    /// <param name="at">Where the instruction is.</param>
+    /// <param name="depth">Of the stack before it.</param>
+    /// <param name="next">Where it can go on; several times the same place when several ways lead there.</param>
+    /// <param name="after">The depth of the stack after it.</param>
+    /// <param name="isEnd">Whether it ends the method.</param>
+    private static bool TryStep(ReadOnlySpan<byte> code, int at, int depth, List<int> next, out int after, ref bool isEnd)
+    {
+        after = depth;
+        if (at < 0 || at >= code.Length)
+            return false;
+        int op = code[at++];
+        if (op == 0xFE && at < code.Length)
+            op = op << 8 | code[at++];
+        if (op == OpNo)                             // the prefix "no.", which OpCodes lacks
+        {
+            next.Add(at + 1);
+            return true;
+        }
+        if (!Steps.TryGetValue(op, out Step step) || SizeOf(step.Operand, code[Math.Min(at, code.Length)..]) is not int size)
+            return false;
+        int behind = at + size;
+        if (depth != Unknown && step.Pops != Unknown && depth < step.Pops)
+            return false;
+        after = op is OpLeave or OpLeaveShort ? 0
+            : depth == Unknown || step.Pops == Unknown || step.Pushes == Unknown ? Unknown : depth - step.Pops + step.Pushes;
+        switch (step.Operand)
+        {
+            case OperandType.ShortInlineBrTarget:
+                next.Add(behind + (sbyte)code[at]);
+                break;
+            case OperandType.InlineBrTarget:
+                next.Add(unchecked(behind + BinaryPrimitives.ReadInt32LittleEndian(code[at..])));
+                break;
+            case OperandType.InlineSwitch when size / 4 > Convincing:
+                isEnd = true;                       // as good as
+                break;
+            case OperandType.InlineSwitch:
+                for (int i = at + 4; i < behind; i += 4)
+                    next.Add(unchecked(behind + BinaryPrimitives.ReadInt32LittleEndian(code[i..])));
+                break;
+        }
+        if (step.Flow is FlowControl.Return or FlowControl.Throw || op == OpJmp)
+            isEnd = true;
+        else if (step.Flow != FlowControl.Branch)
+            next.Add(behind);
         return true;
     }
 
-    private const int OpJmp = 0x27, OpLeave = 0xDD, OpLeaveShort = 0xDE;
+    private const int OpNo = 0xFE19, OpJmp = 0x27, OpLeave = 0xDD, OpLeaveShort = 0xDE;
 
     /// <summary>The size of an operand; null when the code ends before it does.</summary>
     private static int? SizeOf(OperandType operand, ReadOnlySpan<byte> rest)

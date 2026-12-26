@@ -94,6 +94,7 @@ public sealed class AssemblyNativeTests : IDisposable
         { "with bytes behind its end", Tiny([.. AddOne, 0xFF, 0xF0]) },
         { "with a damaged table of exceptions", Fat(AddOne, 0x0B) },
         { "without end", Tiny([0x2B, 0xFE]) },
+        { "beside garbage that no way leads to", Tiny([0x16, 0x2D, 0x02, .. AddOne[..1], 0x2A, 0xC1, 0xC1]) },
     };
 
     /// <summary>The flags are easy to set, and the decompiler believes them.</summary>
@@ -107,6 +108,44 @@ public sealed class AssemblyNativeTests : IDisposable
             Assert.True(Problem(data).Contains("can be read as IL"), how);
             Assert.True(data.GetProperty("members")[1].GetProperty("il_size").GetInt32() > 0);
         }
+    }
+
+    /// <summary>Its last instruction reaches into the zeros with which Windows fills up the section. That is in no file.</summary>
+    [Fact]
+    public void IL_that_ends_behind_the_file_is_not_passed_over()
+    {
+        const int Size = 504, FatHeader = 12, InMemory = 0x10000;
+        var sample = new AssemblySample();
+        sample.Type("N", "T", sample.Object);
+        sample.Method("Add", AddOne);
+        sample.Raw("M", X64, Extern, MachineCode);
+        byte[] file = sample.Build(kind: 0);
+        int row, sections, count, address;
+        using (var reader = new PEReader(new MemoryStream(file)))
+        {
+            MetadataReader metadata = reader.GetMetadataReader();
+            row = reader.PEHeaders.MetadataStartOffset + metadata.GetTableMetadataOffset(TableIndex.MethodDef) + metadata.GetTableRowSize(TableIndex.MethodDef);
+            count = reader.PEHeaders.SectionHeaders.Length;
+            sections = reader.PEHeaders.PEHeaderStartOffset + reader.PEHeaders.CoffHeader.SizeOfOptionalHeader;
+            address = reader.PEHeaders.SectionHeaders.Max(s => s.VirtualAddress + Math.Max(s.VirtualSize, s.SizeOfRawData)) + 0xFFFF & ~0xFFFF;
+        }
+        int raw = file.Length + 511 & ~511;
+        Array.Resize(ref file, raw + 512);
+        byte[] body = [0x03, 0x30, 8, 0, .. BitConverter.GetBytes(Size), 0, 0, 0, 0, .. AddOne];
+        body.CopyTo(file, raw);
+        // One way leads to something that is no IL, the other one to the last byte of the file: the first one of a jmp.
+        new byte[] { 0x16, 0x39, 0xED, 0x01, 0, 0, 0xC1 }.CopyTo(file, raw + FatHeader);
+        file[raw + 511] = 0x27;
+        int header = sections + count * 40;
+        "x\0\0\0\0\0\0\0"u8.CopyTo(file.AsSpan(header));
+        foreach ((int at, int value) in new[] { (8, InMemory), (12, address), (16, 512), (20, raw), (36, 0x60000020) })
+            BitConverter.GetBytes(value).CopyTo(file, header + at);
+        BitConverter.GetBytes((ushort)(count + 1)).CopyTo(file, BitConverter.ToInt32(file, 0x3C) + 6);
+        BitConverter.GetBytes(address).CopyTo(file, row);
+        File.WriteAllBytes(_path, file);
+
+        Assert.Contains($"the {Size} bytes of code at its address can be read as IL",
+            Problem(_helper.Call("decompile", new { file = _path, type = "N.T" }).GetProperty("data")));
     }
 
     [Fact]
@@ -165,7 +204,7 @@ public sealed class AssemblyNativeTests : IDisposable
     [InlineData("FE1900022A", true)]
     [InlineData("28010000065858582A", true)]            // what a call leaves behind is not known
     [InlineData("0245010000000100000000 2A", true)]
-    [InlineData("024501000000050000002A", false)]
+    [InlineData("024501000000050000002A", true)]        // only one of its ways leads over the end
     [InlineData("0245FFFFFFFF2A", false)]
     [InlineData("2B7F2A", false)]
     [InlineData("2B802A", false)]
@@ -176,6 +215,15 @@ public sealed class AssemblyNativeTests : IDisposable
     [InlineData("0217DE012A2A", true)]
     [InlineData("27010000", false)]
     [InlineData("2701000006FF", true)]
+    // a condition that is never true: the runtime does not look at what is there then, and runs these
+    [InlineData("162D04021D5A2AC1C12A", true)]
+    [InlineData("172C04021D5A2A58582A", true)]
+    [InlineData("142D04021D5A2A582A", true)]
+    [InlineData("1B4502000000040000000400000002 1D5A2A582A", true)]
+    [InlineData("1B1C2E04021D5A2AC12A", true)]
+    [InlineData("162D02 2BFE C1", true)]                // round in circles
+    [InlineData("162D02 2B02 C1C1 C1", false)]          // all ways are broken
+    [InlineData("162D01 C1 162DFA C1", false)]
     public void What_can_run(string code, bool can) =>
         Assert.Equal(can, AssemblyIL.CanRun(Convert.FromHexString(code.Replace(" ", "")), CancellationToken.None));
 
@@ -187,10 +235,10 @@ public sealed class AssemblyNativeTests : IDisposable
         {
             byte[] bytes = new byte[random.Next(40)];
             random.NextBytes(bytes);
-            Piece code = AssemblyIL.CodeAt(bytes, random.Next(-1, 45));
-            Assert.InRange(code.Offset, 0, bytes.Length);
-            Assert.InRange(code.End, 0, bytes.Length);
-            AssemblyIL.CanRun(bytes, CancellationToken.None);
+            int offset = random.Next(-1, 45);
+            (int start, long size) = AssemblyIL.CodeAt(bytes, offset);
+            Assert.True(size == 0 || (start > offset && start <= offset + 60 && size <= uint.MaxValue));
+            AssemblyIL.CanRun(bytes, CancellationToken.None, random.Next(10));
         }
     }
 
@@ -212,8 +260,8 @@ public sealed class AssemblyNativeTests : IDisposable
             MetadataReader metadata = reader.GetMetadataReader();
             foreach (MethodDefinition method in metadata.MethodDefinitions.Select(metadata.GetMethodDefinition).Where(m => m.RelativeVirtualAddress != 0))
             {
-                Piece code = AssemblyIL.CodeAt(file, image.ToOffset(method.RelativeVirtualAddress));
-                bool canRun = code.Size != 0 && AssemblyIL.CanRun(file.AsSpan(code.Offset, code.Size), CancellationToken.None);
+                (int start, long size) = AssemblyIL.CodeAt(file, image.ToOffset(method.RelativeVirtualAddress));
+                bool canRun = size != 0 && start + size <= file.Length && AssemblyIL.CanRun(file.AsSpan(start, (int)size), CancellationToken.None);
                 bool isIL = method.HasBody();
                 _ = isIL ? il++ : native++;
                 if (canRun != isIL)

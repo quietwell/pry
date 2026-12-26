@@ -32,30 +32,39 @@ internal readonly record struct TableStart(ulong Before, uint Entry)
         TableStart? found = null;
         reader.Trial(() =>
         {
-            if (!reader.Read(header, out uint signature) || signature != ReadyToRun || !reader.Read(header + 12, out uint sections))
+            if (PlaceOf(reader, header) is not (uint table, uint size) || !reader.Read(image + table, out uint first) || first == 0)
                 return false;
-            uint entry = reader.PointerSize == 8 ? 12u : 8u;
-            for (uint i = 0; i < Math.Min(sections, MaxSections); i++)
-            {
-                ulong section = header + 16 + i * 12;
-                if (!reader.Read(section, out int type))
-                    return false;
-                if (type != RuntimeFunctions)
-                    continue;
-                if (!reader.Read(section + 4, out uint table) || !reader.Read(section + 8, out uint size) || size < entry
-                    || !reader.Read(image + table, out uint first) || first == 0)
-                    return false;
-                var start = new TableStart(image + table - entry, entry);
-                long failures = reader.Failures;
-                bool isCode = start.TryGetCode(reader, dac, image + first - 1, out _, out bool isAtStart);
-                if (!isCode && !isAtStart && reader.Failures == failures && reader.Stop == StopReason.None)
-                    found = start;
+            uint entry = EntryOf(reader);
+            if (size < entry)
                 return false;
-            }
+            var start = new TableStart(image + table - entry, entry);
+            long failures = reader.Failures;
+            bool isCode = start.TryGetCode(reader, dac, image + first - 1, out _, out bool isAtStart);
+            if (!isCode && !isAtStart && reader.Failures == failures && reader.Stop == StopReason.None)
+                found = start;
             return false;
         });
         return found;
     }
+
+    /// <summary>Where the table is in the image and how long, as the headers say; null when they do not, or cannot be read.</summary>
+    public static (uint Table, uint Size)? PlaceOf(TargetReader reader, ulong header)
+    {
+        if (!reader.Read(header, out uint signature) || signature != ReadyToRun || !reader.Read(header + 12, out uint sections))
+            return null;
+        for (uint i = 0; i < Math.Min(sections, MaxSections); i++)
+        {
+            ulong section = header + 16 + i * 12;
+            if (!reader.Read(section, out int type))
+                return null;
+            if (type == RuntimeFunctions)
+                return reader.Read(section + 4, out uint table) && reader.Read(section + 8, out uint size) ? (table, size) : null;
+        }
+        return null;
+    }
+
+    /// <summary>x64: start, end, unwind data; x86: start, unwind data.</summary>
+    public static uint EntryOf(TargetReader reader) => reader.PointerSize == 8 ? 12u : 8u;
 
     /// <summary>The same as <see cref="JitDac.TryGetCode"/>, but the search ends at the start of the table.</summary>
     /// <param name="reader">The target.</param>
