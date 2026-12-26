@@ -901,6 +901,20 @@ namespace Pry.Zoo
         }
     }
 
+    /// <summary>
+    /// A class that is not generic, but has a name like one: the compiler keeps the lambdas of a class in another one, called
+    /// &lt;&gt;c. That of .NET Framework 4 does not yet, so this is one of .NET itself. It has an object of its own in a static field.
+    /// </summary>
+    public static class Lambdas
+    {
+        public static object OfTask;
+
+        public static void Fill()
+        {
+            OfTask = typeof(System.Threading.Tasks.Task).GetNestedType("<>c", BindingFlags.NonPublic).GetField("<>9").GetValue(null);
+        }
+    }
+
     public class OddFirst : Visit { }
 
     public class OddMiddle : Visit { }
@@ -1102,6 +1116,7 @@ namespace Pry.Zoo
             Own.Start();
             GC.KeepAlive(Sample.All);
             Visit.Fill();
+            Lambdas.Fill();
             GC.KeepAlive(Liars.Honest);
             Fail(Throws.Touch);
             Fail(Throws<int>.Touch);

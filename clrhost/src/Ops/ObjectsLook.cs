@@ -119,6 +119,16 @@ internal sealed class ObjectsLook
     /// <summary>The name of a type; null when it has none, or when it could not be read, which is counted then.</summary>
     public string? NameOf(ClrType type) => Session.NameOf(type);
 
+    /// <summary>
+    /// Whether a type has type arguments, its own or those of the type around it. The name does not tell: the compiler of C# calls
+    /// the class with the lambdas of a program &lt;&gt;c, and that of C++/CLI has a &lt;Module&gt; with all global variables.
+    /// </summary>
+    public bool IsGeneric(ClrType type)
+    {
+        const uint HasComponentSize = 0x80000000, GenericsMask = 0x30;
+        return Reader.Read(type.MethodTable, out uint flags) ? (flags & HasComponentSize) == 0 && (flags & GenericsMask) != 0 : type.Name?.Contains('<') == true;
+    }
+
     /// <summary>Whether a type is the one of this name in .NET itself; a program can have its own System.DateTime.</summary>
     public bool IsCore(ClrType? type, string name) =>
         type?.Module is ClrModule module && module.Address == _core && type.Name is string own
