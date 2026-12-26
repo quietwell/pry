@@ -14,6 +14,8 @@ _REFUSED = re.compile(r"\((config|cache|symbol_server|target)\) is not signed")
 # and what a symbol server that was asked had to say
 _NOT_THERE = re.compile(r"\.dll is not on ")
 _NO_ANSWER = re.compile(r"\bno [\w.]+\.dll from ")
+_OUT_OF_TIME = "the time of this call ran out"
+_TOO_SLOW = "too slow for any call"
 
 
 def why_not(runtime: dict[str, Any]) -> str:
@@ -36,8 +38,10 @@ def why_not(runtime: dict[str, Any]) -> str:
     return reason or f"its status is {status}"
 
 
-def advice(kind: str, runtime: dict[str, Any], *, may_download: bool, is_dump: bool) -> str:
-    """What to do about the error ``kind`` of this runtime."""
+def advice(kind: str, runtime: dict[str, Any], *, may_download: bool, is_dump: bool,
+           more_time: float) -> str:
+    """What to do about the error ``kind`` of this runtime. ``more_time``: how far
+    timeout_s can be raised; 0 when it was that much already."""
     flavor = runtime.get("flavor")
     if kind == "clr_unsupported":
         return ("a NativeAOT program is machine code: use bin_manage and IDA"
@@ -51,7 +55,9 @@ def advice(kind: str, runtime: dict[str, Any], *, may_download: bool, is_dump: b
         steps = [fetch] if not may_download else []
         if _NOT_THERE.search(reason):
             steps.append("the symbol server does not have it")
-        if _NO_ANSWER.search(reason):
+        steps += _about_time(reason, more_time)
+        if any(_NO_ANSWER.search(place) and _OUT_OF_TIME not in place and _TOO_SLOW not in place
+               for place in reason.split("; ")):
             steps.append("the symbol server could not be asked: see that pry's PC can reach it")
         return "; ".join([*steps, "clr.dac_path can name a copy of Microsoft's DLL of exactly "
                                   "this build"])
@@ -62,13 +68,24 @@ def advice(kind: str, runtime: dict[str, Any], *, may_download: bool, is_dump: b
                      f"Microsoft's own {_name(runtime)} of this build")
     if not may_download:
         steps.append(fetch)
-    if refused != {"config"}:
+    late = _about_time(reason, more_time)
+    steps += late
+    if refused != {"config"} and not late:     # else nobody knows what the server has
         steps.append("old .NET Framework builds such as 4.8.9032 have no DLL with that "
                      "signature: update .NET Framework on the target"
                      if flavor == "framework" else
                      "a .NET build that is not from Microsoft, or whose files were changed, has "
                      "no DLL with that signature")
     return "; ".join([*steps, "no setting turns the check off"])
+
+
+def _about_time(reason: str, more_time: float) -> list[str]:
+    if _OUT_OF_TIME in reason and more_time:
+        return ["the symbol server had not answered or was still sending when the time ran out: "
+                f"raise timeout_s ({more_time:g} at most)"]
+    if _OUT_OF_TIME in reason or _TOO_SLOW in reason:
+        return ["the symbol server is too slow even for the longest call: try again later"]
+    return []
 
 
 def _name(runtime: dict[str, Any]) -> str:

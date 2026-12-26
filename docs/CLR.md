@@ -462,7 +462,14 @@ Names, messages and paths in an answer come from the inspected program. They are
 - **`threads`, `exception`:** on .NET Framework it is the last exception the thread threw, even if it was handled long ago. On .NET 10 it is there only while the `catch` block runs. An empty `message` means that it was thrown without a text; `null` means that the text could not be read. `lock_count` is always `null` on .NET 10.
 - **`threads` and `stack`** suspend each thread of a live process for a moment to read its registers, twice per call. The other verbs only read memory.
 - **`stack`** shows .NET frames only, and leaves out threads that have none. `summary.ended_tids` lists threads that have just ended. `thread_manage(action='stack')` shows native frames.
-- **`method_at`** takes up to 1024 `addresses=[...]` and judges each by itself. `not_managed` means: no .NET method, and nothing was missing when pry looked. `unknown` means: it could not be told. `jit_helper` is a routine of the runtime. .NET 10 compiles a busy method again. An address in the old code gets `native_start`, `native_size` and `offset` of that old code; only `il_offset` is `null` there. Which code the calls go to now is in `jit_snapshot`: `current: true`.
+- **`method_at`** takes up to 1024 `addresses=[...]` and judges each by itself:
+  - `not_managed` means that the address is in no function of .NET, and that nothing was missing when pry looked. The room behind the end of a function is `not_managed`, too.
+  - `unknown` means that it could not be told. Either memory could not be read, or `note` says why. A `note` can also say why a method has no name.
+  - `jit_helper` is a routine of the runtime.
+  - `compilation` is `jit`, or for code that was made in advance `r2r` (.NET) or `ngen` (.NET Framework).
+  - .NET 10 compiles a busy method again. An address in the old code gets `native_start`, `native_size` and `offset` of that old code. Which code the calls go to now is in `jit_snapshot`: `current: true`.
+  - `il_offset` is `null` in such old code, in `r2r` code that the program has not used yet, and where .NET has none, as at the start and the end of a method.
+  - At the entry of a method, a stub that leads to its code, `native_start`, `native_size`, `offset` and `compilation` are `null` as well.
 - **`modules`, `in_memory`** is `null` when it cannot be told. That is so for the assemblies of a single-file app: its own look the same as hidden ones. A filter such as `{'in_memory': true}` leaves these rows out and says so in `warnings`.
 - **`heap_stat` and `find_objects`** count garbage too that was not collected yet. `min_count` of `heap_stat` hides rare types, so leave it out when you look for one with `filter`.
 - **`object`** needs an address of now. Pass `type` as well: then pry checks that this object is still there, and not another one.
@@ -482,7 +489,7 @@ Names, messages and paths in an answer come from the inspected program. They are
 | `read_failed` | Something could not be read, so the answer is not known. Either no runtime was found, but there may be one: memory was refused, or something is loaded that only .NET programs have. Or there is one, and a part of its module could not be read (`status: "unreadable"`) | Do what the hint says: use the other view, or take a full dump |
 | `clr_unsupported` | This runtime cannot be inspected: NativeAOT, .NET Framework before 4, or a 32-bit program in a dump that a 64-bit tool wrote. Also a dump that was taken while the program was starting | `runtimes` says which. For NativeAOT use `bin_manage` and IDA. If the hint says that the program was starting, take another dump |
 | `clr_starting` | The program has loaded the runtime, but it is not ready yet | Call again in a moment. If it stays so, the runtime cannot be inspected |
-| `dac_missing` | The debugging DLL for exactly this .NET build was not found | The hint says who was asked. Set `symbols.allow_download: true`, make sure that pry's PC reaches the symbol server, or see [Working offline](#working-offline). Before that the same call ends the same way |
+| `dac_missing` | The debugging DLL for exactly this .NET build was not found | The hint says who was asked. Set `symbols.allow_download: true`, make sure that pry's PC reaches the symbol server, or see [Working offline](#working-offline). Before that the same call ends the same way. If the hint says that the time ran out, raise `timeout_s` |
 | `dac_untrusted` | At least one was found, but none with the signature that pry asks for | See [below](#only-one-signed-for-this-purpose-is-loaded). For an old .NET Framework: update it on the target. If `clr.dac_path` names the refused file, clear it |
 | `module_not_found`, `type_not_found`, `member_not_found` | There is no such module, type or member | The hint names similar ones |
 | `ambiguous_module` | Several modules or assemblies have this name, or several application domains this static field | Pass the base address of one as `module`. For a field put the name in front: `name!Type.field`; `data.candidates` has them |
@@ -620,6 +627,7 @@ This does not work for assemblies with `in_memory: true` or `layout: "flat"`, be
 - **Long lists are cut:** 256 rows per page, 1000 frames per thread, 20,000 types, 1024 characters per text (the row then has `truncated: true`).
 - **`jit_snapshot` and `jit_diff`** cannot show methods that were inlined into their caller. That one is not listed does not prove that it never ran.
 - **`jit_snapshot`** leaves out the methods of NGEN images unless you ask for them, and cannot list the code of composite images.
+- **`method_at`** in a composite image, which has the code of several assemblies: a method that the program has used is named, a place in no function is `not_managed`, and everything else is `unknown` with a `note`. This was tested with a made-up image only, not with a program that has one.
 - **Ghidra:** pry's own way to open an export is not proven, and it needs a second call for functions.
 
 ## For developers

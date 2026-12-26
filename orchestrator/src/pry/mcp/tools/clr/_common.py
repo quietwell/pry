@@ -153,6 +153,11 @@ class Look:
         return max(0.0, self.deadline - time.monotonic())
 
     @property
+    def more_time(self) -> float:
+        """What timeout_s can be raised to; 0 when it was that much already."""
+        return MAX_TIMEOUT_S if self.seconds < MAX_TIMEOUT_S else 0
+
+    @property
     def read_mb(self) -> int:
         return self.options.get("max_read_mb", READ_MB)
 
@@ -233,7 +238,7 @@ class Look:
 
     def advice(self, kind: str, runtime: dict[str, Any]) -> str:
         return advice(kind, runtime, may_download=self.ctx.cfg.symbols.allow_download,
-                      is_dump=self.dump is not None)
+                      is_dump=self.dump is not None, more_time=self.more_time)
 
     def gone(self) -> Refused:
         return Refused(self.action, "process_gone", f"pid {self.pid} ended during the call",
@@ -263,8 +268,9 @@ class Look:
                                 f"({self.read_mb} MB): raise options={{'max_read_mb': ...}}"),
                 "channel": ("connection_lost", "the connection to the target failed: check "
                             "target_manage(action='status')"),
-            }.get(stop, ("timeout", f"the time was up: raise timeout_s ({MAX_TIMEOUT_S:g} "
-                         "at most)"))
+            }.get(stop, ("timeout", "the time was up" + (
+                f": raise timeout_s ({MAX_TIMEOUT_S:g} at most)" if self.more_time else
+                ", and no call can have more")))
             self.limits[slug] = why
         for reason, count in gaps.items():
             slug, live, dump = REASONS[reason]
@@ -415,7 +421,7 @@ class Look:
             if "read_budget" in limits and self.read_mb < MAX_READ_MB:
                 steps["more_memory"] = self.repeat(options={
                     **self.options, "max_read_mb": min(4 * self.read_mb, MAX_READ_MB)})
-        if "timeout" in limits and self.seconds < MAX_TIMEOUT_S:
+        if "timeout" in limits and self.more_time:
             steps["more_time"] = self.repeat(timeout_s=int(MAX_TIMEOUT_S))
         if self.is_live and self.dump_helps and limits.keys() & BY_DUMP:
             steps.update(self._by_dump())

@@ -7,7 +7,9 @@ makes :mod:`pry.clr` start it instead of the real helper:
     folder = _fake_host.install(monkeypatch, tmp_path, results={"modules": {"rows": []}})
     cfg.clr.helper_dir = str(folder)
 
-Every call it gets is a line in ``folder/calls.jsonl``; :func:`calls` reads them.
+:func:`pids` tells which helpers ran, and :func:`calls` what they were asked. Each
+one writes files of its own for that: of two that append to the same file at the same
+moment, Windows keeps only one line.
 
 Options:
     start           how to begin, see ``_greet``
@@ -40,6 +42,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 GOOD_DAC = b"MZ good dac"
@@ -89,10 +92,9 @@ def install(monkeypatch, tmp_path: Path, **options) -> Path:
 
 def calls(folder: Path, op: str = "") -> list[dict]:
     """What the helpers were called with: ``{pid, op, args}`` in order."""
-    log = folder / "calls.jsonl"
-    if not log.exists():
-        return []
-    rows = [json.loads(line) for line in log.read_text("utf-8").splitlines()]
+    lines = [line for log in folder.glob("calls-*.jsonl")
+             for line in log.read_bytes().split(b"\n")[:-1]]        # the last may be half a one
+    rows = sorted(map(json.loads, lines), key=lambda row: row.pop("at"))
     return [row for row in rows if op in ("", row["op"])]
 
 
@@ -104,12 +106,12 @@ class Pid(int):
 
 def pids(folder: Path) -> list[Pid]:
     """The helpers that ran, oldest first."""
-    log, found = folder / "started.txt", []
-    for line in log.read_text().splitlines() if log.exists() else ():
-        number, seen = line.split()
+    found = []
+    for mark in folder.glob("started-*"):             # a name is there as a whole or not at all
+        _, seen, number = mark.name.split("-")
         found.append(Pid(number))
         found[-1].seen = float(seen)
-    return found
+    return sorted(found, key=lambda pid: (pid.seen, pid))
 
 
 def temp_folders(folder: Path) -> list[Path]:
@@ -160,6 +162,7 @@ class Helper:
         self.data: queue.Queue = queue.Queue()
         self.cancelled = 0        # id of the call that was
         self.call_id = 0
+        self.op = ""
         self.read_id = 1000
         self.temp = Path(os.environ["TMP"], f"pry-clrhost-{os.getpid()}-fake")
         self.stop = 0             # status of the first read that was cut off
@@ -226,12 +229,22 @@ class Helper:
     # the ops
 
     def serve(self) -> None:
+        try:
+            self.answer()
+        except BaseException:      # else pry would wait for the answer until its time is up
+            traceback.print_exc()
+            sys.stderr.flush()
+            os._exit(70)
+
+    def answer(self) -> None:
         while True:
             self.call_id, call = self.calls.get()
             self.stop = self.holes = 0
-            op, args = call["op"], call["args"]
-            with open(self.folder / "calls.jsonl", "a", encoding="utf-8") as log:
-                log.write(json.dumps({"pid": os.getpid(), **call}) + "\n")
+            self.op, args = call["op"], call["args"]
+            op = self.op
+            with open(self.folder / f"calls-{os.getpid()}.jsonl", "ab") as log:
+                log.write(json.dumps({"pid": os.getpid(), "at": time.time(), **call}).encode()
+                          + b"\n")
             if op in self.options.get("errors", {}):
                 kind, error, hint = self.options["errors"][op]
                 result = {"ok": False, "kind": kind, "error": error, "hint": hint}
@@ -253,8 +266,7 @@ class Helper:
             self.send(2, self.call_id, json.dumps(result).encode())
 
     def canned(self, args: dict) -> dict:
-        op = json.loads((self.folder / "calls.jsonl").read_text("utf-8").splitlines()[-1])["op"]
-        return self.options.get("results", {}).get(op, {})
+        return self.options.get("results", {}).get(self.op, {})
 
     def op_open(self, args: dict) -> dict:
         time.sleep(self.options.get("slow_open", 0))
@@ -394,8 +406,7 @@ def main() -> None:
         for stream in (sys.stdin, sys.stdout):
             msvcrt.setmode(stream.fileno(), os.O_BINARY)
     helper = Helper(sys.argv[1])
-    with open(helper.folder / "started.txt", "a") as log:
-        log.write(f"{os.getpid()} {time.time()}\n")
+    (helper.folder / f"started-{time.time():.7f}-{os.getpid()}").touch()
     _greet(helper)
     helper.temp.mkdir()
     (helper.temp / "empty.dll").write_bytes(b"MZ")

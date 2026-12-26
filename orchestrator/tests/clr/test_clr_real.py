@@ -661,6 +661,34 @@ async def test_a_program_with_net_files_mapped_for_their_resources(store):
         proc.wait()
 
 
+async def test_a_symbol_server_that_is_still_sending(start_target, tmp_path):
+    """The words for that come from the helper, and pry goes by them."""
+    async def trickle(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1400000\r\n\r\n" + bytes(400000))
+        await reader.read()                          # until the helper goes away
+        writer.close()
+
+    async def no_file(*_args, **_kw):
+        raise RuntimeError("not here")
+
+    made = start_target("net10-x64")
+    made.client.file_download = no_file              # its own DLL would do
+    server = await asyncio.start_server(trickle, "127.0.0.1", 0)
+    try:
+        async with Tool(tmp_path, made.client) as tool:
+            tool.ctx.cfg.symbols.allow_download = True
+            tool.ctx.cfg.symbols.servers = [
+                "http://127.0.0.1:%d" % server.sockets[0].getsockname()[1]]
+            error = (await tool.call("stack", pid=made.pid, timeout_s=4))["error"]
+            assert error["kind"] == "dac_missing", error
+            assert "it had sent 390 KB of 1367 when the time" in error["error"]
+            assert "raise timeout_s (55 at most)" in error["hint"]
+            assert "can reach it" not in error["hint"] and "larger" not in error["error"]
+    finally:
+        server.close()
+
+
 async def test_a_program_without_net(store):
     proc = subprocess.Popen([getattr(sys, "_base_executable", sys.executable), "-c", "input()"],
                             stdin=subprocess.PIPE, creationflags=0x08000000)

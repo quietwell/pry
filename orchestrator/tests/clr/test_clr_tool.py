@@ -297,7 +297,17 @@ async def test_an_address_without_an_answer_is_unknown(rig):
     body = await rig.ok("method_at", addresses=["0x5000", METHOD["address"], "0x1000"])
     assert [(row["address"], row["status"]) for row in items(body)] == [
         ("0x5000", "unknown"), (METHOD["address"], "method"), ("0x1000", "not_managed")]
-    assert body["coverage"]["status"] == "partial"
+    assert body["coverage"]["status"] == "partial" and "note says why" in body["warnings"][-1]
+
+
+async def test_the_note_of_an_address_is_shown(rig):
+    note = "the code of several assemblies is in this image"
+    rig.configure(results={"method_at": {"rows": [
+        {"address": "0x2000", "status": "unknown", "note": note}]}},
+        gaps={"method_at": {"unsupported": 1}})
+    body = await rig.ok("method_at", addresses=["0x2000"])
+    assert items(body)[0]["note"] == note and body["coverage"]["limits"] == ["not_supported"]
+    assert "note says why" in body["warnings"][-1] and "next" not in body
 
 
 @pytest.mark.parametrize("action", [a for a in LOOKS if a != "runtimes"])
@@ -464,6 +474,67 @@ async def test_the_advice_blames_only_who_was_asked(rig, reason, may_download, s
     assert ("symbol server" in hint) is ("msdl" in reason)
     # the same call would end the same way, and nothing says otherwise
     assert error["retryable"] is False and "call again" not in hint
+
+
+NO_TIME = "the time of this call ran out; a larger timeout_s helps"      # as Dac.cs has it
+
+
+@pytest.mark.parametrize("reason, blamed", [
+    ("no mscordaccore.dll from https://a.example: it had sent 364 KB of 1324 when " + NO_TIME, 0),
+    ("no mscordaccore.dll from https://a.example: it had not answered yet when " + NO_TIME, 0),
+    ("https://a.example was not asked: " + NO_TIME, 0),
+    ("no mscordaccore.dll from https://a.example: nobody knows its name; "
+     "no mscordaccore.dll from https://b.example: it had not answered yet when " + NO_TIME, 1)])
+async def test_when_time_was_missing_the_advice_is_about_time(rig, reason, blamed):
+    """Not about the network, unless another server could not be reached at all."""
+    rig.configure(runtimes=[{**CORE, "status": "dac_missing", "reason": reason}],
+                  errors={"stack": ["dac_missing", "no debugging DLL", ""]})
+    for seconds, says in ((0, "raise timeout_s (55 at most)"), (20, "raise timeout_s"),
+                          (55, "too slow even for the longest call"), (99, "too slow even")):
+        error = await rig.refused("dac_missing", "stack", pid=7, timeout_s=seconds)
+        assert says in error["hint"], seconds
+        assert ("can reach it" in error["hint"]) is bool(blamed)
+        body = await rig.ok("runtimes", timeout_s=seconds)
+        told = next(text for text in body["warnings"] if "cannot be inspected" in text)
+        assert error["hint"] in told
+        assert "the time of this call ran out" in items(body)[0]["reason"]
+        # who has waited for the longest time already is not told to wait for longer
+        for text in (error["hint"], error["error"], told, items(body)[0]["reason"]):
+            assert "larger timeout_s" not in text and (
+                seconds < 55 or "raise timeout_s" not in text), text
+
+
+async def test_a_refused_dll_when_time_was_missing(rig):
+    """The server may have a good one, so nobody is told that there is none."""
+    refused = "mscordaccore.dll (target) is not signed by Microsoft as a debugging DLL: no EKU"
+    for more, says in (("", "whose files were changed"), (
+            "; no mscordaccore.dll from https://a.example: it had not answered yet when " + NO_TIME,
+            "raise timeout_s (55 at most)")):
+        rig.configure(runtimes=[{**CORE, "status": "dac_untrusted", "reason": refused + more}],
+                      errors={"stack": ["dac_untrusted", "refused", ""]})
+        await rig.call("close", pid=7)
+        hint = (await rig.refused("dac_untrusted", "stack", pid=7))["hint"]
+        assert says in hint and ("whose files were changed" in hint) is (not more)
+        assert "no setting turns the check off" in hint
+
+
+async def test_the_longest_call_is_not_to_be_longer(rig):
+    rig.spoil(stop="timeout")
+    for seconds, says in ((0, "raise timeout_s (55 at most)"), (55, "no call can have more")):
+        body = await rig.ok("heap_stat", timeout_s=seconds)
+        assert says in body["warnings"][-1]
+        assert ("more_time" in body["next"]) is (not seconds)
+        assert ("raise timeout_s" in body["warnings"][-1]) is (not seconds)
+
+
+async def test_a_server_that_only_trickles(rig):
+    """It was reached, and no timeout_s would do."""
+    rig.configure(runtimes=[{**CORE, "status": "dac_missing", "reason":
+                             "no mscordaccore.dll from https://a.example: it sends only 3 KB per "
+                             "second, which is too slow for any call"}],
+                  errors={"stack": ["dac_missing", "no debugging DLL", ""]})
+    hint = (await rig.refused("dac_missing", "stack", pid=7))["hint"]
+    assert "too slow" in hint and "can reach it" not in hint and "timeout_s" not in hint
 
 
 @pytest.mark.parametrize("where", ["live", "dump"])
