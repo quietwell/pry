@@ -19,13 +19,13 @@ from clr import _fake_host
 from clr._fake_host import CORE, gone, is_running
 from clr.test_sessions import FRAMEWORK, LOST, Client
 from pry.clr import ClrSession, sessions
-from pry.clr.errors import quoted
+from pry.clr.errors import ClrError, quoted
 from pry.clr.host import CLOSED_HINT, LACKS_HINT
 from pry.config import ClrConfig, load_config
 from pry.mcp._error_class import classify
 from pry.mcp.error_maps import is_known_kind
 from pry.mcp.tools import build_server
-from pry.mcp.tools.clr import CLR_ACTIONS, _common, _pages
+from pry.mcp.tools.clr import CLR_ACTIONS, _common, _pages, _threads
 from pry.mcp.tools.clr._help import CLR_ACTION_HELP
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="the helper runs on Windows only")
@@ -526,6 +526,45 @@ async def test_the_longest_call_is_not_to_be_longer(rig):
         assert says in body["warnings"][-1]
         assert ("more_time" in body["next"]) is (not seconds)
         assert ("raise timeout_s" in body["warnings"][-1]) is (not seconds)
+
+
+async def test_the_highest_limits_are_not_to_be_raised(rig, monkeypatch):
+    """Neither in an answer nor in an error of the bridge, which does not know them."""
+    rig.spoil(stop="read_budget")
+    for most, more in ((512, True), (2048, False)):
+        body = await rig.ok("heap_stat", options={"max_read_mb": most})
+        assert ("raise options=" in body["warnings"][-1]) is more
+        assert ("no call may read more" in body["warnings"][-1]) is not more
+        assert ("more_memory" in body["next"]) is more
+
+    async def late(*_, **__):
+        raise ClrError("deadline_exceeded", "stack: out of time",
+                       "raise timeout_s; calls on one target wait for each other")
+
+    monkeypatch.setattr(ClrSession, "call", late)
+    for seconds in (0, 55):
+        hint = (await rig.refused("deadline_exceeded", "stack", pid=7, timeout_s=seconds))["hint"]
+        assert "wait for each other" in hint
+        assert ("raise timeout_s" in hint) is (not seconds)
+        assert ("no call can have more time" in hint) is bool(seconds)
+
+
+async def test_the_deepest_stacks_are_not_to_be_deeper(rig, monkeypatch):
+    monkeypatch.setattr(_threads, "MAX_FRAMES", 2)
+    text = (await rig.ok("stack", max_frames=2))["warnings"][-1]
+    assert "the most that are shown" in text and "raise" not in text
+    text = (await rig.ok("stack", max_frames=1))["warnings"][-1]
+    assert "raise max_frames (1)" in text
+
+
+async def test_a_dump_is_not_updated(rig):
+    """Its program ran on another PC, and what is there now changes nothing in the file."""
+    rig.configure(runtimes=[{**FRAMEWORK, "status": "dac_untrusted", "reason": ""}],
+                  errors={"stack": ["dac_untrusted", "refused", ""]})
+    rig.dump()
+    assert "take another one" in (await rig.refused("dac_untrusted", "stack",
+                                                    path="app.dmp"))["hint"]
+    assert "on the target" in (await rig.refused("dac_untrusted", "stack", pid=7))["hint"]
 
 
 async def test_a_server_that_only_trickles(rig):

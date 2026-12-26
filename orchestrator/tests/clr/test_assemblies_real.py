@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import random
 import re
 import struct
@@ -462,6 +463,48 @@ async def test_a_long_text_is_whole_in_the_artifact(
             body = await tool.call(**body["next"]["whole_line"]["args"])
             assert body["ok"] and body["coverage"]["status"] == "complete", body
             assert artifact(body) == f'\t\treturn "{literal}";\n'
+
+
+async def test_the_parts_of_a_text_are_all_of_it(store, tmp_path):  # noqa: F811
+    """Texts that take more bytes in the answer than they have characters."""
+    texts = {"ascii": "x", "chinese": "\u4e2d", "emoji": "\U0001f600", "quotes": '\\"',
+             "mix": 'ab\\"\\\\\u4e2d\U0001f600\\u0001\u00e9'}
+    (tmp_path / "Wide.cs").write_text("public static class Wide { " + "\n".join(
+        f'public static string {name}{size}() {{ return "{one * (size // len(one))}"; }}'
+        for size in (3_000, 100_000) for name, one in texts.items()) + " }", "utf-8-sig")
+    subprocess.run([str(CSC), "-nologo", "-target:library", f"-out:{tmp_path / 'Wide.dll'}",
+                    str(tmp_path / "Wide.cs")], check=True, timeout=60)
+
+    def text_of(body: dict) -> str:
+        assert body["ok"] and body["coverage"]["status"] == "complete", body
+        if "artifact" not in body:
+            return body["data"]["text"]
+        return next((store / "spill").glob(body["artifact"]["sha256"] + "*")).read_bytes().decode()
+
+    async with Program(store, None) as tool:
+        where = {"path": put(store, tmp_path / "Wide.dll"), "type": "Wide"}
+        every = text_of(await tool.verb("decompile", limit=1_000_000, **where))
+        assert "\u4e2d" * 100_000 in every and "x" * 100_000 in every
+        assert "\\ud83d\\ude00" * 100_000 in every        # so the decompiler writes an emoji
+        parts, cut, body = [], 0, await tool.verb("decompile", **where)
+        while True:
+            text = body["data"]["text"]
+            assert isinstance(text, str) and "artifact" not in body
+            assert body["summary"]["size_bytes"] <= 32768
+            steps = body.get("next", {})
+            if "whole_line" in steps:
+                cut += 1
+                assert f"only the first {len(text):,} " in str(body["warnings"])
+                line = text_of(await tool.call(**steps["whole_line"]["args"]))
+                assert line.startswith(text)
+                text = line
+            parts.append(text)
+            if "rest" not in steps:
+                break
+            body = await tool.call(**steps["rest"]["args"])
+        assert "".join(parts) == every
+        long = [line for line in every.split("\n") if len(json.dumps(line)) - 2 > 32768 * 6 // 10]
+        assert cut == len(long) == len(texts) + 1            # the emoji are long in both
 
 
 async def test_a_long_name_is_no_obstacle(store, made_up):  # noqa: F811

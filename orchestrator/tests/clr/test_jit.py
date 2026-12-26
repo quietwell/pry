@@ -872,6 +872,21 @@ async def test_no_time_for_what_lies_around(rig, monkeypatch):
     assert "on 1 page(s)" in body["warnings"][0] and "surely free" in body["warnings"][1]
 
 
+@pytest.mark.parametrize("late", ["code", "around"])
+async def test_the_longest_export_is_not_to_be_longer(rig, monkeypatch, late):
+    """The time is up while the methods are read, or what lies around them."""
+    if late == "code":
+        rig.map, rig.per_read = code_map(method("Run", 0x10000), method("Go", 0x20000)), 0
+    else:
+        monkeypatch.setattr(_jit._Memory, "_goes_on", lambda _: False)
+    for seconds in (0, 55):
+        body = await rig.call("export_symbols", pid=7, timeout_s=seconds)
+        told = str(body.get("warnings") or body["error"])
+        assert "the time was up" in told, body
+        assert ("raise timeout_s" in told) is (not seconds)
+        assert ("no call can have more" in told) is bool(seconds)
+
+
 async def test_images_share_a_page_when_there_is_no_other_way(rig, monkeypatch):
     monkeypatch.setattr(_jit, "_MAX_NAMES", 4)
     rig.map = code_map(*(method(f"M{n}", 0x7100000 + n * 0x40, token=0x06000001 + n)

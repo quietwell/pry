@@ -872,7 +872,9 @@ async def _read_code(look: Look, found: Any, rows: list[dict[str, Any]]
             start = end
         at += len(sizes)
     if at < len(rows) and not look.limits:
-        look.limits["timeout"] = "the time was up: raise timeout_s, or choose with filter="
+        look.limits["timeout"] = "the time was up" + (
+            ": raise timeout_s, or choose with filter=" if look.more_time else
+            ", and no call can have more: choose with filter=")
     return out
 
 
@@ -1079,7 +1081,8 @@ class _Memory:
             await asyncio.to_thread(self._keep, wanted, have, answer.data["packed"])
             left[:0] = [(at, at + _PAGE) for at in wanted[len(have):]]
         if left and not self.look.limits:
-            self.look.limits["timeout"] = "the time was up: raise timeout_s"
+            self.look.limits["timeout"] = "the time was up" + (
+                ": raise timeout_s" if self.look.more_time else ", and no call can have more")
 
     def _keep(self, wanted: list[int], have: str, packed: str) -> None:
         data, at = zlib.decompress(base64.b64decode(packed)), 0
