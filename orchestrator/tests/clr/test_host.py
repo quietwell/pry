@@ -2,11 +2,17 @@
 every way it can fail."""
 from __future__ import annotations
 
+import _winapi
 import asyncio
+import ctypes
+import logging
+import msvcrt
 import os
 import struct
+import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import grpc
 import pytest
@@ -18,6 +24,7 @@ from pry.clr import host as host_module
 from pry.clr.errors import ClrError
 from pry.clr.host import ClrHost
 from pry.clr.memory import MemoryService
+from pry.mitm.proxy import JobObject
 
 PAGE = 0x1000
 
@@ -92,7 +99,7 @@ async def test_what_many_stand_ins_note_at_once_is_all_there(rig):
 async def test_start_and_close(rig):
     host = await rig.start()
     assert host.hello == {"protocol": 1, "version": "0.0.4", "arch": "x64",
-                          "clrmd": "4.2.751201"}
+                          "clrmd": "4.2.751201", "not_in_force": []}
     pid, = rig.pids()
     assert host.alive and is_running(pid)
     began = time.monotonic()
@@ -192,10 +199,155 @@ async def test_small_environment(monkeypatch, rig):
         env = {name.upper(): value for name, value in data["env"].items()}
         assert "PRY_SECRET" not in env
         assert env["HTTPS_PROXY"] == "http://proxy:1"
+        assert not {"PATH", "LOCALAPPDATA", "USERPROFILE"} & set(env)
         assert env["SYSTEMROOT"] == os.environ["SystemRoot"]
         assert env["DOTNET_ENABLEDIAGNOSTICS"] == "0"
         assert int(env["DOTNET_GCHEAPHARDLIMIT"], 16) == limit
         assert Path(data["cwd"]).name == f"win-{arch}"
+
+
+# --------------------------------------- what the helper has to do without ----
+# What it gives up by itself is tested in clrhost/tests/ConfinementTests.cs, and with
+# the real one in test_confinement_real.py.
+
+def _inheritable(path: Path):
+    """An open file that Windows would hand down to a new process. Nobody can delete
+    it as long as one of them has it."""
+    path.write_bytes(b"")
+    file = path.open("rb")
+    os.set_handle_inheritable(msvcrt.get_osfhandle(file.fileno()), True)
+    return file
+
+
+def _is_in_use(path: Path) -> bool:
+    try:
+        path.unlink()
+    except PermissionError:
+        return True
+    return False
+
+
+async def test_only_the_pipes_are_handed_down(rig, tmp_path):
+    with _inheritable(tmp_path / "handle"):
+        host = await rig.start()
+    assert not _is_in_use(tmp_path / "handle")
+    assert host.alive
+
+    with _inheritable(tmp_path / "other"):       # the same without that care
+        child = subprocess.Popen([_fake_host.python(), "-I", "-S", "-c", "input()"],
+                                 stdin=subprocess.PIPE, close_fds=False)
+    try:
+        assert _is_in_use(tmp_path / "other")
+    finally:
+        child.communicate(b"\n")
+
+
+async def test_it_starts_no_program_and_has_no_console(rig):
+    host = await rig.start()
+    assert (await _call(host, "spawn"))["data"]["error"] == 1816       # no quota left
+    assert (await _call(host, "env"))["data"]["console"] == 0
+    assert (await _call(host, "echo"))["data"]["pid"] == rig.pids()[0]
+
+
+def _limits(host: ClrHost) -> tuple[int, int, int]:
+    """Flags and number of processes of its job object, and what it may do on the screen."""
+    query = ctypes.WinDLL("kernel32", use_last_error=True).QueryInformationJobObject
+    query.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+                      ctypes.c_void_p]
+    limits, screen = host._job._api.ExtendedLimit(), ctypes.c_uint32()
+    for kind, found in ((9, limits), (4, screen)):
+        assert query(host._job._handle, kind, ctypes.addressof(found), ctypes.sizeof(found), None)
+    basic = limits.BasicLimitInformation
+    return basic.LimitFlags, basic.ActiveProcessLimit, screen.value
+
+
+async def test_the_limits_of_its_job(rig):
+    host = await rig.start()
+    # a job object that pry itself is in rules out the last one
+    assert _limits(host) == (0x2008, 1, 0 if host._job.lacks else 0xFF)
+    assert host._job.lacks in ([], ["ui_limits"])
+
+
+async def test_the_job_of_others_is_as_it_was():
+    job = JobObject()
+    try:
+        assert _limits(SimpleNamespace(_job=job)) == (0x2000, 0, 0)
+    finally:
+        job.close()
+
+
+@pytest.fixture
+def told(monkeypatch, caplog):
+    """What was logged about rights that the helper still has."""
+    monkeypatch.setattr(host_module, "_told", set())
+    monkeypatch.setattr(host_module._Job, "assign", JobObject.assign)     # no ui_limits then
+    caplog.set_level(logging.INFO, "pry.clr.host")
+    return lambda: [record.getMessage().partition("Not in force: ")[2]
+                    for record in caplog.records if record.name == "pry.clr.host"]
+
+
+async def test_what_is_not_in_force_is_logged_once(rig, told):
+    await rig.start()
+    assert told() == []
+    for _ in range(3):
+        host = await rig.start(not_in_force=["low_integrity", "no_remote_images"])
+        assert (await _call(host, "echo"))["ok"], "it works all the same"
+    assert told() == ["low_integrity, no_remote_images"]
+    await rig.start(not_in_force=["low_integrity"])
+    assert told()[1:] == ["low_integrity"]
+
+
+@pytest.mark.parametrize("said, logged", [
+    (["x" * 10_000] * 100, ", ".join(["x" * 40] * 20)), (["a\nfake: line\x1b[2J"], "a?fake: line?[2J"),
+    ([{"a": 1}, None], "{'a': 1}, None")])
+async def test_what_it_says_of_that_may_be_nonsense(rig, told, said, logged):
+    await rig.start(not_in_force=said)
+    assert told() == [logged]
+
+
+@pytest.mark.parametrize("said", [{"is_old": True}, {"not_in_force": "all"}, {"not_in_force": None}])
+async def test_an_old_helper_tells_nothing(rig, told, said):
+    host = await rig.start(**said)
+    assert "scripts/build_clrhost.ps1" in told()[0] and len(told()) == 1
+    assert (await _call(host, "echo"))["ok"]
+
+
+@pytest.mark.parametrize("refused, lacks, limits", [
+    ("screen", ["ui_limits"], (0x2008, 1, 0)), ("job", ["ui_limits", "job_object"], None)])
+async def test_a_job_that_windows_refuses(rig, monkeypatch, refused, lacks, limits):
+    """Like in a pry that is in a job object itself."""
+    monkeypatch.setattr(host_module, "_told", set())
+    assign = JobObject.assign
+
+    def picky(job, pid):
+        return refused != "job" and _limits(SimpleNamespace(_job=job))[2] == 0 and assign(job, pid)
+
+    monkeypatch.setattr(JobObject, "assign", picky)
+    host = await rig.start()
+    assert host._job.lacks == lacks and host_module._told == {", ".join(lacks)}
+    assert limits is None or _limits(host) == limits
+    assert (await _call(host, "echo"))["ok"]
+    await host.close()
+    assert not is_running(rig.pids()[0])
+
+
+def test_cleaning_up_after_it_follows_no_link(tmp_path, monkeypatch):
+    """It can put one into its folder. What it leads to is not its own."""
+    monkeypatch.setenv("TEMP", str(tmp_path))
+    monkeypatch.setenv("TMP", str(tmp_path))
+    precious, folder = tmp_path / "precious", tmp_path / "pry-clrhost-4242-x"
+    (precious / "below").mkdir(parents=True)
+    (precious / "file").write_bytes(b"")
+    (folder / "sub").mkdir(parents=True)
+    for link in (folder / "link", folder / "sub" / "link"):
+        try:
+            _winapi.CreateJunction(str(precious), str(link))
+        except OSError as exc:
+            pytest.skip(f"no links on this drive: {exc}")
+    assert (folder / "link" / "file").is_file()
+    host_module._remove_folder(4242)
+    assert not folder.exists()
+    assert (precious / "file").is_file() and (precious / "below").is_dir()
 
 
 # --------------------------------------------------------------------- calls ----

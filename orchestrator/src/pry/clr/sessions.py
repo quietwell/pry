@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import logging
 import os
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -14,7 +15,7 @@ from typing import Any, NamedTuple
 from ..config import PryConfig, _project_root
 from ..agent_client._errors import AgentRpcError, is_unimplemented
 from ..heap.reader import MAX_BYTES
-from . import dac, hidden
+from . import dac, files, hidden
 from .dumpfile import NO_MODULES, DumpMemory, doubt_about, look_into, unopenable
 from .errors import ClrError, quoted
 from .host import (CLOSED_HINT, KERNEL_HINT, LACKS_HINT, REFUSED, REPORT_HINT, ClrHost, cut_short,
@@ -42,6 +43,8 @@ _SMALL_HINT = ("a program can change its module list, and this dump does not hol
                "its memory; a full one does")
 _BY_HAND_HINT = ("a program can load its runtime by hand, which leaves no trace in Windows: "
                  "memory_manage(action='regions') shows large private memory with code in it")
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -143,7 +146,8 @@ class ClrSession:
         self._refused: dict[tuple[Any, Any], tuple[str, str]] = {}
 
     async def call(self, op: str, args: dict[str, Any], *, timeout_s: float,
-                   threads: bool = False, max_bytes: int = MAX_BYTES) -> dict[str, Any]:
+                   threads: bool = False, max_bytes: int = MAX_BYTES,
+                   save_to: Path | None = None) -> dict[str, Any]:
         """The RESULT of ``op`` on the target as it is now; ClrError when refused.
         Its ``gaps`` count what is missing by reason, and ``holes`` is their sum;
         ``lost`` tells whether the same metadata is missing as in another one.
@@ -154,7 +158,8 @@ class ClrSession:
 
         With ``threads`` the helper gets every thread's registers, and each row
         that has a ``tid`` says in ``stable`` whether that thread stood still
-        meanwhile. ``max_bytes`` bounds what is read from a process."""
+        meanwhile. ``max_bytes`` bounds what is read from a process. The file that
+        comes with the answer goes into the folder ``save_to``."""
         end = time.monotonic() + timeout_s
         meant = self.runtimes
         with self.in_use():
@@ -163,7 +168,7 @@ class ClrSession:
                 assert self._host is not None
                 args = self._renumbered(args, meant)
                 if self.path is not None:
-                    result = await self._ask(op, args, None, end)
+                    result = await self._ask(op, args, None, end, save_to)
                     if threads:
                         _mark_stable(result, None, {})
                     return result
@@ -174,7 +179,7 @@ class ClrSession:
                     memory=memory, timeout_s=_left(end, _WORKING))
                 if fresh["stop"]:
                     raise cut_short(fresh["stop"], op, memory.error)
-                result = await self._ask(op, args, memory, end)
+                result = await self._ask(op, args, memory, end, save_to)
                 if threads:
                     _mark_stable(result, before, await self._threads_again(end))
                 result["lost"] = lost_in(fresh, result)
@@ -187,10 +192,14 @@ class ClrSession:
                 return result
 
     async def _ask(self, op: str, args: dict[str, Any], memory: MemoryService | None,
-                   end: float) -> dict[str, Any]:
+                   end: float, save_to: Path | None) -> dict[str, Any]:
         assert self._host is not None
         try:
-            return await self._host.call(op, args, memory=memory, timeout_s=_left(end, _WORKING))
+            result = await self._host.call(op, args, memory=memory,
+                                           timeout_s=_left(end, _WORKING))
+            if save_to is not None and isinstance(made := result["data"].get("row"), dict):
+                await _save(self._host, made, result["data"].pop("bytes", None), save_to, end)
+            return result
         except ClrError as exc:
             row = next((row for row in self.runtimes if row.get("index") == args.get("runtime")),
                        None)
@@ -536,11 +545,14 @@ class ClrSession:
         if self._host is not None:
             await self._host.close()
         cfg = self._settings
-        host = self._host = await ClrHost.start(cfg.helper_dir / f"win-{arch}" / "pry-clrhost.exe")
+        dac_path = str(copy.path) if copy is not None else cfg.dac_path
+        host = self._host = await ClrHost.start(
+            cfg.helper_dir / f"win-{arch}" / "pry-clrhost.exe",
+            [path for path in (cfg.dac_cache, dac_path, self.path) if path])
         args: dict[str, Any] = {
             "source": "live", "pid": self.pid, "arch": arch, "modules": _for_helper(modules),
             "threads": []} if self.path is None else {"source": "dump", "path": str(self.path)}
-        args["dac"] = {"path": str(copy.path) if copy is not None else cfg.dac_path,
+        args["dac"] = {"path": dac_path,
                        "allow_download": cfg.allow_download, "servers": cfg.servers,
                        "cache_dir": str(cfg.dac_cache)}
         memory = self._memory(bounds.end, bounds.max_bytes) if self.path is None else None
@@ -551,6 +563,7 @@ class ClrSession:
             raise ClrError("clr_helper_failed", "the .NET helper opened the target "
                            "without a list of runtimes", REPORT_HINT)
         for row in rows:
+            await self._keep_dac(host, row, bounds.end)
             if row.get("reason"):
                 # it does not know that there is a longest call; the tool says what helps
                 row["reason"] = str(row["reason"]).replace("; a larger timeout_s helps", "")
@@ -562,6 +575,21 @@ class ClrSession:
                 # nobody was asked for a DLL, because nothing tells which one it is
                 row["status"] = _UNREADABLE
         return result
+
+    async def _keep_dac(self, host: ClrHost, row: dict[str, Any], end: float) -> None:
+        """Put the DLL that the helper has downloaded into the cache. Without that
+        it is downloaded again next time."""
+        found, cache = row.get("dac"), self._settings.dac_cache
+        if not isinstance(found, dict) or found.get("origin") != "symbol_server":
+            return
+        name, sha256 = found.get("name"), found.get("sha256")
+        if not files.is_hash(sha256) or not dac.is_name(name):
+            return
+        try:
+            await files.save(host, sha256, cache / sha256 / name, draft=dac.draft_in(cache),
+                             timeout_s=_left(end, _WORKING))
+        except (ClrError, OSError) as exc:
+            log.info("clr: %s is not kept in the cache: %s", name, exc)
 
     # ----------------------------------------------------- the live process ----
 
@@ -796,6 +824,17 @@ def _is_empty(result: dict[str, Any]) -> bool:
 def _for_helper(modules: list[_Module]) -> list[dict[str, Any]]:
     return [{"base": hex(module.base), "size": module.size, "name": module.name}
             for module in modules]
+
+
+async def _save(host: ClrHost, made: dict[str, Any], first: Any, folder: Path,
+                end: float) -> None:
+    """The assembly that the helper describes in ``made``, into ``folder``."""
+    path = folder / files.name_of(made)
+    try:
+        await files.save(host, made["sha256"], path, draft=files.draft_of(path), first=first,
+                         size=made.get("size", 0), timeout_s=_left(end, _WORKING))
+    except OSError as exc:
+        raise ClrError("write_failed", f"cannot save the assembly: {exc.strerror or exc}") from None
 
 
 def _sha256_of(runtime: dict[str, Any]) -> str:

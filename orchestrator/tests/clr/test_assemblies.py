@@ -3,6 +3,7 @@ helper of ``_fake_host.py``."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import pytest
 from clr import _fake_host
 from clr._fake_host import gone
 from clr.test_clr_tool import Rig, items, rig  # noqa: F401 — pytest finds the fixture by name
+from pry.clr import files
 from pry.clr.errors import ClrError
 from pry.clr.sessions import ClrSession
 from pry.mcp.error_maps import is_known_kind
@@ -25,11 +27,11 @@ from pry.mcp.tools.clr._common import MAX_TIMEOUT_S, TIMEOUT_S
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="the helper runs on Windows only")
 
 VERBS = ("dump_assembly", "decompile")
-FILE = b"MZ this is what the fake helper wrote"
+FILE = b"MZ this is what the fake helper made"
 SHA = hashlib.sha256(FILE).hexdigest()
 SAVED = {"module": "Plugin.dll", "base": "0x20000000", "target_path": None, "assembly": "Plugin",
          "kind": "il", "machine": "x86", "layout": "flat", "size": len(FILE), "sha256": SHA,
-         "file": f"{SHA}.dll", "is_new": True, "is_size_known": True, "unreadable": [],
+         "file": f"{SHA}.dll", "is_size_known": True, "unreadable": [],
          "unreadable_bytes": 0, "not_loaded": [], "not_loaded_bytes": 0, "signature": None,
          "metadata_is_whole": True}
 MADE = {"row": {"module": "app.dll", "base": "0x7ff820000000", "token": "0x02000002",
@@ -44,6 +46,10 @@ MADE = {"row": {"module": "app.dll", "base": "0x7ff820000000", "token": "0x02000
         "member_count": 2}
 
 
+def in_json(piece: bytes) -> str:
+    return base64.b64encode(piece).decode()
+
+
 class Verbs:
     def __init__(self, rig: Rig) -> None:  # noqa: F811
         self.rig = rig
@@ -52,9 +58,10 @@ class Verbs:
         (self.folder / f"{SHA}.dll").write_bytes(FILE)
         self.configure()
 
-    def configure(self, saved: dict | None = None, made: dict | None = None, **options) -> None:
+    def configure(self, saved: dict | None = None, made: dict | None = None,
+                  first: bytes = FILE, **options) -> None:
         self.rig.configure(**{"results": {
-            "dump_assembly": {"row": {**SAVED, **(saved or {})}},
+            "dump_assembly": {"row": {**SAVED, **(saved or {})}, "bytes": in_json(first)},
             "decompile": {**MADE, **(made or {}),
                           "row": {**MADE["row"], **((made or {}).get("row") or {})}}}, **options})
 
@@ -100,7 +107,7 @@ async def test_a_saved_assembly(verbs):
     assert body["provenance"]["untrusted_content"] is True
     assert "warnings" not in body
     assert list(body["next"]) == ["types"], "it is the original already"
-    assert Path(verbs.rig.asked("dump_assembly")["folder"]) == verbs.folder.absolute()
+    assert verbs.rig.asked("dump_assembly") == {"runtime": 0, "module": "app.dll"}
 
 
 async def test_a_saved_assembly_is_in_the_store_at_once(verbs, monkeypatch):
@@ -619,11 +626,12 @@ async def test_files_share_a_few_helpers(verbs, monkeypatch):
     running, most = 0, 0
     start, close = _assemblies.ClrHost.start, _assemblies.ClrHost.close
 
-    async def started(exe):
+    async def started(exe, needed):
         nonlocal running, most
+        assert needed == [verbs.folder.absolute() / f"{SHA}.dll"]
         running += 1
         most = max(most, running)
-        return await start(exe)
+        return await start(exe, needed)
 
     async def closed(host):
         nonlocal running
@@ -678,11 +686,91 @@ async def test_the_process_ends_during_the_call(verbs):
     await verbs.refused("process_gone", "dump_assembly", pid=7, module="app.dll")
 
 
-async def test_a_file_that_is_not_what_the_helper_says(verbs):
-    (verbs.folder / f"{SHA}.dll").write_bytes(b"MZ something else")
-    await verbs.refused("write_failed", "dump_assembly", pid=7, module="app.dll")
-    (verbs.folder / f"{SHA}.dll").unlink()
-    await verbs.refused("write_failed", "dump_assembly", pid=7, module="app.dll")
+# ------------------------------------------ the file: pry writes, not the helper ----
+
+@pytest.mark.parametrize("before", [None, b"MZ something else", b""])
+async def test_the_file_is_what_the_helper_made(verbs, before):
+    """Also when a damaged one is there under this name."""
+    file = verbs.folder / f"{SHA}.dll"
+    file.unlink()
+    if before is not None:
+        file.write_bytes(before)
+    await verbs.ok("dump_assembly")
+    assert file.read_bytes() == FILE
+    assert list(verbs.folder.iterdir()) == [file]
+
+
+async def test_a_file_that_is_there_and_in_use_is_left_alone(verbs):
+    file = verbs.folder / f"{SHA}.dll"
+    before = file.stat().st_mtime_ns
+    with file.open("rb"):                    # nobody can replace it now
+        await verbs.ok("dump_assembly")
+    assert file.stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize("where", ["process", "dump"])
+async def test_a_large_file_comes_in_pieces(verbs, where):
+    text = "MZ" + "".join(map(str, range(100)))
+    sha, whole = hashlib.sha256(text.encode()).hexdigest(), text.encode()
+    verbs.configure({"sha256": sha, "file": f"{sha}.exe", "size": len(whole)}, first=whole[:70],
+                    files={sha: text}, piece=50)
+    target = {"pid": 7} if where == "process" else {"path": "app.dmp", "module": "app.dll"}
+    if where == "dump":
+        verbs.rig.dump()
+    row, = items(await verbs.ok("dump_assembly", **target))
+    assert row["path"] == f"clr/assemblies/{sha}.exe"
+    assert (verbs.folder / f"{sha}.exe").read_bytes() == whole
+    asked = [call["args"] for call in _fake_host.calls(verbs.rig.folder, "file_piece")]
+    assert asked == [{"sha256": sha, "from": at} for at in range(70, len(whole), 50)]
+    ops = [call["op"] for call in _fake_host.calls(verbs.rig.folder)]
+    assert ops[-len(asked) - 1:] == ["dump_assembly"] + ["file_piece"] * len(asked), \
+        "nothing comes in between, so it is the file of this call"
+
+
+@pytest.mark.parametrize("told, first", [
+    ({"sha256": "..\\..\\..\\evil", "file": "..\\..\\..\\evil.dll"}, FILE),
+    ({"sha256": "../evil", "file": "../evil.exe"}, FILE),
+    ({"file": "..\\evil.dll"}, FILE), ({"file": f"{SHA}.lnk"}, FILE),
+    ({"file": f"{SHA}.dll:hidden.dll"}, FILE), ({"file": None}, FILE),
+    ({"sha256": SHA.upper(), "file": f"{SHA.upper()}.dll"}, FILE),
+    ({"sha256": [SHA]}, FILE), ({"sha256": None}, FILE),
+    ({}, FILE[:-1] + b"!"), ({}, FILE + b"!"), ({}, FILE[:-1]), ({}, b""),
+    ({"size": 1 << 40}, FILE), ({"size": "37"}, FILE), ({"size": -1}, FILE)])
+async def test_what_a_helper_in_strange_hands_says_of_its_file(verbs, tmp_path, told, first):
+    """Damaged data can make it say anything: nothing is written then, here or elsewhere."""
+    for file in verbs.folder.iterdir():
+        file.unlink()
+    verbs.configure(told, first=first)
+    temp = tmp_path / "temp"                  # the stand-in has a folder of its own there
+    before = {path for path in tmp_path.rglob("*") if path.is_file()}
+    error = await verbs.refused("clr_helper_failed", "dump_assembly", pid=7, module="app.dll")
+    assert "evil" not in json.dumps(error)
+    new = {path for path in tmp_path.rglob("*")
+           if path.is_file() and temp not in path.parents} - before
+    assert not [path for path in new if path.suffix in (".dll", ".exe", ".tmp", ".lnk")]
+    assert not list(verbs.folder.iterdir())
+
+
+async def test_a_file_that_is_too_large_does_not_fill_the_memory(verbs, monkeypatch):
+    """All pieces are there and right, but nobody waits for the end of them."""
+    monkeypatch.setattr(files, "MAX_BYTES", 100)
+    text = "MZ" + "x" * 99
+    sha = hashlib.sha256(text.encode()).hexdigest()
+    verbs.configure({"sha256": sha, "file": f"{sha}.dll", "size": len(text)},
+                    first=text[:50].encode(), files={sha: text}, piece=50)
+    await verbs.refused("clr_helper_failed", "dump_assembly", pid=7, module="app.dll")
+    assert not _fake_host.calls(verbs.rig.folder, "file_piece")
+    assert not (verbs.folder / f"{sha}.dll").exists()
+
+
+async def test_a_file_that_cannot_be_written(verbs):
+    for file in verbs.folder.iterdir():
+        file.unlink()
+    verbs.folder.rmdir()
+    verbs.folder.write_bytes(b"a file is in the way")
+    error = await verbs.refused("write_failed", "dump_assembly", pid=7, module="app.dll")
+    assert "cannot save the assembly" in error["error"]
+    assert str(verbs.folder) not in json.dumps(error), "it names the user of this PC"
 
 
 async def test_a_helper_that_breaks(verbs):

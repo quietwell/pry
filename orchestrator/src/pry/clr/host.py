@@ -3,17 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import json
 import logging
 import os
 import shutil
 import subprocess
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterable
 from pathlib import Path
 from typing import Any, TypeVar
 
 from ..mitm.proxy import JobObject
-from .errors import ClrError
+from .errors import ClrError, is_control
 from .frames import Frame, FrameError, FrameType, decode_read, encode, encode_data, read_frame
 from .memory import MemoryService
 
@@ -49,10 +50,15 @@ KERNEL_HINT = "a protected process is closed to the user view: use the kernel vi
 
 _STOPS = ("", "read_budget", "timeout", "channel", "cancelled", "helper_memory")
 REFUSED = "refused"       # the gap for memory that the target does not give
-_PASSED_ON = ("SystemRoot", "TEMP", "TMP", "PATH", "LOCALAPPDATA", "HTTPS_PROXY")
+# The last one is for the debugging DLLs, which the helper downloads itself. No PATH: it
+# starts no program, and a DLL that Windows looks for there is one that somebody planted.
+_PASSED_ON = ("SystemRoot", "TEMP", "TMP", "HTTPS_PROXY")
 # .NET reads it as hex, "0x" or not. The 32-bit one ignores it and ends near 1.2 GiB.
 _HEAP_LIMIT = {"x64": 2 << 30, "x86": 1 << 30}
-
+# of job objects
+_KILL_ON_CLOSE, _ACTIVE_PROCESSES = 0x2000, 0x8
+_EXTENDED_LIMITS, _UI_LIMITS = 9, 4
+_ALL_UI_LIMITS = 0xFF     # clipboard, windows of others, desktops, settings, atoms, logging off
 
 T = TypeVar("T")
 _detached: set[asyncio.Task[Any]] = set()      # asyncio itself does not keep its tasks
@@ -78,6 +84,53 @@ async def to_the_end(work: Coroutine[Any, Any, T]) -> T:
     except asyncio.CancelledError:
         await asyncio.wait({task})
         raise
+
+
+class _Job(JobObject):
+    """Ends the helper with pry, whatever happens, like the one it is made from. This
+    one also keeps it to one process and away from the clipboard and the windows of
+    others. ``lacks`` names what of that Windows did not allow."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lacks: list[str] = []
+        if self.available:
+            limits = self._api.ExtendedLimit()
+            limits.BasicLimitInformation.LimitFlags = _KILL_ON_CLOSE | _ACTIVE_PROCESSES
+            limits.BasicLimitInformation.ActiveProcessLimit = 1
+            if not self._set(_EXTENDED_LIMITS, limits):
+                self.lacks.append("one_process")
+
+    def _set(self, kind: int, limits: Any) -> bool:
+        return bool(self._api.kernel32.SetInformationJobObject(
+            self._handle, kind, ctypes.addressof(limits), ctypes.sizeof(limits)))
+
+    def assign(self, pid: int) -> bool:
+        if not self.available:
+            return super().assign(pid)
+        if self._set(_UI_LIMITS, ctypes.c_uint32(_ALL_UI_LIMITS)) and super().assign(pid):
+            return True
+        # Windows refuses these limits when pry is in a job object itself, as the
+        # programs of some terminals and services are. The rest works all the same.
+        self.lacks.append("ui_limits")
+        self._set(_UI_LIMITS, ctypes.c_uint32(0))
+        return super().assign(pid)
+
+
+_told: set[str] = set()
+
+
+def _tell_once(lacks: Any) -> None:
+    """Note what the helper could not give up; docs/CLR.md has what that is about."""
+    if isinstance(lacks, list):
+        text = ", ".join(str(name)[:40] for name in lacks[:20])
+        text = "".join("?" if is_control(char) else char for char in text)
+    else:
+        text = f"anything, because this is an old one: {BUILD_HINT}"
+    if text and text not in _told:
+        _told.add(text)
+        log.warning("clr: a hostile target can do more to the .NET helper than it should. "
+                    "Not in force: %s", text)
 
 
 def _command(exe: Path) -> list[str]:
@@ -114,7 +167,7 @@ def unsure(what: str, refused: int, hint: str) -> ClrError:
 class ClrHost:
     """A running helper. It takes one call at a time; others wait their turn."""
 
-    def __init__(self, proc: asyncio.subprocess.Process, job: JobObject) -> None:
+    def __init__(self, proc: asyncio.subprocess.Process, job: _Job) -> None:
         self.hello: dict[str, Any] = {}
         self._proc = proc
         self._job = job
@@ -131,14 +184,17 @@ class ClrHost:
     # ------------------------------------------------------- start and end ----
 
     @classmethod
-    async def start(cls, exe: Path) -> ClrHost:
+    async def start(cls, exe: Path, needed: Iterable[Path | str] = ()) -> ClrHost:
         """Run the helper and wait for its HELLO. When that fails or is cancelled,
         the helper is gone before this returns; a caller that is cancelled again
-        and again does not have to wait for that, and the helper still goes."""
+        and again does not have to wait for that, and the helper still goes.
+
+        ``needed``: the files and folders that it will be asked to read. If one is
+        on another PC, it has to keep some of its rights to get there."""
         arch = "x86" if exe.parent.name == "win-x86" else "x64"
         if not exe.is_file():
             raise ClrError("clr_helper_missing", f"no {arch} .NET helper at {exe}", BUILD_HINT)
-        running = detached(cls._run(exe, arch))
+        running = detached(cls._run(exe, arch, [str(path) for path in needed]))
         try:
             host = await asyncio.shield(running)
         except OSError as exc:
@@ -170,22 +226,25 @@ class ClrHost:
         return host
 
     @classmethod
-    async def _run(cls, exe: Path, arch: str) -> ClrHost:
+    async def _run(cls, exe: Path, arch: str, needed: list[str]) -> ClrHost:
         """The process, in a job object. Never cancelled: a process whose number
         nobody has learnt yet could not be ended with all that belongs to it."""
-        job = JobObject()
+        job = _Job()
         try:
+            # Only the three pipes are handed down: asyncio closes all else (close_fds).
+            # Without a console there is no conhost.exe either, which would run beside
+            # the helper with all of the user's rights.
             proc = await asyncio.create_subprocess_exec(
-                *_command(exe), env=_environment(arch), cwd=str(exe.parent),
+                *_command(exe), *needed, env=_environment(arch), cwd=str(exe.parent),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, limit=_PIPE_LIMIT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         except BaseException:
             job.close()
             raise
         if not job.assign(proc.pid):          # it still leaves when its stdin closes
-            log.warning("clr: helper %d is in no job object", proc.pid)
+            job.lacks.append("job_object")
         return cls(proc, job)
 
     async def _greet(self, arch: str) -> None:
@@ -198,6 +257,8 @@ class ClrHost:
                 f"speaks protocol {hello.get('protocol')!r} for {hello.get('arch')!r}, "
                 f"wanted {PROTOCOL} for {arch!r}")
         self.hello = hello
+        lacks = hello.get("not_in_force")
+        _tell_once([*lacks, *self._job.lacks] if isinstance(lacks, list) else None)
 
     @property
     def alive(self) -> bool:

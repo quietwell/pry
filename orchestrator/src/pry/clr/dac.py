@@ -50,6 +50,16 @@ _LINK_LOST = (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED)
 _in_use: set[Path] = set()            # folders of the fetches of this process
 
 
+def is_name(name: Any) -> bool:
+    """Whether a DLL of this name may go into the cache."""
+    return isinstance(name, str) and _NAME.fullmatch(name) is not None
+
+
+def draft_in(cache: Path) -> Path:
+    """For a file on its way into the cache; :func:`tidy` knows what is left of one."""
+    return cache / f"{uuid.uuid4().hex}.partial"
+
+
 @dataclass
 class Allowance:
     """How many bytes the target may still send in one open, of use or not."""
@@ -76,7 +86,7 @@ def names(runtime: dict[str, Any]) -> list[str]:
     """What the DLL of this runtime may be called, the likeliest name first."""
     wanted = runtime.get("dac")
     named = str(wanted.get("name") or "") if isinstance(wanted, dict) else ""
-    found = [named] if _NAME.fullmatch(named) else []
+    found = [named] if is_name(named) else []
     usual = _USUAL.get(str(runtime.get("flavor")))
     if usual and usual != named.lower():
         found.append(usual)

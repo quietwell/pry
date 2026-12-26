@@ -10,8 +10,8 @@ using Microsoft.Diagnostics.Runtime;
 namespace Pry.ClrHost.Ops;
 
 /// <summary>
-/// Saves the file of a loaded assembly. It gets its name from its contents, never from the target, and lands in the
-/// folder that pry names, whole or not at all.
+/// The file of a loaded assembly. pry saves it, for this process can write nowhere but in its own folder. It gets its
+/// name from its contents, never from the target.
 /// </summary>
 internal sealed class DumpAssembly : IOp
 {
@@ -22,10 +22,7 @@ internal sealed class DumpAssembly : IOp
 
     public object Run(Session s, JsonElement args)
     {
-        string folder = Args.Text(args, "folder");
-        if (!Path.IsPathFullyQualified(folder))
-            throw new OpException("bad_arg", "'folder' has to be a full path");
-
+        s.Made = null;              // it may be large
         AssemblyImage? image = null;
         var row = new Row();
         s.Attempt(() =>
@@ -40,40 +37,16 @@ internal sealed class DumpAssembly : IOp
 
         string sha256 = Convert.ToHexStringLower(SHA256.HashData(image.Bytes));
         string file = sha256 + (image.IsDll ? ".dll" : ".exe");
-        bool isNew = Save(folder, file, image.Bytes);
         row.Set("assembly", CleanName(image)).Set("kind", image.Kind).Set("machine", image.Machine)
            .Set("layout", image.IsFlat == true ? "flat" : "mapped").Set("size", image.Bytes.Length)
-           .Set("sha256", sha256).Set("file", file).Set("is_new", isNew).Set("is_size_known", image.IsSizeKnown)
+           .Set("sha256", sha256).Set("file", file).Set("is_size_known", image.IsSizeKnown)
            .Set("unreadable", Rows(image.Unreadable)).Set("unreadable_bytes", image.Unreadable.Sum(p => (long)p.Size))
            .Set("not_loaded", Rows(image.NotLoaded)).Set("not_loaded_bytes", image.NotLoaded.Sum(p => (long)p.Size))
            .Set("signature", image.Signature is Piece signature ? Rows([signature])[0] : null)
            .Set("metadata_is_whole", image.Metadata.Size != 0 && !image.Lacks(image.Metadata));
-        return new { row };
-    }
-
-    /// <summary>False when the very same file is there already.</summary>
-    private static bool Save(string folder, string name, byte[] bytes)
-    {
-        string path = Path.Combine(folder, name);
-        string draft = $"{path}.{Environment.ProcessId}.tmp";
-        try
-        {
-            Directory.CreateDirectory(folder);
-            if (File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes))
-                return false;
-            using (var file = new FileStream(draft, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                file.Write(bytes);
-                file.Flush(flushToDisk: true);
-            }
-            File.Move(draft, path, overwrite: true);        // what is there under this name has other contents, so it is damaged
-            return true;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            File.Delete(draft);
-            throw new OpException("write_failed", $"cannot save the assembly: {e.Message}");
-        }
+        if (image.Bytes.Length > FilePiece.MaxLength)
+            s.Made = (sha256, image.Bytes);
+        return new { row, bytes = FilePiece.Of(image.Bytes, 0) };
     }
 
     /// <summary>What the assembly calls itself, without anything that is special in a path, a command or a text.</summary>

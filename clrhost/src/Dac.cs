@@ -62,7 +62,7 @@ internal sealed class DacFile(string path, string name, string origin, string sh
 
     public string Name => name;
 
-    /// <summary>"config", "cache" or "symbol_server".</summary>
+    /// <summary>"config", "cache" or "symbol_server". From the last one pry fetches it for the cache.</summary>
     public string Origin => origin;
 
     public string Sha256 => sha256;
@@ -210,7 +210,6 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
                 continue;                           // it will not answer the next question either
             if (bytes is not null && Check(bytes, done.Key.Name, "symbol_server", wanted) is DacFile file)
             {
-                Keep(bytes, file);
                 return file;
             }
             if (done.MoveNext())
@@ -438,22 +437,6 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
         var version = new Version(found.FileMajorPart, found.FileMinorPart, found.FileBuildPart, found.FilePrivatePart);
         mismatch = $"it has version {version}, not {wanted.Version}";
         return version == wanted.Version;
-    }
-
-    /// <summary>Puts a checked download into the cache.</summary>
-    private void Keep(byte[] bytes, DacFile file)
-    {
-        string part = Path.Combine(sources.CacheFolder, $"{Guid.NewGuid():N}.partial");
-        try
-        {
-            string folder = Directory.CreateDirectory(Path.Combine(sources.CacheFolder, file.Sha256)).FullName;
-            File.WriteAllBytes(part, bytes);
-            File.Move(part, Path.Combine(folder, file.Name), overwrite: true);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            Log.Write($"cannot keep {file.Name} in the cache: {e.Message}");
-        }
     }
 
     private static byte[] ReadFile(string path)

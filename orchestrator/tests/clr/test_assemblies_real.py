@@ -4,6 +4,7 @@ from, byte by byte, and read by other programs than the ones that made it."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from pry.analysis import dotnet, pe
+from pry.clr import ClrError
 
 from ._fake_host import gone
 from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
@@ -648,7 +650,11 @@ async def test_no_file_is_opened_by_a_name_of_the_target(start_target, store):  
                 await asyncio.sleep(0.1)
             text = await tool.text(module=made.manifest["module"], type="Pry.Fixture.Describer")
             assert "BindingFlags." in text                       # so references were looked up
-            await tool.saved(made.manifest["module"])            # shows that opening is seen
+            # The helper opens nothing by itself, so it gets a file: that shows that opening is seen.
+            session, = tool.ctx.clr._sessions.values()
+            with contextlib.suppress(ClrError):
+                await session._host.call("decompile", {"file": str(store / row["path"]), "type": "none"},
+                                         memory=None, timeout_s=50)
         finally:
             await tool.ctx.close_clr()                           # ends the helper, and cdb
             proc.kill()

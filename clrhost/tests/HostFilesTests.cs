@@ -133,6 +133,22 @@ public sealed class HostFilesTests(RunningPrograms programs)
         Assert.True(Directory.Exists(ours.Path));
     }
 
+    /// <summary>Only these are open to other programs of low integrity, so a helper that is above them gets none.</summary>
+    [Fact]
+    public void Only_a_folder_that_is_asked_for_as_low_is_low()
+    {
+        using PrivateFolder low = PrivateFolder.MakeLow()!, usual = new();
+
+        Assert.True(low.IsLow);
+        Assert.False(usual.IsLow);
+        Assert.Contains("(ML;OICI;NW;;;LW)", Attempts.LabelOf(low.Path));
+        Assert.Contains(";NW;;;LW)", Attempts.LabelOf(low.EmptyImage));         // and so has all that is made in it
+        Assert.DoesNotContain("LW)", Attempts.LabelOf(usual.Path));
+        Assert.False(low.IsRemote);
+        // Nothing else about it is special: the user, and whoever may be in the folder above, as in every other one.
+        Assert.Equal(new DirectoryInfo(usual.Path).Parent!.FullName, new DirectoryInfo(low.Path).Parent!.FullName);
+    }
+
     [Theory]
     [InlineData(@"C:\Windows\x\clr.dll", "clr.dll")]
     [InlineData("a/b\\c.exe", "c.exe")]

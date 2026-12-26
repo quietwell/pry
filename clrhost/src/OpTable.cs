@@ -30,8 +30,10 @@ internal sealed class OpTable
 {
     private readonly Dictionary<string, IOp> _ops = new();
 
-    public OpTable()
+    public OpTable(params IOp[] more)
     {
+        foreach (IOp op in more)
+            _ops.Add(op.Name, op);
         foreach (Type type in Assembly.GetExecutingAssembly().GetTypes())
         {
             if (type is { IsClass: true, IsAbstract: false } && type.IsAssignableTo(typeof(IOp)))
