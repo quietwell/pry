@@ -38,14 +38,16 @@ internal sealed class ReadyToRunImage
     private readonly TargetReader _reader;
     private readonly ulong _base;
     private readonly int _entrySize;                // x64: start, end, unwind data; x86: start, unwind data
+    private readonly ulong _table;                  // where the functions are in the target
     private readonly byte[] _functions;
     private readonly int _count;
     private readonly byte[] _coldMap;
     private int[] _firsts = [];                     // the first function of each method, in ascending order
     private (int Row, int Instance)[] _methods = [];
 
-    private ReadyToRunImage(TargetReader reader, ulong image, byte[] functions, byte[] coldMap)
+    private ReadyToRunImage(TargetReader reader, ulong image, ulong table, byte[] functions, byte[] coldMap)
     {
+        _table = table;
         _reader = reader;
         _base = image;
         _entrySize = reader.PointerSize == 8 ? 12 : 8;
@@ -83,7 +85,7 @@ internal sealed class ReadyToRunImage
         }
         if (Table(RuntimeFunctions) is not byte[] functions || Table(HotColdMap) is not byte[] coldMap)
             return null;
-        var made = new ReadyToRunImage(reader, image, functions, coldMap) { IsComposite = isComposite };
+        var made = new ReadyToRunImage(reader, image, image + places.GetValueOrDefault((uint)RuntimeFunctions).Address, functions, coldMap) { IsComposite = isComposite };
         if (isComposite)
             return made;
         if (Table(MethodEntries) is not byte[] methods || Table(InstanceEntries) is not byte[] instances)
@@ -113,6 +115,24 @@ internal sealed class ReadyToRunImage
             byte[] bytes = new byte[section.Size];
             return reader.Read(image + section.Address, bytes) == bytes.Length ? bytes : null;
         }
+    }
+
+    /// <summary>
+    /// Whether a refused read only shows that the debugging DLL found no method in use. It goes back from an address through the
+    /// table of functions, entry by entry, to the nearest one whose method is in use. If there is none, it does not end at the
+    /// start of the table, but where the memory ends: at the first place below the image that is not there.
+    /// </summary>
+    public bool IsEndOfSearch(ulong refused)
+    {
+        const int MaxPages = 1024;
+        if (refused >= _base || (_table - refused) % (uint)_entrySize != 0 || _base - refused > MaxPages * PageCache.PageSize)
+            return false;
+        for (ulong page = PageCache.PageOf(refused) + PageCache.PageSize; page < _base; page += PageCache.PageSize)
+        {
+            if (!_reader.Read(page, out byte _))
+                return false;
+        }
+        return true;
     }
 
     /// <summary>

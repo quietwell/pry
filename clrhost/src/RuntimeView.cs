@@ -19,12 +19,17 @@ namespace Pry.ClrHost;
 internal sealed class RuntimeView(TargetReader reader, ulong runtime, string name) : IDataReader, IThreadReader
 {
     /// <summary>The same runtime, seen so; itself when no other module has its name.</summary>
+    /// <exception cref="InvalidDataException">Reading has ended meanwhile, so it was not found again.</exception>
     public static ClrInfo Of(ClrInfo info, TargetReader reader, DataTargetOptions options)
     {
         var view = new RuntimeView(reader, info.ModuleInfo.ImageBase, info.ModuleInfo.FileName);
         if (!reader.EnumerateModules().Any(view.IsOther))
             return info;
-        return new DataTarget(view, options).ClrVersions.FirstOrDefault(i => i.ModuleInfo.ImageBase == info.ModuleInfo.ImageBase) ?? info;
+        long failures = reader.Failures;
+        if (new DataTarget(view, options).ClrVersions.FirstOrDefault(i => i.ModuleInfo.ImageBase == info.ModuleInfo.ImageBase) is ClrInfo same)
+            return same;
+        reader.MissUnlessExplained(failures);
+        throw new InvalidDataException("the runtime is not where it was a moment before");       // the other one would be taken for it
     }
 
     public IEnumerable<ModuleInfo> EnumerateModules() => reader.EnumerateModules().Where(m => !IsOther(m));

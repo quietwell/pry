@@ -51,7 +51,7 @@ internal sealed class HeapStat : IOp
     {
         Row row = new Row()
             .Text("type", s.NameOf(kind.Type))
-            .Text("module", kind.Type.Module?.Name is string name ? RuntimeNames.Leaf(name) : null)
+            .Text("module", s.NameOf(kind.Type.Module))
             .Address("method_table", kind.Type.MethodTable)
             .Set("count", kind.Count)
             .Set("bytes", kind.Bytes);

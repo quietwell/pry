@@ -108,6 +108,69 @@ public sealed class HostileTests(RunningPrograms programs)
         Assert.NotEqual(0, helper.Call("threads", new { runtime = 1 }).GetProperty("holes").GetInt32());
     }
 
+    /// <summary>
+    /// The order of the runtimes stays as long as the target is open. When a page is refused while it is made, and so none of
+    /// them shows that it runs, that has to be a hole.
+    /// </summary>
+    [Fact]
+    public void When_nothing_tells_the_copy_from_the_runtime_that_runs_there_is_a_hole()
+    {
+        const uint Below = 0x2000_0000;
+        string variant = Programs.X86 ? "net48-x86" : "net48-x64";
+        RunningProgram program = programs[variant];
+        object args = program.LiveArgs(more: [new { name = "clr.dll", @base = Text.Hex(Below) }]);
+        var memory = new ProgramMemory(program);
+        foreach ((ulong page, byte[] bytes) in Map(File.ReadAllBytes(Path.Combine(Path.GetDirectoryName(Programs.Dac(variant))!, "clr.dll")), Below))
+            memory.Changed[page] = bytes;
+        ulong[] pages;
+        using (var whole = new Helper(memory))
+        {
+            whole.Rows("open", args, "runtimes");
+            whole.Call("refresh", args);
+            memory.Restart();
+            Assert.NotEmpty(whole.Session.Runtimes[0].Runtime!.Threads);
+            pages = memory.Served.Where(p => !program.Modules().Any(m => m.Base == p)).ToArray();
+        }
+
+        int wrongOrder = 0;
+        foreach (ulong page in pages)
+        {
+            memory.Refused.Clear();
+            memory.Refused.Add(page);
+            using var helper = new Helper(memory);
+            JsonElement answer = helper.Call("open", args);
+            JsonElement[] runtimes = answer.GetProperty("data").GetProperty("runtimes").EnumerateArray().ToArray();
+            if (runtimes.Length != 2 || runtimes[0].GetProperty("base").GetString() != Text.Hex(Below))
+                continue;
+            wrongOrder++;
+            Assert.True(answer.GetProperty("holes").GetInt32() != 0, $"{page:x}: {answer}");
+        }
+        Assert.True(wrongOrder > 0, $"none of {pages.Length} pages changed the order: this tests nothing");
+    }
+
+    /// <summary>
+    /// The runtime was found, and then the call was ended. To go on without the view that hides the other module would mean to
+    /// read the wrong one for as long as the target is open.
+    /// </summary>
+    [Fact]
+    public void A_runtime_whose_double_could_not_be_hidden_is_not_used()
+    {
+        if (Programs.X86)
+            return;                             // a runtime that has its own file is known by its name, without another read
+        RunningProgram program = programs["net10-x64-single"];
+        var memory = new ProgramMemory(program) { Changed = { [0x2000_0000] = MakeImage(null) } };
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(more: [new { name = "PRY-CLR-FIXTURE.exe", @base = "0x20000000" }]), "runtimes");
+        Microsoft.Diagnostics.Runtime.ClrInfo info = helper.Session.Runtimes.Single(r => r.Base != 0x2000_0000).Info!;
+        TargetReader reader = helper.Session.Reader;
+        var options = new Microsoft.Diagnostics.Runtime.DataTargetOptions { Limits = TargetReader.Limits };
+
+        reader.Begin(default);
+        Assert.NotSame(info, RuntimeView.Of(info, reader, options));
+        reader.Begin(new CancellationToken(canceled: true));
+        Assert.Throws<InvalidDataException>(() => RuntimeView.Of(info, reader, options));
+    }
+
     /// <summary>The pages of a file as Windows maps it, without relocations.</summary>
     private static IEnumerable<(ulong Page, byte[] Bytes)> Map(byte[] file, ulong at)
     {

@@ -37,7 +37,11 @@ internal sealed record CodeOwner(CodeKind Kind)
 
 /// <summary>A method in a ReadyToRun image that the program has not used yet.</summary>
 /// <param name="Names">Null when they could not be read, which is counted.</param>
-internal sealed record ImageOwner(ClrModule Module, int Token, ImageCode Code, ImageMethod? Names);
+internal sealed record ImageOwner(ClrModule Module, int Token, ImageCode Code, ImageMethod? Names)
+{
+    /// <summary>The runtime could not be asked whether it knows the method. If so, it knows more than the image does.</summary>
+    public bool MayBeUsed { get; init; }
+}
 
 /// <summary>
 /// Finds the method whose code is at an address, and names none that is not proven to be it.
@@ -59,7 +63,6 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
 
     private readonly TargetReader _reader = session.Reader;
     private readonly JitDac _dac = new(runtime);
-    private (ulong Start, ulong End, ClrModule Module)[]? _modules;
 
     private bool IsCore => runtime.ClrInfo.Flavor == ClrFlavor.Core;
 
@@ -78,13 +81,27 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
                 found = new CodeOwner(CodeKind.Unknown);
             // The debugging DLL also takes the bytes at the address for pointers and follows them. Where no method can
             // be, that they lead nowhere says nothing.
-            if (found is { Kind: CodeKind.Unknown, Note: null } && !session.IsStopped && session.CannotBeManaged(runtime, address))
+            if (found is { Kind: CodeKind.Unknown, Note: null } && !session.IsStopped && (session.CannotBeManaged(runtime, address) || HasNothingAt(address)))
                 found = new CodeOwner(CodeKind.None);
-            if (found.Kind == CodeKind.Unknown)
-                _reader.MissUnlessExplained(failures);
-            return found is { Kind: CodeKind.Unknown } or { Image.Names: null, Method: null, Kind: CodeKind.Method };
+            // Only what lies in a module that is known, or in none of all of them, is certainly no method.
+            if (found.Kind == CodeKind.None && !session.PlacesOf(runtime).IsWhole && session.PlacesOf(runtime).At(address) is null)
+                found = new CodeOwner(CodeKind.Unknown);
+            if (found.Kind == CodeKind.Unknown && _reader.Failures == failures)
+                _reader.Miss(session.PlacesOf(runtime).IsWhole ? Gap.Inconsistent : Gap.Refused);
+            return found is { Kind: CodeKind.Unknown } or { Image.Names: null, Method: null, Kind: CodeKind.Method } or { Image.MayBeUsed: true };
         });
         return found;
+    }
+
+    /// <summary>
+    /// Whether the address lies in an image, but where that has no memory. The debugging DLL is refused there on every call. That
+    /// alone does not tell it from a page that is refused for another reason, but the headers do.
+    /// </summary>
+    private bool HasNothingAt(ulong address)
+    {
+        ClrModule? module = session.PlacesOf(runtime).At(address);
+        ulong image = module?.ImageBase ?? _reader.PlaceOf(address)?.Base ?? 0;
+        return image != 0 && PortableExecutable.HasNothingAt(_reader, image, module?.MetadataAddress ?? 0, address) && !_reader.Read(address, out byte _);
     }
 
     private CodeOwner Look(ulong address)
@@ -92,12 +109,10 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
         long failures = _reader.Failures;
         bool isNearCode = _dac.TryGetCode(address, out JitCode code);
         if (isNearCode && code.Contains(address))
-        {
-            return runtime.GetMethodByHandle(code.MethodDesc) is ClrMethod owner
-                ? new CodeOwner(CodeKind.Method) { Method = owner, Code = code } : new CodeOwner(CodeKind.Unknown);
-        }
+            return Known(code);
+        bool isAsked = _reader.Failures == failures;
         if (IsCore && InImage(address) is CodeOwner inImage)
-            return inImage;
+            return inImage.Image is null || isAsked ? inImage : AskAgain(inImage, inImage.Image, address);
         if (isNearCode)
         {
             // Behind the end of a method, and before the next one. But a ReadyToRun image has to say so itself.
@@ -117,6 +132,31 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
         return new CodeOwner(_reader.Failures == failures ? CodeKind.None : CodeKind.Unknown);
     }
 
+    private CodeOwner Known(JitCode code) => runtime.GetMethodByHandle(code.MethodDesc) is ClrMethod owner
+        ? new CodeOwner(CodeKind.Method) { Method = owner, Code = code } : new CodeOwner(CodeKind.Unknown);
+
+    /// <summary>
+    /// The image tells the method, but something was refused when the debugging DLL was asked for it. That may be a list of the
+    /// methods in use. Or it is only what the DLL took for a stub, but at an odd address it looks for none; or it has looked
+    /// for a method in use until the memory ended.
+    /// </summary>
+    private CodeOwner AskAgain(CodeOwner found, ImageOwner owner, ulong address)
+    {
+        ulong odd = owner.Code.Start | 1;
+        JitCode code = default;
+        bool isUsed = false, isUnused = false;
+        _reader.Trial(() =>
+        {
+            long failures = _reader.Failures;
+            isUsed = _dac.TryGetCode(odd, out code) && code.Contains(odd);
+            isUnused = !isUsed && (_reader.Failures == failures || session.Images[owner.Module.ImageBase]!.IsEndOfSearch(_reader.LastShort));
+            return false;
+        });
+        if (isUsed && code.Contains(address))
+            return Known(code);
+        return isUnused ? found : found with { Image = owner with { MayBeUsed = true } };
+    }
+
     private CodeOwner Unreadable(string note)
     {
         _reader.Miss(Gap.Unsupported);
@@ -129,10 +169,7 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
     private CodeOwner? InImage(ulong address)
     {
         long failures = _reader.Failures;
-        _modules ??= runtime.EnumerateModules().Where(m => m.ImageBase != 0 && m.Size != 0 && m.Layout != ModuleLayout.Flat)
-            .Select(m => (m.ImageBase, m.ImageBase + m.Size, m)).ToArray();
-        (ulong Start, ulong End, ClrModule Module) place = _modules.FirstOrDefault(m => address >= m.Start && address < m.End);
-        ClrModule? module = place.Module;
+        ClrModule? module = session.PlacesOf(runtime).At(address);
         ulong image = module?.ImageBase ?? _reader.PlaceOf(address)?.Base ?? 0;
         if (image == 0)
             return null;
@@ -189,6 +226,10 @@ internal sealed class CodeFinder(Session session, ClrRuntime runtime) : IDisposa
                 _reader.Miss(Gap.Unsupported);
                 note = NoArguments;
             }
+        }
+        else if (_reader.Failures == failures)
+        {
+            session.MissName();                             // there is code of it, so it has metadata
         }
         if (_reader.Failures != failures)
             names = null;                                   // a part of them may be missing or another one

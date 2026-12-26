@@ -63,7 +63,10 @@ internal sealed class ReadyToRunNames(Session session, ClrRuntime runtime, ClrMo
         {
             string from = assembly;
             ClrModule? there = runtime.EnumerateModules().FirstOrDefault(m => string.Equals(SimpleName(m), from, StringComparison.OrdinalIgnoreCase));
-            if (there is null || ObjectsMetadata.Read(session, there)?.Ask(r => Forward(r, space, name)) is not string to)
+            ObjectsMetadata? theirs = there is null ? null : ObjectsMetadata.Read(session, there);
+            if (theirs is null && !session.PlacesOf(runtime).IsWhole)
+                session.Reader.Miss(Gap.Refused);           // it may be loaded all the same, and lead to another one
+            if (theirs?.Ask(r => Forward(r, space, name)) is not string to)
                 break;
             assembly = to;
         }
@@ -82,7 +85,11 @@ internal sealed class ReadyToRunNames(Session session, ClrRuntime runtime, ClrMo
         return null;
     }
 
-    private static string SimpleName(ClrModule module) => Path.GetFileNameWithoutExtension(RuntimeNames.Leaf(module.Name ?? ""));
+    private static string SimpleName(ClrModule? module) => Path.GetFileNameWithoutExtension(RuntimeNames.Leaf(module?.Name ?? ""));
+
+    /// <summary>The same where it becomes a part of another name.</summary>
+    private static string NeededName(ClrModule? module) =>
+        SimpleName(module) is { Length: > 0 } name ? name : throw new BadImageFormatException("a module whose name could not be read");
 
     /// <summary>The arguments that a signature may refer to by their number.</summary>
     internal sealed record Scope(TypeText[] OfType, TypeText[] OfMethod);
@@ -105,7 +112,7 @@ internal sealed class ReadyToRunNames(Session session, ClrRuntime runtime, ClrMo
         public const int MaxDepth = 64;
         private const int MaxArguments = 64, MaxLength = 4096;
 
-        private readonly string _core = SimpleName(owner.Runtime.BaseClassLibrary);
+        private readonly string _core = NeededName(owner.Runtime.BaseClassLibrary);
 
         /// <summary>A longer text is cut before another one is made of it; the row that it goes to cuts it again, and says so.</summary>
         public static string Short(string text) => text.Length > MaxLength ? text[..MaxLength] : text;
@@ -118,7 +125,7 @@ internal sealed class ReadyToRunNames(Session session, ClrRuntime runtime, ClrMo
 
         public string Text(StringHandle handle) => Text(reader, handle);
 
-        public string OwnAssembly => reader.IsAssembly ? Text(reader.GetAssemblyDefinition().Name) : SimpleName(owner.Module);
+        public string OwnAssembly => reader.IsAssembly ? Text(reader.GetAssemblyDefinition().Name) : NeededName(owner.Module);
 
         public static string InBrackets(IEnumerable<TypeText> arguments)
         {

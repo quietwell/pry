@@ -98,7 +98,7 @@ internal sealed class Stack : IOp
             .Set("frame", index)
             .Set("kind", managed ? "managed" : "runtime")
             .Text("method", managed ? NameOf(s, method) : NameOf(s, frame))
-            .Text("module", method is null ? null : Methods.ModuleOf(method))
+            .Text("module", s.NameOf(method?.Type.Module))
             .Address("ip", frame.InstructionPointer)
             .Address("sp", frame.StackPointer)
             .Set("il_offset", managed && method is not null ? Methods.ILOffset(method, at) : null);

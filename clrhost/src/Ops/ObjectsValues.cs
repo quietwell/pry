@@ -707,7 +707,7 @@ internal sealed class ObjectsValues(ObjectsLook look)
         var row = new Row();
         if (Methods.SignatureOf(look.Session, owner) is string signature)
         {
-            row.Text("method", signature).Text("module", Methods.ModuleOf(owner));
+            row.Text("method", signature).Text("module", Methods.ModuleOf(look.Session, owner));
         }
         else
         {

@@ -116,6 +116,7 @@ public sealed class CodeTests(RunningPrograms programs)
         var memory = new ProgramMemory(program);
         using var helper = new Helper(memory);
         helper.Rows("open", program.LiveArgs(), "runtimes");
+        helper.Call("refresh", program.LiveArgs());         // so that the pages of the list of modules are among them
         memory.Restart();
         JsonElement[] whole = helper.Rows("method_at", new { addresses = asked });
         Assert.Contains(whole, r => r.GetProperty("status").GetString() == "not_managed");
@@ -146,6 +147,242 @@ public sealed class CodeTests(RunningPrograms programs)
             harmed += isWhole ? 0 : 1;
         }
         Assert.True(unknown > 100 && harmed > 10, $"{unknown} unknown, {harmed} harmed: this tests nothing");
+    }
+
+    /// <summary>
+    /// The debugging DLL runs out of an image when it looks for a method in use and there is none, and it takes the bytes at an
+    /// address for a stub. What it is refused there is not missing in the answer.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void Nothing_is_missing_when_nothing_was_refused(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var random = new Random(20261226);
+        using var helper = new Helper(new ProgramMemory(program));
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+        ClrModule[] mapped = ReadModules(helper.Session, program.LiveArgs()).EnumerateModules().Where(m => m.ImageBase != 0 && m.Layout == ModuleLayout.Mapped).ToArray();
+        foreach (ClrModule module in mapped)
+        {
+            IEnumerable<string> asked = Enumerable.Range(0, 700).Select(_ => Text.Hex(module.ImageBase + (ulong)random.NextInt64((long)module.Size)));
+            Assert.All(helper.Rows("method_at", new { addresses = asked }), r => Assert.NotEqual("unknown", r.GetProperty("status").GetString()));
+        }
+        Assert.True(mapped.Length > 5);
+    }
+
+    /// <summary>
+    /// When the runtime cannot be asked, the image still tells whose code it is. But the runtime may know more about a method that
+    /// was used, so an answer without that is not complete.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(CoreVariants))]
+    public void What_the_image_says_about_a_used_method_is_not_all(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+        ClrRuntime runtime = ReadModules(helper.Session, program.LiveArgs());
+        string[] used;
+        using (var dac = new JitDac(runtime))
+            used = new JitWalk(helper.Session, runtime, dac).Precompiled(runtime.BaseClassLibrary, withNgen: false).Where(c => c.Size > 200).Take(30).Select(c => Text.Hex(c.Start + 100)).ToArray();
+        int fromImage = 0;
+        foreach (string address in helper.Rows("method_at", new { addresses = used }).Where(r => r.GetProperty("il_offset").ValueKind == JsonValueKind.Number)
+            .Take(3).Select(r => r.GetProperty("address").GetString()!))
+        {
+            helper.Call("refresh", program.LiveArgs());
+            memory.Restart();
+            string right = helper.Rows("method_at", new { addresses = new[] { address } })[0].GetRawText();
+            foreach (ulong page in memory.Served.ToArray())
+            {
+                memory.Refused.Add(page);
+                helper.Call("refresh", program.LiveArgs());
+                JsonElement answer = helper.Call("method_at", new { addresses = new[] { address } });
+                memory.Refused.Clear();
+                if (!answer.GetProperty("ok").GetBoolean())
+                    continue;
+                JsonElement row = Rows(answer)[0];
+                Assert.True(!Helper.IsComplete(answer) || row.GetRawText() == right, $"{page:x}: {row} instead of {right}");
+                fromImage += row.GetProperty("status").GetString() == "method" && row.GetProperty("il_offset").ValueKind == JsonValueKind.Null ? 1 : 0;
+            }
+        }
+        Assert.True(fromImage > 0, "the runtime could always be asked: this tests nothing");
+    }
+
+    /// <summary>What there is to read about where the modules are.</summary>
+    private static ClrRuntime ReadModules(Session session, object args)
+    {
+        session.Refresh(JsonSerializer.SerializeToElement(args));
+        session.Begin(default);
+        ClrRuntime runtime = session.Runtime(JsonSerializer.SerializeToElement(new { }));
+        foreach (ClrModule module in runtime.EnumerateModules())
+            session.AttemptOne(() => _ = (module.ImageBase, module.Size, module.Layout, module.Name));
+        return runtime;
+    }
+
+    /// <summary>
+    /// ClrMD reads the list of the modules, and the facts about each of them, once in a call, and stays with what it got: who
+    /// asks later sees no refused read, but a list that lacks a module. So each page that is read for the list is refused here,
+    /// one after the other: through the whole call, and only while the list is made.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void While_the_list_of_modules_has_a_hole_no_address_outside_of_the_known_ones_is_not_managed(string variant)
+    {
+        RunningProgram program = programs[variant];
+        object args = program.LiveArgs();
+        var memory = new ProgramMemory(program);
+        using var helper = new Helper(memory);
+        helper.Rows("open", args, "runtimes");
+        memory.Restart();
+        ClrRuntime runtime = ReadModules(helper.Session, args);
+        ulong[] pages = memory.Served.Order().ToArray();
+
+        // code that ran and code that did not, places between functions and outside of all images
+        var random = new Random(20261226);
+        string[] some = runtime.EnumerateModules().Where(m => m.ImageBase != 0).OrderByDescending(m => m.Size).Take(4)
+            .SelectMany(m => Enumerable.Range(0, 30).Select(_ => Text.Hex(m.ImageBase + (ulong)random.NextInt64((long)m.Size)))).ToArray();
+        JsonElement[] found = helper.Rows("method_at", new { addresses = some });
+        string native = Text.Hex(program.Modules().Single(m => m.Name.Equals("ntdll.dll", StringComparison.OrdinalIgnoreCase)).Base + 0x1800);
+        string[] asked = [native, program.Manifest.GetProperty("threads")[0].GetProperty("code_address").GetString()!,
+            .. found.GroupBy(r => (r.GetProperty("status").GetString(), r.GetProperty("module").ToString())).SelectMany(g => g.Take(2)).Take(10)
+                .Select(r => r.GetProperty("address").GetString()!)];
+        JsonElement[] right = helper.Rows("method_at", new { addresses = asked });
+        Assert.Equal("not_managed", right[0].GetProperty("status").GetString());
+        Assert.True(right.Count(r => r.GetProperty("status").GetString() == "method") > 2);
+
+        int needed = 0, named = 0;
+        var wrong = new List<string>();
+        foreach (ulong page in pages)
+        {
+            memory.Refused.Add(page);
+            try
+            {
+                ReadModules(helper.Session, args);
+            }
+            catch (Exception e) when (e is not Xunit.Sdk.XunitException)
+            {
+                // without this page there is no list at all
+            }
+            bool isNeeded = helper.Session.Holes != 0;
+            if (isNeeded)
+            {
+                needed++;
+                helper.Call("refresh", args);
+                Check(helper.Call("method_at", new { addresses = asked }), "refused");
+                Check(helper.Call("method_at", new { addresses = asked }), "refused, second call");
+                for (int i = 1; i < asked.Length; i++)      // after no other one, and after one that has run
+                {
+                    Check(helper.Call("method_at", new { addresses = asked[i..(i + 1)] }), "refused, alone", i);
+                    Check(helper.Call("method_at", new { addresses = new[] { asked[i], asked[0] } }), "refused, before", i, 0);
+                    Check(helper.Call("method_at", new { addresses = new[] { asked[1], asked[i] } }), "refused, after", 1, i);
+                    Check(helper.Call("method_at", new { addresses = new[] { asked[i], asked[1] } }), "refused, first", i, 1);
+                }
+                CheckLater(page);
+            }
+            memory.Refused.Clear();
+            if (!isNeeded)
+                continue;
+            if (needed % 10 == 0)
+            {
+                helper.Call("refresh", args);
+                Assert.Equal(right.Select(r => r.GetRawText()), helper.Rows("method_at", new { addresses = asked }).Select(r => r.GetRawText()));
+            }
+
+            // Everything can be read again when the first address is looked at, but not the list.
+            void CheckLater(ulong page)
+            {
+                ClrRuntime? later = null;
+                helper.Session.Refresh(JsonSerializer.SerializeToElement(args));
+                helper.Session.Begin(default);
+                helper.Session.Attempt(() => later = helper.Session.Runtime(JsonSerializer.SerializeToElement(new { })));
+                memory.Refused.Clear();
+                if (later is null || helper.Session.Holes == 0)
+                    return;
+                for (int round = 0; round < 2; round++)
+                {
+                    using var finder = new CodeFinder(helper.Session, later);
+                    for (int i = 0; i < asked.Length; i++)
+                    {
+                        CodeOwner owner = finder.Find(Convert.ToUInt64(asked[i], 16));
+                        string status = owner.Kind switch { CodeKind.Method => "method", CodeKind.None => "not_managed", _ => "unknown" };
+                        if (status != "unknown" && (i == 0 || status != right[i].GetProperty("status").GetString()))
+                            wrong.Add($"{page:x} later: {owner} instead of {right[i].GetRawText()}");
+                    }
+                }
+            }
+
+            void Check(JsonElement answer, string how, params int[] which)
+            {
+                if (!answer.GetProperty("ok").GetBoolean())
+                    return;
+                foreach ((JsonElement row, int i) in Rows(answer).Select((r, i) => (r, which.Length == 0 ? i : which[i])))
+                {
+                    string status = row.GetProperty("status").GetString()!;
+                    named += status == "method" ? 1 : 0;
+                    if (Helper.IsComplete(answer) ? row.GetRawText() != right[i].GetRawText() : status != "unknown" && (i == 0 || row.EnumerateObject().Any(f =>
+                            f.Value.ValueKind != JsonValueKind.Null && f.Value.GetRawText() != right[i].GetProperty(f.Name).GetRawText())))
+                        wrong.Add($"{page:x} {how}: {row.GetRawText()} instead of {right[i].GetRawText()}");
+                }
+            }
+        }
+        // each page is asked about in more than thirty calls, and most of what is known has to be told
+        Assert.True(needed > 10 && named > needed * 10, $"{needed} pages, {named} methods named: this tests nothing");
+        Assert.True(wrong.Count == 0, $"{wrong.Count}: {string.Join("\n", wrong.Take(5))}");
+    }
+
+    /// <summary>
+    /// Between the sections of an image there is no memory, and nothing will ever be there. The debugging DLL gets no answer for
+    /// such an address, just as for one whose page is only refused: that one may have something.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Between_the_sections_of_an_image_is_nothing_but_a_refused_page_is_not_nothing(string variant)
+    {
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        ulong[] holes;
+        (ulong Start, ulong End)[] onlyIl;
+        using (var open = new Opened(program, memory))
+        {
+            ClrModule[] mapped = open.Runtime.EnumerateModules().Where(m => m.ImageBase != 0 && m.Layout != ModuleLayout.Flat).ToArray();
+            // what Windows gives is the judge here, not the headers
+            holes = mapped.SelectMany(m => Enumerable.Range(0, (int)(m.Size / PageCache.PageSize)).Select(i => m.ImageBase + (ulong)i * PageCache.PageSize)
+                .Where(page => program.Page(page).Length == 0).Take(3)).ToArray();
+            onlyIl = mapped.Where(m => m.Size < 0x20000 && open.TablesOf(m) is null).Select(m => (m.ImageBase, m.ImageBase + m.Size)).ToArray();
+        }
+        Assert.Equal(!variant.EndsWith("-single", StringComparison.Ordinal), holes.Length > 1);     // that one is not mapped by Windows
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+
+        string[] asked = holes.SelectMany(p => new[] { p, p + 0x10, p + 0x13, p + 0xFF8 }).Select(Text.Hex).ToArray();
+        Assert.All(helper.Rows("method_at", new { addresses = asked }), r => Assert.Equal("not_managed", r.GetProperty("status").GetString()));
+
+        int refused = 0;
+        foreach (ulong page in onlyIl.SelectMany(image => Enumerable.Range(1, 0x1F).Select(i => image.Start + (ulong)i * PageCache.PageSize)
+            .Where(page => page < image.End && program.Page(page).Length != 0).Take(2)))
+        {
+            string[] there = [Text.Hex(page + 0x10)];
+            Assert.Equal("not_managed", helper.Rows("method_at", new { addresses = there })[0].GetProperty("status").GetString());
+            memory.Refused.Add(page);
+            helper.Call("refresh", program.LiveArgs());
+            JsonElement answer = helper.Call("method_at", new { addresses = there });
+            memory.Refused.Clear();
+            helper.Call("refresh", program.LiveArgs());
+            Assert.True(Rows(answer)[0].GetProperty("status").GetString() == "unknown" && answer.GetProperty("holes").GetInt32() != 0, $"{page:x}: {answer}");
+            refused++;
+        }
+        Assert.Equal(onlyIl.Length != 0, refused != 0);
+
+        // and without the headers nobody can tell
+        foreach ((ulong start, ulong end) in holes.Length == 0 ? [] : onlyIl)
+        {
+            memory.Refused.Add(start);
+            helper.Call("refresh", program.LiveArgs());
+            JsonElement answer = helper.Call("method_at", new { addresses = holes.Where(h => h > start && h < end).Select(h => Text.Hex(h + 0x10)) });
+            Assert.All(Rows(answer), r => Assert.Equal("unknown", r.GetProperty("status").GetString()));
+            memory.Refused.Clear();
+        }
     }
 
     /// <summary>The tables are data of the program, which can write there what it wants.</summary>

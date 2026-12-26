@@ -10,14 +10,14 @@ internal static class Methods
     {
         if (owner.Method is not ClrMethod method)
         {
-            Describe(row, owner.Image!, address);
+            Describe(s, row, owner.Image!, address);
             return;
         }
         string? signature = SignatureOf(s, method);
         row.Text("method", NameOf(s, method))
            .Text("signature", signature)
            .Text("type", s.NameOf(method.Type))
-           .Text("module", ModuleOf(method))
+           .Text("module", s.NameOf(method.Type.Module))
            .Set("token", (method.MetadataToken & 0xFFFFFF) != 0 ? $"0x{method.MetadataToken:x8}" : null);
 
         if ((method.MetadataToken & 0xFFFFFF) == 0)
@@ -41,11 +41,11 @@ internal static class Methods
     /// A method that the program has not used yet: the runtime knows nothing of it, and so not either which statement belongs
     /// to the address.
     /// </summary>
-    private static void Describe(Row row, ImageOwner method, ulong address) => row
+    private static void Describe(Session s, Row row, ImageOwner method, ulong address) => row
         .Text("method", method.Names?.Name)
         .Text("signature", method.Names?.Signature)
         .Text("type", method.Names?.Type)
-        .Text("module", ModuleOf(method.Module))
+        .Text("module", s.NameOf(method.Module))
         .Set("token", $"0x{method.Token:x8}")
         .Address("native_start", method.Code.Start)
         .Set("native_size", method.Code.Size)
@@ -65,11 +65,8 @@ internal static class Methods
     public static string? NameOf(Session s, ClrMethod method) =>
         s.NameOf(method);
 
-    public static string? ModuleOf(ClrMethod method) => ModuleOf(method.Type.Module);
-
-    public static string? ModuleOf(CodeOwner owner) => owner.Method is ClrMethod method ? ModuleOf(method) : ModuleOf(owner.Image?.Module);
-
-    private static string? ModuleOf(ClrModule? module) => module?.Name is string name ? RuntimeNames.Leaf(name) : null;
+    /// <summary>The file that has the method.</summary>
+    public static string? ModuleOf(Session s, CodeOwner owner) => s.NameOf(owner.Method is ClrMethod method ? method.Type.Module : owner.Image?.Module);
 
     /// <summary>
     /// The IL offset of the statement that the address belongs to. Null when the runtime does not say, as for

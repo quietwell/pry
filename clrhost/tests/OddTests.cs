@@ -17,7 +17,7 @@ namespace Pry.ClrHost.Tests;
 /// <summary>
 /// Windows PowerShell with things in it that the test programs of clrhost/fixture lack: .NET threads that run
 /// native code only, an exception without a text, an array with a lower bound, what is left of an unloaded
-/// AppDomain, a module without types that was made at run time in another one, threads that have been in both of
+/// AppDomain, a module without types that was made at run time in another one, and one with some, threads that have been in both of
 /// them, a thread that Windows has ended without the runtime, and one that was never started, types with very long
 /// names. It has the bitness of this process, and runs on .NET Framework.
 /// </summary>
@@ -44,14 +44,15 @@ public sealed class OddProgram : IDisposable
             public void Emit() {
                 PerThread = 7; PerThreadText = "main in second";
                 kept[0] = AppDomain.CurrentDomain.DefineDynamicAssembly(new AssemblyName("Emitted"), AssemblyBuilderAccess.Run).DefineDynamicModule("Emitted");
+                kept[1] = Nested("There", 2);
             }
             public static void Wait(object text) {
                 PerThread = 5;
                 try { if (text == null) throw new OddError(); throw new OddError((string)text); }
                 catch (Exception) { Thread.Sleep(Timeout.Infinite); }
             }
-            static object Nested(int levels) {
-                TypeBuilder type = AppDomain.CurrentDomain.DefineDynamicAssembly(new AssemblyName("Nested"), AssemblyBuilderAccess.Run).DefineDynamicModule("Nested").DefineType("Made.N0", TypeAttributes.Public);
+            static object Nested(string space, int levels) {
+                TypeBuilder type = AppDomain.CurrentDomain.DefineDynamicAssembly(new AssemblyName("Nested"), AssemblyBuilderAccess.Run).DefineDynamicModule("Nested").DefineType(space + ".N0", TypeAttributes.Public);
                 List<TypeBuilder> all = new List<TypeBuilder>(); all.Add(type);
                 for (int i = 1; i < levels; i++) all.Add(type = type.DefineNestedType("N" + i, TypeAttributes.NestedPublic));
                 Type made = null;
@@ -64,7 +65,7 @@ public sealed class OddProgram : IDisposable
                 return Activator.CreateInstance(type);
             }
             public static void Make(string file) {
-                kept[3] = Nested(30); kept[4] = Pairs(3); kept[5] = Pairs(20);
+                kept[3] = Nested("Made", 30); kept[4] = Pairs(3); kept[5] = Pairs(20);
                 kept[0] = Array.CreateInstance(typeof(short), new int[] { 4 }, new int[] { 5 });
                 kept[1] = Array.CreateInstance(typeof(OddError), new int[] { 1 }, new int[] { 1 });
                 foreach (string text in new string[] { null, "", "a text" }) {
@@ -218,8 +219,8 @@ public sealed class OddTests(OddProgram program) : IClassFixture<OddProgram>, ID
         Assert.True(allocated < 100 << 20, $"it took {allocated >> 20} MB");
         string?[] types = rows.Select(r => r.GetProperty("type").GetString()).ToArray();
 
-        Assert.Contains("Made." + string.Join('+', Enumerable.Range(0, 30).Select(i => $"N{i}")), types);
-        Assert.Single(types, t => t?.Contains("N0+", StringComparison.Ordinal) == true);
+        Assert.Equal(["Made." + string.Join('+', Enumerable.Range(0, 30).Select(i => $"N{i}")), "There.N0+N1"],
+            types.Where(t => t?.Contains("N0+", StringComparison.Ordinal) == true).Order(StringComparer.Ordinal));
         Assert.Contains(NameOf(3), types);
         JsonElement cut = Assert.Single(rows, r => r.TryGetProperty("truncated", out _));
         Assert.Equal(NameOf(20)[..1024], cut.GetProperty("type").GetString());
@@ -258,6 +259,46 @@ public sealed class OddTests(OddProgram program) : IClassFixture<OddProgram>, ID
         Assert.Equal(("unloaded", JsonValueKind.Null), (left.GetProperty("kind").GetString(), left.GetProperty("type").ValueKind));
         Assert.Equal(500 * (Programs.X86 ? 12 : 24), left.GetProperty("bytes").GetInt32());
         Assert.NotNull(left.GetProperty("method_table").GetString());
+    }
+
+    /// <summary>
+    /// ClrMD looks for the metadata of a module once. If a page is refused then, the names of its types are missing, and nothing
+    /// is refused any more when somebody asks for them. That looks like what is left of an unloaded assembly.
+    /// </summary>
+    [Fact]
+    public void A_type_whose_name_is_refused_is_not_called_unloaded()
+    {
+        const string Name = "There.N0+N1";              // in an application domain that is not unloaded
+        JsonElement args = JsonSerializer.SerializeToElement(program.Live.LiveArgs()), none = JsonSerializer.SerializeToElement(new { });
+        var memory = new ProgramMemory(program.Live);
+        using var helper = new Helper(memory);
+        helper.Call("open", args);
+        ulong table = Convert.ToUInt64(helper.Rows("heap_stat").Single(r => r.GetProperty("type").GetString() == Name).GetProperty("method_table").GetString(), 16);
+        ClrType? Fresh()
+        {
+            ClrType? type = null;
+            helper.Session.Refresh(args);
+            helper.Session.Begin(default);
+            helper.Session.Attempt(() => type = helper.Session.Runtime(none).GetTypeByMethodTable(table));
+            return type;
+        }
+        memory.Restart();
+        Assert.Equal(Name, helper.Session.NameOf(Fresh()!));
+
+        int harmed = 0;
+        foreach (ulong page in memory.Served.ToArray())
+        {
+            memory.Refused.Add(page);
+            ClrType? type = Fresh();
+            string? name = type is null ? null : helper.Session.NameOf(type);
+            memory.Refused.Clear();
+            if (type is null)
+                continue;
+            Assert.True(name == Name || (name is null && helper.Session.Holes != 0), $"{page:x}: {name}, {helper.Session.Holes} holes");
+            Assert.Null(helper.Session.WhyNameless(type));
+            harmed += name is null ? 1 : 0;
+        }
+        Assert.True(harmed > 0, "no name was harmed: this tests nothing");
     }
 
     [Fact]
