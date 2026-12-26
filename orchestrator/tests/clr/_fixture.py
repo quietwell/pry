@@ -98,6 +98,18 @@ def is_of(stamp: Path, source: Path) -> bool:
     return bool(built)
 
 
+# for monkeypatch.setenv: then .NET Framework uses no NGEN image, and compiles all code while the
+# program runs
+WITHOUT_NATIVE_IMAGES = ("COMPlus_ZapDisable", "1")
+
+
+async def native_images(made: Target) -> set[str]:
+    """The assemblies of which the program runs the NGEN image, in small letters. Which images
+    there are differs from machine to machine. Windows says it here, and not the helper."""
+    names = [str(row["name"]).lower() for row in await made.client.mem_modules(made.pid)]
+    return {name.removesuffix(".ni.dll") for name in names if name.endswith(".ni.dll")}
+
+
 def in_job(proc: subprocess.Popen) -> None:
     """Windows ends the process when this one goes away, however it goes."""
     global _job
