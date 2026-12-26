@@ -81,7 +81,12 @@ _BIN_ACTION_HELP = {
                             "nativeaot | none, identity, target framework, "
                             "counts), assemblies (itself and its references; "
                             "the bundled files of a single-file app), types, "
-                            "methods (with signatures), pinvoke, resources, "
+                            "methods (with signatures; code= il | pinvoke | "
+                            "native (machine code from C++/CLI at rva, no "
+                            "IL) | marked_native (it says so, but may have "
+                            "IL: see clr_manage(action='decompile')) | "
+                            "runtime | internal_call | none), pinvoke, "
+                            "resources, "
                             "strings (literals in the code). A text filter "
                             "on methods and pinvoke also finds 'Type.Method', "
                             "whole or in part; a constructor is 'Type..ctor'",

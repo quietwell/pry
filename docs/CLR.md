@@ -355,7 +355,8 @@ clr_manage(action='decompile', pid=22988, module='pry-clr-fixture.dll', type='Pr
 - A line that is too long for an answer is cut, as one with a text of a million characters. `warnings` says how much of it you see, and `next.whole_line` gets the whole line, as an artifact when it does not fit into an answer. pry makes 33,554,432 characters of a text at most. A longer one ends there, and the answer says so (`text_cap`).
 - `members` names the methods and fields of a type with their tokens, so that you can take them one by one.
 - Other assemblies are looked up in the same process or dump only, never on this PC or in the network. Those that are not loaded are in `references_missing`. Without them, enum values are numbers and some calls look odd.
-- `problems` lists methods whose code is damaged, or made to break decompilers. Nothing of the program is ever run.
+- `problems` lists methods whose code is damaged, or made to break decompilers, or that are marked as if they had no IL though there may be some. Nothing of the program is ever run.
+- `native` lists methods that a C++ compiler made machine code of (C++/CLI). They have no IL, so the text has only their declaration, and nothing is missing. Look at them with a disassembler: for x86 and x64, `bin_manage(action='disasm_func', func='0x1dc64')` takes the address in `native`. The mark alone does not count, for anybody can set it on a method with IL. pry also looks at what lies there.
 - It takes a .NET file too, without a process: `clr_manage(action='decompile', path='ingested/app.dll', type='App.Main')`. Then all references are missing.
 - A name that is not there leads to similar ones with their tokens. Names may be written `Outer+Inner`, ``List`1`` or `List<T>`.
 
@@ -458,7 +459,8 @@ Three things tell what an answer is worth. Look at them before you conclude anyt
 | `row_cap` | The answer is full, for example with 20,000 types | `next` has a call that gets the rest or leaves out what is less important |
 | `min_count` | `options.min_count` hid types, and `filter` found none among the others | Ask without `min_count` |
 | `runtimes_incomplete` | Not all of the target could be searched for runtimes | Call `runtimes` again |
-| `damaged_code` | `decompile`: some methods are damaged | See `problems`; the others are right |
+| `damaged_code` | `decompile`: some methods are damaged, or hide what they are | See `problems`; the others are right |
+| `native_elsewhere` | `decompile`: methods are marked as machine code of C++, but what was looked at is the native image (NGEN) that .NET Framework made of the assembly, which lacks that code | Decompile the assembly's own file; `dump_assembly` has a call for it in `next.original` |
 | `text_cap`, `text_cut` | `decompile`: the text is longer than any that pry makes, or a part of it did not arrive. The warning says how much is there | `text_cap`: take single members with `token`; for a single method there is no way to the rest. `text_cut`: `next.rest` goes on with the first line that is not whole |
 | `metadata_incomplete` | `dump_assembly`: a part of the metadata is missing in the file | Save it again, or from a dump |
 | `ngen_not_listed`, `composite_not_listed` | `jit_snapshot`: compiled code is there that is not listed | For NGEN images pass `ngen=`, or a `filter` for `module` or `compilation` that leaves them out. Code in a composite image, which several modules share, cannot be listed |

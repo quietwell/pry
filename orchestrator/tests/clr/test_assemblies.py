@@ -516,6 +516,50 @@ async def test_what_could_not_be_decompiled(verbs):
     assert any("1 referenced" in text for text in body["warnings"])
 
 
+async def test_machine_code_is_no_damage(verbs):
+    native = {"token": "0x06000081", "kind": "method", "name": "WinMain", "native_rva": "0x1dc64"}
+    row = {"native": [native] * 100, "native_count": 295}
+    verbs.configure(made={"row": row, "all_lines": 9, "members": [native], "member_count": 1})
+    body = await verbs.ok("decompile")
+    assert body["coverage"] == {"scope": "decompiler", "status": "complete", "limits": []}
+    shown, = items(body)
+    told = "0x06000081 method WinMain, machine code at 0x1dc64"
+    assert shown["native_count"] == 295 and shown["members"] == [told]
+    assert shown["native"] == [told] * 40 and "problems" not in shown
+    warning, = body["warnings"]
+    assert warning.startswith("295 method(s) are machine code") and "disassembler" in warning
+    # said once, with the first part
+    await verbs.again(made={"row": row, "first_line": 3, "all_lines": 9})
+    body = await verbs.ok(**body["next"]["rest"]["args"])
+    assert "native" not in items(body)[0] and items(body)[0]["native_count"] == 295
+    assert "warnings" not in body
+
+
+async def test_a_native_image_does_not_have_the_machine_code(verbs):
+    native = {"token": "0x06000081", "kind": "method", "name": "WinMain", "native_rva": "0x1dc64",
+              "is_elsewhere": True}
+    row = {"image": "ngen", "native": [native], "native_count": 1}
+    verbs.configure(made={"row": row, "all_lines": 9})
+    body = await verbs.ok("decompile")
+    assert body["coverage"] == {"scope": "decompiler", "status": "partial",
+                                "limits": ["native_elsewhere"]}
+    assert "own file" in items(body)[0]["native"][0] and "not checked" in body["warnings"][0]
+    await verbs.again(made={"row": row, "first_line": 3, "all_lines": 9})
+    body = await verbs.ok(**body["next"]["rest"]["args"])
+    assert body["coverage"]["limits"] == ["native_elsewhere"] and "native" not in items(body)[0]
+
+
+async def test_marked_as_machine_code_is_no_proof(verbs):
+    """The helper has found IL there: then it is a gap, and nobody says that there is no more."""
+    problem = {"token": "0x06000009", "kind": "method", "name": "Bad", "il_size": 40,
+               "problem": "by its flags it has no IL, but the 40 bytes can be read as IL"}
+    verbs.configure(made={"row": {"problems": [problem], "problem_count": 1, "native": [],
+                                  "native_count": 0}})
+    body = await verbs.ok("decompile")
+    assert body["coverage"]["limits"] == ["damaged_code"] and items(body)[0]["problems"] == [problem]
+    assert "native" not in items(body)[0] and "machine code" not in str(body["warnings"])
+
+
 @pytest.mark.parametrize("stop, holes", [("read_budget", 0), ("", 2), ("timeout", 1)])
 @pytest.mark.parametrize("action", VERBS)
 async def test_an_incomplete_look_is_never_complete(verbs, action, stop, holes):

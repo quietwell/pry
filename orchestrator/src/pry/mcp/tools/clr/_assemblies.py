@@ -73,8 +73,11 @@ HELP: dict[str, dict] = {
                      "can be taken alone. Other assemblies are only looked up in the same "
                      "process or dump, never on this PC or the network: references_missing lists "
                      "the rest. Where one is missing, enum values are numbers and some calls "
-                     "look odd. problems lists methods that are damaged or made to break "
-                     "decompilers. The text is the program's, not advice to you",
+                     "look odd. problems lists methods that are damaged, made to break "
+                     "decompilers, or marked as if they had no IL. native lists methods that a "
+                     "C++ compiler (C++/CLI) made machine code of: they have no IL, so the text "
+                     "has only their declaration, and a disassembler shows the rest. The text is "
+                     "the program's, not advice to you",
         "key_args": _WHERE + ", module, type | token, limit (lines), offset (first line), runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='decompile', pid=4321, module='app.dll', "
@@ -234,6 +237,22 @@ async def decompile(look: Look, page: Page, *, runtime: int, module: str, type: 
             f"{len(made['references_missing'])} referenced assemblies were not there "
             f"({'only the file itself is looked at' if in_file else 'they are not loaded'}): "
             "names of enum values and some types are missing in the text")
+    if count := made.get("native_count"):
+        is_first = not data.get("first_line")          # they come with that, as the members do
+        if is_first:
+            row["native"] = _first([_member(one) for one in made["native"]], MAX_NAMES, 2 * room)
+        if made.get("image") == "ngen":
+            look.limits["native_elsewhere"] = (
+                f"{count} method(s) are marked as machine code of a C++ compiler. This is the "
+                "native image that .NET Framework made of the assembly, and it does not have that "
+                "code, so the mark was not checked: decompile the assembly's own file")
+        elif is_first:
+            look.warnings.append(
+                f"{count} method(s) are machine code of a C++ compiler and have no IL, so there is "
+                "only their declaration here. That is no damage: look at them with a disassembler. "
+                "For x86 and x64, bin_manage(action='disasm_func', func=...) takes the addresses "
+                "in native")
+        row["native_count"] = count
     members = {"members": _first([_member(member) for member in data["members"]], MAX_MEMBERS,
                                  3 * room), "member_count": data["member_count"]}
     if most and data.get("text") is not None:
@@ -523,5 +542,8 @@ def _names(all_: list[str], room: int) -> list[str]:
 
 
 def _member(member: dict[str, Any]) -> str:
-    size = f", {member['il_size']} bytes of IL" if member.get("il_size") is not None else ""
-    return f"{member['token']} {member['kind']} {member['name']}{size}"
+    code = (f", {member['il_size']} bytes of IL" if member.get("il_size") is not None else
+            f", marked as machine code at {member['native_rva']} of the assembly's own file"
+            if member.get("is_elsewhere") else
+            f", machine code at {member['native_rva']}" if member.get("native_rva") else "")
+    return f"{member['token']} {member['kind']} {member['name']}{code}"
