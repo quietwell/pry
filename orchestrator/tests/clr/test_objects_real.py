@@ -919,6 +919,70 @@ async def test_who_holds_an_object(ask):
         assert body["error"]["kind"] == "invalid_address" and "there is none" in body["error"]["error"], body
 
 
+async def test_who_holds_a_text_or_a_value_in_a_box(ask):
+    """Their values are compared as such, but each is an object of its own, too, and the
+    answers show its address."""
+    for field, holders in (("Text", 8), ("Face", 8), ("Any", 1), ("Flag", 1), ("Small", 1)):
+        [held] = rows_of(await ask("read_path", value=f"{Z}Visit.All[3].{field}"))
+        body = await ask("find_objects", type=Z + "OddFirst", where={field: held["address"]})
+        assert body["summary"]["matches"] == len(rows_of(body)) == holders, (field, body)
+        assert any(held["address"] in text for text in body["warnings"]), body
+        body = await ask("find_objects", type=Z + "OddFirst",
+                         where={"Number": 3, field: held["address"].upper().replace("X", "x")})
+        assert body["summary"]["matches"] == len(rows_of(body)) == 1, (field, body)
+    # a text may look like an address, so that nothing is there is no error, but it is told
+    body = await ask("find_objects", type=Z + "OddFirst", where={"Text": "0x10"})
+    assert rows_of(body) == [] and any("no object is at that address" in w
+                                       for w in body["warnings"]), body
+    body = await ask("find_objects", type=Z + "OddFirst", where={"Small": "0x7"})
+    assert body["summary"]["matches"] == 8
+
+
+async def test_fields_that_hide_each_other_are_all_compared(ask):
+    """Three classes, each with a "Name", and two with a private "secret". One of the
+    objects has the Name 77, all others 3."""
+    everyone = len(rows_of(await ask("find_objects", type=Z + "Child")))
+    assert everyone > 2
+    for where, fits in (
+            ({"secret": 1}, everyone), ({"secret": 2}, everyone), ({"secret": 3}, 0),
+            ({"Name": 3}, everyone - 1), ({"Name": 77}, 1), ({"Name": "parent"}, everyone),
+            ({"Name": "grandparent"}, everyone), ({"Name": "nobody"}, 0), ({"Name": None}, 0),
+            ({"base.base.Name": "parent"}, 0), ({"base.base.secret": 1}, everyone),
+            ({"base.base.secret": 2}, 0), ({"secret": 1, "Name": 77}, 1),
+            ({"Name": "parent", "secret": 3}, 0)):
+        for name, derived in ((Z + "Child", False), (Z + "Grandparent", True)):
+            body = await ask("find_objects", type=name, derived=derived, where=where)
+            assert body["summary"]["matches"] == len(rows_of(body)) == fits, (where, body)
+    body = await ask("find_objects", type=Z + "Child", where={"secret": 1})
+    assert any("base.base.secret" in text and Z + "Parent" in text for text in body["warnings"]), body
+    body = await ask("find_objects", type=Z + "Child", where={"Name": True})
+    assert body["error"]["kind"] == "bad_arg" and "can never be" in body["error"]["error"], body
+
+
+async def test_static_fields_of_a_class_that_only_looks_generic(ask):
+    """The compiler keeps the lambdas of a class in another one, which it calls <>c. The
+    test program has taken the object from there by itself."""
+    [own] = rows_of(await ask("read_path", value=Z + "Lambdas.OfTask"))
+    assert own["type"] == "System.Threading.Tasks.Task+<>c", own
+    first, *others = rows_of(await ask("statics", type=own["type"]))
+    assert (first["name"], first["address"]) == ("<>9", own["address"]), first
+    here = [row for row in others if row.get("app_domain") == first.get("app_domain")]
+    assert here and {row["kind"] for row in here} <= {"delegate", "null"}, others
+    # the second domain of .NET Framework has not used the class
+    assert {row["kind"] for row in others if row not in here} <= {"uninitialized"}, others
+    [row] = rows_of(await ask("read_path", value="System.Threading.Tasks.Task.<>c.<>9"))
+    assert row["address"] == own["address"]
+
+
+async def test_data_in_the_file_is_not_called_constant(ask):
+    """It is constant in C#, but in C++/CLI every global variable is of this kind."""
+    module = ask.target.manifest["module"]
+    body = await ask("statics", type=f"{module}!<PrivateImplementationDetails>")
+    notes = {row["note"] for row in body["data"]["items"] if row["kind"] == "unreadable"}
+    assert any("not read here" in note and "can have changed it" in note for note in notes), body
+    assert body["coverage"]["limits"] == ["not_supported"]
+
+
 async def test_a_text_among_other_keys(ask):
     for path, wanted in (("Mixed['text']", 1), ("Compared['text']", 1)):
         [row] = rows_of(await ask("read_path", value=f"{Z}Maps.{path}"))

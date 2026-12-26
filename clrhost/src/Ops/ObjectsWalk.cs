@@ -33,6 +33,12 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
     /// </summary>
     public bool HasLeft { get; private set; }
 
+    /// <summary>
+    /// When it is quiet: the steps of the last path at which a base class has another field of the same name. With each the
+    /// classes to pass over to get there, the class whose field was taken, and a path that leads to the other one.
+    /// </summary>
+    public List<(int Step, int Classes, ClrType Taken, string Other)> Hidden { get; } = [];
+
     /// <summary>The objects on the way.</summary>
     public List<Row> Way { get; } = [];
 
@@ -68,6 +74,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
     {
         _classes = 0;
         HasLeft = false;
+        Hidden.Clear();
         while (_step < _path.Steps.Count && _path.Steps[_step].Kind != StepKind.All)
         {
             if (IsQuiet && found.Kind == Found.Null)
@@ -351,7 +358,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
             WantLast?.Invoke();
         if (step.Kind == StepKind.Name && step.Name == "base" && !HasField(of, "base"))
             return Up(of);
-        int classes = _classes;
+        int classes = _classes + _path.Passed.GetValueOrDefault(_step);
         _classes = 0;
         return step.Kind switch
         {
@@ -415,13 +422,18 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
             if (named.Length > 1)
                 throw Refuse("bad_arg", $"{named.Length} fields of {Here} are called {Text.Quote(name)}, as no compiler does it", "object shows all of them");
             Note(named[0], isProperty, name);
-            for (int hidden = i + 1; hidden < levels.Count && !IsQuiet; hidden++)
+            for (int hidden = i + 1; hidden < levels.Count; hidden++)
             {
                 if (levels[hidden].Any(f => f.Name == name || ObjectsValues.PropertyOf(f.Name) == name))
                 {
-                    string up = string.Concat(Enumerable.Repeat(".base", classes + hidden));
+                    string way = $"{TrimBase(_path.UpTo(_step))}{string.Concat(Enumerable.Repeat(".base", classes + hidden))}.{name}";
+                    if (IsQuiet)
+                    {
+                        Hidden.Add((_step, _path.Passed.GetValueOrDefault(_step) + hidden, named[0].ContainingType, way.TrimStart('.')));
+                        break;
+                    }
                     Notes.Add($"{Text.Quote(name)} is that of {Text.Quote(look.NameOf(named[0].ContainingType))}; a base class has another one: "
-                        + Text.Quote($"{TrimBase(_path.UpTo(_step))}{up}.{name}"));
+                        + Text.Quote(way));
                     break;
                 }
             }

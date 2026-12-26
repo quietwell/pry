@@ -304,11 +304,13 @@ Write a value as the answers show it, and it fits. What counts is what the value
 | `TimeSpan`, `Guid` | as shown |
 | a text | the whole text, with its case. Half of a character pair is shown as U+FFFD, but does not fit it |
 | anything that can be null | `null` |
-| a reference to an object or an array | the address of that object, as text: `'0x1f2a3b4c5d0'` |
+| a reference to an object, an array or a text, or a value in a box (a number in a field that is declared as `object`) | also the address of that object, as text: `'0x1f2a3b4c5d0'` |
 
 If a field can never hold what you ask for, the answer is the error `bad_arg` and says what it can hold, not "0 matches": a word for a number, 300 for a `byte`, `null` for an `int`. A field that is declared as `object` or as an interface can hold anything, so there it is just no match. Whether a `DateTime` has a zone is in each value: with `Z`, those without one do not match, and if none has one, the error says so.
 
-**Who holds this object?** There is no verb that searches the whole heap for it. But you can ask one type at a time: `find_objects(type='MyApp.Order', where={'_customer': '0x1f2a3b4c5d0'})` lists the orders that refer to this customer. `heap_stat` gives the types that come into question, `object` the names of their fields. An object that is held by an array or a list has the array as its holder: ask for `'_items[0]'`, or list it with `read_path(value='...[*]')`. The address has to be of now, so take it from an answer just before, or do all of it in a dump, where nothing moves. If no object is at the address any more, the error is `invalid_address`, and not "0 matches".
+If a class has a field of the same name as its base class, both are compared, and an object fits if one of them does. A warning says so. `'base.name'` means only that of the base class.
+
+**Who holds this object?** There is no verb that searches the whole heap for it. But you can ask one type at a time: `find_objects(type='MyApp.Order', where={'_customer': '0x1f2a3b4c5d0'})` lists the orders that refer to this customer. `heap_stat` gives the types that come into question, `object` the names of their fields. An object that is held by an array or a list has the array as its holder: ask for `'_items[0]'`, or list it with `read_path(value='...[*]')`. The address has to be of now, so take it from an answer just before, or do all of it in a dump, where nothing moves. If no object is at the address any more, the error is `invalid_address`, and not "0 matches". In a field for texts or numbers, `'0x1f2a3b4c5d0'` can also be meant as one, so there a warning says that there is no object.
 
 ### When there is no value
 
