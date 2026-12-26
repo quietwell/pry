@@ -304,11 +304,13 @@ Write a value as the answers show it, and it fits. What counts is what the value
 | `TimeSpan`, `Guid` | as shown |
 | a text | the whole text, with its case. Half of a character pair is shown as U+FFFD, but does not fit it |
 | anything that can be null | `null` |
-| a reference to an object or an array | the address of that object, as text: `'0x1f2a3b4c5d0'` |
+| a reference to an object, an array or a text, or a value in a box (a number in a field that is declared as `object`) | also the address of that object, as text: `'0x1f2a3b4c5d0'` |
 
 If a field can never hold what you ask for, the answer is the error `bad_arg` and says what it can hold, not "0 matches": a word for a number, 300 for a `byte`, `null` for an `int`. A field that is declared as `object` or as an interface can hold anything, so there it is just no match. Whether a `DateTime` has a zone is in each value: with `Z`, those without one do not match, and if none has one, the error says so.
 
-**Who holds this object?** There is no verb that searches the whole heap for it. But you can ask one type at a time: `find_objects(type='MyApp.Order', where={'_customer': '0x1f2a3b4c5d0'})` lists the orders that refer to this customer. `heap_stat` gives the types that come into question, `object` the names of their fields. An object that is held by an array or a list has the array as its holder: ask for `'_items[0]'`, or list it with `read_path(value='...[*]')`. The address has to be of now, so take it from an answer just before, or do all of it in a dump, where nothing moves. If no object is at the address any more, the error is `invalid_address`, and not "0 matches".
+If a class has a field of the same name as its base class, both are compared, and an object fits if one of them does. A warning says so. `'base.name'` means only that of the base class.
+
+**Who holds this object?** There is no verb that searches the whole heap for it. But you can ask one type at a time: `find_objects(type='MyApp.Order', where={'_customer': '0x1f2a3b4c5d0'})` lists the orders that refer to this customer. `heap_stat` gives the types that come into question, `object` the names of their fields. An object that is held by an array or a list has the array as its holder: ask for `'_items[0]'`, or list it with `read_path(value='...[*]')`. The address has to be of now, so take it from an answer just before, or do all of it in a dump, where nothing moves. If no object is at the address any more, the error is `invalid_address`, and not "0 matches". In a field for texts or numbers, `'0x1f2a3b4c5d0'` can also be meant as one, so there a warning says that there is no object.
 
 ### When there is no value
 
@@ -327,10 +329,10 @@ If a field can never hold what you ask for, the answer is the error `bad_arg` an
 
 - In a program whose garbage collector is very busy, values are often `unstable` or `unreadable`. Suspend it, or take a dump.
 - On .NET Framework, a generic type that exists only in an NGEN image, like `KeyValuePair<String, Int32>` in that of `mscorlib`, is not searched for. Its values are `unreadable` with the limit `not_supported`.
-- Static fields whose data lies in the file of the module are not read. The compiler makes them for the contents of arrays; the arrays themselves are read.
+- Static fields whose data lies in the file of the module are not read; they are `unreadable`, with the limit `not_supported`. The compiler of C# makes them for the contents of arrays, and the arrays themselves are read. In C++/CLI every global variable is such a field, also one that the program changes.
 - On .NET Framework, `[ThreadStatic]` fields that hold plain numbers can be read only if another field of this kind in the same assembly holds an object. Microsoft's debugging DLL does not find them otherwise. They are `unreadable`, with the limit `not_supported`; so are those of generic types.
 - On .NET Framework, a thread has a `[ThreadStatic]` value of its own in each application domain where it has been, and only the one in the domain where the thread is now can be read. For the others, `statics` has one `unreadable` row per domain, with its `app_domain`; `note` says how many threads may have a value there. In a running program, call again when the thread is back in that domain.
-- On .NET 9 and later, the `[ThreadStatic]` fields of an assembly that can be unloaded are `unreadable`: Microsoft's debugging DLL does not tell where they are. So are, before .NET 9, the static fields of types that the program has made at run time (`Reflection.Emit`), and on .NET 5 to 8 those of generic types.
+- The `[ThreadStatic]` fields of an assembly that can be unloaded are `unreadable`. On .NET 10, what Microsoft's debugging DLL says about their place is sometimes wrong, and nothing shows when; nobody has tried other versions, so pry does not ask it there either. Also `unreadable` are, before .NET 9, the static fields of types that the program has made at run time (`Reflection.Emit`), and on .NET 5 to 8 those of generic types.
 - An array of function pointers (`delegate*<...>[]` in C#) is `unreadable`, because its type has no name for that DLL. A single function pointer is shown as an address.
 - The type of a function pointer is shown as `delegate*`, without its parameters.
 - A property whose getter computes something has no value to read. The error says so. A control class of the program can have a property `Text` of its own; `.Text` in a path is what WinForms itself keeps, and a warning says so.

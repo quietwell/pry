@@ -221,7 +221,7 @@ internal sealed class TypeNames : IAbstractTypeHelpers
     /// itself becomes a question mark, so that this never looks like another type. Null when not even the definition has a name, and
     /// when something could not be read.
     /// </summary>
-    private string? NameFromParts(ulong module, ulong methodTable, int token)
+    internal string? NameFromParts(ulong module, ulong methodTable, int token)
     {
         const uint HasComponentSize = 0x80000000, CategoryMask = 0xE0000, Vector = 0xA0000, Array = 0x80000, GenericsMask = 0x30, IsDefinition = 0x30;
         const int MaxDepth = 64;                    // of types in types; what is deeper becomes a question mark
@@ -361,24 +361,37 @@ internal sealed class TypeNames : IAbstractTypeHelpers
                 return isNeeded;
             if ((flags & HasComponentSize) != 0)
             {
-                if ((flags & CategoryMask) == IsArray && _reader.ReadPointer(place, out ulong item) && item != 0)
+                if ((flags & CategoryMask) == IsArray && ReadHandle(place, out ulong item))
                     found = [item];
                 return isNeeded;
             }
             if ((flags & GenericsMask) == 0 || !_reader.ReadPointer(place, out ulong dictionaries)
                 || !_reader.Read(dictionaries - 4, out ushort levels) || !_reader.Read(dictionaries - 2, out ushort count)
-                || levels == 0 || count is 0 or > MaxArguments || !_reader.ReadPointer(dictionaries + (levels - 1u) * pointer, out ulong own))
+                || levels == 0 || count is 0 or > MaxArguments || !ReadHandle(dictionaries + (levels - 1u) * pointer, out ulong own))
                 return isNeeded;
             var arguments = new ulong[count];
             for (uint i = 0; i < count; i++)
             {
-                if (!_reader.ReadPointer(own + i * pointer, out arguments[i]) || arguments[i] == 0)
+                if (!ReadHandle(own + i * pointer, out arguments[i]))
                     return isNeeded;
             }
             found = arguments;
             return isNeeded;
         });
         return found;
+    }
+
+    /// <summary>
+    /// Reads a pointer to what a type is made of. In the native images of .NET Framework it can lie in another place, because it leads
+    /// into another image: the lowest bit says so, and the address without it is that place. If the bit is there again, the
+    /// runtime has not needed the type yet, and what is there is no address. False then, too, but nothing was refused.
+    /// </summary>
+    private bool ReadHandle(ulong place, out ulong handle)
+    {
+        const ulong IsElsewhere = 1;
+        if (!_reader.ReadPointer(place, out handle) || ((handle & IsElsewhere) != 0 && !_reader.ReadPointer(handle - IsElsewhere, out handle)))
+            return false;
+        return handle != 0 && (handle & IsElsewhere) == 0;
     }
 
     /// <summary>.NET Framework describes an array that is an argument in another way, which leads to the type of its items.</summary>

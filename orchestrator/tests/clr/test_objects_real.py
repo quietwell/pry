@@ -6,6 +6,7 @@ value is. ``scripts/build_clrhost.ps1`` and ``scripts/build_clr_fixture.ps1`` bu
 what is needed."""
 from __future__ import annotations
 
+import contextlib
 import random
 import re
 import sys
@@ -427,7 +428,9 @@ async def test_the_same_assembly_three_times(ask):
         body = await ask("statics", type=f"{base}!{plain}")
         rows = {r["name"]: r for r in body["data"]["items"] if r.get("managed_id") in (None, ask.target.manifest["main_thread"])}
         assert rows["Text"]["value"] == text and "static_constructor" not in str(rows)
-        if rows["Mine"]["kind"] == "unreadable":     # an honest gap, and not "nobody has used it"
+        if ask.is_core and text == "plug 2":
+            # An honest gap. The debugging DLL has an answer in some runs, but not always a right one.
+            assert {rows[n]["kind"] for n in ("Mine", "MineText")} == {"unreadable"}, body
             assert body["coverage"]["limits"] == ["not_supported"] and "unloaded" in rows["Mine"]["note"], body
         else:
             assert (rows["Mine"]["value"], rows["MineText"]["value"]) == (number, f"{text} of the thread")
@@ -813,6 +816,49 @@ async def test_a_single_wrong_value_that_ends_the_helper(animals, store, monkeyp
             assert "Microsoft's debugging DLL" in error["hint"], error
 
 
+@pytest.mark.parametrize("animals", [v for v in VARIANTS if "net10" in v], indirect=True)
+@pytest.mark.parametrize("number", [0x7FFFFFFF, 0])
+async def test_an_absurd_number_in_the_target_is_told_as_damage(animals, number, store, monkeypatch):
+    """ClrMD asks the debugging DLL how many generations the heap has, and makes room for
+    them. The number is one of the program's. With billions of them there is no such room,
+    and ClrMD does not expect to find none. The name of an exception would help nobody."""
+    size, read = 8 if "x64" in animals.manifest["arch"] else 4, animals.client.mem_read
+    name = "pry-clr-fixture.exe" if "single" in animals.variant else "coreclr.dll"
+    [module] = [m for m in await animals.client.mem_modules(animals.pid) if m["name"].lower() == name]
+    # The garbage collector notes its version, 2 and something, how large the record of a generation
+    # is, and how many there are: 0, 1, 2, that of the large objects and that of the pinned ones.
+    found = []
+    for at in range(0, module["size"], 0x10000):
+        with contextlib.suppress(Exception):
+            image = await read(animals.pid, module["base"] + at, min(0x10000, module["size"] - at))
+            words = [int.from_bytes(image[i:i + size], "little") for i in range(0, len(image) - size + 1, size)]
+            found += [module["base"] + at + (i + 2) * size for i in range(len(words) - 2)
+                      if words[i] & 0xFF == 2 and words[i] < 0x1000 and 0x40 < words[i + 1] < 0x1000 and words[i + 2] == 5]
+    assert found, "the runtime keeps it elsewhere: this tests nothing"
+
+    async def damaged(pid, address, length, *args, **kwargs):
+        data = bytearray(await read(pid, address, length, *args, **kwargs))
+        for place in found:
+            for i, byte in enumerate(number.to_bytes(4, "little")):
+                if address <= place + i < address + len(data):
+                    data[place + i - address] = byte
+        return bytes(data)
+
+    async with Tool(store, animals.client) as rig:
+        for verb, args in (("find_objects", {"type": Z + "Sample"}), ("heap_stat", {}), ("object", {"address": "0x10000"}),
+                           ("read_path", {"value": Z + "Program.Child.Name"}), ("statics", {"type": Z + "Sample"}),
+                           ("threads", {}), ("stack", {}), ("modules", {})):
+            assert (await rig.call("close", pid=animals.pid))["ok"]
+            monkeypatch.setattr(animals.client, "mem_read", damaged)
+            body = await rig.call(verb, pid=animals.pid, **args)
+            monkeypatch.setattr(animals.client, "mem_read", read)
+            assert body["ok"], body
+            if verb not in ("threads", "stack", "modules"):         # these need no heap
+                assert body["coverage"]["status"] != "complete" and "call again" in str(body["warnings"]), body
+            body = await rig.call("read_path", pid=animals.pid, value=Z + "Program.Child.Name")
+            assert body["ok"] and body["coverage"]["status"] == "complete", body
+
+
 # ------------------------------ objects of one type that differ in kind ----
 
 DAY = "2026-03-04T00:00:00Z"
@@ -871,6 +917,70 @@ async def test_who_holds_an_object(ask):
     for address in (hex(int(held["address"], 16) + 4), "0x10"):
         body = await ask("find_objects", type=Z + "OddLast", where={"Holds": address})
         assert body["error"]["kind"] == "invalid_address" and "there is none" in body["error"]["error"], body
+
+
+async def test_who_holds_a_text_or_a_value_in_a_box(ask):
+    """Their values are compared as such, but each is an object of its own, too, and the
+    answers show its address."""
+    for field, holders in (("Text", 8), ("Face", 8), ("Any", 1), ("Flag", 1), ("Small", 1)):
+        [held] = rows_of(await ask("read_path", value=f"{Z}Visit.All[3].{field}"))
+        body = await ask("find_objects", type=Z + "OddFirst", where={field: held["address"]})
+        assert body["summary"]["matches"] == len(rows_of(body)) == holders, (field, body)
+        assert any(held["address"] in text for text in body["warnings"]), body
+        body = await ask("find_objects", type=Z + "OddFirst",
+                         where={"Number": 3, field: held["address"].upper().replace("X", "x")})
+        assert body["summary"]["matches"] == len(rows_of(body)) == 1, (field, body)
+    # a text may look like an address, so that nothing is there is no error, but it is told
+    body = await ask("find_objects", type=Z + "OddFirst", where={"Text": "0x10"})
+    assert rows_of(body) == [] and any("no object is at that address" in w
+                                       for w in body["warnings"]), body
+    body = await ask("find_objects", type=Z + "OddFirst", where={"Small": "0x7"})
+    assert body["summary"]["matches"] == 8
+
+
+async def test_fields_that_hide_each_other_are_all_compared(ask):
+    """Three classes, each with a "Name", and two with a private "secret". One of the
+    objects has the Name 77, all others 3."""
+    everyone = len(rows_of(await ask("find_objects", type=Z + "Child")))
+    assert everyone > 2
+    for where, fits in (
+            ({"secret": 1}, everyone), ({"secret": 2}, everyone), ({"secret": 3}, 0),
+            ({"Name": 3}, everyone - 1), ({"Name": 77}, 1), ({"Name": "parent"}, everyone),
+            ({"Name": "grandparent"}, everyone), ({"Name": "nobody"}, 0), ({"Name": None}, 0),
+            ({"base.base.Name": "parent"}, 0), ({"base.base.secret": 1}, everyone),
+            ({"base.base.secret": 2}, 0), ({"secret": 1, "Name": 77}, 1),
+            ({"Name": "parent", "secret": 3}, 0)):
+        for name, derived in ((Z + "Child", False), (Z + "Grandparent", True)):
+            body = await ask("find_objects", type=name, derived=derived, where=where)
+            assert body["summary"]["matches"] == len(rows_of(body)) == fits, (where, body)
+    body = await ask("find_objects", type=Z + "Child", where={"secret": 1})
+    assert any("base.base.secret" in text and Z + "Parent" in text for text in body["warnings"]), body
+    body = await ask("find_objects", type=Z + "Child", where={"Name": True})
+    assert body["error"]["kind"] == "bad_arg" and "can never be" in body["error"]["error"], body
+
+
+async def test_static_fields_of_a_class_that_only_looks_generic(ask):
+    """The compiler keeps the lambdas of a class in another one, which it calls <>c. The
+    test program has taken the object from there by itself."""
+    [own] = rows_of(await ask("read_path", value=Z + "Lambdas.OfTask"))
+    assert own["type"] == "System.Threading.Tasks.Task+<>c", own
+    first, *others = rows_of(await ask("statics", type=own["type"]))
+    assert (first["name"], first["address"]) == ("<>9", own["address"]), first
+    here = [row for row in others if row.get("app_domain") == first.get("app_domain")]
+    assert here and {row["kind"] for row in here} <= {"delegate", "null"}, others
+    # the second domain of .NET Framework has not used the class
+    assert {row["kind"] for row in others if row not in here} <= {"uninitialized"}, others
+    [row] = rows_of(await ask("read_path", value="System.Threading.Tasks.Task.<>c.<>9"))
+    assert row["address"] == own["address"]
+
+
+async def test_data_in_the_file_is_not_called_constant(ask):
+    """It is constant in C#, but in C++/CLI every global variable is of this kind."""
+    module = ask.target.manifest["module"]
+    body = await ask("statics", type=f"{module}!<PrivateImplementationDetails>")
+    notes = {row["note"] for row in body["data"]["items"] if row["kind"] == "unreadable"}
+    assert any("not read here" in note and "can have changed it" in note for note in notes), body
+    assert body["coverage"]["limits"] == ["not_supported"]
 
 
 async def test_a_text_among_other_keys(ask):

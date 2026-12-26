@@ -531,6 +531,44 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
     }
 
     /// <summary>
+    /// When the debugging DLL has no name for a type, it is put together from the parts. That has to give the same name, and must
+    /// not read where nothing is. In the native images of .NET Framework some arguments lie in another place.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void A_name_made_of_parts_is_that_of_the_debugging_DLL(string variant)
+    {
+        using Helper helper = Open(programs[variant], new ProgramMemory(programs[variant]));
+        Session session = helper.Session;
+        session.Begin(default);
+        ClrRuntime runtime = session.Runtime(JsonSerializer.SerializeToElement(new { }));
+        ClrType[] types = runtime.Heap.EnumerateObjects().Select(o => o.Type).OfType<ClrType>().DistinctBy(t => t.MethodTable).ToArray();
+        TypeNames names = TypeNames.Install(runtime, session.Reader);
+        int same = 0, elsewhere = 0;
+        foreach (ClrType type in types.Concat(types.Select(t => t.BaseType).OfType<ClrType>()).DistinctBy(t => t.MethodTable))
+        {
+            if (session.NameOf(type) is not string right || TypeNames.IsCut(right) || type.IsFree)
+                continue;
+            session.Begin(default);
+            string? made = names.NameFromParts(type.Module.Address, type.MethodTable, type.MetadataToken);
+            Assert.True(session.Holes == 0, $"{right}: {session.Holes} holes");
+            Assert.True(made == right || (made is null && right.Contains('*')), $"{right} is not {made}");    // what a pointer leads to is not looked up
+            same += made == right ? 1 : 0;
+            elsewhere += !type.IsArray && right.EndsWith('>') && IsElsewhere(type) ? 1 : 0;
+        }
+        Assert.True(same > 300, $"{same} names");
+        Assert.True(elsewhere > 0 || !variant.StartsWith("net48", StringComparison.Ordinal), "none has an argument in another place: this tests nothing");
+
+        bool IsElsewhere(ClrType type)
+        {
+            uint pointer = (uint)session.Reader.PointerSize;
+            return session.Reader.ReadPointer(type.MethodTable + 16 + 4 * pointer, out ulong all) && session.Reader.Read(all - 4, out ushort levels)
+                && session.Reader.Read(all - 2, out ushort count) && session.Reader.ReadPointer(all + (levels - 1u) * pointer, out ulong own)
+                && Enumerable.Range(0, count).Any(i => session.Reader.ReadPointer(own + (uint)i * pointer, out ulong argument) && (argument & 1) != 0);
+        }
+    }
+
+    /// <summary>
     /// After a stop all reads fail, and the debugging DLL can take the room for all metadata for each name that somebody
     /// still asks for. ClrMD asks for names itself, so it is not enough that the ops look.
     /// </summary>
@@ -650,6 +688,48 @@ public sealed class ObjectsTests(RunningObjectPrograms programs)
                 return "unknown";
             JsonElement answer = JsonDocument.Parse(said).RootElement;
             return TextOf(answer, "kind") ?? (answer.TryGetProperty("refusal", out JsonElement refusal) && refusal.ValueKind == JsonValueKind.Object ? TextOf(refusal, "kind")! : "");
+        }
+    }
+
+    /// <summary>
+    /// Three modules have this type. If the metadata of two is refused, the value of the third is right, but it is not that of the
+    /// type, and the answer has to say so.
+    /// </summary>
+    [Variants]
+    [MemberData(nameof(Zoos))]
+    public void One_of_several_values_is_not_shown_as_the_only_one(string variant)
+    {
+        const string Type = "Pry.Zoo.Plug.Plain";
+        RunningProgram program = programs[variant];
+        using Helper whole = Open(program, new ProgramMemory(program));
+        JsonElement refusal = DataOf(whole.Call("read_path", new { value = Type + ".Text" })).GetProperty("refusal");
+        string[] bases = refusal.GetProperty("there").GetProperty("candidates").EnumerateArray().Select(c => c.GetString()!).ToArray();
+        Dictionary<string, (ulong Start, ulong Size)> metadata = whole.Rows("modules").Where(m => bases.Contains(TextOf(m, "base")))
+            .ToDictionary(m => TextOf(m, "base")!, m => (Convert.ToUInt64(TextOf(m, "metadata_va"), 16), m.GetProperty("metadata_size").GetUInt64()));
+        Assert.Equal(3, metadata.Count);
+
+        foreach (string kept in bases)
+        {
+            var memory = new ProgramMemory(program);
+            foreach ((_, (ulong start, ulong size)) in metadata.Where(m => m.Key != kept))
+            {
+                for (ulong page = PageCache.PageOf(start); page < start + size; page += PageCache.PageSize)
+                    memory.Refused.Add(page);
+            }
+            using Helper helper = Open(program, memory);
+            foreach ((string op, object args) in new (string, object)[] { ("read_path", new { value = Type + ".Text" }), ("statics", new { type = Type }) })
+            {
+                JsonElement answer = helper.Call(op, args), data = DataOf(answer);
+                Assert.False(Helper.IsComplete(answer), answer.ToString());
+                JsonElement text = data.GetProperty("rows").EnumerateArray().Single(r => op == "read_path" || TextOf(r, "name") == "Text");
+                Assert.StartsWith("plug ", TextOf(text, "value"), StringComparison.Ordinal);
+                string? note = Assert.Single(data.GetProperty("notes").EnumerateArray()).GetString();
+                Assert.True(note!.Contains("another module", StringComparison.Ordinal) && note.Contains(kept, StringComparison.Ordinal), note);
+            }
+            // who names the module gets the value of that one, and nobody has to be told anything
+            JsonElement named = DataOf(helper.Call("read_path", new { value = $"{kept}!{Type}.Text" }));
+            Assert.Empty(named.GetProperty("notes").EnumerateArray());
+            Assert.StartsWith("plug ", TextOf(named.GetProperty("rows")[0], "value"), StringComparison.Ordinal);
         }
     }
 

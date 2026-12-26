@@ -31,6 +31,7 @@ public sealed class OddProgram : IDisposable
             [DllImport("kernel32")] static extern uint GetCurrentThreadId();
             [DllImport("kernel32")] static extern bool TerminateThread(IntPtr thread, uint code);
             public static uint Ended;
+            public static int Then;                 // how many full garbage collections there were when the first domain was gone
             [ThreadStatic] public static int PerThread;
             [ThreadStatic] public static string PerThreadText;
             static void End(object file) {
@@ -74,7 +75,7 @@ public sealed class OddProgram : IDisposable
                 kept[2] = new Thread(Wait);
                 AppDomain gone = AppDomain.CreateDomain("gone");
                 ((Odd)gone.CreateInstanceFromAndUnwrap(file, "Odd")).Fill();
-                AppDomain.Unload(gone);
+                AppDomain.Unload(gone); Then = GC.CollectionCount(2);
                 Odd there = (Odd)AppDomain.CreateDomain("second").CreateInstanceFromAndUnwrap(file, "Odd");
                 there.Emit();
                 Thread visitor = new Thread(Visit); visitor.IsBackground = true; visitor.Start(there);
@@ -95,47 +96,101 @@ public sealed class OddProgram : IDisposable
 
     private readonly string _folder = Directory.CreateTempSubdirectory("pry-clrhost-tests-").FullName;
 
+    /// <summary>
+    /// Only what was a static field of the unloaded assembly refers to its objects. The next full garbage collection takes all of
+    /// that away and frees the types; a smaller one does not. Now and then there is one at once, and then nothing is left behind.
+    /// </summary>
     public OddProgram()
     {
-        string file = Path.Combine(_folder, "odd.dll");
+        const int MaxStarts = 6;
+        for (int i = 1; ; i++)
+        {
+            Process = Start(Path.Combine(_folder, $"odd{i}.dll"), out uint ended, out int collections);
+            EndedThread = ended;
+            if (collections == 0)
+                break;
+            End(Process);
+            Assert.True(i < MaxStarts, "in each start a full garbage collection came right after the unload");
+        }
+    }
+
+    private static Process Start(string file, out uint endedThread, out int collections)
+    {
         string script = $"""
+            $ErrorActionPreference = 'Stop'
             Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{Convert.ToBase64String(Encoding.UTF8.GetBytes(Source))}'))) -OutputAssembly '{file}'
             Add-Type -Path '{file}'
             [Odd]::Make('{file}')
             Add-Type -TypeDefinition '{NoObjects}'
             [NoObjects]::Use()
-            [Console]::Out.WriteLine([Odd]::Ended)
+            [Console]::Out.WriteLine("" + [Odd]::Ended + " " + ([GC]::CollectionCount(2) - [Odd]::Then))
             [void][Console]::In.ReadLine()
             """;
-        Process = Process.Start(new ProcessStartInfo(Exe, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
+        Process process = Process.Start(new ProcessStartInfo(Exe, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
             Convert.ToBase64String(Encoding.Unicode.GetBytes(script))])
         {
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
+            RedirectStandardError = true,
             CreateNoWindow = true,
         })!;
-        EndedThread = uint.Parse(Process.StandardOutput.ReadLine() ?? "", CultureInfo.InvariantCulture);
+        string line = process.StandardOutput.ReadLine() ?? "";
+        if (line.Length == 0)
+            Assert.Fail($"PowerShell did not get to the end of the script: {process.StandardError.ReadToEnd()}");
+        string[] told = line.Split(' ');
+        uint ended = endedThread = uint.Parse(told[0], CultureInfo.InvariantCulture);
+        collections = int.Parse(told[1], CultureInfo.InvariantCulture);
+        if (collections != 0)
+            return process;
         // The next garbage collection after that thread has ended never comes back, and the program stands still wherever
         // it is. So it ends when all others are where they stay.
         for (int quiet = 0; quiet < 10; Thread.Sleep(100))
         {
-            TimeSpan before = Process.TotalProcessorTime;
-            Process.Refresh();
-            quiet = Process.TotalProcessorTime == before ? quiet + 1 : 0;
+            TimeSpan before = process.TotalProcessorTime;
+            process.Refresh();
+            quiet = process.TotalProcessorTime == before ? quiet + 1 : 0;
         }
         File.WriteAllText(file + ".end", "");
-        while (Process.Threads.Cast<ProcessThread>().Any(t => t.Id == EndedThread))
+        while (process.Threads.Cast<ProcessThread>().Any(t => t.Id == ended))
         {
             Thread.Sleep(20);
-            Process.Refresh();
+            process.Refresh();
         }
+        return process;
+    }
+
+    private static void End(Process process)
+    {
+        process.StandardInput.Close();
+        if (!process.WaitForExit(10_000))
+            process.Kill();
+        process.WaitForExit();
+        process.Dispose();
     }
 
     /// <summary>
     /// The process with a picture of its memory. Unlike the test programs it has a frame in a nested type of the
     /// framework: "System.IO.TextReader+SyncTextReader".
     /// </summary>
-    internal RunningProgram Live => _live ??= new RunningProgram(Programs.X86 ? "net48-x86" : "net48-x64", Process, _ => "{}");
+    internal RunningProgram Live => _live ??= Whole(new RunningProgram(Programs.X86 ? "net48-x86" : "net48-x64", Process, _ => "{}"));
+
+    /// <summary>
+    /// PowerShell now and then makes some objects while nobody asks it for anything. When that happens in the middle of a look, the
+    /// objects do not lead to the end of the heap. The answer then says to call again; that needs a new picture.
+    /// </summary>
+    private static RunningProgram Whole(RunningProgram live)
+    {
+        const int MaxPictures = 10;
+        for (int i = 1; ; i++, live.Forget())
+        {
+            using var helper = new Helper(new ProgramMemory(live));
+            helper.Rows("open", live.LiveArgs(), "runtimes");
+            JsonElement answer = helper.Call("heap_stat");
+            if (Helper.IsComplete(answer))
+                return live;
+            Assert.True(i < MaxPictures, answer.GetProperty("gaps").GetRawText());
+        }
+    }
 
     private RunningProgram? _live;
 
@@ -149,11 +204,7 @@ public sealed class OddProgram : IDisposable
 
     public void Dispose()
     {
-        Process.StandardInput.Close();
-        if (!Process.WaitForExit(10_000))
-            Process.Kill();
-        Process.WaitForExit();
-        Process.Dispose();
+        End(Process);
         Directory.Delete(_folder, recursive: true);
     }
 }

@@ -69,6 +69,21 @@ internal sealed class ObjectsPath
         return path;
     }
 
+    /// <summary>
+    /// For steps that name a field: how many classes, from that of the object up, are passed over, because the field that is
+    /// meant is hidden by another one of the same name.
+    /// </summary>
+    public IReadOnlyDictionary<int, int> Passed { get; private set; } = new Dictionary<int, int>();
+
+    /// <summary>The same path, but at one step it goes to a field of a class further up.</summary>
+    public ObjectsPath Passing(int step, int classes)
+    {
+        var path = new ObjectsPath(_text) { Address = Address, Module = Module, UnknownModule = UnknownModule };
+        path.Steps.AddRange(Steps);
+        path.Passed = new Dictionary<int, int>(Passed) { [step] = classes };
+        return path;
+    }
+
     /// <summary>The path up to a step.</summary>
     public string UpTo(int steps)
     {

@@ -202,7 +202,7 @@ internal sealed class ObjectsStill : IOp
         IReadOnlyCollection<int> changed = [-1], mixed = [];
         ObjectsLook.Attempt(s, () =>
         {
-            ClrHeap heap = s.Runtime(args).Heap;
+            ClrHeap heap = ObjectsLook.HeapOf(s, s.Runtime(args));
             isCalm = heap.CanWalkHeap;          // false while a garbage collection is moving objects
             if (seen is not null && isCalm)
                 changed = seen.Changed(heap, out hasMoved, out mixed);

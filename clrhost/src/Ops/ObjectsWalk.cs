@@ -33,6 +33,12 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
     /// </summary>
     public bool HasLeft { get; private set; }
 
+    /// <summary>
+    /// When it is quiet: the steps of the last path at which a base class has another field of the same name. With each the
+    /// classes to pass over to get there, the class whose field was taken, and a path that leads to the other one.
+    /// </summary>
+    public List<(int Step, int Classes, ClrType Taken, string Other)> Hidden { get; } = [];
+
     /// <summary>The objects on the way.</summary>
     public List<Row> Way { get; } = [];
 
@@ -68,6 +74,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
     {
         _classes = 0;
         HasLeft = false;
+        Hidden.Clear();
         while (_step < _path.Steps.Count && _path.Steps[_step].Kind != StepKind.All)
         {
             if (IsQuiet && found.Kind == Found.Null)
@@ -164,6 +171,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
         if (hits.Count == 0)
             throw Best(misses);
 
+        bool hasSeenAll = look.IsWhole;
         var found = new List<(ClrModule Module, ClrAppDomain Domain, Found Value, int Steps, ClrField Field, bool IsProperty)>();
         foreach (var hit in hits)
         {
@@ -191,12 +199,21 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
                     "put one of data.candidates in front: name!Type.field. An address there is the base of a module, as modules shows it")
                 .With("candidates", PlacesOf(found.Select(f => (f.Module, f.Domain)).ToArray()));
         }
-        (_, _, Found start, int first, ClrField taken, bool auto) = found[0];
+        (ClrModule module, _, Found start, int first, ClrField taken, bool auto) = found[0];
+        if (!hasSeenAll && !_path.Module.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            Notes.Add($"this is the value in {MayBeOthers(module)}");
+        }
         _step = first;
         Note(taken, auto, steps[first].Name);
         _step = first + 1;
         return start;
     }
+
+    /// <summary>Which module it is, when nobody can say that it is the only one.</summary>
+    public string MayBeOthers(ClrModule module) => $"{Text.Quote(look.Session.NameOf(module))} at {ObjectsTypes.BaseOf(module)}. Something could not be read "
+        + "while the type was looked for, so another module or application domain may have a type of this name, too, with other values: call again, "
+        + "or put the name or the address of the module that you mean in front: name!Type";
 
     /// <summary>
     /// What to put before a path so that it leads to one of these. Modules that were loaded from bytes can all have the same
@@ -341,7 +358,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
             WantLast?.Invoke();
         if (step.Kind == StepKind.Name && step.Name == "base" && !HasField(of, "base"))
             return Up(of);
-        int classes = _classes;
+        int classes = _classes + _path.Passed.GetValueOrDefault(_step);
         _classes = 0;
         return step.Kind switch
         {
@@ -405,13 +422,18 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
             if (named.Length > 1)
                 throw Refuse("bad_arg", $"{named.Length} fields of {Here} are called {Text.Quote(name)}, as no compiler does it", "object shows all of them");
             Note(named[0], isProperty, name);
-            for (int hidden = i + 1; hidden < levels.Count && !IsQuiet; hidden++)
+            for (int hidden = i + 1; hidden < levels.Count; hidden++)
             {
                 if (levels[hidden].Any(f => f.Name == name || ObjectsValues.PropertyOf(f.Name) == name))
                 {
-                    string up = string.Concat(Enumerable.Repeat(".base", classes + hidden));
+                    string way = $"{TrimBase(_path.UpTo(_step))}{string.Concat(Enumerable.Repeat(".base", classes + hidden))}.{name}";
+                    if (IsQuiet)
+                    {
+                        Hidden.Add((_step, _path.Passed.GetValueOrDefault(_step) + hidden, named[0].ContainingType, way.TrimStart('.')));
+                        break;
+                    }
                     Notes.Add($"{Text.Quote(name)} is that of {Text.Quote(look.NameOf(named[0].ContainingType))}; a base class has another one: "
-                        + Text.Quote($"{TrimBase(_path.UpTo(_step))}{up}.{name}"));
+                        + Text.Quote(way));
                     break;
                 }
             }

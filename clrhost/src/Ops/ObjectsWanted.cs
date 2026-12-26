@@ -128,7 +128,7 @@ internal sealed partial class ObjectsWanted
             return Fit.Unknown;
         if (found.Kind == Found.Null)
             return IsNull ? Fit.Yes : Fit.Null;
-        Fit fit = IsNull ? (found.Address == 0 && !found.MayBeNull ? Fit.Never : Fit.No) : CompareValue(found, look, out why);
+        Fit fit = IsNull ? (found.Address == 0 && !found.MayBeNull ? Fit.Never : Fit.No) : CompareAddress(found, CompareValue(found, look, out why));
         if (IsNull)
             why = "it is a value that is never null";
         return fit == Fit.Never && CanBeAnything(found, look) ? Fit.No : fit;
@@ -186,6 +186,17 @@ internal sealed partial class ObjectsWanted
                     : "it is an object, so name one of its fields, or compare it with null or with the address of an object, like \"0x1f2a3b4c5d0\"";
                 return Fit.Never;
         }
+    }
+
+    /// <summary>
+    /// Whatever is an object of its own can also be meant by its address: a text, and a number or a struct in a box as well, whose
+    /// values are compared otherwise.
+    /// </summary>
+    private Fit CompareAddress(Found found, Fit byValue)
+    {
+        if (Address == 0 || found.Address == 0)
+            return byValue;
+        return found.Address == Address ? Fit.Yes : byValue is Fit.Never or Fit.Other ? Fit.No : byValue;
     }
 
     private static Fit Is(bool isIt) => isIt ? Fit.Yes : Fit.No;

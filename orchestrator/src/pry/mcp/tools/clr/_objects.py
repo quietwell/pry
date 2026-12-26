@@ -146,7 +146,18 @@ async def _find_objects(look: Look, page: Page, runtime: int, name: str,
                                f"may be missing or counted twice: {HOLD_STILL}")
     if look.is_live and rows:
         look.warnings.append(_AFTER_MOVE)
+    for name_of in data.get("hidden") or ():
+        look.warnings.append(
+            f"{quoted(name_of.get('name'))} is a field of {quoted(name_of.get('type'))}, and a base "
+            "class has another one of that name: an object fits where= if either does. "
+            f"{quoted(name_of.get('other'))} means only that of the base class")
     for there in data.get("named") or ():
+        if not there.get("type"):
+            look.warnings.append(
+                f"where= was compared with {there.get('address')} as a text or a number only: no "
+                "object is at that address" + (" now. If an address is meant, it is out of date, "
+                                               "so find the object again" if look.is_live else ""))
+            continue
         look.warnings.append(
             f"where= was compared with the object at {there.get('address')}, which is a "
             f"{quoted(there.get('type'))}" + (" now. It has to be the one that you mean: the "
@@ -227,6 +238,7 @@ async def statics(look: Look, page: Page, *, runtime: int, type: str,
         if not rows and not look.limits:
             look.warnings.append(f"{quoted(name)} has no static fields. Constants are none: the "
                                  "compiler puts them where they are used")
+        look.warnings += [own_words(note) for note in found.data.get("notes") or ()]
         _tell_held(look, rows)
         return Seen(rows, found.runtime, learned=bool(rows) or not look.limits,
                     lacks=_lacking(look, rows, "fields may be missing or have kind 'unreadable'"))
