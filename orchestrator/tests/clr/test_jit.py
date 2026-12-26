@@ -17,6 +17,7 @@ import struct
 import time
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import _callsites
@@ -24,12 +25,13 @@ import pytest
 
 from clr import _fake_host
 from clr._fake_host import CORE
-from clr._jit_rig import Verbs, changes, items
+from clr._jit_rig import Verbs, changes, items, say
 from clr.test_sessions import FRAMEWORK, Client
 from pry.analysis import pe
 from pry.clr import ClrSession
 from pry.mcp.error_maps import is_known_kind
 from pry.mcp.tools.clr import _jit, _pages
+from pry.mcp.tools.mem.heap_open import Refused
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="the helper runs on Windows only")
 
@@ -74,6 +76,48 @@ def code_map(*methods: dict, modules: tuple = (APP, LIB), complete: bool = True,
             "bodies": len(table["bodies"]), "left_out": left_out, "complete": complete}
 
 
+class Memory:
+    """The memory of a made-up process, and what the helper says about whole pages of it."""
+
+    def __init__(self) -> None:
+        self.pages: dict[int, bytearray] = {}
+        self.torn: set[int] = set()             # pages that are not there to their end
+
+    def put(self, address: int, data: bytes) -> None:
+        for i in range(0, len(data) + address % PAGE, PAGE):
+            page = self.pages.setdefault(address // PAGE * PAGE + i, bytearray(b"\xee" * PAGE))
+            low = max(0, address % PAGE - i)
+            piece = data[i + low - address % PAGE:i + PAGE - address % PAGE]
+            page[low:low + len(piece)] = piece
+
+    def at(self, address: int, size: int) -> bytes | None:
+        """None if a part of it is not there."""
+        pages = [self.pages.get(at) for at in range(address // PAGE * PAGE, address + size, PAGE)]
+        if None in pages:
+            return None
+        return bytes(bytearray().join(pages)[address % PAGE:][:size])      # type: ignore[arg-type]
+
+    def say(self, args: dict, most: int = 1 << 30) -> dict:
+        have, data = "", b""
+        asked = [at for start, end in args.get("pages", ())
+                 for at in range(int(start, 16), int(end, 16), PAGE)]
+        for at in asked[:most]:
+            have += "2" if at in self.torn else "1" if at in self.pages else "0"
+            data += bytes(self.pages[at]) if have[-1] == "1" else b""
+        return {"have": have, "packed": packed(data), "free": self._free(**args) if args.get("free") else None}
+
+    def _free(self, free: list, size: int, step: int, down: bool, **_: Any) -> str | None:
+        for low, high in ([int(at, 16) for at in one] for one in free):
+            places = range(-(-low // step) * step, high - size + 1, step)
+            for at in reversed(places) if down else places:
+                if not any(page in self.pages for page in range(at, at + size, PAGE)):
+                    return hex(at)
+        return None
+
+
+PAGE = 0x1000
+
+
 class Rig(Verbs):
     """``map``, ``stop`` and ``holes`` are what the helper says next. The code of a method is
     its address, over and over."""
@@ -88,15 +132,34 @@ class Rig(Verbs):
         self.gaps: dict[str, int] = {}
         self.asked: list[tuple[str, dict]] = []
         self.per_read = 1 << 30
+        self.more: list[tuple[int, bytes]] = []         # memory that is not of a method
+        self.torn: set[int] = set()
+        self.no_pages = False
         rig = self
 
         async def call(session, op, args, **_kw):
             rig.asked.append((op, args))
-            data = rig.map if op == "jit_map" else rig.read(args["bodies"])
+            data = rig.map if op == "jit_map" else rig.read(args["bodies"]) \
+                if op == "jit_read" else rig.memory().say(args, rig.per_read)
+            if op == "jit_pages" and rig.no_pages:
+                return {"data": {"have": "", "packed": packed(b""), "free": None},
+                        "stop": "timeout", "holes": 0, "gaps": {}}
             gaps = rig.gaps or ({"refused": rig.holes} if rig.holes else {})
             return {"data": data, "stop": rig.stop, "holes": sum(gaps.values()), "gaps": gaps}
 
         monkeypatch.setattr(ClrSession, "call", call)
+
+    def memory(self) -> Memory:
+        memory = Memory()
+        for _, start, size, cold, cold_size, *_ in json.loads(zlib.decompress(
+                base64.b64decode(self.map["packed"])))["bodies"]:
+            memory.put(int(start, 16), content(start, size))
+            if cold:
+                memory.put(int(cold, 16), content(cold, cold_size))
+        for address, data in self.more:
+            memory.put(address, data)
+        memory.torn = self.torn
+        return memory
 
     def read(self, bodies: list[list[str]]) -> dict:
         table = json.loads(zlib.decompress(base64.b64decode(self.map["packed"])))
@@ -119,6 +182,7 @@ class Rig(Verbs):
         body = await self.ok("jit_snapshot", pid=pid)
         self.stop, self.holes = "", 0
         return body["summary"]["snapshot"]
+
 
 
 def content(start: str, size: int) -> bytes:
@@ -423,17 +487,28 @@ async def test_which_one_is_the_later_one(rig):
     """A dump shows the moment when it was written, not when it was looked at."""
     one = await rig.take(method("Run", 0x10000))
     two = await rig.take(method("Run", 0x10000), method("Late", 0x20000, token=0x06000002))
-    file = rig.snapshots / f"{two}.jit"
-    magic, about, table = file.read_bytes().split(b"\n", 2)
-    said = json.loads(about)
-    for moment, seconds in ((said["moment"] + 60, 60.0), (said["moment"] - 60, -60.0), (0, None)):
-        about = json.dumps({**said, "moment": moment}).encode()
-        file.write_bytes(b"\n".join((magic, about, table)))
+    files = [rig.snapshots / f"{name}.jit" for name in (one, two)]
+    for sources, later, order in (
+            (("live", "live"), 60, "right"), (("live", "live"), 0.04, "right"),
+            (("live", "live"), -60, "wrong"), (("live", "live"), -0.04, "wrong"),
+            (("dump", "dump"), 0, "right"), (("dump", "dump"), -1, "wrong"),
+            # a dump has the time of another PC, and no fractions of a second
+            (("live", "dump"), -0.9, "right"), (("dump", "live"), -60, "maybe wrong")):
+        say(files[0], moment=1_700_000_000, source=sources[0])
+        say(files[1], moment=1_700_000_000 + later, source=sources[1])
+        if order == "wrong":
+            body = await rig.call("jit_diff", before=one, after=two)
+            assert body["error"]["kind"] == "bad_arg", (sources, later)
+            assert f"before='{two}', after='{one}'" in body["error"]["hint"]
+            assert changes(await rig.ok("jit_diff", before=two, after=one)) == [("gone", "Late")]
+            continue
         body = await rig.ok("jit_diff", before=one, after=two)
         assert changes(body) == [("new", "Late")]
-        assert body["summary"]["seconds"] == pytest.approx(seconds, abs=5) if seconds else (
-            body["summary"]["seconds"] is None)
-        assert ("swapped" in str(body.get("warnings"))) is (seconds == -60.0)
+        assert body["summary"]["seconds"] == round(later, 1)
+        assert ("swapped" in str(body.get("warnings"))) is (order == "maybe wrong")
+    say(files[1], moment=0)
+    body = await rig.ok("jit_diff", before=one, after=two)
+    assert body["summary"]["seconds"] is None and "warnings" not in body
 
 
 async def test_a_restart_and_a_dead_process_do_not_matter(rig, monkeypatch, tmp_path):
@@ -442,7 +517,6 @@ async def test_a_restart_and_a_dead_process_do_not_matter(rig, monkeypatch, tmp_
     await rig.close()
     later = Verbs(tmp_path / "artifacts")                    # no machine is connected
     assert changes(await later.ok("jit_diff", before=one, after=two)) == [("new", "Late")]
-    assert changes(await later.ok("jit_diff", before=two, after=one)) == [("gone", "Late")]
     assert later.ctx._clr is None
 
 
@@ -460,9 +534,9 @@ async def test_what_is_the_same_method(rig):
         ("gone", "App.Box<1>", "0x11000")]
     # a name that could not be read is no difference, another one at the same place is
     nameless = await rig.take(method(None, 0x10000, desc=0x7000))
-    assert items(await rig.ok("jit_diff", before=await rig.take(generic[0]), after=nameless)) == []
+    assert items(await rig.between(await rig.take(generic[0]), nameless)) == []
     other = await rig.take(method("Else", 0x10000, desc=0x7000))
-    assert changes(await rig.ok("jit_diff", before=await rig.take(generic[0]), after=other)) == [
+    assert changes(await rig.between(await rig.take(generic[0]), other)) == [
         ("new", "Else"), ("gone", "Get")]
 
 
@@ -491,7 +565,7 @@ async def test_what_could_not_be_read_is_no_difference(rig):
     known = await rig.take(*seen(True), modules=modules)
     vague = await rig.take(*seen(False), modules=modules, complete=False, holes=3)
     for before, after in ((known, vague), (vague, known)):
-        body = await rig.ok("jit_diff", before=before, after=after)
+        body = await rig.between(before, after)
         assert items(body) == [] and body["summary"]["same"] == 3
 
 
@@ -505,10 +579,10 @@ async def test_modules_that_come_and_go(rig):
     body = await rig.ok("jit_diff", before=with_lib, after=without)
     assert [(row["change"], row.get("reason"), row["module"]) for row in items(body)] == [
         ("gone", "module_unloaded", "lib.dll"), ("module_unloaded", None, "lib.dll")]
-    body = await rig.ok("jit_diff", before=without, after=with_lib)
+    body = await rig.between(without, with_lib)
     assert [(row["change"], row.get("reason")) for row in items(body)] == [
         ("new", "module_loaded"), ("module_loaded", None)]
-    body = await rig.ok("jit_diff", before=with_lib, after=replaced)
+    body = await rig.between(with_lib, replaced)
     assert [(row["change"], row.get("reason")) for row in items(body)] == [
         ("new", "module_loaded"), ("gone", "module_unloaded"), ("module_loaded", None),
         ("module_unloaded", None)]
@@ -529,7 +603,7 @@ async def test_an_incomplete_snapshot_proves_nothing(rig):
         (part_a, part_b): ({"maybe_new", "maybe_gone"},
                            ["before_incomplete", "after_incomplete"])}
     for (before, after), (expected, limits) in cases.items():
-        body = await rig.ok("jit_diff", before=before, after=after)
+        body = await rig.between(before, after)
         assert {row["change"] for row in items(body)} <= expected
         assert {"maybe_new", "maybe_gone"} & expected <= {row["change"] for row in items(body)}
         assert all(row["reason"] is None for row in items(body)
@@ -614,11 +688,14 @@ HOSTILE = [
     ("=cmd|'/C calc'!A0", "Run"), ("App", "=1+1"), ("App\r\n0x0", 'x","y'), ("../../up", "a/b\\c"),
     ("App", "'); import os; os.system('calc') #"), ("App", '"""\n'), ("Ünï", "\u202eevil\u0000"),
     ("App", "x" * 1024), ("", "sub_401000"), ("", "123"), ("App", "\ud800"), ("@SUM(A1)", "-1"),
-    ("App", "Same"), ("App", "Same"), ("App", "Same_20000"), ("<script>", "</script>")]
+    ("App", "Same"), ("App", "Same"), ("App", "Same_20000"), ("<script>", "</script>"),
+    ("_", "_3App"), ("_Z3runv", "x"), ("", "_Z3runv"), ("App", "run__Fi"), ("App", "Same_"),
+    ("App", "Same__"), ("App.<>c", "<Main>g__Fill|0_0"), ("$s4mainAAyyF", "x")]
 
 
-def exported(rig, body: dict) -> tuple[list[pe.PeImage], list[dict[str, str]]]:
-    folder, = rig.exports.iterdir()
+def exported(rig, body: dict, others: int = 0) -> tuple[list[pe.PeImage], list[dict[str, str]]]:
+    folder, = {(rig.exports.parent.parent / row["path"]).parent for row in items(body)}
+    assert len(list(rig.exports.iterdir())) == 1 + others
     files = {row["path"]: row for row in items(body)}
     assert {path.rpartition("/")[2] for path in files} == {p.name for p in folder.iterdir()}
     images = []
@@ -640,7 +717,8 @@ async def test_names_of_the_target_stay_names(rig):
     (image,), rows = exported(rig, body)
     assert len(rows) == len(HOSTILE) == body["summary"]["exported"]
     for row, (kind, name) in zip(rows, HOSTILE):
-        assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.$]{0,240}", row["symbol"]), row["symbol"]
+        assert re.fullmatch(r"[A-Za-z][A-Za-z0-9_.$]{0,240}", row["symbol"]), row["symbol"]
+        assert "__" not in row["symbol"], "IDA would take the file for one of GNU C++"
         for key, value in row.items():
             assert value[:1] not in ("=", "+", "-", "@") and value.isprintable(), (key, value)
         back = re.sub(r"\\(?:\\|u([0-9a-f]{4}))",
@@ -677,8 +755,156 @@ async def test_the_code_lies_where_it_lay_in_the_process(rig, runtime):
         assert image.read_va(address, size) == expected
         assert data[int(row["file_offset"]):][:size] == expected
         assert image.is_exec_rva(address - image.image_base)
-    assert image.read_va(0x10010 + 40, 4) == b"\xcc" * 4
+    assert image.read_va(0x10010 + 40, 4) == b"\xee" * 4, "what the process has there"
     assert body["summary"]["code_bytes"] == 40 + 40 + 0x2100 + 24
+
+
+def assert_like(memory: Memory, image: pe.PeImage, free: bool = True) -> None:
+    """Wherever the image has something, it is what the process has there, or the process has
+    nothing there."""
+    for section in image.sections:
+        start = image.image_base + section.va
+        assert start % PAGE == 0
+        size = section.vsize
+        for at in range(start, start + size, PAGE):
+            have = image.read_va(at, min(PAGE, start + size - at))
+            if section.name == ".edata":
+                assert not free or at not in memory.pages, hex(at)
+            else:
+                assert have == memory.at(at, PAGE), hex(at)
+    assert not free or image.image_base not in memory.pages, "the header"
+
+
+@pytest.mark.parametrize("runtime", [CORE, {**CORE, "arch": "x86"}])
+async def test_an_image_has_what_the_process_has_or_nothing(rig, runtime):
+    """Also at addresses of what was not asked for: somebody may follow a call there."""
+    _fake_host.configure(rig.ctx.clr._settings.helper_dir, runtimes=[runtime])
+    base = 0x7100000
+    rig.map = code_map(
+        method("Run", base + 0x10), method("Beside", base + 0x100, token=0x06000002),
+        method("Behind", base + 0x1000, token=0x06000003),
+        method("Far", base + 0x5000, token=0x06000004),
+        method("FarBeside", base + 0x5F00, token=0x06000005, size=0x300))
+    # the places next to the code, where the header and the symbols would go first
+    rig.more = [(base + 0x7000, b"stub"), (base + 0x8000, b"data"), (base - 0x10000, b"heap")]
+    body = await rig.ok("export_symbols", pid=7, filter="Main.Run")
+    (image,), rows = exported(rig, body)
+    assert [row["symbol"] for row in rows] == ["App.Main.Run"]
+    assert_like(rig.memory(), image)
+    assert image.read_va(base + 0x100, 32) == content(hex(base + 0x100), 32)
+    assert [s.va + image.image_base for s in image.sections
+            if s.name != ".edata"] == [base]
+    assert "warnings" not in body and body["coverage"]["status"] == "complete"
+    (image,), _ = exported(rig, await rig.ok("export_symbols", pid=7), 1)
+    assert_like(rig.memory(), image)
+
+
+async def test_code_in_several_images(rig, monkeypatch):
+    monkeypatch.setattr(_jit, "_MAX_NAMES", 10)
+    # most pages end in the middle of one, the first time that one does not is after eight
+    rig.map = code_map(*(method(f"M{n}", 0x7100000 + n * 0x600, token=0x06000001 + n, size=0x500)
+                         for n in range(24)), method("Far", 0x7FF000000000, token=0x06000100))
+    body = await rig.ok("export_symbols", pid=7)
+    images, rows = exported(rig, body)
+    files = [row for row in items(body) if row["format"] == "pe"]
+    count = body["summary"]["images"]
+    assert count == len(images) == len(files) == 4
+    assert f"in {count} images" in body["warnings"][0] and "column image" in body["warnings"][0]
+    seen: set[int] = set()
+    for file, image in zip(files, images):
+        assert_like(rig.memory(), image)
+        there = {at for s in image.sections for at in range(
+            image.image_base + s.va,
+            image.image_base + s.va + s.vsize, PAGE)}
+        assert not there & seen, "an address is in one image only"
+        seen |= there
+        mine = [row for row in rows if f"/{row['image']}" in file["path"]]
+        assert len(mine) == file["symbols"] == len(image.exports) <= 8
+        assert all(int(file["first"], 16) <= int(row["address"], 16) <= int(file["last"], 16)
+                   for row in mine)
+        for row in rows:
+            address, size = int(row["address"], 16), int(row["size"])
+            assert image.read_va(address, size) == (
+                content(row["address"], size) if row in mine else b""), (row["symbol"], file)
+    assert len(rows) == 25 == body["summary"]["exported"]
+    # each of them can be opened, under its own name
+    steps = {key: step["args"] for key, step in body["next"].items()}
+    for tool in ("ida", "ghidra", "ghidra_functions"):
+        mine = [steps[f"{tool}_{n}" if n else tool] for n in range(count)]
+        assert len({args["name"] for args in mine}) == count
+        assert all(re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", args["name"]) for args in mine)
+        if tool != "ghidra_functions":
+            assert [args["path"] for args in mine] == [file["path"] for file in files]
+    monkeypatch.setattr(_jit, "_MAX_NAMES", 1)
+    body = await rig.ok("export_symbols", pid=7)
+    assert body["summary"]["images"] > 9 and len(body["next"]) == 3 * 8
+    assert "the first 8" in body["warnings"][0]
+
+
+async def test_code_that_is_scattered_too_far(rig, monkeypatch):
+    monkeypatch.setattr(_jit, "_MAX_IMAGES", 3)
+    code = [method(f"M{n}", 0x100000000 * (n + 1), token=0x06000001 + n) for n in range(4)]
+    rig.map = code_map(*code[:3])
+    assert (await rig.ok("export_symbols", pid=7))["summary"]["images"] == 3
+    rig.map = code_map(*code)
+    assert "far apart" in await rig.refused("too_wide", "export_symbols", pid=7)
+    assert len(list(rig.exports.iterdir())) == 1
+
+
+async def test_no_time_for_what_lies_around(rig, monkeypatch):
+    monkeypatch.setattr(_jit._Memory, "_goes_on", lambda _: False)
+    body = await rig.ok("export_symbols", pid=7)
+    assert body["coverage"]["limits"] == ["timeout"] and body["summary"]["exported"] == 1
+    assert "on 1 page(s)" in body["warnings"][0] and "surely free" in body["warnings"][1]
+
+
+async def test_images_share_a_page_when_there_is_no_other_way(rig, monkeypatch):
+    monkeypatch.setattr(_jit, "_MAX_NAMES", 4)
+    rig.map = code_map(*(method(f"M{n}", 0x7100000 + n * 0x40, token=0x06000001 + n)
+                         for n in range(10)))
+    images, rows = exported(rig, await rig.ok("export_symbols", pid=7))
+    assert [len(image.exports) for image in images] == [4, 4, 2]
+    for image in images:
+        assert_like(rig.memory(), image)
+        for row in rows:
+            assert image.read_va(int(row["address"], 16), 32) == content(row["address"], 32)
+
+
+async def test_what_lies_around_the_methods_cannot_be_read(rig):
+    rig.map = code_map(method("Run", 0x7100010), method("Do", 0x7104010, token=0x06000002))
+    rig.torn = {0x7104000}
+    body = await rig.ok("export_symbols", pid=7)
+    assert "on 1 page(s)" in body["warnings"][0] and "cc" in body["warnings"][0]
+    (image,), _ = exported(rig, body)
+    assert image.read_va(0x7100000, 0x10) == b"\xee" * 0x10
+    assert image.read_va(0x7104000, 0x10) == b"\xcc" * 0x10
+    assert image.read_va(0x7104010, 32) == content("0x7104010", 32)
+    # the time is up when the methods are there and nothing else
+    rig.no_pages = True
+    body = await rig.ok("export_symbols", pid=7)
+    assert body["summary"]["exported"] == 2 and body["coverage"]["limits"] == ["timeout"]
+    told = " ".join(body["warnings"])
+    assert "on 2 page(s)" in told and "code_0.pe the header" in told
+    assert "methods are whole" in told and "methods are missing" not in told
+    (image,), _ = exported(rig, body, 1)
+    assert image.read_va(0x7100010, 32) == content("0x7100010", 32)
+    assert not {at for at in rig.memory().pages if image.image_base <= at < image.image_base + PAGE}
+
+
+async def test_scattered_code_saves_sections_only_with_memory_of_the_process(rig, monkeypatch):
+    monkeypatch.setattr(_jit, "_MAX_SECTIONS", 4)
+    rig.map = code_map(*(method(f"M{n}", 0x7100000 + n * 0x3000, token=0x06000001 + n)
+                         for n in range(9)))
+    rig.more = [(0x7100000 + n * 0x3000 + at, b"data") for n in range(5) for at in (0x1000, 0x2000)]
+    rig.more += [(0x7100000 + 6 * 0x3000 + 0x1000, b"half of the gap")]
+    images, rows = exported(rig, await rig.ok("export_symbols", pid=7))
+    assert [len(image.sections) - 1 for image in images] == [4]
+    rig.more = rig.more[:4]
+    images, rows = exported(rig, await rig.ok("export_symbols", pid=7), 1)
+    assert [len(image.sections) - 1 for image in images] == [4, 3]
+    for image in images:
+        assert_like(rig.memory(), image)
+    assert len(rows) == 9 == sum(len(image.exports) for image in images)
 
 
 async def test_the_filter_chooses_the_methods(rig):
@@ -686,7 +912,8 @@ async def test_the_filter_chooses_the_methods(rig):
                        method("Do", 0x20000, token=0x06000002, module="0x200"))
     body = await rig.ok("export_symbols", pid=7, filter={"module": "lib"})
     assert [row["symbol"] for row in exported(rig, body)[1]] == ["App.Main.Do"]
-    assert rig.asked[-1] == ("jit_read", {"runtime": 0, "bodies": [["0x20000", "0x5020"]]})
+    assert [args for op, args in rig.asked if op == "jit_read"] == [
+        {"runtime": 0, "bodies": [["0x20000", "0x5020"]]}]
     assert "available" in await rig.refused("bad_arg", "export_symbols", pid=7, filter={"nme": "x"})
     for wanted, told in ("nothing like this", True), ({"module": "other"}, False):
         error = (await rig.call("export_symbols", pid=7, filter=wanted))["error"]
@@ -751,44 +978,88 @@ async def test_every_next_call_can_be_made(rig):
                     assert (await rig.call(**args))["ok"]
 
 
-def test_images_keep_to_the_limits_of_the_format():
+async def planned(parts: list[_jit.Part], memory: Memory, x64: bool = True) -> list[_jit.Plan]:
+    async def ask(op, args, runtime):
+        return SimpleNamespace(data=memory.say(args))
+
+    look = SimpleNamespace(ask=ask, left=60, limits={}, read_mb=256, warnings=[], action="x")
+    plans = await _jit._plan(look, SimpleNamespace(runtime={"index": 0}),
+                             SimpleNamespace(bodies=[], modules={}), parts, x64)
+    assert not look.warnings
+    return plans
+
+
+async def test_images_keep_to_the_limits_of_the_format(monkeypatch):
+    monkeypatch.setattr(_jit, "_MAX_IMAGES", 1000)
     pick = random.Random(11)
     for trial in range(30):
         spread = pick.choice((1 << 16, 1 << 24, 1 << 33))
-        at, parts = 0x7FF000000000, []
+        at, parts, memory = 0x7E0000000000, [], Memory()
         for number in range(pick.randrange(1, 900)):
-            at += pick.randrange(1, spread) if pick.random() < 0.3 else pick.randrange(1, 300)
+            if pick.random() < 0.3:
+                gap = pick.randrange(1, spread)
+                if gap < 1 << 18 and pick.random() < 0.8:
+                    memory.put(at, b"\xdd" * gap)
+                at += gap
+            else:
+                at += pick.randrange(1, 300)
             code = pick.randbytes(pick.randrange(1, 200))
             parts.append(_jit.Part(at, code, f"m_{number}", {}))
+            memory.put(at, code)
             at += len(code)
-        groups = list(_jit.split_images(parts))
-        assert [part for group in groups for part in group] == parts
-        for group in groups:
-            image = _jit.build_image(group, x64=True)
+        plans = await planned(parts, memory)
+        assert [part for plan in plans for part in plan.parts] == parts
+        for plan in plans:
+            image = _jit.build_image(plan, x64=True)
             read = pe.parse(image.data)
             assert len(read.sections) <= 91 and len({s.name for s in read.sections}) == len(
                 read.sections)
-            assert group[-1].address - image.base < 0x7FFF0000
-            assert len(image.data) < _jit._MAX_FILL + sum(len(p.code) + 0x3000 for p in group)
-            assert [e["name"] for e in read.exports] and len(read.exports) == len(group)
-            for part in pick.sample(group, min(20, len(group))):
+            assert_like(memory, read)
+            assert max(s.va + s.vsize for s in read.sections) < 0x7FFFF000
+            assert len(image.data) < _jit._MAX_FILL + sum(
+                len(p.code) + 0x3000 for p in plan.parts)
+            assert {e["name"] for e in read.exports} == {p.symbol for p in plan.parts}
+            for part in pick.sample(plan.parts, min(20, len(plan.parts))):
                 assert read.read_va(part.address, len(part.code)) == part.code
                 assert image.data[image.offset(part.address):][:len(part.code)] == part.code
 
 
-def test_an_image_at_the_end_of_a_32_bit_address_space():
-    image = _jit.build_image([_jit.Part(0xFFFF0000, b"\x90" * 64, "m_a", {})], x64=False)
-    read = pe.parse(image.data)
-    assert read.read_va(0xFFFF0000, 64) == b"\x90" * 64
+@pytest.mark.parametrize("address", [0xFFFF0000 - PAGE, 0x10000])
+async def test_an_image_at_the_ends_of_a_32_bit_address_space(address):
+    memory = Memory()
+    memory.put(address, b"\x90" * 64)
+    plan, = await planned([_jit.Part(address, b"\x90" * 64, "m_a", {})], memory, x64=False)
+    read = pe.parse(_jit.build_image(plan, x64=False).data)
+    assert read.read_va(address, 64) == b"\x90" * 64
     assert [e["name"] for e in read.exports] == ["m_a"]
+    assert_like(memory, read)
 
 
-def test_a_large_export_takes_seconds():
+async def test_no_room_for_the_symbols(rig):
+    """A process with 32 bits can be so full that nothing is left near the code."""
+    look = SimpleNamespace(read_mb=256, left=60, limits={}, action="export_symbols")
+    plan = _jit.Plan([_jit.Part(0x20000, b"x", "m_a", {})], [(0x20000, 0x21000)], {})
+
+    async def ask(*_, **__):
+        return SimpleNamespace(data={"free": None})
+
+    look.ask = ask
+    memory = _jit._Memory(look, SimpleNamespace(runtime={"index": 0}))
+    with pytest.raises(Refused, match="no room"):
+        await _jit._find_places(memory, plan, [(0, 0x20000), (0x21000, 1 << 32)], x64=False)
+    assert await _jit._find_places(memory, plan, [(0x10000, 0x20000)], x64=False) is False
+    assert (plan.base, plan.table) == (0, 0x21000)
+
+
+async def test_a_large_export_takes_seconds():
     parts = [_jit.Part(0x7FF000000000 + n * 256, b"\xc3" * 200, f"App.K{n}.M", {})
              for n in range(130_000)]
+    memory = Memory()
+    for part in parts:
+        memory.put(part.address, part.code)
     started = time.monotonic()
-    groups = list(_jit.split_images(parts))
-    assert [len(group) for group in groups] == [60_000, 60_000, 10_000]
-    for group in groups:
-        _jit.build_image(group, x64=True)
+    plans = await planned(parts, memory)
+    assert [len(plan.parts) for plan in plans] == [60_000, 60_000, 10_000]
+    for plan in plans:
+        _jit.build_image(plan, x64=True)
     assert time.monotonic() - started < 20

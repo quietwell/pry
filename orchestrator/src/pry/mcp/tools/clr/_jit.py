@@ -12,7 +12,6 @@ import base64
 import contextlib
 import csv
 import hashlib
-import heapq
 import io
 import json
 import os
@@ -80,7 +79,8 @@ HELP: dict[str, dict] = {
                      "not run: it may have had its code before, or be inlined into its caller, "
                      "as small ones often are. A method made at run time has no lasting "
                      "identity: compiled again, it is gone and new. Both snapshots have to be "
-                     "of one process. With after= neither process nor connection is needed",
+                     "of one process, and before= is the earlier one. With after= neither "
+                     "process nor connection is needed",
         "key_args": "before, after | " + _WHERE + ", filter, limit, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='jit_diff', pid=4321, "
@@ -91,10 +91,14 @@ HELP: dict[str, dict] = {
                      "artifacts/clr/exports: code_<n>.pe, an image that has the code at its real "
                      "addresses and each method as an exported symbol, but cannot run; and "
                      "symbols.csv with the full names, because symbols keep only letters, "
-                     "digits, _ . $ (.old_ is replaced code, .cold the second part). next has "
-                     "the calls that open it, and for Ghidra a second one that makes functions "
-                     "of the names. Opening one in Ghidra through pry is not proven. Exports are "
-                     "never deleted",
+                     "digits, _ . $ (.old_ is replaced code, .cold the second part). At an "
+                     "address of the process an image has the bytes of the process or nothing; "
+                     "its symbols are in .edata, where the process has no memory. Over 60,000 "
+                     "methods, or code that lies far apart, give several images: "
+                     "summary.images says how many, the column image of symbols.csv which one "
+                     "has a method. next has the calls that open each (ida, ida_1, ...), and for "
+                     "Ghidra a second one that makes functions of the names. Opening one in "
+                     "Ghidra through pry is not proven. Exports are never deleted",
         "key_args": _WHERE + ", filter, ngen, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='export_symbols', pid=4321, filter={'module': 'app.dll'})"},
@@ -533,11 +537,7 @@ async def _jit_diff(look: Look, runtime: int, before: str, after: str) -> Seen:
     if why:
         raise Refused(look.action, "bad_arg", f"{old.id} and {new.id or 'now'} cannot be "
                       f"compared: {why}", "take two snapshots of the same process")
-    # the time of a dump has no fractions
-    seconds = round(new.about["moment"] - old.about["moment"], 1) \
-        if old.about["moment"] and new.about["moment"] else None
-    if seconds is not None and seconds < -1:
-        look.warnings.append("before= is the later of the two: new and gone are swapped")
+    seconds = _seconds_between(look, old, new)
     for side, which in ((old, "before"), (new, "after")):
         if not side.is_complete:
             other, module = ("maybe_new", "loaded") if which == "before" \
@@ -565,6 +565,24 @@ async def _jit_diff(look: Look, runtime: int, before: str, after: str) -> Seen:
     return Seen(diff.rows, new.about["runtime"], totals=totals, source=new.about["source"],
                 learned=bool(diff.rows or diff.same), reload=reload if new.id else None,
                 lacks="methods may be missing, and maybe_* rows prove nothing")
+
+
+def _seconds_between(look: Look, old: Snapshot, new: Snapshot) -> float | None:
+    """How much later ``new`` is. The wrong order is refused, for every row would be wrong."""
+    if not old.about["moment"] or not new.about["moment"]:
+        return None
+    seconds = new.about["moment"] - old.about["moment"]
+    if old.about["source"] == new.about["source"]:
+        if seconds < 0:
+            raise Refused(look.action, "bad_arg", f"{old.id} is {-seconds:.3g} s later than "
+                          f"{new.id}: in this order new would be called gone, and gone new",
+                          f"swap them: before='{new.id}', after='{old.id}'")
+    elif seconds < -1:           # the time of a dump has no fractions
+        look.warnings.append(
+            f"it seems that before= is {-seconds:.0f} s later than after=. If so, new and gone are "
+            f"swapped, and before='{new.id}', after='{old.id}' is right. A dump has the time of "
+            "the PC where it was written, which may differ from the time here")
+    return round(seconds, 1)
 
 
 async def _now(look: Look, runtime: int, old: Snapshot, store: _Store) -> Snapshot:
@@ -777,23 +795,41 @@ async def _export_symbols(look: Look, wanted: Any, runtime: int, parts: list[str
     x64 = found.runtime.get("arch") == "x64"
     name = _new_id("code", look.pid or int(taken.about["pid"]))
     folder = Path(look.ctx.cfg.artifacts_dir()) / "clr" / "exports" / name
-    files = await asyncio.to_thread(_write_export, folder, code, x64) if code else []
-    images = [row["path"] for row in files if row["format"] == "pe"]
-    if images:
+    files = []
+    if code:
+        plans = await _plan(look, found, taken, await asyncio.to_thread(_parts_of, code), x64)
+        files = await asyncio.to_thread(_write_export, folder, plans, x64)
         flush_index(look.ctx.ledger)
-        look.steps["ida"] = _step("ida_manage", "open", path=images[0], name=name)
-        look.steps["ghidra"] = _step("ghidra_manage", "open", path=images[0], name=name)
-        look.steps["ghidra_functions"] = _step(
-            "ghidra_manage", "exec_ghidra_script", name=name,
-            args_json=json.dumps({"source": _GHIDRA_FUNCTIONS}))
+    images = [row["path"] for row in files if row["format"] == "pe"]
+    _offer(look, name, images)
+    if images:
         count, taken_up = await asyncio.to_thread(_taken_up, folder.parent)
         if taken_up > _MANY_BYTES:
             look.warnings.append(f"{count} exports take up {taken_up / (1 << 30):.1f} GB below "
                                  "artifacts/clr/exports. They are never deleted by themselves, "
                                  "because work of IDA and Ghidra can lie beside them")
-    totals = {"exported": len(code), "matched": len(chosen),
+    totals = {"exported": len(code), "matched": len(chosen), "images": len(images),
               "code_bytes": sum(len(hot) + len(cold) for _, hot, cold in code)}
-    return Seen(files, found.runtime, totals=totals, lacks="methods are missing in the files")
+    return Seen(files, found.runtime, totals=totals, lacks="methods are missing in the files"
+                if missing else "the methods are whole, but not all that lies around them")
+
+
+def _offer(look: Look, name: str, images: list[str]) -> None:
+    """The calls that open each image, and what to know when there are several."""
+    for number, path in enumerate(images[:_MAX_OFFERED]):
+        end, session = (f"_{number}", f"{name}-{number}") if number else ("", name)
+        look.steps[f"ida{end}"] = _step("ida_manage", "open", path=path, name=session)
+        look.steps[f"ghidra{end}"] = _step("ghidra_manage", "open", path=path, name=session)
+        look.steps[f"ghidra_functions{end}"] = _step(
+            "ghidra_manage", "exec_ghidra_script", name=session,
+            args_json=json.dumps({"source": _GHIDRA_FUNCTIONS}))
+    if len(images) > 1:
+        look.warnings.append(
+            f"the code is in {len(images)} images, and each symbol in one of them only: "
+            "code_<n>.pe has those between its first and last, and the column image of "
+            "symbols.csv names the image of each. Open all that you need: next has the calls for "
+            + ("each, ida_1 is for code_1.pe" if len(images) <= _MAX_OFFERED else
+               f"the first {_MAX_OFFERED}, and the others open in the same way"))
 
 
 def _taken_up(folder: Path) -> tuple[int, int]:
@@ -839,16 +875,18 @@ async def _read_code(look: Look, found: Any, rows: list[dict[str, Any]]
     return out
 
 
-def _write_export(folder: Path, code: list[tuple[dict[str, Any], bytes, bytes]],
-                  x64: bool) -> list[dict[str, Any]]:
-    """Writes the images and the list; a folder is there with all its files or not at all."""
+def _parts_of(code: list[tuple[dict[str, Any], bytes, bytes]]) -> list[Part]:
     parts = []
     names = _symbols([row for row, _, _ in code])
     for (row, hot, cold), symbol in zip(code, names):
         parts.append(Part(int(row["native_start"], 16), hot, symbol, row))
         if cold:
             parts.append(Part(int(row["cold_start"], 16), cold, f"{symbol}.cold", row))
-    parts.sort(key=lambda part: part.address)
+    return sorted(parts, key=lambda part: part.address)
+
+
+def _write_export(folder: Path, plans: list[Plan], x64: bool) -> list[dict[str, Any]]:
+    """Writes the images and the list; a folder is there with all its files or not at all."""
     work = folder.with_name(folder.name + ".part")
     work.mkdir(parents=True)
     files = []
@@ -856,16 +894,16 @@ def _write_export(folder: Path, code: list[tuple[dict[str, Any], bytes, bytes]],
         text = io.StringIO(newline="")
         table = csv.writer(text, quoting=csv.QUOTE_ALL)
         table.writerow(_CSV)
-        for number, group in enumerate(split_images(parts)):
-            image = build_image(group, x64)
+        for number, plan in enumerate(plans):
+            image = build_image(plan, x64)
             name = f"code_{number}.pe"
             (work / name).write_bytes(image.data)
             files.append({"path": f"clr/exports/{folder.name}/{name}", "format": "pe",
-                          "base": hex(image.base), "first": hex(group[0].address),
-                          "last": hex(max(part.address + len(part.code) for part in group) - 1),
-                          "symbols": len(group), "bytes": len(image.data),
+                          "base": hex(image.base), "first": hex(plan.parts[0].address),
+                          "last": hex(max(map(_end, plan.parts)) - 1),
+                          "symbols": len(plan.parts), "bytes": len(image.data),
                           "sha256": hashlib.sha256(image.data).hexdigest()})
-            for part in group:
+            for part in plan.parts:
                 row = part.row
                 table.writerow(map(cell, (
                     hex(part.address), len(part.code),
@@ -875,8 +913,8 @@ def _write_export(folder: Path, code: list[tuple[dict[str, Any], bytes, bytes]],
         data = text.getvalue().encode("utf-8-sig")
         (work / "symbols.csv").write_bytes(data)
         files.append({"path": f"clr/exports/{folder.name}/symbols.csv", "format": "csv",
-                      "base": None, "first": hex(parts[0].address),
-                      "last": files[-1]["last"], "symbols": len(parts), "bytes": len(data),
+                      "base": None, "first": files[0]["first"], "last": files[-1]["last"],
+                      "symbols": sum(len(plan.parts) for plan in plans), "bytes": len(data),
                       "sha256": hashlib.sha256(data).hexdigest()})
         os.replace(work, folder)
         for file in files:             # so that sha256= finds them at once
@@ -889,24 +927,26 @@ def _write_export(folder: Path, code: list[tuple[dict[str, Any], bytes, bytes]],
 # Names come from the target and can be anything.
 
 def _symbols(rows: list[dict[str, Any]]) -> list[str]:
-    """A name for each row that no other has, of characters that mean nothing to any tool."""
+    """A name for each row that no other has, of characters that mean nothing to any tool.
+    IDA must not take one for a mangled name of GNU C++, such as _Z3runv or run__Fi: then it
+    believes that all the code is from there, and shows wrong arguments for every function."""
     names = []
     for row in rows:
         words = [str(row[key]) for key in ("type", "method") if row[key]]
         text = ".".join(words) if row["method"] else f"token_{row['token'][2:]}"
-        name = re.sub(r"[^A-Za-z0-9_.$]", "_", text)[:200]
+        name = re.sub(r"[^A-Za-z0-9.$]+", "_", text)[:200]
         # not a number, nor one that IDA makes up itself, such as sub_401000
-        if len(words) < 2 or not (name[0].isalpha() or name[0] == "_"):
-            name = f"m_{name}"
+        if len(words) < 2 or not name[0].isalpha():
+            name = f"m_{name.lstrip('_')}"
         names.append(f"{name}.old" if row["current"] is False else name)
     often = Counter(names)
     used = {name for name, count in often.items() if count == 1 and not name.endswith(".old")}
     out = []
     for name, row in zip(names, rows):
         if name not in used:
-            name = f"{name}_{row['native_start'][2:]}"
+            name = f"{name.rstrip('_')}_{row['native_start'][2:]}"
             while name in used:
-                name += "_"
+                name += "x"
             used.add(name)
         out.append(name)
     return out
@@ -923,46 +963,246 @@ def cell(value: Any) -> str:
 _UNSEEN = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 
 
-# ------------------------------------------------------------------- a PE image ----
+# ------------------------------------------------------------- what is in an image ----
 
 _PAGE = 0x1000
 _MAX_SPAN = 0x7000_0000          # Ghidra loses exports that are 2 GB or more from the base
+_REACH = 0x7FFF_0000             # so far may an image with its table go
 _MAX_SECTIONS = 90               # Windows takes 96
 _MAX_NAMES = 60_000              # exports are numbered with 16 bits
-_MAX_FILL = 16 << 20             # bytes between the methods
+_MAX_FILL = 16 << 20             # bytes between the methods, to save sections
+_MAX_PAGES = 2048                # in one question
+_MAX_RANGES = 1000
+_MAX_IMAGES = 64
+_MAX_OFFERED = 8                 # images for which ``next`` has calls
+
+Range = tuple[int, int]          # start and end
+
+
+@dataclass
+class Plan:
+    """One image. Whoever looks at an address in it must see what the process has there, or
+    nothing. So a section consists of pages of the process, not only of the methods that were
+    chosen, and what belongs to the file lies where the process has nothing."""
+
+    parts: list[Part]
+    sections: list[Range]
+    pages: dict[int, bytes | None]
+    base: int = 0
+    table: int = 0               # the address of the symbols
 
 
 def _end(part: Part) -> int:
-    return -(-(part.address + len(part.code)) // _PAGE) * _PAGE
+    return part.address + len(part.code)
+
+
+def _up(address: int, step: int = _PAGE) -> int:
+    return -(-address // step) * step
 
 
 def split_images(parts: Iterable[Part]) -> Iterator[list[Part]]:
-    """The parts, sorted by address, in as few images as the limits allow. An image has at
-    most so many sections, so where the code is scattered the smaller gaps get filled."""
+    """The parts, sorted by address, in as few images as names and addresses allow. The cut
+    is where a page ends together with a method, so no page is in two images; only where that
+    never happens they share one, with the same bytes."""
     group: list[Part] = []
-    gaps: list[int] = []         # the largest ones, which separate sections
-    fill = start = end = 0
+    cut = end = 0                # the last place for a cut; the end of the pages
     for part in parts:
-        low, high = part.address // _PAGE * _PAGE, _end(part)
-        gap = max(0, low - end) if group else 0
-        small = 0
-        if gap:
-            if len(gaps) < _MAX_SECTIONS - 1:
-                heapq.heappush(gaps, gap)
-            else:
-                small = heapq.heappushpop(gaps, gap)
-        if group and (high - start > _MAX_SPAN or fill + small > _MAX_FILL
-                      or len(group) == _MAX_NAMES):
-            yield group
-            group, gaps, fill, small = [], [], 0, 0
-        if not group:
-            start, end = low, high
+        if part.address // _PAGE * _PAGE >= end:
+            cut = len(group)
+        if group and (len(group) == _MAX_NAMES
+                      or _up(_end(part)) - group[0].address // _PAGE * _PAGE > _MAX_SPAN):
+            cut = cut or len(group)
+            yield group[:cut]
+            group, cut = group[cut:], 0
         group.append(part)
-        fill += small
-        end = max(end, high)
+        end = max(end, _up(_end(part)))
     if group:
         yield group
 
+
+def _merged(ranges: Iterable[Range]) -> list[Range]:
+    out: list[Range] = []
+    for start, end in sorted(ranges):
+        if out and start <= out[-1][1]:
+            out[-1] = out[-1][0], max(out[-1][1], end)
+        else:
+            out.append((start, end))
+    return out
+
+
+def _pages_of(parts: Iterable[Part]) -> list[Range]:
+    return _merged((part.address // _PAGE * _PAGE, _up(_end(part))) for part in parts)
+
+
+def _between(used: list[Range], low: int, high: int) -> list[Range]:
+    """What the used ranges, sorted, leave from low to high."""
+    out = []
+    for start, end in used:
+        if start >= high:
+            break
+        if start > low:
+            out.append((low, start))
+        low = max(low, end)
+    return [*out, (low, high)] if low < high else out
+
+
+class _Memory:
+    """Whole pages of the process, None for one that it does not give."""
+
+    def __init__(self, look: Look, found: Any) -> None:
+        self.look, self.runtime = look, found.runtime["index"]
+        self.pages: dict[int, bytes | None] = {}
+
+    async def read(self, ranges: Iterable[Range]) -> None:
+        left = [(at, min(at + _MAX_PAGES * _PAGE, end)) for start, end in ranges
+                for at in range(start, end, _MAX_PAGES * _PAGE)]
+        # a call may read only so much, and what lies around a page is read with it
+        most = max(16, min(_MAX_PAGES, self.look.read_mb * 64))
+        while left and self._goes_on():
+            some: list[Range] = []
+            room = most
+            while left and room:
+                start, end = left.pop(0)
+                middle = min(end, start + room * _PAGE)
+                some.append((start, middle))
+                room -= (middle - start) // _PAGE
+                if middle < end:
+                    left.insert(0, (middle, end))
+            answer = await self.look.ask(
+                "jit_pages", {"pages": [[hex(start), hex(end)] for start, end in some]},
+                runtime=self.runtime)
+            have = answer.data["have"]
+            if not have:
+                return
+            wanted = [at for start, end in some for at in range(start, end, _PAGE)]
+            await asyncio.to_thread(self._keep, wanted, have, answer.data["packed"])
+            left[:0] = [(at, at + _PAGE) for at in wanted[len(have):]]
+        if left and not self.look.limits:
+            self.look.limits["timeout"] = "the time was up: raise timeout_s"
+
+    def _keep(self, wanted: list[int], have: str, packed: str) -> None:
+        data, at = zlib.decompress(base64.b64decode(packed)), 0
+        for page, kind in zip(wanted, have):
+            self.pages[page] = data[at:at + _PAGE] if kind == "1" else None
+            at += _PAGE * (kind == "1")
+
+    def _goes_on(self) -> bool:
+        return self.look.left > 1 and "connection_lost" not in self.look.limits
+
+    def is_whole(self, part: Range) -> bool:
+        return all(self.pages.get(at) for at in range(*part, _PAGE))
+
+    async def nothing(self, places: list[Range], size: int, step: int = _PAGE,
+                      down: bool = False) -> int | None:
+        """Where the process has nothing for so many bytes, in the first place that has room."""
+        if not self._goes_on():
+            return None
+        answer = await self.look.ask(
+            "jit_pages", {"free": [[hex(low), hex(high)] for low, high in places[:_MAX_RANGES]],
+                          "size": size, "step": step, "down": down}, runtime=self.runtime)
+        return int(answer.data["free"], 16) if answer.data["free"] else None
+
+
+async def _plan(look: Look, found: Any, taken: Snapshot, parts: list[Part],
+                x64: bool) -> list[Plan]:
+    memory = _Memory(look, found)
+    plans = []
+    for group in await asyncio.to_thread(lambda: list(split_images(parts))):
+        sections = await _sections(memory, _pages_of(group))
+        # what is left has too many holes between it for one image
+        for at in range(0, len(sections), _MAX_SECTIONS):
+            some = sections[at:at + _MAX_SECTIONS]
+            plans.append(Plan([part for part in group if some[0][0] <= part.address < some[-1][1]],
+                              some, memory.pages))
+        if len(plans) > _MAX_IMAGES:
+            raise Refused(look.action, "too_wide", f"the code lies so far apart that it takes "
+                          f"more than {_MAX_IMAGES} images", "choose with filter=, e.g. "
+                          "filter={'module': 'app.dll'}")
+    await memory.read(_merged(part for plan in plans for part in plan.sections))
+    lacks = {at for plan in plans for section in plan.sections
+             for at in range(*section, _PAGE) if not memory.pages.get(at)}
+    if lacks:
+        look.warnings.append(
+            f"on {len(lacks)} page(s) of the images only the exported methods are right: the rest "
+            "could not be read and is filled with cc, though the process may have code there")
+    used = await asyncio.to_thread(_known, taken)
+    unsure = []
+    for number, plan in enumerate(plans):
+        if not await _find_places(memory, plan, used, x64):
+            unsure.append(f"code_{number}.pe")
+        used = await asyncio.to_thread(_merged, [
+            *used, (plan.base, plan.base + _PAGE),
+            (plan.table, plan.table + _up(_table_size(plan.parts)))])
+    if unsure:
+        look.warnings.append(
+            f"in {', '.join(unsure[:_MAX_OFFERED])} the header and the section .edata, which has "
+            "the symbols, may lie where the process has something else, though none of the "
+            "listed .NET code: no place was found that is surely free")
+    return plans
+
+
+async def _sections(memory: _Memory, areas: list[Range]) -> list[Range]:
+    """The areas with code. If they are too many, the smaller gaps are taken in, but only
+    those in which the process has memory all the way."""
+    gaps = sorted(zip((one[1] for one in areas), (two[0] for two in areas[1:])),
+                  key=lambda gap: gap[1] - gap[0])
+    filled: list[Range] = []
+    room = _MAX_FILL
+    while gaps and (many := len(areas) - len(filled) - _MAX_SECTIONS) > 0:
+        some = []
+        for gap in gaps[:many]:
+            room -= gap[1] - gap[0]
+            if room >= 0:
+                some.append(gap)
+        if not some:
+            break
+        del gaps[:len(some)]
+        await memory.read(some)
+        filled += filter(memory.is_whole, some)
+    return _merged([*areas, *filled])
+
+
+def _known(taken: Snapshot) -> list[Range]:
+    """Where the process has code or modules, as far as the list of the methods tells."""
+    ranges = [(int(start, 16), size) for body in taken.bodies for start, size in (
+        (body.start, body.size), (body.cold_start, body.cold_size)) if start]
+    ranges += [(int(row["base"], 16), row["size"]) for row in taken.modules.values()
+               if row.get("base") and row.get("size")]
+    return _merged((start // _PAGE * _PAGE, _up(start + size)) for start, size in ranges)
+
+
+async def _find_places(memory: _Memory, plan: Plan, used: list[Range], x64: bool) -> bool:
+    """Chooses where the header and the symbols lie; False if something else may be there."""
+    size = _up(_table_size(plan.parts))
+    first, last = plan.sections[0][0], plan.sections[-1][1]
+    used = await asyncio.to_thread(_merged, [*used, *plan.sections])
+    below = _between(used, max(0, last + size - _REACH), first)[::-1]      # the nearest one first
+    base = await memory.nothing(below, _PAGE, 0x10000, down=True)
+    sure = base is not None
+    if base is None:
+        base = next((at for low, high in below
+                     if (at := (high - _PAGE) // 0x10000 * 0x10000) >= low), None)
+    if base is None:
+        raise _no_place(memory.look)
+    around = sorted(_between(used, base + _PAGE, min(base + _REACH, 1 << (47 if x64 else 32))),
+                    key=lambda gap: (gap[0] < last, abs(gap[0] - last)))
+    table = await memory.nothing(around, size)
+    sure &= table is not None
+    if table is None:
+        table = next((low for low, high in around if high - low >= size), None)
+    if table is None:
+        raise _no_place(memory.look)
+    plan.base, plan.table = base, table
+    return sure
+
+
+def _no_place(look: Look) -> Refused:
+    return Refused(look.action, "too_wide", "near the code the process has no room for the "
+                   "symbols of so many methods", "choose fewer with filter=, e.g. "
+                   "filter={'module': 'app.dll'}")
+
+
+# ------------------------------------------------------------------- a PE image ----
 
 @dataclass
 class Image:
@@ -975,51 +1215,34 @@ class Image:
                     if start <= address < start + size)
 
 
-def build_image(parts: list[Part], x64: bool) -> Image:
+def build_image(plan: Plan, x64: bool) -> Image:
     """A DLL without entry point or imports. Its sections lie where the code lies in the
     process, and its export table names each part."""
-    regions: list[list[int]] = []
-    for part in parts:
-        low, high = part.address // _PAGE * _PAGE, _end(part)
-        if regions and low <= regions[-1][1]:
-            regions[-1][1] = max(regions[-1][1], high)
-        else:
-            regions.append([low, high])
-    gaps = sorted(range(1, len(regions)), reverse=True,
-                  key=lambda i: regions[i][0] - regions[i - 1][1])
-    borders = {0, *gaps[:_MAX_SECTIONS - 1]}
-    merged: list[list[int]] = []
-    for i, region in enumerate(regions):
-        if i in borders:
-            merged.append(region)
-        else:
-            merged[-1][1] = region[1]
-
-    names = [part.symbol.encode("ascii") + b"\0" for part in parts]
-    size = 40 + 10 * len(parts) + len(_LIBRARY) + sum(map(len, names))
-    space = -(-size // _PAGE) * _PAGE
-    first, last = merged[0][0], merged[-1][1]
-    # behind the code; before it when a 32-bit address space ends there
-    table = last if x64 or last + space < 1 << 32 else first - space
-    base = (min(first, table) - _PAGE) // 0x10000 * 0x10000
-    content = [(low, _filled(low, high, parts)) for low, high in merged]
-    exports = (table, _export_table(parts, names, table - base, base))
-    return _layout(base, sorted([*content, exports]), exports, x64)
+    content = [(low, _filled(low, high, plan)) for low, high in plan.sections]
+    exports = (plan.table, _export_table(plan.parts, plan.table - plan.base, plan.base))
+    return _layout(plan.base, sorted([*content, exports]), exports, x64)
 
 
 _LIBRARY = b"code.dll\0"
 
 
-def _filled(low: int, high: int, parts: list[Part]) -> bytes:
-    data = bytearray(b"\xcc" * (high - low))
-    for part in parts:
+def _filled(low: int, high: int, plan: Plan) -> bytes:
+    data = bytearray().join(plan.pages.get(at) or b"\xcc" * _PAGE
+                            for at in range(low, high, _PAGE))
+    # the methods were checked when they were read, which was before the pages
+    for part in plan.parts:
         if low <= part.address < high:
             data[part.address - low:part.address - low + len(part.code)] = part.code
     return bytes(data)
 
 
-def _export_table(parts: list[Part], names: list[bytes], rva: int, base: int) -> bytes:
+def _table_size(parts: list[Part]) -> int:
+    return 40 + 10 * len(parts) + len(_LIBRARY) + sum(len(part.symbol) + 1 for part in parts)
+
+
+def _export_table(parts: list[Part], rva: int, base: int) -> bytes:
     """IMAGE_EXPORT_DIRECTORY and its lists. The names have to be sorted."""
+    names = [part.symbol.encode("ascii") + b"\0" for part in parts]
     count = len(parts)
     order = sorted(range(count), key=lambda i: names[i])
     functions = rva + 40

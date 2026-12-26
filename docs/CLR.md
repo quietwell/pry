@@ -359,7 +359,7 @@ clr_manage(action='jit_diff', pid=22988, before='jit-22988-20261225-092054-1cda'
 
 - `summary` counts all changes, also those that `filter` left out. Here the other eight are methods of .NET's own library, used for the first time.
 - `change` is `new`, `moved` (calls go to other code now), `added` (one more version of the code), `gone`, `module_loaded` or `module_unloaded`. `maybe_new`, `maybe_added` and `maybe_gone` mean that one of the two snapshots was not complete, so this proves nothing.
-- The process as it is now is stored as well (`after`). With both ids, `jit_diff(before=..., after=...)` needs no process and no connection. The newest 32 snapshots are kept, 256 MB at most.
+- The process as it is now is stored as well (`after`). With both ids, `jit_diff(before=..., after=...)` needs no process and no connection. `before` has to be the earlier one; the wrong order is refused, and the hint has the right one. The newest 32 snapshots are kept, 256 MB at most.
 - **A method that is missing may have run all the same.** .NET often inlines small methods: it puts their code into the caller, and they have none of their own. Then neither `jit_snapshot` nor `jit_diff` lists them. When a `filter` for a type or method finds nothing, the answer reminds you. (In a `jit_diff` there is a second reason: the method had its code before.) `decompile` or `bin_manage(action='dotnet', category='methods')` shows that the method exists; look for its caller in the snapshot.
 - Only one process can be compared with itself. pry knows by the start time when Windows has given its pid to another one.
 - **.NET Framework's NGEN images are left out unless you ask.** Such an image holds all its methods compiled, tens of thousands, used or not. So a snapshot of a .NET Framework program is `partial` with `ngen_not_listed`. `ngen=['System.Windows.Forms']` adds some by name, `ngen=['*']` all.
@@ -374,16 +374,18 @@ clr_manage(action='export_symbols', pid=22988, filter={'module': 'pry-clr-fixtur
 {"data": {"consistency": "live", "items": [
    {"path": "clr/exports/code-22988-20261225-093858-9272/code_0.pe", "format": "pe", "base": "0x7ffb2e320000", "symbols": 57, "bytes": 48128, "sha256": "e0ebc543..."},
    {"path": "clr/exports/code-22988-20261225-093858-9272/symbols.csv", "format": "csv", "symbols": 57, "bytes": 12567, "sha256": "7e1a68a5..."}]},
- "summary": {"exported": 57, "matched": 57, "code_bytes": 24185},
+ "summary": {"exported": 57, "matched": 57, "images": 1, "code_bytes": 24185},
  "coverage": {"status": "complete", "limits": []},
  "next": {"ida": ..., "ghidra": ..., "ghidra_functions": ...}}
 ```
 
 - `code_0.pe` has the code at the addresses it had in the process, and each method as an exported symbol. It is no program and cannot run. `symbols.csv` has the full names, because symbols keep only letters, digits, `_`, `.` and `$`.
+- **What you see at an address is what the process has there, or nothing.** An image consists of whole pages, so beside the methods you chose it has whatever lies next to them, without a name. Its header and its section `.edata`, which has the symbols, lie where the process had no memory. When a page could not be read, or no such place was found, a warning says so. In a dump, "no memory" means that the dump has none there.
+- **There can be several images**, `code_0.pe`, `code_1.pe` and so on: an image has room for 60,000 methods and for less than 2 GB from its first method to its last. `summary.images` says how many there are, `first` and `last` of each file which addresses its methods have, and the column `image` of `symbols.csv` where each method is. Each symbol is in one image only; the cold part of a method can be in another one than the method. `next` has the calls for each: `next.ida` for `code_0.pe`, `next.ida_1` for `code_1.pe`.
 - `next.ida` opens it with the names in place. For Ghidra there are two calls: `next.ghidra` opens it, and `next.ghidra_functions` then makes functions of the names. Without the second one there are only labels.
 - **Not proven:** the two Ghidra calls through pry. In the test set-up `next.ghidra` hung. Only pry's Ghidra backend, started by hand, has loaded such a file. IDA is tested: pry opened such files in it, and every exported name was there.
 - pry never deletes exports, because your IDA database lies beside the image. When they take up more than 2 GB, the answer says so. At most 128 MB of code fit into one export; choose with `filter`.
-- In a running program an export can be `partial` with `unreadable_memory`: methods are missing in the files then. Call again.
+- An export can be `partial` with `code_not_read`: methods are missing in the files then. Call again.
 
 ## How to read an answer
 
