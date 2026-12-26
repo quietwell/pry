@@ -10,7 +10,7 @@ from typing import BinaryIO, NamedTuple
 
 from ..minidump.mdmp import _read_mdmp_string
 from .errors import ClrError, quoted
-from .hidden import Image
+from .hidden import Image, can_run
 
 NO_MODULES = "it has no list of modules"
 
@@ -140,7 +140,8 @@ def _runs(file: BinaryIO, size: int, at: int) -> Iterator[tuple[int, int, int]]:
 
 
 def _images(file: BinaryIO, size: int, at: int) -> list[Image]:
-    """What the MemoryInfoListStream has of program files. It has no names."""
+    """What the MemoryInfoListStream has of program files in which code can run.
+    It has no names."""
     if size < 16:
         return []
     file.seek(at)
@@ -150,8 +151,11 @@ def _images(file: BinaryIO, size: int, at: int) -> list[Image]:
     file.seek(at + head)
     table = file.read(min(count, _MAX_RUNS) * each)
     ends: dict[int, int] = {}
-    for base, allocation, length, state, kind in struct.iter_unpack(
-            "<QQ8xQI4xI4x", table[:len(table) // each * each]):
+    alive: set[int] = set()
+    for base, allocation, created, length, state, now, kind in struct.iter_unpack(
+            "<QQI4xQIII4x", table[:len(table) // each * each]):
         if (state, kind) == (_COMMITTED, _IMAGE):
             ends[allocation] = max(ends.get(allocation, 0), base + length)
-    return [Image(base, end - base, "") for base, end in ends.items()]
+            if can_run(created, now):
+                alive.add(allocation)
+    return [Image(base, end - base, "") for base, end in ends.items() if base in alive]

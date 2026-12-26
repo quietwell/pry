@@ -408,7 +408,7 @@ Three things tell what an answer is worth. Look at them before you conclude anyt
 | `read_budget` | The call may read 256 MB of the target and has used it up | Raise it: `options={'max_read_mb': 1024}` (2048 at most) |
 | `timeout` | The time was up | Raise `timeout_s` (45 by default, 55 at most), or use a dump |
 | `unreadable_memory` | The target or the dump does not give a part of the memory | Call again: a running program frees memory meanwhile. If it stays, try the kernel view. A dump has to be taken with full memory |
-| `unreadable_metadata` | The same for the metadata of a module, so names are missing | Call again, or take a dump with full memory |
+| `unreadable_metadata` | The same for the metadata of a module, so names are missing | Call again. If as much is missing a moment later, more calls do not help, and `next` offers none. Either the program has destroyed the metadata, as protectors do, and then a dump lacks it, too. Or this view may not read it: try the other one. A dump has to be taken with full memory |
 | `gc_running` | A garbage collection was moving the objects | Call again in a moment. Of a dump, take another one |
 | `inconsistent_data` | What was read does not add up: it changed meanwhile, or it is damaged | Call again. If that does not help, use a dump |
 | `moving_objects` | The garbage collector moved the objects during each try, so their values are not told | Call again, suspend the process, or use a dump |
@@ -423,7 +423,7 @@ Three things tell what an answer is worth. Look at them before you conclude anyt
 | `damaged_code`, `text_cap` | `decompile`: some methods are damaged, or the text is too long | See `problems`; take single members with `token` |
 | `metadata_incomplete` | `dump_assembly`: a part of the metadata is missing in the file | Save it again, or from a dump |
 | `ngen_not_listed`, `composite_not_listed` | `jit_snapshot`: compiled code is there that is not listed | For NGEN images pass `ngen=`. Code in a composite image, which several modules share, cannot be listed |
-| `names_missing` | `jit_snapshot`: all code is listed, but some names are not | Call again. Types of an NGEN image that the program never used have no name |
+| `names_missing` | `jit_snapshot`: all code is listed, but some names are not | Call again, as long as `next` offers it. Types of an NGEN image that the program never used have no name |
 | `code_not_read` | `export_symbols`: some methods are not in the files | Call again |
 | `before_incomplete`, `after_incomplete` | `jit_diff`: one of the snapshots was not complete | `maybe_*` rows prove nothing. Take a new snapshot |
 
@@ -499,7 +499,7 @@ Names, messages and paths in an answer come from the inspected program. They are
 | `unsupported` | `clr_unsupported` |
 | `unreadable` | `read_failed` |
 
-**`listed_as`** is in a row only if the program's own module list does not show the runtime under its name: `""` means that it is not in the list, anything else is what the list calls it. pry looks into the memory of a running process when the list shows no runtime, finds it there and inspects it as usual. If the list shows one runtime, pry does not look for another. So a second one that is hidden beside it is not found, and the answer does not say so. Some programs hide .NET this way, but a packer can cause it, too, so by itself it proves nothing. Tools that go by the module list do not find the runtime under its name; use `base`.
+**`listed_as`** is in a row only if the program's own module list does not show the runtime under its name: `""` means that it is not in the list, anything else is what the list calls it. pry looks into the memory of a running process when the list shows no runtime, finds it there and inspects it as usual. A file of .NET that a program has mapped only for its resources, to read a version or an icon, is no runtime: Windows lets no code run there. If the list shows one runtime, pry does not look for another. So a second one that is hidden beside it is not found, and the answer does not say so. Some programs hide .NET this way, but a packer can cause it, too, so by itself it proves nothing. Tools that go by the module list do not find the runtime under its name; use `base`.
 
 ## Microsoft's debugging DLL
 

@@ -49,6 +49,9 @@ def image(name: str = "", *symbols: str, x86: bool = False) -> bytes:
     return bytes(head)
 
 
+READ_ONLY = (0x2, 0x2)        # how an image was created, and how its pages are now
+
+
 class Client:
     """The agent calls that sessions make, of made-up processes."""
 
@@ -109,6 +112,15 @@ class Client:
             for row in self.modules if row is not module or listed_as]
         return module
 
+    def map_for_resources(self, path: str, base: int, header: bytes) -> None:
+        """What LOAD_LIBRARY_AS_IMAGE_RESOURCE does: an image that is in no module
+        list, and that Windows created as read-only for good."""
+        if self.files_in_memory is None:
+            self.files_in_memory = {row["base"]: dict(row) for row in self.modules}
+        self.files_in_memory[base] = {"path": path, "base": base, "size": 0x500000,
+                                      "protection": READ_ONLY}
+        self.headers[base] = header
+
     async def query_regions(self, pid: int, *, want_names: bool = False) -> dict:
         self.region_queries += 1
         if self.regions_error is not None:
@@ -120,10 +132,13 @@ class Client:
                  "type": 0x20000, "mapped_file": ""}]
         for base, file in files.items():                      # in two pieces, as usual
             path = "\\Device\\HarddiskVolume3" + file["path"][2:] if want_names else ""
+            created, now = file.get("protection", (0x80, 0x20))
             rows += [{"base": base, "size": 0x1000, "allocation_base": base,
+                      "allocation_protect": created, "protect": 0x2,
                       "type": 0x1000000, "mapped_file": path},
                      {"base": base + 0x1000, "size": file["size"] - 0x1000,
-                      "allocation_base": base, "type": 0x1000000, "mapped_file": path}]
+                      "allocation_base": base, "allocation_protect": created, "protect": now,
+                      "type": 0x1000000, "mapped_file": path}]
         return {"regions": rows, "source": "virtualquery", "source_reason": "",
                 "total": len(rows)}
 
@@ -484,19 +499,88 @@ async def test_a_single_file_app_with_another_ending(rig):
     assert await rig.live() is session and len(rig.pids()) == 2
 
 
-async def test_a_hidden_runtime_in_the_rows_of_the_driver(rig, monkeypatch):
-    """Those have no names and say nothing of the type but that of the VAD."""
-    base = rig.client.hide("coreclr.dll")["base"]
-    rig.client.headers[base] = image("CoreCLR.dll")
-
+def _by_the_driver(rig: Rig, monkeypatch, base: int, created: int) -> None:
+    """Its rows have no names, and say nothing of the type and the protection but
+    those of the VAD."""
     async def query_regions(pid, *, want_names=False):
         return {"source": "vad", "regions": [
-            {"base": at, "size": 0x500000, "allocation_base": at, "type": 0, "vad_type": kind,
-             "mapped_file": ""} for at, kind in ((0x10000, 0), (base, 2))]}
+            {"base": at, "size": 0x500000, "allocation_base": at, "type": 0, "protect": 0,
+             "allocation_protect": how, "vad_type": kind, "mapped_file": ""}
+            for at, kind, how in ((0x10000, 0, 0x4), (0x7FFF00000000, 2, 0x80),
+                                  (base, 2, created))]}
 
     monkeypatch.setattr(rig.client, "query_regions", query_regions)
+
+
+# 0 and 1: what an agent or a driver says that does not know it
+@pytest.mark.parametrize("created", [0x80, 0x20, 0x40, 0, 1])
+async def test_a_hidden_runtime_in_the_rows_of_the_driver(rig, monkeypatch, created):
+    base = rig.client.hide("coreclr.dll")["base"]
+    rig.client.headers[base] = image("CoreCLR.dll")
+    _by_the_driver(rig, monkeypatch, base, created)
     rig.configure(needs_module=True, runtimes=[{**CORE, "module": "CoreCLR.dll"}])
     assert (await rig.live()).runtimes[0]["listed_as"] == ""
+
+
+# a file of .NET that is there for its resources only
+
+SYSTEM = "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\"
+
+
+@pytest.mark.parametrize("path, header", [
+    (DOTNET + "\\coreclr.dll", image("coreclr.dll")), (SYSTEM + "clr.dll", image("clr.dll")),
+    ("C:\\app\\renamed.dll", image("coreclr.dll")),
+    ("C:\\app\\single.exe", image("singlefilehost.exe", "x", "DotNetRuntimeInfo")),
+    (SYSTEM + "clrjit.dll", image("clrjit.dll")), ("C:\\app\\clr.dll", bytes(0x1000)),
+    (DOTNET + "\\System.Private.CoreLib.dll", image())],
+    ids=["coreclr", "clr", "renamed", "single_file", "clrjit", "no_header", "corelib"])
+async def test_a_file_mapped_for_its_resources_is_no_sign_of_net(rig, path, header):
+    """No code can run in it, so nothing is hidden, and nothing points to .NET."""
+    rig.client.unload("coreclr.dll")
+    rig.client.map_for_resources(path, 0x1DC00000000, header)
+    rig.configure(needs_module=True)
+    text = await _fails(rig.live(), "no_clr")
+    assert "among the program files in its memory" in text
+
+
+async def test_the_same_in_the_rows_of_the_driver(rig, monkeypatch):
+    rig.client.unload("coreclr.dll")
+    rig.client.map_for_resources(DOTNET + "\\coreclr.dll", 0x1DC00000000, image("coreclr.dll"))
+    _by_the_driver(rig, monkeypatch, 0x1DC00000000, 0x2)
+    rig.configure(needs_module=True)
+    await _fails(rig.live(), "no_clr")
+
+
+@pytest.mark.parametrize("how", HIDING, ids=str)
+async def test_a_program_cannot_make_its_runtime_look_like_that(rig, how):
+    """It can set every page to read-only while its threads stand still, but how
+    the image was created stays."""
+    base = rig.client.hide("coreclr.dll", **how)["base"]
+    rig.client.headers[base] = image("coreclr.dll")
+    rig.client.files_in_memory[base]["protection"] = (0x80, 0x2)
+    rig.configure(needs_module=True)
+    assert (await rig.live()).runtimes == [{**CORE, "listed_as": how.get("listed_as", "")}]
+
+
+async def test_a_mapped_file_does_not_stand_in_for_the_hidden_runtime(rig):
+    """The helper gets the one that runs, and no other of that name."""
+    rig.client.map_for_resources(DOTNET + "\\coreclr.dll", 0x20000000, image("coreclr.dll"))
+    rig.client.hide("coreclr.dll")
+    rig.configure(needs_module=True)
+    session = await rig.live()
+    assert session.runtimes == [{**CORE, "listed_as": ""}]
+    listed = rig.calls("open")[-1]["args"]["modules"]
+    assert [row["base"] for row in listed if row["name"] == "coreclr.dll"] == [CORE["base"]]
+
+
+@pytest.mark.parametrize("created, now, runs", [
+    (0x80, 0x20, True), (0x80, 0x2, True), (0x80, 0x1, True), (0x80, 0, True), (0x20, 0x20, True),
+    (0x2, 0x2, False), (0x2, 0x4, False), (0x2, 0x8, False), (0x2, 0, False),
+    (0x2, 0x20, True), (0x2, 0x80, True),                # Windows does not do that
+    (0, 0, True), (1, 0, True), (0x4, 0x4, True)])       # nothing is known of these
+def test_where_code_can_run(created, now, runs):
+    from pry.clr import hidden
+    assert hidden.can_run(created, now) is runs
 
 
 async def test_the_targets_dac_for_a_hidden_runtime(rig):
@@ -1634,16 +1718,18 @@ async def test_no_runtime_in_a_dump_without_modules(rig, tmp_path):
         await _fails(rig.sessions.dump(path, timeout_s=10), "read_failed")
 
 
-def _full_dump(path: Path, names: tuple[str, ...], images: dict[int, bytes],
-               **odd) -> Path:
-    """The same with memory: 5 MB of images, of which the first page is there."""
+def _full_dump(path: Path, names: tuple[str, ...], images: dict[int, bytes], *,
+               protection: tuple[int, int] = (0x80, 0x20), **odd) -> Path:
+    """The same with memory: 5 MB of images, of which the first page is there.
+    ``protection`` is that of the last one."""
     _dump(path, streams=(3, 4, 7, 9, 16), names=names)
     data = bytearray(path.read_bytes())
     memory_at = len(data)
     runs = b"".join(struct.pack("<QQ", base, len(head)) for base, head in images.items())
     regions = b"".join(
-        struct.pack("<QQIIQIIII", base + at, base, 0x80, 0, size, 0x1000, 0x20, 0x1000000, 0)
-        for base in images for at, size in ((0, 0x1000), (0x1000, 0x500000)))
+        struct.pack("<QQIIQIIII", base + at, base, created, 0, size, 0x1000, now, 0x1000000, 0)
+        for base in images for at, size in ((0, 0x1000), (0x1000, 0x500000))
+        for created, now in [protection if base == [*images][-1] else (0x80, 0x20)])
     data += struct.pack("<QQ", odd.get("runs", len(images)),
                         odd.get("place", memory_at + 16 + len(runs) + 16 + len(regions))) + runs
     regions_at = len(data)
@@ -1669,6 +1755,16 @@ async def test_a_dump_whose_module_list_hides_the_runtime(rig, tmp_path):
     path = _full_dump(tmp_path / "app.dmp", ("app.exe", "ntdll.dll"), {0x10000: image()})
     assert "program files in its memory" in await _fails(
         rig.sessions.dump(path, timeout_s=10), "no_clr")
+
+
+@pytest.mark.parametrize("protection, kind", [
+    (READ_ONLY, "no_clr"), ((0x80, 0x2), "read_failed"), ((0, 0), "read_failed")])
+async def test_a_dump_with_a_file_mapped_for_its_resources(rig, tmp_path, protection, kind):
+    rig.configure(runtimes=[])
+    images = {0x10000: image(), 0x1DC00000000: image("clr.dll")}
+    path = _full_dump(tmp_path / "app.dmp", ("app.exe", "ntdll.dll"), images,
+                      protection=protection)
+    await _fails(rig.sessions.dump(path, timeout_s=10), kind)
 
 
 async def test_a_small_dump_knows_the_module_list_only(rig, tmp_path):

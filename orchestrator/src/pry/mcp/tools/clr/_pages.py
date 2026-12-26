@@ -19,6 +19,8 @@ from typing import Any
 KEEP_S = 120.0
 MAX_LOOKS = 32
 MAX_SIZE = 32 << 20        # of all kept looks, as JSON text
+REMEMBER_S = 600.0         # what was missing, after the last look at it
+MAX_REMEMBERED = 256
 
 _CURSOR = re.compile(r"(?:offset:)?(\d{1,12})(?:@([0-9a-f]{8}))?")
 
@@ -70,6 +72,8 @@ class Pages:
     def __init__(self) -> None:
         self._kept: dict[str, Seen] = {}           # by id, the oldest first
         self._too_long: dict[Hashable, float] = {}
+        # by question: how much was missing, since when, and when last; the oldest look first
+        self._missing: dict[Hashable, tuple[int, float, float]] = {}
 
     def get(self, look: str) -> Seen | None:
         self._purge()
@@ -101,6 +105,20 @@ class Pages:
     def was_too_long(self, key: Hashable) -> bool:
         self._purge()
         return key in self._too_long
+
+    def missing_for(self, key: Hashable, count: int) -> float:
+        """For how many seconds now each look at the same thing has missed as much; 0
+        for the first one."""
+        now = time.monotonic()
+        before, since, last = self._missing.pop(key, (0, now, now))
+        if not count:
+            return 0.0
+        if before != count or now - last > REMEMBER_S:
+            since = now
+        self._missing[key] = count, since, now
+        while len(self._missing) > MAX_REMEMBERED:
+            del self._missing[next(iter(self._missing))]
+        return now - since
 
     def _purge_later(self) -> None:
         with contextlib.suppress(RuntimeError):        # no event loop

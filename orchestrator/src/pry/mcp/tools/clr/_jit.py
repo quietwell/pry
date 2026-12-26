@@ -37,6 +37,7 @@ from .._runtime.response import _j
 from ..context import Context
 from ..mem.heap_open import Refused
 from ._common import MAX_READ, TOOL, Look, Page, _step
+from ._gaps import Lasting, another_call_helps
 from ._pages import Seen
 from ._text import named, version_of
 
@@ -417,15 +418,15 @@ async def _look_at_code(look: Look, runtime: int, ngen: list[str]) -> tuple[Snap
     unread = look.limits.keys() & _OF_NAMES if taken.is_complete else set()
     if unread:
         # the code is all there: what is missing are names and tiers
-        for limit in unread:
-            del look.limits[limit]
-        if not ngen and look.is_live:
+        why = {limit: look.limits.pop(limit) for limit in unread}
+        if not ngen and look.is_live and another_call_helps(why):
             look.steps["again"] = look.repeat()
         nameless = sum(method.name is None for method in taken.methods)
         look.limits["names_missing"] = (
             f"all code is listed, but of {nameless} method(s) the name could not be read, or a "
             "module or tier of some" + (". An NGEN image has methods of types that the program "
-                                        "never made: those have no name" if ngen else ""))
+                                        "never made: those have no name" if ngen else "")
+            + "".join(f"; {text}" for text in why.values() if isinstance(text, Lasting)))
     return taken, packed, found
 
 

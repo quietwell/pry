@@ -29,7 +29,15 @@ from .._runtime.response import _j
 from ..context import Context
 from ..mem.heap_open import Refused, unreadable
 from ._dac import advice, why_not
-from ._gaps import AGAIN, BY_DUMP, REASONS, gaps_of, lacks
+from ._gaps import (
+    A_MOMENT_S,
+    BY_DUMP,
+    REASONS,
+    another_call_helps,
+    gaps_of,
+    lacks,
+    lost_metadata,
+)
 from ._pages import KEEP_S, Pages, Seen, place_of
 from ._text import own_words, version_of
 
@@ -177,7 +185,7 @@ class Look:
                                         max_bytes=self.read_mb << 20)
         except (ClrError, RuntimeError) as exc:
             raise await self.refusal(exc, session, row) from exc
-        await self.note(result, session)
+        await self.note(result, session, (row["index"], op, json.dumps(args, sort_keys=True)))
         return Answer(row, result["data"], session)
 
     def _pick(self, rows: list[dict[str, Any]], wanted: int) -> dict[str, Any]:
@@ -244,8 +252,10 @@ class Look:
 
     # ------------------------------------------------------------ the answer ----
 
-    async def note(self, result: dict[str, Any], session: ClrSession) -> None:
-        """Remember why ``result`` is not complete, if it is not."""
+    async def note(self, result: dict[str, Any], session: ClrSession,
+                   question: tuple[Any, ...] = ()) -> None:
+        """Remember why ``result`` is not complete, if it is not. ``question``: what
+        it answers, if the target was looked at for it."""
         stop, gaps = result["stop"], gaps_of(result)
         if stop:
             slug, why = {
@@ -259,6 +269,11 @@ class Look:
         for reason, count in gaps.items():
             slug, live, dump = REASONS[reason]
             self.limits[slug] = (live if self.is_live else dump).format(n=count)
+        if question and self.is_live and not stop:
+            count = gaps.get("metadata", 0)
+            seconds = self.pages.missing_for((session.key, *question), count)
+            if seconds >= A_MOMENT_S:
+                self.limits["unreadable_metadata"] = lost_metadata(count, seconds)
         if (stop or gaps.keys() - {"cut"}) and stop != "channel" and self.is_live \
                 and await self._has_ended(session):
             self.ended = True
@@ -395,7 +410,7 @@ class Look:
         if self.ended:
             return self.steps
         if self.is_live:
-            if limits.keys() & AGAIN:
+            if another_call_helps(limits):
                 steps["again"] = self.repeat()
             if "read_budget" in limits and self.read_mb < MAX_READ_MB:
                 steps["more_memory"] = self.repeat(options={

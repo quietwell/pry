@@ -28,6 +28,7 @@ _EXPORTS = 64 << 10       # of their names; a program has few
 _NAME = 64
 
 _MEM_IMAGE, _VAD_IMAGE = 0x1000000, 2
+_READONLY, _EXECUTABLE = 0x2, 0xF0        # PAGE_READONLY; every PAGE_EXECUTE*
 
 Read = Callable[[list[tuple[int, int]]], Awaitable[list[bytes]]]
 
@@ -53,18 +54,32 @@ class Found(NamedTuple):
 
 
 def images_of(regions: Iterable[dict[str, Any]]) -> list[Image]:
-    """The images among the rows of ``query_regions``. The driver's rows, which
-    come when the agent may not open the process, have no file names."""
+    """The images among the rows of ``query_regions`` in which code can run. The
+    driver's rows, which come when the agent may not open the process, have no
+    file names."""
     ends: dict[int, int] = {}
     files: dict[int, str] = {}
+    alive: set[int] = set()
     for row in regions:
         if row.get("type") == _MEM_IMAGE or row.get("vad_type") == _VAD_IMAGE:
             base = int(row["allocation_base"])
             ends[base] = max(ends.get(base, base), int(row["base"]) + int(row["size"]))
             files[base] = files.get(base) or str(row.get("mapped_file") or "")
+            if can_run(row.get("allocation_protect") or 0, row.get("protect") or 0):
+                alive.add(base)
     # Win32 opens this form of a name, too
     return [Image(base, end - base, files[base] and "\\\\?\\GLOBALROOT" + files[base])
-            for base, end in ends.items()]
+            for base, end in ends.items() if base in alive]
+
+
+def can_run(created: int, now: int) -> bool:
+    """Whether code can run in this part of an image, or its file is only there
+    for its resources, as LOAD_LIBRARY_AS_IMAGE_RESOURCE maps it. Such an image is
+    ``created`` as read-only, and then Windows lets nobody make a page of it
+    executable. One in which code can run is created as executable, and stays that
+    whatever the program does to the protection its pages have ``now``. So this
+    is nothing that a program could use to hide its runtime."""
+    return created != _READONLY or bool(now & _EXECUTABLE)
 
 
 async def find(images: list[Image], listed: dict[int, str],

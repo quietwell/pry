@@ -5,6 +5,7 @@ What matters most: a method counts as gone or new only if the other snapshot was
 complete, and names from the target stay names."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import csv
 import hashlib
@@ -29,7 +30,7 @@ from clr.test_sessions import FRAMEWORK, Client
 from pry.analysis import pe
 from pry.clr import ClrSession
 from pry.mcp.error_maps import is_known_kind
-from pry.mcp.tools.clr import _jit, _pages
+from pry.mcp.tools.clr import _common, _jit, _pages
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="the helper runs on Windows only")
 
@@ -217,6 +218,19 @@ async def test_why_code_is_missing(rig, gaps, limit, step):
     body = await rig.ok("jit_snapshot", pid=7)
     assert body["coverage"]["limits"] == (["names_missing"] if gaps else [])
     assert "may be compiled" not in str(body.get("warnings"))
+
+
+async def test_names_that_the_program_destroyed(rig, monkeypatch):
+    monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
+    rig.map, rig.gaps = code_map(method("Run", 0x10000), method(None, 0x20000)), {"metadata": 1}
+    assert "again" in (await rig.ok("jit_snapshot", pid=7))["next"]
+    await asyncio.sleep(0.1)
+    body = await rig.ok("jit_snapshot", pid=7)
+    assert body["coverage"]["limits"] == ["names_missing"] and list(body["next"]) == ["jit_diff"]
+    assert "more calls do not help" in body["warnings"][0]
+    # something else that is missing may come
+    rig.gaps = {"metadata": 1, "refused": 1}
+    assert "again" in (await rig.ok("jit_snapshot", pid=7))["next"]
 
 
 async def test_an_answer_that_is_full(rig):
