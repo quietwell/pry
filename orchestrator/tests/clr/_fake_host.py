@@ -243,7 +243,9 @@ class Helper:
             self.op, args = call["op"], call["args"]
             op = self.op
             with open(self.folder / f"calls-{os.getpid()}.jsonl", "ab") as log:
-                log.write(json.dumps({"pid": os.getpid(), "at": time.time(), **call}).encode()
+                # one clock for all processes; time.time() can stand still for 15 ms
+                log.write(json.dumps({"pid": os.getpid(), "at": time.perf_counter_ns(),
+                                      **call}).encode()
                           + b"\n")
             if op in self.options.get("errors", {}):
                 kind, error, hint = self.options["errors"][op]
