@@ -76,14 +76,22 @@ def unavailable(variant: str) -> str:
     folder = BUILD / variant
     if not (folder / "pry-clr-fixture.exe").is_file():
         return f"fixture {variant} is not built: run scripts/build_clr_fixture.ps1"
-    built = (folder / "source.sha256").read_text().split() \
-        if (folder / "source.sha256").is_file() else []
-    for digest, name in zip(built[::2], built[1::2]):
-        if hashlib.sha256((SOURCE / name).read_bytes()).hexdigest() != digest:
-            built = []
-    if not built:
+    if not is_of(folder / "source.sha256", SOURCE):
         return f"fixture {variant} is older than its source: run scripts/build_clr_fixture.ps1"
     return ""
+
+
+def is_of(stamp: Path, source: Path) -> bool:
+    """Whether the build script made this stamp from the files that are in ``source``
+    now. Line endings do not count, because git may change them."""
+    built = stamp.read_text().split() if stamp.is_file() else []
+    for digest, name in zip(built[::2], built[1::2]):
+        text = (source / name).read_bytes().replace(b"\r\n", b"\n")
+        # the second one: the stamps of older builds are of files as Windows has them
+        if digest not in (hashlib.sha256(text).hexdigest(),
+                          hashlib.sha256(text.replace(b"\n", b"\r\n")).hexdigest()):
+            return False
+    return bool(built)
 
 
 def in_job(proc: subprocess.Popen) -> None:

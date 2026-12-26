@@ -42,7 +42,8 @@ async def _method_at(look: Look, runtime: int, wanted: list[str]) -> Seen:
                     "part of the memory could not be read when the runtimes were looked up, so "
                     "one may be missing: call again")
     if not look.limits and any(row.get("status") == "unknown" for row in rows):
-        look.limits["unreadable_memory"] = "some addresses could not be judged"
+        look.limits["unreadable_memory"] = ("some addresses could not be judged: note says why, "
+                                            "where that is known")
     others = len(found.session.runtimes) - 1
     if others and any(row.get("status") == "not_managed" for row in rows):
         look.warnings.append(f"not_managed means: not in runtime {found.runtime['index']}. "

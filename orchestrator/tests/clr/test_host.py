@@ -71,6 +71,22 @@ async def _fails(awaitable, kind: str) -> str:
     return str(caught.value)
 
 
+async def test_the_stand_in_does_not_break_in_silence(rig):
+    """A mistake in a test shows at once, and not as a call that takes all its time."""
+    host = await rig.start()
+    text = await _fails(_call(host, "read", {}, timeout_s=60), "clr_helper_lost")
+    assert "exited with code 70" in text and "KeyError" in text
+
+
+async def test_what_many_stand_ins_note_at_once_is_all_there(rig):
+    hosts = await asyncio.gather(*(rig.start() for _ in range(8)))
+    for n in range(5):
+        await asyncio.gather(*(_call(host, "echo", {"n": n}) for host in hosts))
+    told = _fake_host.calls(rig.folder, "echo")
+    assert len(set(rig.pids())) == 8 and {row["pid"] for row in told} == set(rig.pids())
+    assert [row["args"]["n"] for row in told] == sorted([*range(5)] * 8)
+
+
 # --------------------------------------------------------------------- start ----
 
 async def test_start_and_close(rig):
