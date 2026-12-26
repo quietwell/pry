@@ -28,8 +28,10 @@ from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
     BUILD,
     VARIANTS,
     WINFORMS_VARIANTS,
+    WITHOUT_NATIVE_IMAGES,
     ask_debugger,
     in_job,
+    native_images,
     start_debugger,
     start_target,
     target,
@@ -166,7 +168,8 @@ async def test_compile_and_heat(start_target, store, verbs, variant):
 
     said = made.command("heat")
     hot = await one.ok("jit_diff", pid=made.pid, before=second, limit=1000)
-    assert hot["coverage"]["status"] == "complete" and hot["summary"]["gone"] == 0
+    assert (hot["coverage"]["status"], hot["summary"]["gone"]) == ("complete", 0), \
+        hot.get("warnings")
     moved = [row for row in items(hot) if row["method"] == ON_DEMAND]
     if is_core(made):
         row, = moved
@@ -221,13 +224,18 @@ async def false_functions(made, stored) -> dict[int, bytes]:
     return planted
 
 
-@pytest.mark.parametrize("variant, has_false_functions", [
-    *((variant, False) for variant in WINFORMS_VARIANTS), ("net10-x64-winforms", True)])
-async def test_a_click_shows_what_it_ran_for_the_first_time(start_target, verbs, variant,
-                                                            has_false_functions):
+@pytest.mark.parametrize("variant, how", [
+    *((variant, "") for variant in WINFORMS_VARIANTS), ("net10-x64-winforms", "false functions"),
+    *((variant, "no images") for variant in WINFORMS_VARIANTS if "net48" in variant)])
+async def test_a_click_shows_what_it_ran_for_the_first_time(start_target, verbs, monkeypatch,
+                                                            variant, how):
+    if how == "no images":
+        monkeypatch.setenv(*WITHOUT_NATIVE_IMAGES)
     made = start_target(variant)
+    images = await native_images(made)
+    assert how != "no images" or not images
     one = verbs(made.client)
-    if has_false_functions:
+    if how == "false functions":
         taken = await one.ok("jit_snapshot", pid=made.pid, limit=1)
         planted = await false_functions(made, _jit._Store(one.ctx).load(
             "test", taken["summary"]["snapshot"]))
@@ -244,16 +252,45 @@ async def test_a_click_shows_what_it_ran_for_the_first_time(start_target, verbs,
 
         made.client.mem_read = with_them
     before = await one.ok("jit_snapshot", pid=made.pid, limit=1)
-    assert before["coverage"]["limits"] == ([] if is_core(made) else ["ngen_not_listed"])
+    assert before["coverage"]["limits"] == (["ngen_not_listed"] if images else [])
     wanted = press_the_button(made)
     after = await one.ok("jit_diff", pid=made.pid, before=before["summary"]["snapshot"],
                          filter={"module": made.manifest["module"]})
     assert after["coverage"] == {"scope": "enumeration", "status": "complete", "limits": []}
+    stubs = [row for row in items(after) if row["token"] == "0x06000000"]
     assert sorted((row["change"], f"{row['type']}.{row['method']}", row["reason"])
-                  for row in items(after)) == [("new", name, "compiled") for name in wanted]
+                  for row in items(after) if row not in stubs) == [
+        ("new", name, "compiled") for name in wanted]
+    # what WinForms runs is ready in its native image; without that it is compiled now, too, with
+    # stubs for its calls into Windows, which the runtime files under the program
+    is_ready = "system.windows.forms" in images
+    assert {(row["change"], row["method"], row["reason"]) for row in stubs} <= (
+        set() if is_ready or is_core(made) else {("new", "IL_STUB_PInvoke", "compiled")})
+    forms = await one.ok("jit_diff", before=before["summary"]["snapshot"],
+                         after=after["summary"]["after"],
+                         filter={"module": "System.Windows.Forms.dll", "method": "OnClick"})
+    assert [(row["change"], row["reason"]) for row in items(forms)
+            if row["type"] == "System.Windows.Forms.Button"] == (
+        [] if is_ready else [("new", "first_use" if is_core(made) else "compiled")])
     assert not any(after["summary"][kind] for kind in ("maybe_new", "maybe_added", "maybe_gone"))
     code = await one.ok("export_symbols", pid=made.pid, filter="Pry.Fixture.Pressed")
     assert code["coverage"]["status"] == "complete" and code["summary"]["exported"] == 1
+
+
+@pytest.mark.parametrize("variant", ["net48-x64-winforms", "net48-x86-winforms"])
+async def test_what_has_no_token_is_filed_where_sos_says(start_target, verbs, monkeypatch, variant):
+    """The runtime makes stubs for calls into Windows. Without native images there are many,
+    and most of them count as a part of the program, although it is WinForms that calls."""
+    monkeypatch.setenv(*WITHOUT_NATIVE_IMAGES)
+    made = start_target(variant)
+    body = await verbs(made.client).ok("jit_snapshot", pid=made.pid, limit=5000)
+    rows = [row for row in items(body) if row["token"] == "0x06000000"]
+    assert sum(row["module"] == made.manifest["module"] for row in rows) > 10
+    rows = random.Random(3).sample(rows, 12)
+    said = ask_debugger(made, *[f"!ip2md {row['native_start'][2:]}" for row in rows])
+    places = [re.search(r"Module:\s+(\w+)", text)[1] for text in said]
+    for row, text in zip(rows, ask_debugger(made, *[f"!dumpmodule {place}" for place in places])):
+        assert Path(re.search(r"Name:\s+(.*)", text)[1].strip()).name == row["module"], (row, text)
 
 
 async def test_a_reused_pid_is_noticed(start_target, verbs):
@@ -580,6 +617,8 @@ WINFORMS = ("Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Window
 
 @pytest.mark.parametrize("program", ["many", "powershell"])
 async def test_large_programs_over_a_slow_connection(tmp_path, verbs, program):
+    """Within the time that a call has: one that runs out of it is not complete. How long they
+    take is printed, and depends on what else the machine does."""
     if program == "many":
         command = [str(many_methods(tmp_path))]
     else:
@@ -604,18 +643,16 @@ async def test_large_programs_over_a_slow_connection(tmp_path, verbs, program):
             pytest.fail(json.dumps(body)[-900:])
         print(f"\n{program}: {body['summary']['item_total']} pieces of code, {seconds:.1f} s")
         assert body["summary"]["item_total"] > (count if program == "many" else 100_000)
-        assert seconds < 30
         started = time.monotonic()
         diff = await one.ok("jit_diff", pid=proc.pid, before=body["summary"]["snapshot"])
         print(f"{program}: diff {time.monotonic() - started:.1f} s, {diff['summary']}")
-        assert diff["coverage"]["status"] == "complete" and diff["summary"]["gone"] == 0
-        assert time.monotonic() - started < 30
+        assert (diff["coverage"]["status"], diff["summary"]["gone"]) == ("complete", 0), \
+            diff.get("warnings")
         if program == "many":
             started = time.monotonic()
             body = await one.ok("export_symbols", pid=proc.pid, filter={"compilation": "jit"})
             print(f"{program}: export {time.monotonic() - started:.1f} s, {body['summary']}")
             assert body["summary"]["exported"] == body["summary"]["matched"] > count
-            assert time.monotonic() - started < 40
     finally:
         if client is not None:
             client.close()

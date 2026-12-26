@@ -24,8 +24,10 @@ from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
     BUILD,
     VARIANTS,
     WINFORMS_VARIANTS,
+    WITHOUT_NATIVE_IMAGES,
     debugger,
     in_job,
+    native_images,
     start_debugger,
     start_target,
     target,
@@ -190,9 +192,19 @@ async def test_every_module_can_be_saved(target, store):  # noqa: F811
                 assert metadata == original[0] and bodies == original[1], module
 
 
-@pytest.mark.parametrize("variant", WINFORMS_VARIANTS)
-async def test_winforms_itself(start_target, store, variant):  # noqa: F811
+@pytest.mark.parametrize("variant, may_have_images", [
+    *((variant, True) for variant in WINFORMS_VARIANTS),
+    *((variant, False) for variant in WINFORMS_VARIANTS if "net48" in variant)])
+async def test_winforms_itself(start_target, store, monkeypatch, variant,  # noqa: F811
+                               may_have_images):
+    """From its native image where the machine has one, and without."""
+    if not may_have_images:
+        monkeypatch.setenv(*WITHOUT_NATIVE_IMAGES)
     made = start_target(variant)
+    images = await native_images(made)
+    assert may_have_images or not images
+    kind = "readytorun" if "net10" in variant else \
+        "ngen" if "system.windows.forms" in images else "il"
     async with Program(store, made.client, pid=made.pid) as tool:
         rows = (await tool.call("modules", pid=made.pid, limit=256))["data"]["items"]
         module, = [row for row in rows if row["name"] == "System.Windows.Forms.dll"]
@@ -200,8 +212,8 @@ async def test_winforms_itself(start_target, store, variant):  # noqa: F811
         metadata, bodies = code_of(data)
         original, code = code_of(Path(module["assembly"]).read_bytes())
         assert len(code) > 20_000
-        assert row["kind"] == ("readytorun" if "net10" in variant else "ngen")
-        if row["kind"] == "readytorun":
+        assert row["kind"] == kind
+        if kind != "ngen":
             assert metadata == original
         assert list(bodies) == list(code)
         assert [name for name in code if bodies[name] != code[name]] == []

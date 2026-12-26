@@ -25,6 +25,7 @@ import zlib
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -74,7 +75,8 @@ HELP: dict[str, dict] = {
     "jit_diff": {
         "one_liner": "what was compiled between two jit_snapshots, or since one: snapshot, "
                      "trigger the action, diff. change: new; moved (calls go to other code now, "
-                     "from_* says where it was); added (one more version, not used for calls); "
+                     "from_* says where it was); added (one more version, not used for calls; "
+                     "reason 'calls_unknown': or perhaps it is, that could not be read); "
                      "gone; module_loaded; module_unloaded; maybe_new, maybe_added: it has this "
                      "code now, but before= was not complete, so it may have had it before; "
                      "maybe_gone: the same for after=. So take snapshots until one does not warn "
@@ -82,7 +84,8 @@ HELP: dict[str, dict] = {
                      "code taken from its file. No row for a method does not prove that it did "
                      "not run: it may have had its code before, or be inlined into its caller, "
                      "as small ones often are. A method made at run time has no lasting "
-                     "identity: compiled again, it is gone and new. Both snapshots have to be "
+                     "identity: compiled again, it is gone and new. What one of the two does not "
+                     "say is no change, and a warning tells it. Both snapshots have to be "
                      "of one process, and before= is the earlier one. With after= neither "
                      "process nor connection is needed",
         "key_args": "before, after | " + _WHERE + ", filter, limit, runtime",
@@ -163,12 +166,17 @@ class Snapshot:
         """Whether every module is there, and every piece of code with its method."""
         return bool(self.about["complete"])
 
+    @property
+    def module_names(self) -> frozenset[str]:
+        return frozenset(str(row["name"]) for row in self.modules.values() if row.get("name"))
+
     def current(self, index: int) -> Body | None:
         """The code that calls go to; None if that is not known."""
         bodies = self.by_method.get(index, [])
         wanted = self.methods[index].current
         if wanted is None:
-            return bodies[0] if len(bodies) == 1 else None
+            # the only one that there is, unless one was missed
+            return bodies[0] if len(bodies) == 1 and self.is_complete else None
         return next((body for body in bodies if body.start == wanted), None)
 
     def identifies(self, index: int) -> bool:
@@ -355,14 +363,27 @@ def _process_of_dump(path: Path) -> tuple[int, int, int]:
     return 0, 0, written
 
 
+def _differs(a: dict[str, Any], b: dict[str, Any], key: str) -> bool:
+    """Whether the two are known to differ. That one of them does not say it is no difference,
+    but nor does it make them the same: who takes them for that has to tell."""
+    return bool(a.get(key) and b.get(key)) and a[key] != b[key]
+
+
+def _is_same_dump(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    return bool(a.get("dump_key")) and a["dump_key"] == b.get("dump_key")
+
+
 def _other_process(a: dict[str, Any], b: dict[str, Any]) -> str:
-    """Why these are not known to be of the same process; empty if they are."""
-    if a.get("dump_key") and a.get("dump_key") == b.get("dump_key"):
+    """Why these are not known to be of the same process; empty if they are. Pid, start time
+    and the place of the runtime have to be known for that; for the rest see _not_compared."""
+    if _is_same_dump(a, b):
         return _other_runtime(a, b)
-    if a["machine"] and b["machine"] and a["machine"] != b["machine"]:
+    if _differs(a, b, "machine"):
         return f"they are of two machines, {a['machine']} and {b['machine']}"
-    if a["pid"] != b["pid"]:
+    if _differs(a, b, "pid"):
         return f"they are of two processes, pid {a['pid']} and {b['pid']}"
+    if not a["pid"] or not b["pid"]:
+        return "it is not known of which process they are: a dump does not say it"
     if not a["created"] or not b["created"]:
         return "it is not known when the process was started, and Windows uses pids again"
     exact = a["source"] == b["source"] == "live"
@@ -373,10 +394,27 @@ def _other_process(a: dict[str, Any], b: dict[str, Any]) -> str:
 
 def _other_runtime(a: dict[str, Any], b: dict[str, Any]) -> str:
     one, two = a["runtime"], b["runtime"]
-    if any(one.get(key) != two.get(key) for key in ("base", "flavor", "version")):
+    if any(_differs(one, two, key) for key in ("base", "flavor", "version")):
         return (f"they are of two .NET runtimes, {version_of(one)} at {one.get('base')} and "
                 f"{version_of(two)} at {two.get('base')}")
+    if not one.get("base") or not two.get("base"):
+        return "it is not known where their .NET runtime lies, and a process can have two"
     return ""
+
+
+def _not_compared(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
+    """What one of the two does not say, although they are taken for the same process."""
+    if _is_same_dump(a, b):
+        return []
+    out = []
+    if not a["machine"] or not b["machine"]:
+        out.append("whether the two are of the same machine is not known, because a dump does not "
+                   "name it. They are taken for the same process, for pid and start time are the "
+                   "same")
+    if not a["runtime"].get("version") or not b["runtime"].get("version"):
+        out.append("the version of .NET could not be read in one of the two or both, so it was not "
+                   "compared. They are taken for the same runtime, for it lies at the same address")
+    return out
 
 
 # ------------------------------------------------------------------- taking one ----
@@ -440,12 +478,12 @@ async def _look_at_code(look: Look, runtime: int, ngen: list[str]) -> tuple[Snap
 
 
 def _not_listed(taken: Snapshot) -> list[str]:
-    """The NGEN images whose methods were left out."""
+    """The NGEN images whose methods were left out; "" for a name that could not be read."""
     listed = {taken.methods[body.method].module for body in taken.bodies if body.kind == _NGEN}
     wanted = [part.lower() for part in taken.about["ngen"]]
-    return sorted({str(row.get("name")) for row in taken.modules.values()
+    return sorted({str(row.get("name") or "") for row in taken.modules.values()
                    if row.get("image") == "ngen" and row["id"] not in listed
-                   and not any(part == "*" or part in str(row.get("name")).lower()
+                   and not any(part == "*" or part in str(row.get("name") or "").lower()
                                for part in wanted)})
 
 
@@ -475,21 +513,36 @@ class _LeftOut(str):
         if not isinstance(wanted, dict):
             return True
         known = {key: wanted[key] for key in ("module", "compilation") if key in wanted}
+        if "" in self.modules:                 # this one can have any name
+            known.pop("module", None)
         return bool(_filter_rows([{"module": name, "compilation": _KINDS[_NGEN]}
                                   for name in self.modules], known))
 
 
 async def _answer(look: Look, seen: Seen, page: Page, *, default_limit: int = 64) -> str:
-    """With a word of warning when the filter names a method that has no row: that reads
-    like "it never ran"."""
+    """With a word of warning when the filter names a method or module that has no row: that
+    reads like "it never ran"."""
     env = await look.envelope(seen, page, default_limit=default_limit)
-    if not env["summary"]["item_total"] and env["coverage"]["status"] != "unknown" \
-            and _names_code(page.filter):
+    if env["summary"]["item_total"] or env["coverage"]["status"] == "unknown":
+        return _j(env)
+    if other := _no_such_module(seen.modules, page.filter):
+        env["warnings"] = [*env.get("warnings", ()), other]
+    elif _names_code(page.filter):
         env["warnings"] = [*env.get("warnings", ()), (
             "no change matches the filter. The method may have had its code before: jit_snapshot "
             "shows that. Also, " if look.action == "jit_diff" else
             "no compiled method matches the filter, but ") + _INLINED]
     return _j(env)
+
+
+def _no_such_module(modules: Iterable[str], wanted: Any) -> str:
+    """What to say when this filter= names a module, and none is called so."""
+    if not isinstance(wanted, dict) or not wanted.get("module") or _filter_rows(
+            [{"module": name} for name in modules], {"module": wanted["module"]}):
+        return ""
+    return (f"no module has {quoted(wanted['module'])} in its file name, which is all that this "
+            "filter compares: an assembly can have another name than its file. "
+            "clr_manage(action='modules') shows both, name and assembly_name")
 
 
 def _names_code(wanted: Any) -> bool:
@@ -505,9 +558,10 @@ async def _jit_snapshot(look: Look, runtime: int, parts: list[str]) -> Seen:
     if left:
         why = look.limits["ngen_not_listed"] = _LeftOut(
             f"the methods of {len(left)} NGEN image(s) are not listed, all of which are compiled: "
-            f"{named(left)}. Pass ngen=['*'] or some of the names. Or ask for less, and the "
-            "answer is complete: filter={'compilation': 'jit'} is what the process has compiled "
-            "itself, filter={'module': ...} one module without such an image")
+            f"{named([name or '(name not readable)' for name in left])}. Pass ngen=['*'] or some "
+            "of the names. Or ask for less, and the answer is complete: filter={'compilation': "
+            "'jit'} is what the process has compiled itself, filter={'module': ...} one module "
+            "without such an image")
         why.modules = left
     store = _Store(look.ctx)
     if taken.bodies:
@@ -530,7 +584,19 @@ async def _jit_snapshot(look: Look, runtime: int, parts: list[str]) -> Seen:
                 lacks="a method that is not listed may be compiled"
                 + (", and comes as maybe_new in a jit_diff with this one as before=: take "
                    "another snapshot before you trigger an action" if look.is_live else ""),
-                reload=(lambda: store.load(look.action, taken.id).rows()) if taken.id else None)
+                modules=taken.module_names,
+                reload=partial(_rows_of, store, look.action, taken.id) if taken.id else None)
+
+
+# What gets the rows of a kept look again is a function of its own: one within a verb would keep
+# the whole snapshots alive, of which a large one takes more than 100 MB.
+
+def _rows_of(store: _Store, action: str, name: str) -> list[dict[str, Any]]:
+    return store.load(action, name).rows()
+
+
+def _changes_of(store: _Store, action: str, before: str, after: str) -> list[dict[str, Any]]:
+    return _Diff(store.load(action, before), store.load(action, after)).rows
 
 
 # --------------------------------------------------------------------- comparing ----
@@ -557,15 +623,19 @@ async def _jit_diff(look: Look, runtime: int, before: str, after: str) -> Seen:
     old = await asyncio.to_thread(store.load, look.action, before)
     if after:
         new = await asyncio.to_thread(store.load, look.action, after)
-        if look.pid and look.pid != new.about["pid"]:
-            raise Refused(look.action, "bad_arg", f"the snapshots are of pid {new.about['pid']}, "
-                          f"not of {look.pid}", "leave out pid=, or leave out after=")
+        pid = new.about["pid"]
+        if look.pid and look.pid != pid:
+            raise Refused(look.action, "bad_arg", f"the snapshots are of pid {pid}, not of "
+                          f"{look.pid}" if pid else f"{new.id} is of a dump that does not say of "
+                          f"which process it is, so nobody knows whether that is {look.pid}",
+                          "leave out pid=, or leave out after=")
     else:
         new = await _now(look, runtime, old, store)
     why = _other_process(old.about, new.about)
     if why:
         raise Refused(look.action, "bad_arg", f"{old.id} and {new.id or 'now'} cannot be "
                       f"compared: {why}", "take two snapshots of the same process")
+    look.warnings += _not_compared(old.about, new.about)
     seconds = _seconds_between(look, old, new)
     if not old.is_complete:
         look.limits["before_incomplete"] = (
@@ -586,24 +656,34 @@ async def _jit_diff(look: Look, runtime: int, before: str, after: str) -> Seen:
                              "ready before the program started")
 
     diff = await asyncio.to_thread(_Diff, old, new)
+    if diff.unsure:
+        is_fresh = look.is_live and not after
+        look.limits["not_compared"] = f"{'; '.join(diff.doubts())}. " + (
+            "Two new snapshots may have it" if diff.old_lacks else
+            "Call again" if is_fresh else "A later snapshot may have it")
+        if is_fresh and not diff.old_lacks:
+            look.steps["again"] = look.repeat()
     if diff.skips_ngen:
         look.warnings.append("the two list different NGEN images, so the code in such "
                              "images is not compared")
     totals = {"before": old.id, "after": new.id or None, "seconds": seconds,
               **{change: diff.counts[change] for change in _CHANGES}, "same": diff.same}
 
-    def reload() -> list[dict[str, Any]]:
-        return _Diff(store.load(look.action, old.id), store.load(look.action, new.id)).rows
-
     # that nothing has changed is an answer, too, once something was compared
     return Seen(diff.rows, new.about["runtime"], totals=totals, source=new.about["source"],
-                learned=bool(diff.rows or diff.same), reload=reload if new.id else None,
-                lacks="methods may be missing, and maybe_* rows are not proven")
+                learned=bool(diff.rows or diff.same), modules=old.module_names | new.module_names,
+                reload=partial(_changes_of, store, look.action, old.id, new.id) if new.id else None,
+                lacks="methods may be missing, and maybe_* rows are not proven"
+                if look.limits.keys() - {"not_compared"} else "a change may be missing")
 
 
 def _seconds_between(look: Look, old: Snapshot, new: Snapshot) -> float | None:
     """How much later ``new`` is. The wrong order is refused, for every row would be wrong."""
     if not old.about["moment"] or not new.about["moment"]:
+        if not _is_same_dump(old.about, new.about):
+            look.warnings.append("a dump does not say when it was written, so it was not checked "
+                                 "that before= is the earlier one. If it is not, new and gone are "
+                                 "swapped")
         return None
     seconds = new.about["moment"] - old.about["moment"]
     if old.about["source"] == new.about["source"]:
@@ -624,7 +704,7 @@ async def _now(look: Look, runtime: int, old: Snapshot, store: _Store) -> Snapsh
     if runtime == -1:
         session = await look.open()
         base = old.about["runtime"].get("base")
-        same = [row["index"] for row in session.runtimes if row.get("base") == base]
+        same = [row["index"] for row in session.runtimes if base and row.get("base") == base]
         runtime = same[0] if same else -1
     new, packed, _ = await _look_at_code(look, runtime, list(old.about["ngen"]))
     if new.bodies and not _other_process(old.about, new.about):
@@ -639,7 +719,9 @@ _CHANGES = ("new", "moved", "added", "gone", "maybe_new", "maybe_added", "maybe_
 
 
 class _Diff:
-    """``rows``, one for each change; ``same``: how many methods have none."""
+    """``rows``, one for each change; ``same``: how many methods have none. That something could
+    not be read is no change, but then the method was not compared either: ``unsure`` says of
+    how many that is so, by the reason."""
 
     def __init__(self, old: Snapshot, new: Snapshot) -> None:
         self.old, self.new = old, new
@@ -649,6 +731,10 @@ class _Diff:
         # the same id with other contents is another module at the same place
         self.replaced = {name for name in old.modules.keys() & new.modules.keys()
                          if not _is_same_module(old.modules[name], new.modules[name])}
+        self.unsure: Counter[str] = Counter()
+        self.old_lacks = False                      # then another look now does not help
+        self.unknown_modules = {name: sides for name in old.modules.keys() & new.modules.keys()
+                                if name not in self.replaced and any(sides := self._unread(name))}
         self._compare()
         self.rows.sort(key=lambda row: _CHANGES.index(row["change"]))
         self.counts = Counter(row["change"] for row in self.rows)
@@ -662,6 +748,8 @@ class _Diff:
                 if was is not None:
                     self._vanished(was)
             else:
+                self._doubt("identity", *self.unknown_modules.get(
+                    str(self.new.methods[index].module), (False, False)))
                 self._stayed(was, index)
         for key, index in old.items():
             if key not in new:
@@ -676,6 +764,44 @@ class _Diff:
                                       "native_start": row.get("base"),
                                       "native_size": row.get("size")})
 
+    def _unread(self, module: str) -> tuple[bool, bool]:
+        """In which of the two the identity of this module could not be read, so that nobody can
+        tell it from another one that was loaded in its place."""
+        def lacks(side: Snapshot, other: Snapshot) -> bool:
+            row = side.modules[module]
+            if row.get("mvid"):
+                return False
+            if other.modules[module].get("mvid") or "metadata" not in row:
+                return True
+            # one that the program has built at run time has no metadata: there is nothing to read
+            return bool(row["metadata"] and _OF_NAMES & set(side.about["limits"]))
+
+        return lacks(self.old, self.new), lacks(self.new, self.old)
+
+    def _doubt(self, why: str, in_old: bool, in_new: bool) -> None:
+        if in_old or in_new:
+            self.unsure[why] += 1
+            self.old_lacks |= in_old
+
+    def doubts(self) -> list[str]:
+        """What could not be compared, in words."""
+        of_module, of_identity, of_calls = (
+            self.unsure[why] for why in ("module", "identity", "calls"))
+        names = sorted({str(self.old.modules[one].get("name") or self.new.modules[one].get("name")
+                            or "(name not readable)") for one in self.unknown_modules})
+        out = []
+        if of_calls:
+            out.append(f"of {of_calls} method(s) with several pieces of code it is not known in one "
+                       "of the two which one calls go to, so 'moved' may be missing")
+        if of_module:
+            out.append(f"of {of_module} method(s) the module could not be read in one of the two. "
+                       "They were taken for the same, because the runtime's record of them is at "
+                       "the same address")
+        if of_identity:
+            out.append(f"{of_identity} method(s) were taken for the same, but nobody knows whether "
+                       f"their modules were loaded again meanwhile: {named(names)}")
+        return out
+
     def _methods(self, side: Snapshot) -> dict[str, int]:
         """The methods by the address of their record, which they keep as long as they exist.
         A generic method has a record for each set of type arguments."""
@@ -688,9 +814,10 @@ class _Diff:
         counts: that something could not be read is no difference."""
         a, b = self.old.methods[was], self.new.methods[now]
         one, two = self.old.words(a)["signature"], self.new.words(b)["signature"]
-        if a.module in self.replaced or None not in (one, two) and one != two:
+        if {a.module, b.module} & self.replaced or None not in (one, two) and one != two:
             return True
         if not self.old.identifies(was) or not self.new.identifies(now):
+            self._doubt("module", a.module is None, b.module is None)
             return False
         if a.is_made and b.is_made:             # the next one may get the same record
             return self.old.by_method[was][0].start != self.new.by_method[now][0].start
@@ -730,8 +857,16 @@ class _Diff:
             return
         known = {body.start for body in self.old.by_method[was]}
         more = [body for body in self.new.by_method[now] if body.start not in known]
+        if a is None and b in more and self.old.is_complete:
+            # where they went before is not known, but this code did not exist
+            self.rows.append(self._row("moved", self.new, now, b, from_start=None, from_size=None,
+                                       from_compilation=None, from_tier=None))
+            return
+        if len(known) + len(more) > 1:
+            self._doubt("calls", a is None, b is None)
         change = "added" if self.old.is_complete else "maybe_added"
-        self.rows += [self._row(change, self.new, now, body) for body in more]
+        self.rows += [self._row(change, self.new, now, body,
+                                **({} if b else {"reason": "calls_unknown"})) for body in more]
         self.same += not more
 
 
@@ -741,8 +876,8 @@ def _place(body: Body) -> tuple[Any, ...]:
 
 def _is_same_module(a: dict[str, Any], b: dict[str, Any]) -> bool:
     """Nothing that is known of both differs."""
-    return all(a.get(key) is None or b.get(key) is None or a[key] == b[key]
-               for key in ("name", "base", "size", "assembly", "metadata", "mvid"))
+    return not any(_differs(a, b, key)
+                   for key in ("name", "base", "size", "assembly", "metadata", "mvid"))
 
 
 # --------------------------------------------------------------- for IDA and Ghidra ----
@@ -812,7 +947,8 @@ async def _export_symbols(look: Look, wanted: Any, runtime: int, parts: list[str
                       "choose with filter=, e.g. filter={'module': 'app.dll'}")
     if not chosen and not look.limits:
         raise Refused(look.action, "not_found", "no compiled method matches the filter",
-                      "clr_manage(action='jit_snapshot', filter=...) shows what there is"
+                      _no_such_module(taken.module_names, wanted)
+                      or "clr_manage(action='jit_snapshot', filter=...) shows what there is"
                       + (f"; {_INLINED}" if _names_code(wanted) else ""))
     code = await _read_code(look, found, chosen)
     for limit in _OF_NAMES - known.keys():     # what could not be read since is told by the count

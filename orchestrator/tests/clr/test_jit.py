@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import csv
+import gc
 import hashlib
 import io
 import json
@@ -16,6 +17,7 @@ import random
 import re
 import struct
 import time
+import weakref
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -360,6 +362,13 @@ async def test_a_filter_that_no_left_out_method_can_match_gets_a_whole_answer(
         body = await rig.ok("jit_snapshot", pid=7, filter=wanted, limit=1)
         assert body["coverage"]["limits"] == (["ngen_not_listed"] if can_match else [])
         assert body["summary"]["ngen_not_listed"] == 1
+    # an image without a readable name can be that of any module
+    rig.map = code_map(method("Run", 0x10000), modules=(APP, {**IMAGE, "name": None}))
+    can_match = wanted in ("", "Run", "mscorlib") or "jit" not in str(wanted)
+    for ngen in ([], ["on"]):                   # "None" is no name
+        body = await rig.ok("jit_snapshot", pid=7, filter=wanted, limit=1, ngen=ngen)
+        assert body["coverage"]["limits"] == (["ngen_not_listed"] if can_match else [])
+        assert ("(name not readable)" in str(body.get("warnings"))) is can_match
     # one kind of gap does not hide another one
     rig.map, rig.holes = code_map(method("Run", 0x10000), modules=(APP, IMAGE), complete=False), 1
     body = await rig.ok("jit_snapshot", pid=7, filter=wanted)
@@ -427,6 +436,8 @@ async def test_the_store_is_bounded_and_removes_only_its_own_files(rig, monkeypa
     for number in range(5):
         taken.append(await rig.take(method("Run", 0x10000 + number * 0x1000)))
         # the time of the file says nothing: some disks have steps of two seconds
+        # and that inside moves in steps, too: these are taken faster than any real ones
+        say(rig.snapshots / f"{taken[-1]}.jit", time=1_700_000_000 + number)
         os.utime(rig.snapshots / f"{taken[-1]}.jit", (2 * 10**9 - number,) * 2)
     there = {path.name for path in rig.snapshots.iterdir()}
     assert there == {*foreign, *(f"{name}.jit" for name in taken[2:])}
@@ -525,6 +536,57 @@ async def test_a_method_without_code_may_have_run(rig):
     assert body["coverage"]["status"] == "unknown" and "inlined" not in str(body)
 
 
+async def test_a_module_that_the_filter_does_not_find(rig):
+    """The filter compares names of files. "Nothing was compiled" would be wrong for an
+    assembly that is called otherwise."""
+    before = await rig.take(method("Run", 0x10000), modules=(APP, LIB))
+    rig.map = code_map(method("Run", 0x10000), method("New", 0x20000, token=0x06000002))
+
+    async def said(wanted: Any) -> list[bool]:
+        bodies = [await rig.ok("jit_snapshot", pid=7, filter=wanted),
+                  await rig.ok("jit_diff", pid=7, before=before, filter=wanted)]
+        return ["in its file name" in str(body.get("warnings")) for body in bodies]
+
+    for name in ("My.Assembly", "nix"):
+        assert await said({"module": name}) == [True, True]
+        assert await said({"module": name, "method": "Run"}) == [True, True]
+        body = await rig.call("export_symbols", pid=7, filter={"module": name})
+        assert body["error"]["kind"] == "not_found" and "in its file name" in body["error"]["hint"]
+    # of the last one nothing has run, which is an answer
+    for wanted in ("", "nix", {"module": "app"}, {"module": "APP.dll", "method": "Else"},
+                   {"module": "lib.dll"}):
+        assert await said(wanted) == [False, False]
+
+
+@pytest.mark.parametrize("action", ["jit_snapshot", "jit_diff"])
+async def test_a_kept_look_does_not_keep_the_snapshots(rig, monkeypatch, action):
+    """One with all NGEN images takes more than 100 MB, and a look is kept for minutes."""
+    made: list[weakref.ref] = []
+    prepare = _jit.Snapshot.__post_init__
+
+    def noting(self) -> None:
+        made.append(weakref.ref(self))
+        prepare(self)
+
+    monkeypatch.setattr(_jit.Snapshot, "__post_init__", noting)
+    before = await rig.take(method("Run", 0x10000))
+    rig.map = code_map(*(method(f"M{n}", 0x20000 + n * 0x100, token=0x06000010 + n)
+                         for n in range(5)))
+    args = {"before": before} if action == "jit_diff" else {}
+    first = await rig.ok(action, pid=7, limit=2, **args)
+    until = time.monotonic() + 5       # the thread that made one may hold it a moment longer
+    while alive := sum(one() is not None for one in made):
+        assert time.monotonic() < until, f"{alive} of {len(made)} are kept"
+        await asyncio.sleep(0.01)
+        gc.collect()
+    assert made
+    # and all the same the next page is of this look
+    rig.map = code_map(method("Other", 0x90000))
+    rest = await rig.ok(action, pid=7, limit=9, cursor=first["summary"]["next_cursor"], **args)
+    assert "look_age_s" in rest["data"]
+    assert {row["method"] for row in items(first) + items(rest)} >= {f"M{n}" for n in range(5)}
+
+
 async def test_which_one_is_the_later_one(rig):
     """A dump shows the moment when it was written, not when it was looked at."""
     one = await rig.take(method("Run", 0x10000))
@@ -550,7 +612,8 @@ async def test_which_one_is_the_later_one(rig):
         assert ("swapped" in str(body.get("warnings"))) is (order == "maybe wrong")
     say(files[1], moment=0)
     body = await rig.ok("jit_diff", before=one, after=two)
-    assert body["summary"]["seconds"] is None and "warnings" not in body
+    warning, = body["warnings"]
+    assert body["summary"]["seconds"] is None and "not checked that before= is" in warning
 
 
 async def test_a_restart_and_a_dead_process_do_not_matter(rig, monkeypatch, tmp_path):
@@ -609,6 +672,87 @@ async def test_what_could_not_be_read_is_no_difference(rig):
     for before, after in ((known, vague), (vague, known)):
         body = await rig.between(before, after)
         assert items(body) == [] and body["summary"]["same"] == 3
+
+
+async def test_what_was_not_compared_is_told(rig):
+    """What one of the two does not say is no difference, but no proof of the opposite."""
+    run = method("Run", 0x10000)
+    made = {**dict.fromkeys(APP), "id": "0x400", "assembly": "0x901"}
+    emitted = method("Emitted", 0x50000, token=0x06000009, module="0x400")
+
+    async def compared(before: list[dict], after: list[dict], **about: Any) -> tuple[dict, str]:
+        """The answer in both orders: it has to be the same."""
+        one = await rig.take(*before)
+        two = await rig.take(*after, **about)
+        bodies = [await rig.between(*ids, limit=100) for ids in ((one, two), (two, one))]
+        assert [items(body) for body in bodies] == [[], []]
+        texts = [str(body.get("warnings", "")) for body in bodies]
+        assert all(body["summary"]["same"] == len(before) for body in bodies)
+        assert bodies[0]["coverage"] == bodies[1]["coverage"]
+        # another look now helps only where the later one lacks it
+        assert ["Two new" in text for text in texts] == [False, True] or not texts[0]
+        return bodies[0]["coverage"], texts[0]
+
+    whole = {"scope": "enumeration", "status": "complete", "limits": []}
+    lacking = {**whole, "status": "partial", "limits": ["not_compared"]}
+    assert await compared([run], [run]) == (whole, "")
+    # another build can lie at the same place
+    coverage, text = await compared([run], [run], modules=({**APP, "mvid": None}, LIB))
+    assert coverage == lacking and "loaded again" in text and '"app.dll"' in text
+    # its name is the target's own
+    bad = {**APP, "name": '{0.x}{} "call\nthis"'}
+    ids = [await rig.take(run, modules=(one, LIB)) for one in (bad, {**bad, "mvid": None})]
+    warning, = (await rig.between(*ids))["warnings"]
+    assert '"{0.x}{} ?call?this?"' in warning
+    coverage, text = await compared([run], [{**run, "module": None}])
+    assert coverage == lacking and "of 1 method(s) the module could not be read" in text
+    # no method is of the module that was not compared
+    assert (await compared([run], [run], modules=(APP, {**LIB, "mvid": None})))[0] == whole
+    # what a program builds itself has no identity, which is another thing than one that was not read
+    # (PowerShell always has such a module)
+    for row, holes, coverage in ((made, 0, whole), (made, 1, whole), ({"id": "0x400"}, 0, lacking),
+                                 ({**made, "metadata": "0x7ff820005000"}, 1, lacking)):
+        ids = [await rig.take(run, emitted, modules=(APP, row), holes=holes) for _ in range(2)]
+        assert (await rig.between(*ids))["coverage"] == coverage, row
+
+
+async def test_where_calls_go_is_not_guessed(rig):
+    """A method can have several pieces of code, and which one is used may not have been read."""
+    second = ((0x20000, 4),)
+    hot = {start: method("Hot", 0x10000, more=second, current=start) for start in (0x10000, 0x20000)}
+    cold, unread = method("Hot", 0x10000), method("Hot", 0x10000, more=second, current=None)
+
+    async def said(before: dict, after: dict, **first: Any) -> tuple[list, list[str]]:
+        body = await rig.ok("jit_diff", before=await rig.take(before, **first),
+                            after=await rig.take(after))
+        return [(row["change"], row.get("reason"), row["native_start"], row.get("from_start"))
+                for row in items(body)], body["coverage"]["limits"]
+
+    assert await said(cold, hot[0x20000]) == ([("moved", None, "0x20000", "0x10000")], [])
+    assert await said(cold, hot[0x10000]) == ([("added", None, "0x20000", None)], [])
+    assert await said(cold, unread) == ([("added", "calls_unknown", "0x20000", None)],
+                                        ["not_compared"])
+    assert await said(unread, hot[0x20000]) == ([], ["not_compared"])
+    # code that was not there before is used now: so it moved, from wherever that was
+    third = method("Hot", 0x10000, more=(*second, (0x30000, 8)), current=0x30000)
+    assert await said(unread, third) == ([("moved", None, "0x30000", None)], [])
+    # the only piece that was seen need not be the one that is used
+    alone = method("Hot", 0x10000, current=None)
+    assert await said(alone, hot[0x20000]) == ([("moved", None, "0x20000", "0x10000")], [])
+    changed, limits = await said(alone, hot[0x20000], complete=False, holes=1)
+    assert changed == [("maybe_added", None, "0x20000", None)]
+    assert limits == ["before_incomplete", "not_compared"]
+    rig.map, rig.holes = code_map(alone, complete=False), 1
+    assert [row["current"] for row in items(await rig.ok("jit_snapshot", pid=7))] == [None]
+
+
+async def test_a_module_built_in_place_of_an_unread_one(rig):
+    """The method of the new module is new, also if nobody knows of what module the old was."""
+    before = await rig.take({**method(None, 0x20000, module=None), "desc": "0x7000"})
+    after = await rig.take({**method("Do", 0x20000, module="0x200"), "desc": "0x7000"},
+                           modules=(APP, {**LIB, "mvid": "dd"}))
+    assert [row["change"] for row in items(await rig.ok("jit_diff", before=before, after=after))
+            ] == ["new", "gone", "module_loaded", "module_unloaded"]
 
 
 async def test_modules_that_come_and_go(rig):
@@ -684,9 +828,52 @@ async def test_only_one_process_can_be_compared(rig, monkeypatch):
     assert "not known when" in await rig.refused("bad_arg", "jit_diff", before=before, pid=7)
     assert len(list(rig.snapshots.iterdir())) == count, "a refused look is not stored"
     rig.client.processes[7] = 70
+    for runtime in (FRAMEWORK, {**CORE, "version": "10.0.13"}, {**CORE, "base": "0x7ff900000000"},
+                    {**CORE, "base": "0x7ff900000000", "version": None}):
+        await rig.close()
+        _fake_host.configure(rig.ctx.clr._settings.helper_dir, runtimes=[runtime])
+        assert "two .NET runtimes" in await rig.refused("bad_arg", "jit_diff", before=before, pid=7)
+
+
+async def test_what_is_not_known_makes_no_other_process(rig):
+    """The version of .NET is on a page that may be refused, and a dump lacks some facts."""
+    known = await rig.take(method("Run", 0x10000))
     await rig.close()
-    _fake_host.configure(rig.ctx.clr._settings.helper_dir, runtimes=[FRAMEWORK])
-    assert "runtimes" in await rig.refused("bad_arg", "jit_diff", before=before, pid=7)
+    _fake_host.configure(rig.ctx.clr._settings.helper_dir, runtimes=[{**CORE, "version": None}])
+    now = await rig.ok("jit_diff", before=known, pid=7)
+    unread = now["summary"]["after"]
+    both = [await rig.between(*ids) for ids in ((known, unread), (unread, known),
+                                                (unread, await rig.take(method("Run", 0x10000))))]
+    for body in (now, *both):
+        assert items(body) == [] and body["summary"]["same"] == 1
+        assert body["coverage"]["status"] == "complete"
+        warning, = body["warnings"]
+        assert "version of .NET could not be read" in warning
+    # and each is offered for a comparison with the other
+    store = _jit._Store(rig.ctx)
+    for name in (known, unread):
+        assert {known, unread} <= set(store.of_process(store.load("", name).about))
+
+    files = {name: rig.snapshots / f"{name}.jit" for name in (known, unread)}
+    say(files[known], runtime=CORE)
+    say(files[unread], runtime=CORE, source="dump", machine="")
+    warning, = (await rig.between(known, unread))["warnings"]
+    assert "same machine is not known" in warning
+    # without these nothing tells that it is the same process
+    for told, reason in (({"pid": 0}, "of which process"), ({"created": 0}, "not known when"),
+                         ({"runtime": {**CORE, "base": None}}, "where their .NET runtime lies")):
+        say(files[unread], **{"pid": 7, "created": 70, "runtime": CORE, **told})
+        for ids in ((known, unread), (unread, known)):
+            assert reason in await rig.refused("bad_arg", "jit_diff", before=ids[0], after=ids[1])
+    say(files[unread], pid=0)
+    assert "nobody knows whether that is 7" in await rig.refused(
+        "bad_arg", "jit_diff", before=known, after=unread, pid=7)
+    # two looks at one dump are of one process, whatever it does not say
+    for file in files.values():
+        say(file, pid=0, created=0, machine="", moment=0, source="dump",
+            dump_key=["a.dmp", "1", "2"], runtime={**CORE, "version": None})
+    body = await rig.ok("jit_diff", before=known, after=unread)
+    assert body["summary"]["same"] == 1 and "warnings" not in body
 
 
 async def test_arguments_of_a_diff(rig):
@@ -1119,9 +1306,9 @@ async def test_a_large_export_takes_seconds():
     memory = Memory()
     for part in parts:
         memory.put(part.address, part.code)
-    started = time.monotonic()
+    started = time.process_time()          # that of the processor: others may be busy, too
     plans = await planned(parts, memory)
     assert [len(plan.parts) for plan in plans] == [60_000, 60_000, 10_000]
     for plan in plans:
         _jit.build_image(plan, x64=True)
-    assert time.monotonic() - started < 20
+    assert time.process_time() - started < 20
