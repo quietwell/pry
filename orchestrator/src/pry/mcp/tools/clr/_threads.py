@@ -49,8 +49,10 @@ async def _stack(look: Look, runtime: int, tid: int, max_frames: int) -> Seen:
                   if row.get("frame", 0) >= max_frames})
     if cut:
         look.limits["max_frames"] = (f"the stacks of threads {', '.join(map(str, cut[:8]))}"
-                                     f"{' and others' if len(cut) > 8 else ''} go on: raise "
-                                     f"max_frames ({max_frames})")
+                                     f"{' and others' if len(cut) > 8 else ''} go on" + (
+                                         f": raise max_frames ({max_frames})"
+                                         if max_frames < MAX_FRAMES else
+                                         f" behind {MAX_FRAMES} frames, the most that are shown"))
         if max_frames < MAX_FRAMES:
             look.steps["more_frames"] = look.repeat(max_frames=min(4 * max_frames, MAX_FRAMES))
     # gone from Windows, although the runtime has not noticed yet
