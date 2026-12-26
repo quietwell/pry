@@ -164,6 +164,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
         if (hits.Count == 0)
             throw Best(misses);
 
+        bool hasSeenAll = look.IsWhole;
         var found = new List<(ClrModule Module, ClrAppDomain Domain, Found Value, int Steps, ClrField Field, bool IsProperty)>();
         foreach (var hit in hits)
         {
@@ -191,12 +192,21 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
                     "put one of data.candidates in front: name!Type.field. An address there is the base of a module, as modules shows it")
                 .With("candidates", PlacesOf(found.Select(f => (f.Module, f.Domain)).ToArray()));
         }
-        (_, _, Found start, int first, ClrField taken, bool auto) = found[0];
+        (ClrModule module, _, Found start, int first, ClrField taken, bool auto) = found[0];
+        if (!hasSeenAll && !_path.Module.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            Notes.Add($"this is the value in {MayBeOthers(module)}");
+        }
         _step = first;
         Note(taken, auto, steps[first].Name);
         _step = first + 1;
         return start;
     }
+
+    /// <summary>Which module it is, when nobody can say that it is the only one.</summary>
+    public string MayBeOthers(ClrModule module) => $"{Text.Quote(look.Session.NameOf(module))} at {ObjectsTypes.BaseOf(module)}. Something could not be read "
+        + "while the type was looked for, so another module or application domain may have a type of this name, too, with other values: call again, "
+        + "or put the name or the address of the module that you mean in front: name!Type";
 
     /// <summary>
     /// What to put before a path so that it leads to one of these. Modules that were loaded from bytes can all have the same

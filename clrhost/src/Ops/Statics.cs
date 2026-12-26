@@ -17,6 +17,7 @@ internal sealed class Statics : IOp
         if (name.Length is 0 or > 4096)
             throw new OpException("bad_arg", "'type' has to be the full name of a type", "like MyApp.Settings, or MyApp.Cache<System.Int32>");
         var rows = new RowList(s.Reader);
+        var notes = new List<string>();
         object? refusal = null;
         string? token = null;
         bool calm = false;
@@ -25,7 +26,7 @@ internal sealed class Statics : IOp
             var look = new ObjectsLook(s, args);
             try
             {
-                List(look, name, rows);
+                List(look, name, rows, notes);
             }
             catch (ObjectsRefusal e)
             {
@@ -33,13 +34,16 @@ internal sealed class Statics : IOp
             }
             (token, calm) = (look.Token, look.Heap.CanWalkHeap);
         });
-        return new { rows, refusal, calm, token };
+        return new { rows, refusal, notes, calm, token };
     }
 
-    private static void List(ObjectsLook look, string name, RowList rows)
+    private static void List(ObjectsLook look, string name, RowList rows, List<string> notes)
     {
         var values = new ObjectsValues(look);
-        List<ClrType> types = new ObjectsWalk(look, values).TypesNamed(name);
+        var walk = new ObjectsWalk(look, values);
+        List<ClrType> types = walk.TypesNamed(name);
+        if (types.Count == 1 && !look.IsWhole && !name.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            notes.Add($"these are the values in {walk.MayBeOthers(types[0].Module)}");
         var statics = new ObjectsStatics(look, values);
         bool hasDomains = look.Runtime.AppDomains.Length > 1;
         foreach (ClrType type in types)

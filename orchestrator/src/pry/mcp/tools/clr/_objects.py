@@ -227,6 +227,7 @@ async def statics(look: Look, page: Page, *, runtime: int, type: str,
         if not rows and not look.limits:
             look.warnings.append(f"{quoted(name)} has no static fields. Constants are none: the "
                                  "compiler puts them where they are used")
+        look.warnings += [own_words(note) for note in found.data.get("notes") or ()]
         _tell_held(look, rows)
         return Seen(rows, found.runtime, learned=bool(rows) or not look.limits,
                     lacks=_lacking(look, rows, "fields may be missing or have kind 'unreadable'"))
