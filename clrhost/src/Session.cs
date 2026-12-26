@@ -56,7 +56,7 @@ internal sealed class RuntimeEntry
 /// The one target of this helper: a process or a dump, and its runtimes. All of it belongs to the thread that
 /// works on the calls.
 /// </summary>
-internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDisposable
+internal sealed class Session(IMemorySource source, PrivateFolder folder, Action? whenLoaded = null) : IDisposable
 {
     private readonly List<RuntimeEntry> _runtimes = [];
     private readonly Dictionary<ClrType, string?> _names = new();       // of this call, like the next
@@ -74,6 +74,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     private bool _isStale;            // ClrMD may remember something from an earlier call
     private bool _mayDownload;
     private bool _lacksMetadata;      // of a module, and no read will tell
+    private bool _isLoaded;           // every debugging DLL that there is one for
 
     public static string Architecture { get; } = RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X86 ? "x86" : "x64";
 
@@ -99,6 +100,9 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     /// <summary>The tables of ReadyToRun images that were read in this call, by the place of the image; null for one without.</summary>
     public Dictionary<ulong, Ops.ImageLook> Images { get; } = new();
 
+    /// <summary>The file that the last answer was about, for pry to fetch what did not fit into it.</summary>
+    public (string Sha256, byte[] Bytes)? Made { get; set; }
+
     /// <summary>How many calls there were, this one included.</summary>
     public long Calls { get; private set; }
 
@@ -107,6 +111,11 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     {
         Calls++;
         _cancelled = cancelled;
+        if (!_isLoaded && IsOpen && _runtimes.All(r => r.Dac is null || r.Runtime is not null))
+        {
+            _isLoaded = true;
+            whenLoaded?.Invoke();
+        }
         _names.Clear();
         _nameless.Clear();
         _heaps.Clear();

@@ -336,7 +336,7 @@ If a field can never hold what you ask for, the answer is the error `bad_arg` an
 - A property whose getter computes something has no value to read. The error says so. A control class of the program can have a property `Text` of its own; `.Text` in a path is what WinForms itself keeps, and a warning says so.
 - A hostile program can claim that its types are derived from each other in a circle. The helper cannot follow that and ends itself at once: `read_path`, `find_objects` or `heap_stat` then answer `clr_helper_failed`, with "exited with code 3221225725" (0xC00000FD, the stack is used up) and "nested in itself" in the text. The same call ends the same way again. The next call starts a new helper, so look at another object.
 - Damaged data can also make Microsoft's debugging DLL go round in circles for ever. pry then ends the helper when the time of the call is up: the answer is `clr_helper_failed`, with "did not stop within 5 s". On a running program another moment may do, since most of such data is only in the middle of a change.
-- It can also crash that DLL. The best known case is on .NET Framework: one wrong value in the runtime's own description of a module, and the DLL uses an object that it has already freed. Windows notices and ends the helper: the answer of any verb is then `clr_helper_failed`, with "exited with code 3221226505 (0xC0000409)" or, less often, 0xC0000005, 0xC0000374 or 0x80000003. pry itself is not affected, and the next call starts a new helper. The same data ends that one, too, so ask at another moment or about something else.
+- It can also crash that DLL. The best known case is on .NET Framework: one wrong value in the runtime's own description of a module, and the DLL uses an object that it has already freed. Windows notices and ends the helper: the answer of any verb is then `clr_helper_failed`, with "exited with code 3221226505 (0xC0000409)" or, less often, 0xC0000005, 0xC0000374 or 0x80000003. pry itself is not affected, and the next call starts a new helper. The same data ends that one, too, so ask at another moment or about something else. A crash is not the worst that such data could lead to, see [below](#if-the-program-you-inspect-is-hostile).
 
 ## The code: C#, saved assemblies, compiled methods
 
@@ -580,6 +580,19 @@ The DLL is code that runs on pry's PC, and a copy may come from the machine you 
 Old builds of .NET Framework 4.8.1, such as 4.8.9032, have only a DLL with an older kind of signature. They answer `dac_untrusted`. Builds 4.8.9266 and 4.8.9363 pass. The way out is to update .NET Framework on the target.
 
 pry ships no debugging DLL, not even the one that belongs to the .NET the helper itself runs on.
+
+### If the program you inspect is hostile
+
+Microsoft's DLL believes much of what it reads. Damaged data can make it use memory that it has already freed. So far that has only ended the helper, but a program that is made for it might get code of its own to run there, on pry's PC. The helper therefore gives up most of its rights before it reads the first byte of a target:
+
+- **It cannot** change your files or your registry, start a program by itself, or read or change the memory of pry and of your other programs. It can write only in its own temporary folder and in the few places that Windows keeps for programs with low rights. What it makes, pry checks and saves.
+- **It still can** read every file on this PC that you can read, see the screen, use the network, and end pry or another program of yours. If pry runs as administrator, it can read what an administrator can.
+- **On a drive with FAT or exFAT** it can change files as well, because such a drive has no access rights. Keep pry on an NTFS drive.
+- **If pry, its artifacts folder or the temporary folder is on a network share**, the helper keeps the right to change files. With low rights, Windows would not let it read anything there.
+
+If Windows does not allow a part of this, the helper works without it. pry's log says once what is "not in force": `low_integrity` is the most important part, and `file_rights` stands for a drive without access rights.
+
+So look at programs that you expect to be hostile from a PC that you can spare.
 
 ## Working offline
 

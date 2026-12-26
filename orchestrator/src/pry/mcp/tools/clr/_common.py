@@ -189,15 +189,15 @@ class Look:
         return self.session
 
     async def ask(self, op: str, args: dict[str, Any], *, runtime: int,
-                  threads: bool = False) -> Answer:
+                  threads: bool = False, save_to: Path | None = None) -> Answer:
         """What the helper says about one runtime of the target. What it could
-        not see goes to ``limits``."""
+        not see goes to ``limits``, and a file that it made into ``save_to``."""
         session = await self.open()
         row = self.runtime = self._pick(session.runtimes, runtime)
         try:
             result = await session.call(op, {"runtime": row["index"], **args},
                                         timeout_s=self.left, threads=threads,
-                                        max_bytes=self.read_mb << 20)
+                                        max_bytes=self.read_mb << 20, save_to=save_to)
         except (ClrError, RuntimeError) as exc:
             raise await self.refusal(exc, session, row) from exc
         await self.note(result, session, (row["index"], op, json.dumps(args, sort_keys=True)))

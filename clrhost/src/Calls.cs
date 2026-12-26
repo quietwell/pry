@@ -8,11 +8,11 @@ using Microsoft.Diagnostics.Runtime;
 namespace Pry.ClrHost;
 
 /// <summary>Turns a CALL into its RESULT.</summary>
-internal sealed class Calls(Session session)
+internal sealed class Calls(Session session, params IOp[] more)
 {
     private static readonly string[] s_stops = ["", "read_budget", "timeout", "channel", "cancelled", "helper_memory"];
 
-    private readonly OpTable _ops = new();
+    private readonly OpTable _ops = new(more);
 
     public byte[] Answer(byte[] call, CancellationToken cancelled)
     {

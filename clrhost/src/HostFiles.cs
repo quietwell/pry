@@ -36,7 +36,7 @@ internal sealed class NoHostFiles(string emptyImage, Action<string> onMissing) :
 
 /// <summary>
 /// A folder for the files that only this process may touch: the copies of debugging DLLs, ours and ClrMD's,
-/// and the empty image. A helper that was killed leaves its folder behind; the next one removes it.
+/// and the empty image. A helper that was killed leaves its folder behind; pry removes it, or the next helper.
 /// </summary>
 internal sealed class PrivateFolder : IDisposable
 {
@@ -44,10 +44,14 @@ internal sealed class PrivateFolder : IDisposable
 
     private readonly FileStream _emptyImage;
 
-    public PrivateFolder()
+    public PrivateFolder() : this(Directory.CreateDirectory(NewName()).FullName, isLow: false)
+    {
+    }
+
+    private PrivateFolder(string path, bool isLow)
     {
         Sweep();
-        Path = Directory.CreateTempSubdirectory($"{Prefix}{Environment.ProcessId}-").FullName;
+        (Path, IsLow) = (path, isLow);
         EmptyImage = System.IO.Path.Combine(Path, "empty.dll");
         File.WriteAllBytes(EmptyImage, MakeEmptyImage());
         // Kept open, so that nobody can change or remove it: without it ClrMD would open the real path.
@@ -56,7 +60,29 @@ internal sealed class PrivateFolder : IDisposable
             throw new IOException($"{EmptyImage} is not what was written");
     }
 
+    /// <summary>One that a process of low integrity can write in; null when there is no making it.</summary>
+    public static unsafe PrivateFolder? MakeLow()
+    {
+        // a label for the folder and all that will be in it: no writing from below "low". Everything else as usual
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("S:(ML;OICI;NW;;;LW)", 1, out nint descriptor, 0))
+            return null;
+        string path = NewName();
+        var security = new SecurityAttributes { Size = sizeof(SecurityAttributes), Descriptor = descriptor };
+        bool isThere = CreateDirectoryW(path, ref security);
+        LocalFree(descriptor);
+        return isThere ? new PrivateFolder(path, isLow: true) : null;
+    }
+
+    private static string NewName() => System.IO.Path.Combine(
+        System.IO.Path.GetTempPath(), $"{Prefix}{Environment.ProcessId}-{System.IO.Path.GetRandomFileName()}");
+
     public string Path { get; }
+
+    /// <summary>Whether programs of low integrity can write in it, this one or another.</summary>
+    public bool IsLow { get; }
+
+    /// <summary>Whether it is on another PC, as the temporary folder may be.</summary>
+    public bool IsRemote => Confinement.IsRemote(EmptyImage);
 
     /// <summary>A valid PE file without sections, directories and metadata.</summary>
     public string EmptyImage { get; }
@@ -135,4 +161,21 @@ internal sealed class PrivateFolder : IDisposable
             Log.Write($"cannot remove {folder}: {e.Message}");
         }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        public int Size;
+        public nint Descriptor;
+        public int IsInherited;
+    }
+
+    [DllImport("advapi32", CharSet = CharSet.Unicode)]
+    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string text, uint revision, out nint descriptor, nint size);
+
+    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateDirectoryW(string path, ref SecurityAttributes security);
+
+    [DllImport("kernel32")]
+    private static extern nint LocalFree(nint memory);
 }

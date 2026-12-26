@@ -93,10 +93,11 @@ internal sealed class HelperProcess : IDisposable
     private uint _calls;
 
     /// <param name="memory">What its READs are answered from.</param>
-    public HelperProcess(IMemorySource? memory = null)
+    /// <param name="exe">Another program than the helper that is shipped.</param>
+    public HelperProcess(IMemorySource? memory = null, string exe = "pry-clrhost.exe", string[]? arguments = null)
     {
         _memory = memory;
-        _process = Process.Start(new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "pry-clrhost.exe"))
+        _process = Process.Start(new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, exe), arguments ?? [])
         {
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
@@ -106,8 +107,14 @@ internal sealed class HelperProcess : IDisposable
         })!;
         _process.ErrorDataReceived += (_, line) => LastWords = line.Data ?? LastWords;
         _process.BeginErrorReadLine();
-        Frames.Read(_process.StandardOutput.BaseStream);           // HELLO
+        using var end = new Timer(_ => _process.Kill(), null, 30_000, Timeout.Infinite);       // the read then ends as well
+        Hello = Frames.Read(_process.StandardOutput.BaseStream) is Frame frame ? JsonDocument.Parse(frame.Payload).RootElement
+            : throw new InvalidOperationException($"it did not start: {LastWords}");
     }
+
+    public JsonElement Hello { get; }
+
+    public int Id => _process.Id;
 
     public string LastWords { get; private set; } = "";
 

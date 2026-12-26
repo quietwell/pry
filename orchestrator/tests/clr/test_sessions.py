@@ -273,6 +273,20 @@ async def test_open(rig):
     assert (rig.artifacts / "clr" / "dac").is_dir()
 
 
+async def test_the_helper_learns_before_what_it_will_have_to_read(rig, tmp_path):
+    """On another PC it could not read it with its few rights, so it has to keep some."""
+    cache, mine = str(rig.artifacts.absolute() / "clr" / "dac"), str(tmp_path / "x y.dll")
+    dump = _dump(tmp_path / "a.dmp")
+    usual, with_path = rig.sessions, rig.manager(dac_path=mine)
+    for manager, on, expected in ((usual, None, [cache]), (usual, dump, [cache, str(dump)]),
+                                  (with_path, None, [cache, mine]),
+                                  (with_path, dump, [cache, mine, str(dump)])):
+        session = await (manager.live(rig.client, view="lab.user", pid=7, timeout_s=10)
+                         if on is None else manager.dump(on, timeout_s=10))
+        result = await session.call("env", {}, timeout_s=10)
+        assert result["data"]["needed"] == expected
+
+
 async def test_no_path_of_the_target_reaches_the_helper(rig):
     """ClrMD would open a file of that name on this PC."""
     rig.client.modules[0]["name"] = "C:\\Windows\\System32\\ntdll.dll"
@@ -1214,6 +1228,43 @@ async def test_the_cache_is_bounded_by_size_and_leaves_other_files_alone(tmp_pat
         [path.is_file() for path in made] == [True, True, False, False, False]
     assert (cache / "notes" / "mine.txt").is_file()
     assert [path.name for path in cache.glob("*.partial")] == ["b.partial"]
+
+
+@pytest.mark.parametrize("piece", [1 << 20, 5])
+async def test_pry_puts_a_download_into_the_cache(rig, piece):
+    """The helper downloads it, but may write nowhere."""
+    text = "MZ from the symbol server"
+    rig.configure(downloads=text, piece=piece, dac={"name": "mscordaccore_amd64_10.0.dll"})
+    row, = (await rig.live()).runtimes
+    sha, cache = hashlib.sha256(text.encode()).hexdigest(), rig.artifacts / "clr" / "dac"
+    assert (row["status"], row["dac"]["origin"]) == ("ready", "symbol_server")
+    assert [path for path in cache.rglob("*") if path.is_file()] == [
+        cache / sha / "mscordaccore_amd64_10.0.dll"]
+    assert (cache / sha / "mscordaccore_amd64_10.0.dll").read_bytes() == text.encode()
+    assert [call["args"] for call in rig.calls("file_piece")] == [
+        {"sha256": sha, "from": at} for at in range(0, len(text), piece)]
+
+
+@pytest.mark.parametrize("dac", [
+    {"name": "..\\..\\mscordaccore.dll"}, {"name": "evil.dll"}, {"name": "mscordaccore.dll:x.dll"},
+    {"name": None}, {"sha256": "..\\..\\evil"}, {"sha256": "ab" * 32}, {"sha256": None},
+    {"sha256": 5}])
+async def test_a_download_that_makes_no_sense_is_not_kept(rig, tmp_path, dac):
+    """The target can be inspected all the same."""
+    rig.configure(downloads="MZ x", dac=dac)
+    session = await rig.live()
+    assert session.runtimes[0]["status"] == "ready"
+    assert (await session.call("echo", {}, timeout_s=10))["stop"] == ""
+    temp = tmp_path / "temp"
+    assert not [path for path in tmp_path.rglob("*") if temp not in path.parents
+                and path.suffix in (".dll", ".partial")]
+
+
+async def test_a_cache_that_cannot_be_written(rig):
+    rig.configure(downloads="MZ x")
+    (rig.artifacts / "clr").mkdir(parents=True)
+    (rig.artifacts / "clr" / "dac").write_bytes(b"a file is in the way")
+    assert (await rig.live()).runtimes[0]["status"] == "ready"
 
 
 async def test_the_reason_names_every_file_that_was_refused(rig, tmp_path, monkeypatch):

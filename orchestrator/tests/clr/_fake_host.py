@@ -24,8 +24,12 @@ Options:
                     the first ``reach`` (1000) folders of the cache. With a text,
                     that has to follow; "{base}" in it is the base of the runtime
     dies_with_dac   it exits when it is given one
+    downloads       a text: the runtimes have a DLL of it that the helper downloaded
+    dac             fields that replace those of ``dac`` in every runtime
+    files           {sha256: text}: files that it hands over, ``piece`` (8 MiB) bytes at a time
+    not_in_force    what its HELLO says of that; nothing is missing without it
     gaps            {op: {reason: count}}, instead of what was refused
-    is_old          its RESULTs have no gaps
+    is_old          its RESULTs have no gaps, and its HELLO tells nothing about its rights
     x64, x86        {option: value}, for the helper of this bitness only
     results         {op: data}, for every op not built in below
     errors          {op: [kind, error, hint]}
@@ -33,12 +37,15 @@ Options:
 """
 from __future__ import annotations
 
+import base64
+import ctypes
 import hashlib
 import json
 import os
 import queue
 import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -122,7 +129,6 @@ def temp_folders(folder: Path) -> list[Path]:
 
 def is_running(pid: int) -> bool:
     """Whether the process runs; of a :class:`Pid`, this process and no later one."""
-    import ctypes
     k = ctypes.WinDLL("kernel32")
     k.OpenProcess.restype = ctypes.c_void_p
     k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
@@ -287,7 +293,23 @@ class Helper:
                               *((file, "cache") for place in
                                 sorted(Path(args["dac"]["cache_dir"]).iterdir())[:self.options.get("reach", 1000)]
                                 if len(place.name) == 64 for file in place.iterdir()))
+        if (text := self.options.get("downloads")) is not None:
+            for row in runtimes:
+                row["dac"] = {"name": "mscordaccore.dll", "origin": "symbol_server",
+                              "sha256": self.offer(text)}
+        for row in runtimes:
+            row["dac"].update(self.options.get("dac", {}))
         return {"runtimes": runtimes}
+
+    def offer(self, text: str) -> str:
+        sha256 = hashlib.sha256(text.encode()).hexdigest()
+        self.options.setdefault("files", {})[sha256] = text
+        return sha256
+
+    def op_file_piece(self, args: dict) -> dict:
+        data = self.options.get("files", {}).get(args["sha256"], "").encode()
+        piece = data[args["from"]:][:self.options.get("piece", 8 << 20)]
+        return {"bytes": base64.b64encode(piece).decode(), "size": len(data)} if piece else {}
 
     def find_dac(self, row: dict, tail: str, *places: tuple[Path, str]) -> None:
         row["status"], reasons = "dac_missing", []
@@ -313,7 +335,16 @@ class Helper:
         return {"args": args, "pid": os.getpid()}
 
     def op_env(self, args: dict) -> dict:
-        return {"env": dict(os.environ), "cwd": os.getcwd()}
+        return {"env": dict(os.environ), "cwd": os.getcwd(), "needed": sys.argv[2:],
+                "console": ctypes.WinDLL("kernel32").GetConsoleCP()}
+
+    def op_spawn(self, args: dict) -> dict:
+        """Tries to start another program: the error of Windows, 0 when it runs."""
+        try:
+            subprocess.run([sys.executable, "-I", "-S", "-c", ""], timeout=20)
+        except OSError as exc:
+            return {"error": exc.winerror}
+        return {"error": 0}
 
     def op_read(self, args: dict) -> dict:
         """``reads``: a list of READs, each a list of spans. ``sizes``: do not
@@ -397,6 +428,8 @@ def _greet(helper: Helper) -> None:
         time.sleep(60)
     hello = {"protocol": 2 if how == "protocol" else 1, "version": "0.0.4",
              "arch": "arm" if how == "arch" else helper.arch, "clrmd": "4.2.751201"}
+    if not helper.options.get("is_old"):
+        hello["not_in_force"] = helper.options.get("not_in_force", [])
     helper.send(7, 0, json.dumps(hello).encode())
 
 

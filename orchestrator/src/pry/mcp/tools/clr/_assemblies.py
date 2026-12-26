@@ -102,13 +102,13 @@ async def dump_assembly(look: Look, page: Page, *, runtime: int, module: str) ->
 
 async def _dump_assembly(look: Look, runtime: int, module: str) -> Seen:
     folder = look.ctx.cfg.artifacts_dir().absolute() / FOLDER
-    found = await look.ask("dump_assembly", {"module": module, "folder": str(folder)},
-                           runtime=runtime)
+    found = await look.ask("dump_assembly", {"module": module}, runtime=runtime,
+                           save_to=folder)
     made = found.data.get("row")
     if not isinstance(made, dict):
         _nothing(look, f"{quoted(module)} was not read to its end, so nothing was saved")
-    sha256 = str(made["sha256"])
-    file = folder / f"{sha256}{Path(str(made['file'])).suffix}"
+    sha256 = made["sha256"]
+    file = folder / made["file"]                 # both were checked when it was saved
     # it is under this name in the store from now on, so it had better be true
     if await asyncio.to_thread(artifact_sha256, file) != sha256:
         raise Refused(look.action, "write_failed", f"{FOLDER}/{file.name} is not what was "
@@ -433,7 +433,7 @@ async def _in_file(look: Look, args: dict[str, Any]) -> dict[str, Any]:
     exe = _project_root() / (clr.helper_dir or "build/clrhost") / "win-x64" / "pry-clrhost.exe"
     try:
         async with asyncio.timeout(look.left), _turn():
-            host = await ClrHost.start(exe)
+            host = await ClrHost.start(exe, [file])
 
             async def ask(args: dict[str, Any]) -> dict[str, Any]:
                 return (await host.call("decompile", args, memory=None,
