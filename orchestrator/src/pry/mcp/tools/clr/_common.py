@@ -29,7 +29,16 @@ from .._runtime.response import _j
 from ..context import Context
 from ..mem.heap_open import Refused, unreadable
 from ._dac import advice, why_not
-from ._gaps import AGAIN, BY_DUMP, HELPER_MEMORY, REASONS, gaps_of, lacks
+from ._gaps import (
+    A_MOMENT_S,
+    BY_DUMP,
+    HELPER_MEMORY,
+    REASONS,
+    another_call_helps,
+    gaps_of,
+    lacks,
+    lost_metadata,
+)
 from ._pages import KEEP_S, Pages, Seen, place_of
 from ._text import own_words, version_of
 
@@ -145,6 +154,11 @@ class Look:
         return max(0.0, self.deadline - time.monotonic())
 
     @property
+    def more_time(self) -> float:
+        """What timeout_s can be raised to; 0 when it was that much already."""
+        return MAX_TIMEOUT_S if self.seconds < MAX_TIMEOUT_S else 0
+
+    @property
     def read_mb(self) -> int:
         return self.options.get("max_read_mb", READ_MB)
 
@@ -177,7 +191,7 @@ class Look:
                                         max_bytes=self.read_mb << 20)
         except (ClrError, RuntimeError) as exc:
             raise await self.refusal(exc, session, row) from exc
-        await self.note(result, session)
+        await self.note(result, session, (row["index"], op, json.dumps(args, sort_keys=True)))
         return Answer(row, result["data"], session)
 
     def _pick(self, rows: list[dict[str, Any]], wanted: int) -> dict[str, Any]:
@@ -225,7 +239,7 @@ class Look:
 
     def advice(self, kind: str, runtime: dict[str, Any]) -> str:
         return advice(kind, runtime, may_download=self.ctx.cfg.symbols.allow_download,
-                      is_dump=self.dump is not None)
+                      is_dump=self.dump is not None, more_time=self.more_time)
 
     def gone(self) -> Refused:
         return Refused(self.action, "process_gone", f"pid {self.pid} ended during the call",
@@ -244,8 +258,10 @@ class Look:
 
     # ------------------------------------------------------------ the answer ----
 
-    async def note(self, result: dict[str, Any], session: ClrSession) -> None:
-        """Remember why ``result`` is not complete, if it is not."""
+    async def note(self, result: dict[str, Any], session: ClrSession,
+                   question: tuple[Any, ...] = ()) -> None:
+        """Remember why ``result`` is not complete, if it is not. ``question``: what
+        it answers, if the target was looked at for it."""
         stop, gaps = result["stop"], gaps_of(result)
         if stop:
             slug, why = {
@@ -254,12 +270,18 @@ class Look:
                 "channel": ("connection_lost", "the connection to the target failed: check "
                             "target_manage(action='status')"),
                 "helper_memory": ("helper_memory", HELPER_MEMORY[self.is_live]),
-            }.get(stop, ("timeout", f"the time was up: raise timeout_s ({MAX_TIMEOUT_S:g} "
-                         "at most)"))
+            }.get(stop, ("timeout", "the time was up" + (
+                f": raise timeout_s ({MAX_TIMEOUT_S:g} at most)" if self.more_time else
+                ", and no call can have more")))
             self.limits[slug] = why
         for reason, count in gaps.items():
             slug, live, dump = REASONS[reason]
             self.limits[slug] = (live if self.is_live else dump).format(n=count)
+        if question and self.is_live and not stop:
+            count = gaps.get("metadata", 0)
+            seconds = self.pages.missing_for((session.key, *question), count)
+            if seconds >= A_MOMENT_S:
+                self.limits["unreadable_metadata"] = lost_metadata(count, seconds)
         if (stop or gaps.keys() - {"cut"}) and stop != "channel" and self.is_live \
                 and await self._has_ended(session):
             self.ended = True
@@ -396,12 +418,12 @@ class Look:
         if self.ended:
             return self.steps
         if self.is_live:
-            if limits.keys() & AGAIN:
+            if another_call_helps(limits):
                 steps["again"] = self.repeat()
             if "read_budget" in limits and self.read_mb < MAX_READ_MB:
                 steps["more_memory"] = self.repeat(options={
                     **self.options, "max_read_mb": min(4 * self.read_mb, MAX_READ_MB)})
-        if "timeout" in limits and self.seconds < MAX_TIMEOUT_S:
+        if "timeout" in limits and self.more_time:
             steps["more_time"] = self.repeat(timeout_s=int(MAX_TIMEOUT_S))
         if self.is_live and self.dump_helps and limits.keys() & BY_DUMP:
             steps.update(self._by_dump())

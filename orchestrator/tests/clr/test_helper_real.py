@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from collections.abc import AsyncIterator, Iterator
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from pry.clr.frames import FrameType, encode
 from pry.clr.sessions import ClrSession
 from pry.config import PryConfig
 
+from . import _r2r
 from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
     BUILD,
     VARIANTS,
@@ -176,6 +178,101 @@ async def test_methods(target, store):
         result = await session.call("method_at", {"runtime": 0, "addresses": asked}, timeout_s=50)
         assert [row["status"] for row in result["data"]["rows"]] == ["not_managed", "not_managed", "method"]
         assert (result["stop"], result["holes"], result["gaps"]) == ("", 0, {})
+
+
+async def image_of(on: Target, base: int, size: int) -> bytes:
+    """A module as it is in memory; what cannot be read is zero."""
+    memory, step = bytearray(size), 1 << 20
+    for at in range(0, size, step):
+        wanted = min(step, size - at)
+        try:
+            memory[at:at + wanted] = await on.client.mem_read(on.pid, base + at, wanted)
+        except RuntimeError:
+            for page in range(at, at + wanted, 4096):
+                with contextlib.suppress(RuntimeError):
+                    memory[page:page + 4096] = await on.client.mem_read(on.pid, base + page, 4096)
+    assert len(memory) == size
+    return bytes(memory)
+
+
+async def methods_at(session: ClrSession, addresses: list[int]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for i in range(0, len(addresses), 1000):
+        some = [hex(a) for a in addresses[i:i + 1000]]
+        rows += (await ask(session, "method_at", addresses=some))["rows"]
+    return rows
+
+
+async def test_precompiled_code_belongs_to_the_method_that_its_image_says(target, store):
+    """Also when that method has not run yet. Microsoft's debugging DLL gives the name of a
+    neighbour then, and so does SOS: the judge is the image (``_r2r.py``)."""
+    if target.manifest["runtime"] != "core":
+        pytest.skip("that is about .NET 10")
+    pick, seen = random.Random(20261226), dict.fromkeys(
+        ("methods", "generic", "funclets", "between", "anywhere"), 0)
+    names = set()
+    async with opened(store, target) as session:
+        for module in (await ask(session, "modules"))["rows"]:
+            if not module["base"] or module["layout"] == "flat":
+                continue
+            base = int(module["base"], 16)
+            memory = await image_of(target, base, module["size"])
+            if not _r2r.has_code(memory):
+                continue
+            image = _r2r.Image(memory)
+            by_kind: dict[str, list[int]] = {kind: [] for kind in seen}
+            for i, (begin, end) in enumerate(zip(image.begins, image.ends, strict=True)):
+                owner = image.owner(i)
+                assert owner is not None
+                kind = ("funclets" if owner.first != i else
+                        "generic" if owner.is_instance else "methods")
+                by_kind[kind].append(pick.randrange(begin, end))
+                if i + 1 < len(image.begins) and image.begins[i + 1] > end:
+                    by_kind["between"] += [end, image.begins[i + 1] - 1]
+            by_kind["anywhere"] = [pick.randrange(len(memory)) for _ in range(1500)]
+            for kind, places in by_kind.items():
+                if kind != "methods":           # all of these: one of them is looked for below
+                    places = pick.sample(places, min(len(places), 1500))
+                rows = await methods_at(session, [base + at for at in places])
+                seen[kind] += len(rows)
+                for at, row in zip(places, rows, strict=True):
+                    index = image.at(at)
+                    if index is None:
+                        assert row["status"] == "not_managed", (module["name"], hex(at), row)
+                        continue
+                    owner = image.owner(index)
+                    assert (row["status"], row["token"], row["compilation"]) == (
+                        "method", f"0x{0x06000000 | owner.rid:08x}", "r2r"), (hex(at), row)
+                    start = image.begins[owner.first]
+                    assert (int(row["native_start"], 16), row["offset"]) == (base + start, at - start)
+                    assert row["module"] == module["name"] and row["type"] and row["signature"], row
+                    names.add(row["signature"])
+    assert seen["methods"] > 20_000 and min(seen.values()) > 1000, seen
+    # which the program has not called
+    assert {"System.IO.File.Delete(System.String)", "System.Environment.Exit(Int32)"} <= names
+
+
+async def test_behind_the_end_of_a_precompiled_function_there_is_no_method(target, store):
+    """In the native images of .NET Framework, too, there is room between two functions."""
+    if target.variant != "net48-x64":
+        pytest.skip("only a 64-bit image has a table of its functions that says where they end")
+    pick = random.Random(20261226)
+    base, size = next((m["base"], m["size"]) for m in await target.client.mem_modules(target.pid)
+                      if m["name"].lower() == "mscorlib.ni.dll")
+    memory = await image_of(target, base, size)
+    header = struct.unpack_from("<I", memory, 0x3C)[0]
+    start, length = struct.unpack_from("<II", memory, header + 24 + 112 + 3 * 8)
+    functions = sorted(struct.iter_unpack("<III", memory[start:start + length // 12 * 12]))
+    behind = [end for (_, end, _), (begin, _, _) in pairwise(functions) if begin > end]
+    inside = [pick.randrange(begin, end) for begin, end, _ in functions]
+    async with opened(store, target) as session:
+        rows = await methods_at(session, [base + at for at in pick.sample(behind, 1500)])
+        assert {row["status"] for row in rows} == {"not_managed"}
+        # of some methods in there the runtime cannot make the type, and they have no name
+        found = await session.call("method_at", {"runtime": 0, "addresses": [
+            hex(base + at) for at in pick.sample(inside, 1000)]}, timeout_s=50)
+    known = [row for row in found["data"]["rows"] if row["status"] == "method"]
+    assert len(known) > 950 and {row["compilation"] for row in known} == {"ngen"}
 
 
 async def test_threads(target, store):

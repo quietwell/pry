@@ -190,7 +190,13 @@ internal sealed unsafe class JitDac : IDisposable
 }
 
 /// <summary>One piece of machine code. A method can have several, and each can have a second, rarely used part.</summary>
-internal readonly record struct JitCode(ulong MethodDesc, ulong Start, uint Size, ulong ColdStart, uint ColdSize, bool IsPrecompiled);
+internal readonly record struct JitCode(ulong MethodDesc, ulong Start, uint Size, ulong ColdStart, uint ColdSize, bool IsPrecompiled)
+{
+    public bool IsHot(ulong address) => address >= Start && address - Start < Size;
+
+    /// <summary>Whether an address is in one of the two parts. Behind the end of a method there is room up to the next one.</summary>
+    public bool Contains(ulong address) => IsHot(address) || (ColdStart != 0 && address >= ColdStart && address - ColdStart < ColdSize);
+}
 
 /// <summary>DacpAppDomainDataStage, only those that matter here.</summary>
 internal enum DomainStage

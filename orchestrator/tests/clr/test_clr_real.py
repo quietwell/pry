@@ -19,6 +19,7 @@ import pytest
 
 from pry.clr.host import CLOSED_HINT
 from pry.mcp.tools import build_server
+from pry.mcp.tools.clr import _common
 
 from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
     BUILD,
@@ -307,7 +308,12 @@ async def test_refused_metadata_is_not_taken_from_this_pc(start_target, store, v
                                address=made.thread("plain")["code_address"])
         assert body["data"]["items"][0]["status"] != "not_managed"
         assert body["coverage"]["status"] != "complete"
-        # "call again" is true: what was refused once is not remembered
+        # refused each time is not destroyed, and nobody is told so
+        await asyncio.sleep(_common.A_MOMENT_S + 0.2)
+        body = await tool.call("heap_stat", pid=made.pid, filter="Pry.Fixture.Widget")
+        assert "this view may not read it" in body["warnings"][-1]
+        assert "again" not in body.get("next", {})
+        # but what was refused once is not remembered
         made.client.mem_read = read
         body = await tool.whole("heap_stat", pid=made.pid, filter="Pry.Fixture.Widget")
         assert body["data"]["items"][0]["count"] == 1234
@@ -566,6 +572,121 @@ async def test_a_runtime_whose_module_cannot_be_read(start_target, store, varian
         assert (error["kind"], error["hint"]) == ("read_failed", CLOSED_HINT), error
         made.client.mem_read = read
         await tool.whole("stack", pid=made.pid, limit=256)
+
+
+def _make_read_only(made: Target, base: int) -> None:
+    """Stops the program, and sets every page of this image to read-only."""
+    kernel32, ntdll = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("ntdll")
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.VirtualProtectEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t,
+                                          wintypes.DWORD, ctypes.c_void_p]
+    ntdll.NtSuspendProcess.argtypes = kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    process, before = kernel32.OpenProcess(0x1FFFFF, False, made.pid), wintypes.DWORD()
+    assert process, ctypes.get_last_error()
+    try:
+        assert ntdll.NtSuspendProcess(process) == 0
+        for row in made.client.regions():
+            if row["allocation_base"] == base:
+                assert kernel32.VirtualProtectEx(process, row["base"], row["size"], 0x2,
+                                                 ctypes.byref(before)), ctypes.get_last_error()
+    finally:
+        kernel32.CloseHandle(process)
+
+
+@pytest.mark.parametrize("variant, runtime", [
+    ("net48-x64", "clr.dll"), ("net48-x86", "clr.dll"), ("net10-x64", "coreclr.dll"),
+    ("net10-x86", "coreclr.dll")])
+async def test_a_runtime_whose_pages_are_all_read_only(start_target, store, variant, runtime):
+    """It is out of the list, too, and still not taken for a file without code."""
+    made = start_target(variant)
+    try:
+        listed = await made.client.mem_modules(made.pid)
+        base = next(row["base"] for row in listed if row["name"].lower() == runtime)
+        _make_read_only(made, base)
+        assert {row["protect"] for row in made.client.regions()
+                if row["allocation_base"] == base} == {0x2}
+
+        async def changed(pid, **kw):
+            return [row for row in listed if row["base"] != base]
+
+        made.client.mem_modules = changed
+        async with Tool(store, made.client) as tool:
+            row, = (await tool.whole("runtimes", pid=made.pid))["data"]["items"]
+            assert (row["module"].lower(), row["status"], row["listed_as"]) == (
+                runtime, "ready", "")
+            await tool.whole("stack", pid=made.pid, limit=256)
+    finally:
+        made.proc.kill()                   # stopped, it would not end by itself
+
+
+MAP = """import ctypes, sys
+load = ctypes.WinDLL("kernel32", use_last_error=True).LoadLibraryExW
+load.argtypes, load.restype = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint], ctypes.c_void_p
+print(all(load(path, None, 0x20) for path in sys.argv[1:]), flush=True)
+input()"""
+
+
+async def test_a_program_with_net_files_mapped_for_their_resources(store):
+    """LOAD_LIBRARY_AS_IMAGE_RESOURCE, as every tool does that reads a version or an
+    icon. Windows itself keeps code from running there, which is what pry goes by."""
+    folder = Path(os.environ["SystemRoot"], "Microsoft.NET", "Framework64", "v4.0.30319")
+    files = [folder / "clr.dll", folder / "clrjit.dll"]
+    if not all(map(Path.is_file, files)):
+        pytest.skip("there is no .NET Framework")
+    proc = subprocess.Popen(
+        [getattr(sys, "_base_executable", sys.executable), "-c", MAP, *map(str, files)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, creationflags=0x08000000)
+    try:
+        in_job(proc)
+        assert proc.stdout.readline().strip() == "True"
+        client = LocalClient(proc.pid)
+        mapped = [row for row in client.regions(want_names=True)
+                  if row["mapped_file"].lower().endswith(("clr.dll", "clrjit.dll"))]
+        assert [(row["allocation_protect"], row["protect"]) for row in mapped] == [(2, 2)] * 2
+        kernel32, before = ctypes.WinDLL("kernel32", use_last_error=True), wintypes.DWORD()
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        process = wintypes.HANDLE(kernel32.OpenProcess(0x0008, False, proc.pid))
+        for row in mapped:
+            page = ctypes.c_void_p(row["base"] + 0x1000), ctypes.c_size_t(0x1000)
+            for wanted in (0x10, 0x20, 0x40, 0x80):           # PAGE_EXECUTE and the others
+                assert not kernel32.VirtualProtectEx(process, *page, wanted, ctypes.byref(before))
+        kernel32.CloseHandle(process)
+        async with Tool(store, client) as tool:
+            for action in ("runtimes", "stack"):
+                body = await tool.call(action, pid=proc.pid)
+                assert body["error"]["kind"] == "no_clr", body
+        client.close()
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+async def test_a_symbol_server_that_is_still_sending(start_target, tmp_path):
+    """The words for that come from the helper, and pry goes by them."""
+    async def trickle(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1400000\r\n\r\n" + bytes(400000))
+        await reader.read()                          # until the helper goes away
+        writer.close()
+
+    async def no_file(*_args, **_kw):
+        raise RuntimeError("not here")
+
+    made = start_target("net10-x64")
+    made.client.file_download = no_file              # its own DLL would do
+    server = await asyncio.start_server(trickle, "127.0.0.1", 0)
+    try:
+        async with Tool(tmp_path, made.client) as tool:
+            tool.ctx.cfg.symbols.allow_download = True
+            tool.ctx.cfg.symbols.servers = [
+                "http://127.0.0.1:%d" % server.sockets[0].getsockname()[1]]
+            error = (await tool.call("stack", pid=made.pid, timeout_s=4))["error"]
+            assert error["kind"] == "dac_missing", error
+            assert "it had sent 390 KB of 1367 when the time" in error["error"]
+            assert "raise timeout_s (55 at most)" in error["hint"]
+            assert "can reach it" not in error["hint"] and "larger" not in error["error"]
+    finally:
+        server.close()
 
 
 async def test_a_program_without_net(store):

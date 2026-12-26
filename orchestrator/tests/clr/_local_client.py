@@ -116,9 +116,12 @@ class LocalClient(RpmClient):
                             **_kw: Any) -> dict[str, Any]:
         """The committed ones."""
         assert pid == self.pid
-        rows = await asyncio.to_thread(lambda: list(self._regions(want_names)))
+        rows = await asyncio.to_thread(self.regions, want_names)
         return {"regions": rows, "source": "virtualquery", "source_reason": "",
                 "total": len(rows)}
+
+    def regions(self, want_names: bool = False) -> list[dict[str, Any]]:
+        return list(self._regions(want_names))
 
     def _regions(self, want_names: bool) -> Iterator[dict[str, Any]]:
         region, name, at = _Region(), ctypes.create_unicode_buffer(520), 0

@@ -1,6 +1,7 @@
 """An orchestrator for the tests of ``jit_snapshot``, ``jit_diff`` and ``export_symbols``."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +38,21 @@ class Verbs:
         assert not body["ok"] and body["error"]["kind"] == kind, body
         return body["error"]["error"]
 
+    async def between(self, before: str, after: str, **args: Any) -> dict:
+        """A diff as if the two were made in this order."""
+        for moment, name in enumerate((before, after), 1_700_000_000):
+            say(self.snapshots / f"{name}.jit", moment=moment)
+        return await self.ok("jit_diff", before=before, after=after, **args)
+
     async def close(self) -> None:
         await self.ctx.close_clr()
+
+
+def say(file: Path, **changes: Any) -> None:
+    """Changes what a stored snapshot says about itself."""
+    magic, about, table = file.read_bytes().split(b"\n", 2)
+    about = json.dumps({**json.loads(about), **changes}).encode()
+    file.write_bytes(b"\n".join((magic, about, table)))
 
 
 def items(body: dict) -> list[dict]:

@@ -122,6 +122,8 @@ clr_manage(action='modules', pid=22988, filter={'in_memory': true})
  "coverage": {"status": "complete", "limits": []}}
 ```
 
+A row has `assembly_name` too when the assembly calls itself something else than its module. That is so for a file that was renamed, and for assemblies that a tool merged or obfuscated: loaded from bytes, all of them may be called `m.dll`. `decompile` and `dump_assembly` take either name as `module`. If several fit, they answer `ambiguous_module` with the base address of each. `assembly_name: null` means that the name could not be read.
+
 **List the threads.** `tid` is the Windows thread id, the same as in `thread_manage` and in a debugger.
 
 ```text
@@ -350,6 +352,7 @@ clr_manage(action='decompile', pid=22988, module='pry-clr-fixture.dll', type='Pr
 ```
 
 - A long text comes in parts of 400 lines, and `next.rest` is the call for the next one. If the program changed between two parts, so that they are of different texts, the answer says so. `limit=1000000` puts all of it into one artifact; search that with `file_manage(action='grep_artifact')`.
+- A line that is too long for an answer is cut, as one with a text of a million characters. `warnings` says how much of it you see, and `next.whole_line` puts the whole line into an artifact. pry makes 33,554,432 characters of a text at most. A longer one ends there, and the answer says so (`text_cap`).
 - `members` names the methods and fields of a type with their tokens, so that you can take them one by one.
 - Other assemblies are looked up in the same process or dump only, never on this PC or in the network. Those that are not loaded are in `references_missing`. Without them, enum values are numbers and some calls look odd.
 - `problems` lists methods whose code is damaged, or made to break decompilers. Nothing of the program is ever run.
@@ -387,7 +390,7 @@ clr_manage(action='jit_diff', pid=22988, before='jit-22988-20261225-092054-1cda'
 
 - `summary` counts all changes, also those that `filter` left out. Here the other eight are methods of .NET's own library, used for the first time.
 - `change` is `new`, `moved` (calls go to other code now), `added` (one more version of the code), `gone`, `module_loaded` or `module_unloaded`. `maybe_new`, `maybe_added` and `maybe_gone` mean that one of the two snapshots was not complete, so this proves nothing.
-- The process as it is now is stored as well (`after`). With both ids, `jit_diff(before=..., after=...)` needs no process and no connection. The newest 32 snapshots are kept, 256 MB at most.
+- The process as it is now is stored as well (`after`). With both ids, `jit_diff(before=..., after=...)` needs no process and no connection. `before` has to be the earlier one; the wrong order is refused, and the hint has the right one. The newest 32 snapshots are kept, 256 MB at most.
 - **A method that is missing may have run all the same.** .NET often inlines small methods: it puts their code into the caller, and they have none of their own. Then neither `jit_snapshot` nor `jit_diff` lists them. When a `filter` for a type or method finds nothing, the answer reminds you. (In a `jit_diff` there is a second reason: the method had its code before.) `decompile` or `bin_manage(action='dotnet', category='methods')` shows that the method exists; look for its caller in the snapshot.
 - Only one process can be compared with itself. pry knows by the start time when Windows has given its pid to another one.
 - **.NET Framework's NGEN images are left out unless you ask.** Such an image holds all its methods compiled, tens of thousands, used or not. So a snapshot of a .NET Framework program is `partial` with `ngen_not_listed`. `ngen=['System.Windows.Forms']` adds some by name, `ngen=['*']` all.
@@ -402,16 +405,18 @@ clr_manage(action='export_symbols', pid=22988, filter={'module': 'pry-clr-fixtur
 {"data": {"consistency": "live", "items": [
    {"path": "clr/exports/code-22988-20261225-093858-9272/code_0.pe", "format": "pe", "base": "0x7ffb2e320000", "symbols": 57, "bytes": 48128, "sha256": "e0ebc543..."},
    {"path": "clr/exports/code-22988-20261225-093858-9272/symbols.csv", "format": "csv", "symbols": 57, "bytes": 12567, "sha256": "7e1a68a5..."}]},
- "summary": {"exported": 57, "matched": 57, "code_bytes": 24185},
+ "summary": {"exported": 57, "matched": 57, "images": 1, "code_bytes": 24185},
  "coverage": {"status": "complete", "limits": []},
  "next": {"ida": ..., "ghidra": ..., "ghidra_functions": ...}}
 ```
 
 - `code_0.pe` has the code at the addresses it had in the process, and each method as an exported symbol. It is no program and cannot run. `symbols.csv` has the full names, because symbols keep only letters, digits, `_`, `.` and `$`.
+- **What you see at an address is what the process has there, or nothing.** An image consists of whole pages, so beside the methods you chose it has whatever lies next to them, without a name. Its header and its section `.edata`, which has the symbols, lie where the process had no memory. When a page could not be read, or no such place was found, a warning says so. In a dump, "no memory" means that the dump has none there.
+- **There can be several images**, `code_0.pe`, `code_1.pe` and so on: an image has room for 60,000 methods and for less than 2 GB from its first method to its last. `summary.images` says how many there are, `first` and `last` of each file which addresses its methods have, and the column `image` of `symbols.csv` where each method is. Each symbol is in one image only; the cold part of a method can be in another one than the method. `next` has the calls for each: `next.ida` for `code_0.pe`, `next.ida_1` for `code_1.pe`.
 - `next.ida` opens it with the names in place. For Ghidra there are two calls: `next.ghidra` opens it, and `next.ghidra_functions` then makes functions of the names. Without the second one there are only labels.
 - **Not proven:** the two Ghidra calls through pry. In the test set-up `next.ghidra` hung. Only pry's Ghidra backend, started by hand, has loaded such a file. IDA is tested: pry opened such files in it, and every exported name was there.
 - pry never deletes exports, because your IDA database lies beside the image. When they take up more than 2 GB, the answer says so. At most 128 MB of code fit into one export; choose with `filter`.
-- In a running program an export can be `partial` with `unreadable_memory`: methods are missing in the files then. Call again.
+- An export can be `partial` with `code_not_read`: methods are missing in the files then. Call again.
 
 ## How to read an answer
 
@@ -437,7 +442,7 @@ Three things tell what an answer is worth. Look at them before you conclude anyt
 | `timeout` | The time was up | Raise `timeout_s` (45 by default, 55 at most), or use a dump |
 | `helper_memory` | A part of a module's metadata could not be read, and Microsoft's debugging DLL for .NET Framework takes some megabytes on pry's PC for each name in there. The helper ends the call before that gets too much (1 GB; 256 MB for a 32-bit program) | Call again, or take a dump with full memory |
 | `unreadable_memory` | The target or the dump does not give a part of the memory | Call again: a running program frees memory meanwhile. If it stays, try the kernel view. A dump has to be taken with full memory |
-| `unreadable_metadata` | The same for the metadata of a module, so names are missing | Call again, or take a dump with full memory |
+| `unreadable_metadata` | The same for the metadata of a module, so names are missing | Call again. If as much is missing a moment later, more calls do not help, and `next` offers none. Either the program has destroyed the metadata, as protectors do, and then a dump lacks it, too. Or this view may not read it: try the other one. A dump has to be taken with full memory |
 | `gc_running` | A garbage collection was moving the objects | Call again in a moment. Of a dump, take another one |
 | `inconsistent_data` | What was read does not add up: it changed meanwhile, or it is damaged | Call again. If that does not help, use a dump |
 | `moving_objects` | The garbage collector moved the objects during each try, so their values are not told | Call again, suspend the process, or use a dump |
@@ -449,10 +454,11 @@ Three things tell what an answer is worth. Look at them before you conclude anyt
 | `row_cap` | The answer is full, for example with 20,000 types | `next` has a call that gets the rest or leaves out what is less important |
 | `min_count` | `options.min_count` hid types, and `filter` found none among the others | Ask without `min_count` |
 | `runtimes_incomplete` | Not all of the target could be searched for runtimes | Call `runtimes` again |
-| `damaged_code`, `text_cap` | `decompile`: some methods are damaged, or the text is too long | See `problems`; take single members with `token` |
+| `damaged_code` | `decompile`: some methods are damaged | See `problems`; the others are right |
+| `text_cap`, `text_cut` | `decompile`: the text is longer than any that pry makes, or a part of it did not arrive. The warning says how much is there | `text_cap`: take single members with `token`; for a single method there is no way to the rest. `text_cut`: call again |
 | `metadata_incomplete` | `dump_assembly`: a part of the metadata is missing in the file | Save it again, or from a dump |
 | `ngen_not_listed`, `composite_not_listed` | `jit_snapshot`: compiled code is there that is not listed | For NGEN images pass `ngen=`. Code in a composite image, which several modules share, cannot be listed |
-| `names_missing` | `jit_snapshot`: all code is listed, but some names are not | Call again. Types of an NGEN image that the program never used have no name |
+| `names_missing` | `jit_snapshot`: all code is listed, but some names are not | Call again, as long as `next` offers it. Types of an NGEN image that the program never used have no name |
 | `code_not_read` | `export_symbols`: some methods are not in the files | Call again |
 | `before_incomplete`, `after_incomplete` | `jit_diff`: one of the snapshots was not complete | `maybe_*` rows prove nothing. Take a new snapshot |
 
@@ -485,7 +491,14 @@ Names, messages and paths in an answer come from the inspected program. They are
 - **`threads`, `exception`:** on .NET Framework it is the last exception the thread threw, even if it was handled long ago. On .NET 10 it is there only while the `catch` block runs. An empty `message` means that it was thrown without a text; `null` means that the text could not be read. `lock_count` is always `null` on .NET 10.
 - **`threads` and `stack`** suspend each thread of a live process for a moment to read its registers, twice per call. The other verbs only read memory.
 - **`stack`** shows .NET frames only, and leaves out threads that have none. `summary.ended_tids` lists threads that have just ended. `thread_manage(action='stack')` shows native frames.
-- **`method_at`** takes up to 1024 `addresses=[...]` and judges each by itself. `not_managed` means: no .NET method, and nothing was missing when pry looked. `unknown` means: it could not be told. `jit_helper` is a routine of the runtime. .NET 10 compiles a busy method again. An address in the old code gets `native_start`, `native_size` and `offset` of that old code; only `il_offset` is `null` there. Which code the calls go to now is in `jit_snapshot`: `current: true`.
+- **`method_at`** takes up to 1024 `addresses=[...]` and judges each by itself:
+  - `not_managed` means that the address is in no function of .NET, and that nothing was missing when pry looked. The room behind the end of a function is `not_managed`, too.
+  - `unknown` means that it could not be told. Either memory could not be read, or `note` says why. A `note` can also say why a method has no name.
+  - `jit_helper` is a routine of the runtime.
+  - `compilation` is `jit`, or for code that was made in advance `r2r` (.NET) or `ngen` (.NET Framework).
+  - .NET 10 compiles a busy method again. An address in the old code gets `native_start`, `native_size` and `offset` of that old code. Which code the calls go to now is in `jit_snapshot`: `current: true`.
+  - `il_offset` is `null` in such old code, in `r2r` code that the program has not used yet, and where .NET has none, as at the start and the end of a method.
+  - At the entry of a method, a stub that leads to its code, `native_start`, `native_size`, `offset` and `compilation` are `null` as well.
 - **`modules`, `in_memory`** is `null` when it cannot be told. That is so for the assemblies of a single-file app: its own look the same as hidden ones. A filter such as `{'in_memory': true}` leaves these rows out and says so in `warnings`.
 - **`heap_stat` and `find_objects`** count garbage too that was not collected yet. `min_count` of `heap_stat` hides rare types, so leave it out when you look for one with `filter`.
 - **`object`** needs an address of now. Pass `type` as well: then pry checks that this object is still there, and not another one.
@@ -505,10 +518,10 @@ Names, messages and paths in an answer come from the inspected program. They are
 | `read_failed` | Something could not be read, so the answer is not known. Either no runtime was found, but there may be one: memory was refused, or something is loaded that only .NET programs have. Or there is one, and a part of its module could not be read (`status: "unreadable"`) | Do what the hint says: use the other view, or take a full dump |
 | `clr_unsupported` | This runtime cannot be inspected: NativeAOT, .NET Framework before 4, or a 32-bit program in a dump that a 64-bit tool wrote. Also a dump that was taken while the program was starting | `runtimes` says which. For NativeAOT use `bin_manage` and IDA. If the hint says that the program was starting, take another dump |
 | `clr_starting` | The program has loaded the runtime, but it is not ready yet | Call again in a moment. If it stays so, the runtime cannot be inspected |
-| `dac_missing` | The debugging DLL for exactly this .NET build was not found | The hint says who was asked. Set `symbols.allow_download: true`, make sure that pry's PC reaches the symbol server, or see [Working offline](#working-offline). Before that the same call ends the same way |
+| `dac_missing` | The debugging DLL for exactly this .NET build was not found | The hint says who was asked. Set `symbols.allow_download: true`, make sure that pry's PC reaches the symbol server, or see [Working offline](#working-offline). Before that the same call ends the same way. If the hint says that the time ran out, raise `timeout_s` |
 | `dac_untrusted` | At least one was found, but none with the signature that pry asks for | See [below](#only-one-signed-for-this-purpose-is-loaded). For an old .NET Framework: update it on the target. If `clr.dac_path` names the refused file, clear it |
 | `module_not_found`, `type_not_found`, `member_not_found` | There is no such module, type or member | The hint names similar ones |
-| `ambiguous_module` | Several modules have this name, or several application domains this static field | Pass the base address of one as `module`. For a field put the name in front: `name!Type.field`; `data.candidates` has them |
+| `ambiguous_module` | Several modules or assemblies have this name, or several application domains this static field | Pass the base address of one as `module`. For a field put the name in front: `name!Type.field`; `data.candidates` has them |
 | `invalid_address` | There is no object at this address, or another one than `type` says | The garbage collector has moved it. Use `find_objects` or `read_path` again |
 | `offset_out_of_range`, `not_found` | The array has no such item, the dictionary no such key, or something on the way is null | The error names the step and what is there |
 | `decode_failed`, `pe_parse` | The assembly is damaged, or made to break tools | Take single members, or save it and use another tool |
@@ -528,7 +541,7 @@ Names, messages and paths in an answer come from the inspected program. They are
 | `unsupported` | `clr_unsupported` |
 | `unreadable` | `read_failed` |
 
-**`listed_as`** is in a row only if the program's own module list does not show the runtime under its name: `""` means that it is not in the list, anything else is what the list calls it. pry looks into the memory of a running process when the list shows no runtime, finds it there and inspects it as usual. If the list shows one runtime, pry does not look for another. So a second one that is hidden beside it is not found, and the answer does not say so. Some programs hide .NET this way, but a packer can cause it, too, so by itself it proves nothing. Tools that go by the module list do not find the runtime under its name; use `base`.
+**`listed_as`** is in a row only if the program's own module list does not show the runtime under its name: `""` means that it is not in the list, anything else is what the list calls it. pry looks into the memory of a running process when the list shows no runtime, finds it there and inspects it as usual. A file of .NET that a program has mapped only for its resources, to read a version or an icon, is no runtime: Windows lets no code run there. If the list shows one runtime, pry does not look for another. So a second one that is hidden beside it is not found, and the answer does not say so. Some programs hide .NET this way, but a packer can cause it, too, so by itself it proves nothing. Tools that go by the module list do not find the runtime under its name; use `base`.
 
 ## Microsoft's debugging DLL
 
@@ -643,6 +656,7 @@ This does not work for assemblies with `in_memory: true` or `layout: "flat"`, be
 - **Long lists are cut:** 256 rows per page, 1000 frames per thread, 20,000 types, 1024 characters per text (the row then has `truncated: true`).
 - **`jit_snapshot` and `jit_diff`** cannot show methods that were inlined into their caller. That one is not listed does not prove that it never ran.
 - **`jit_snapshot`** leaves out the methods of NGEN images unless you ask for them, and cannot list the code of composite images.
+- **`method_at`** in a composite image, which has the code of several assemblies: a method that the program has used is named, a place in no function is `not_managed`, and everything else is `unknown` with a `note`. This was tested with a made-up image only, not with a program that has one.
 - **Ghidra:** pry's own way to open an export is not proven, and it needs a second call for functions.
 
 ## For developers

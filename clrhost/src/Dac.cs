@@ -42,10 +42,18 @@ internal sealed record WantedDac(string Name, Version Version, IReadOnlyList<Dac
 /// <param name="IsOwn">Timestamp and size are those of the DLL itself, not of the runtime.</param>
 internal sealed record DacKey(string Name, int TimeStamp, int Size, bool IsOwn);
 
-/// <summary>How long to wait for symbol servers.</summary>
+/// <summary>How long to wait for symbol servers. pry ends the call when its time is over, which may be earlier.</summary>
 /// <param name="All">For all of them together.</param>
 /// <param name="Silence">For one that sends nothing at all.</param>
-internal sealed record DownloadLimits(TimeSpan All, TimeSpan Silence);
+/// <param name="Patience">For one before the next one is asked as well.</param>
+internal sealed record DownloadLimits(TimeSpan All, TimeSpan Silence, TimeSpan Patience)
+{
+    /// <summary>
+    /// In bytes per second. The files have 1.3 to 1.9 MB, and pry gives a call 55 s at most: one that sends more slowly never
+    /// gets to the end.
+    /// </summary>
+    public int Rate { get; init; } = 24 << 10;
+}
 
 /// <summary>A debugging DLL that passed every check: our own copy, which nobody else can change.</summary>
 internal sealed class DacFile(string path, string name, string origin, string sha256, FileStream lockOnIt) : IDisposable
@@ -78,7 +86,7 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
 
     private static readonly HttpClient s_http = new(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
 
-    private readonly DownloadLimits _limits = limits ?? new(TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(10));
+    private readonly DownloadLimits _limits = limits ?? new(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(3));
     private readonly List<string> _reasons = [];
 
     /// <summary>A DLL for this runtime was there, but its signature is not good enough.</summary>
@@ -154,64 +162,142 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
             _reasons.Add("downloads are off (symbols.allow_download)");
             return null;
         }
-        // Nobody says how long the caller waits. So all of them together get a time that leaves some for other places,
-        // and one that stalls leaves its share of it to those behind it.
-        var watch = Stopwatch.StartNew();
-        int left = sources.Servers.Count;
+        var waiting = new Queue<Request>();
         foreach (string server in sources.Servers)
         {
-            using var share = CancellationTokenSource.CreateLinkedTokenSource(cancelled);
-            TimeSpan time = (_limits.All - watch.Elapsed) / left--;
-            share.CancelAfter(time > TimeSpan.Zero ? time : TimeSpan.Zero);
             if (!Uri.TryCreate(server.TrimEnd('/') + "/", UriKind.Absolute, out Uri? address) || !IsWeb(address))
-            {
                 _reasons.Add($"{server} is not a web address");
+            else if (wanted.Keys.Count != 0)
+                waiting.Enqueue(new Request(server, address, wanted.Keys));
+        }
+        using var end = CancellationTokenSource.CreateLinkedTokenSource(cancelled);
+        end.CancelAfter(_limits.All);
+        var running = new List<Request>();
+        try
+        {
+            return FirstGood(wanted, waiting, running, end.Token);
+        }
+        finally
+        {
+            end.Cancel();
+            foreach (Request request in running)
+                Wait(request);                      // nobody else looks at how they end
+        }
+    }
+
+    /// <summary>
+    /// Asks the servers in their order, but does not wait for one that is slow or says nothing: the next one is asked as
+    /// well then, and the first good file counts. All are checked in the same way, so it does not matter who sends it.
+    /// </summary>
+    private DacFile? FirstGood(WantedDac wanted, Queue<Request> waiting, List<Request> running, CancellationToken end)
+    {
+        var sinceLast = Stopwatch.StartNew();
+        while (!end.IsCancellationRequested && (waiting.Count != 0 || running.Count != 0))
+        {
+            TimeSpan rest = _limits.Patience - sinceLast.Elapsed;
+            if (waiting.Count != 0 && (running.Count == 0 || rest <= TimeSpan.Zero))
+            {
+                Ask(waiting.Dequeue());
+                sinceLast.Restart();
                 continue;
             }
-            foreach (DacKey key in wanted.Keys)
+            int first = Task.WaitAny(running.Select(r => r.Answer).ToArray(), waiting.Count != 0 ? rest : Timeout.InfiniteTimeSpan);
+            if (first < 0)
+                continue;
+            Request done = running[first];
+            running.RemoveAt(first);
+            if (!TryTake(done, end, out byte[]? bytes))
+                continue;                           // it will not answer the next question either
+            if (bytes is not null && Check(bytes, done.Key.Name, "symbol_server", wanted) is DacFile file)
             {
-                if (cancelled.IsCancellationRequested)
-                    return null;
-                if (!TryDownload(server, address, key, share.Token, out byte[]? bytes))
-                    break;              // it will not answer the next question either
-                if (bytes is not null && Check(bytes, key.Name, "symbol_server", wanted) is DacFile file)
-                {
-                    Keep(bytes, file);
-                    return file;
-                }
+                Keep(bytes, file);
+                return file;
             }
+            if (done.MoveNext())
+                Ask(done);
         }
+        foreach (Request request in running)
+            TryTake(request, end, out _);
+        running.Clear();
+        foreach (Request request in waiting)
+            _reasons.Add($"{request.Server} was not asked: {(cancelled.IsCancellationRequested ? OutOfTime : "the others took too long")}");
         return null;
+
+        void Ask(Request request)
+        {
+            request.Answer = Task.Run(() => Download(request, end), CancellationToken.None);
+            running.Add(request);
+        }
+    }
+
+    private const string OutOfTime = "the time of this call ran out; a larger timeout_s helps";
+
+    /// <summary>One server, and what it is asked for.</summary>
+    private sealed class Request(string server, Uri address, IReadOnlyList<DacKey> keys)
+    {
+        private int _index;
+
+        public string Server => server;
+
+        public DacKey Key => keys[_index];
+
+        public Uri File => new(address, $"{Key.Name}/{(uint)Key.TimeStamp:X8}{(uint)Key.Size:x}/{Key.Name}");
+
+        public Task<byte[]?> Answer { get; set; } = Task.FromResult<byte[]?>(null);
+
+        /// <summary>How much of the file has come.</summary>
+        public long Received { get; set; }
+
+        public long? Size { get; set; }
+
+        /// <summary>The next name under which a server may have the file.</summary>
+        public bool MoveNext()
+        {
+            (Received, Size) = (0, null);
+            return ++_index < keys.Count;
+        }
     }
 
     private static bool IsWeb(Uri address) => address.Scheme is "https" or "http";
 
+    private static void Wait(Request request)
+    {
+        try
+        {
+            request.Answer.Wait();
+        }
+        catch (AggregateException)
+        {
+            // TryTake says why
+        }
+    }
+
     /// <summary>False when the server is of no use. <paramref name="bytes"/> is null, too, when it does not have the file.</summary>
-    private bool TryDownload(string server, Uri address, DacKey key, CancellationToken share, out byte[]? bytes)
+    private bool TryTake(Request request, CancellationToken end, out byte[]? bytes)
     {
         bytes = null;
         try
         {
-            var file = new Uri(address, $"{key.Name}/{(uint)key.TimeStamp:X8}{(uint)key.Size:x}/{key.Name}");
-            bytes = Task.Run(() => Download(file, share)).GetAwaiter().GetResult();
+            bytes = request.Answer.GetAwaiter().GetResult();
             if (bytes is null)
-                _reasons.Add($"{key.Name} is not on {server}");
+                _reasons.Add($"{request.Key.Name} is not on {request.Server}");
             return true;
         }
         catch (Exception e)
         {
             // Whatever a server does, there are other places to look. What it says is not repeated.
-            Log.Write($"{key.Name} from {server}", e);
-            _reasons.Add($"no {key.Name} from {server}: {WhyNoAnswer(e, share)}");
+            Log.Write($"{request.Key.Name} from {request.Server}", e);
+            _reasons.Add($"no {request.Key.Name} from {request.Server}: {WhyNoAnswer(e, request, end)}");
             return e is HttpRequestException { StatusCode: not null };
         }
     }
 
     /// <summary>Null when the server does not have it.</summary>
-    private async Task<byte[]?> Download(Uri file, CancellationToken share)
+    private async Task<byte[]?> Download(Request request, CancellationToken end)
     {
         const int MaxRedirects = 5;
-        using var patience = CancellationTokenSource.CreateLinkedTokenSource(share);
+        Uri file = request.File;
+        using var patience = CancellationTokenSource.CreateLinkedTokenSource(end);
         for (int i = 0; ; i++)
         {
             patience.CancelAfter(_limits.Silence);
@@ -229,14 +315,20 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
             }
             if (!response.IsSuccessStatusCode)
                 throw new HttpRequestException(null, null, response.StatusCode);
+            request.Size = response.Content.Headers.ContentLength;
             using Stream body = await response.Content.ReadAsStreamAsync(patience.Token);
             using var bytes = new MemoryStream();
+            var watch = Stopwatch.StartNew();
             byte[] piece = new byte[0x10000];
             for (int got; (got = await body.ReadAsync(piece, patience.Token)) > 0; patience.CancelAfter(_limits.Silence))
             {
                 bytes.Write(piece, 0, got);
                 if (bytes.Length > MaxSize)
                     throw new NoAnswerException("it is too large to be a debugging DLL");
+                request.Received = bytes.Length;
+                double seconds = watch.Elapsed.TotalSeconds;
+                if (seconds > _limits.Silence.TotalSeconds && bytes.Length < seconds * _limits.Rate)
+                    throw new NoAnswerException($"it sends only {bytes.Length / seconds / 1024:0} KB per second, which is too slow for any call");
             }
             return bytes.ToArray();
         }
@@ -245,7 +337,7 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
     private sealed class NoAnswerException(string why) : Exception(why);
 
     /// <summary>What went wrong with a server, in our words: the text of the exception may be one of the server.</summary>
-    private string WhyNoAnswer(Exception e, CancellationToken share) => e switch
+    private string WhyNoAnswer(Exception e, Request request, CancellationToken end) => e switch
     {
         NoAnswerException => e.Message,
         HttpRequestException { StatusCode: HttpStatusCode code } => $"it answered with status {(int)code}",
@@ -258,8 +350,9 @@ internal sealed partial class Dac(DacSources sources, string privateFolder, Canc
             HttpRequestError.InvalidResponse => "what it answered is no HTTP",
             _ => "the connection broke",
         },
-        OperationCanceledException when cancelled.IsCancellationRequested => "the time was used up",
-        OperationCanceledException when share.IsCancellationRequested => "it took too long",
+        OperationCanceledException when cancelled.IsCancellationRequested =>
+            (request.Received == 0 ? "it had not answered yet when " : $"it had sent {request.Received >> 10} KB{(request.Size is long size ? $" of {size >> 10}" : "")} when ") + OutOfTime,
+        OperationCanceledException when end.IsCancellationRequested => "it took too long",
         OperationCanceledException => $"it said nothing for {_limits.Silence.TotalSeconds:0} s",
         IOException => "the connection broke",
         _ => "what it answered makes no sense",

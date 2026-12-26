@@ -185,8 +185,18 @@ public sealed class JitTests(RunningPrograms programs)
             {
                 Assert.True(row.GetProperty("native_start").GetString() == body.Start, $"{row} instead of {body}, {map.Names[body.Start]}");
                 Assert.Equal((body.Size, body.Size - 1), (row.GetProperty("native_size").GetUInt32(), row.GetProperty("offset").GetUInt32()));
+                Assert.Equal(((string[])["jit", "r2r", "ngen"])[body.Kind], row.GetProperty("compilation").GetString());
             }
         }
+
+        // The native images of .NET Framework are in the map only when they are asked for; not everything in there has a name.
+        map = Read(helper.Call("jit_map", new { ngen = new[] { "mscorlib" } }));
+        Body[] native = map.Bodies.Values.Where(b => b.Kind != 0).Take(500).ToArray();
+        JsonElement[] found = helper.Call("method_at", new { addresses = native.Select(b => b.Start).ToArray() }).GetProperty("data").GetProperty("rows")
+            .EnumerateArray().Where(r => r.GetProperty("status").GetString() == "method").ToArray();
+        Assert.True(found.Length > 450, $"only {found.Length} of {native.Length}");
+        string expected = variant.StartsWith("net10", StringComparison.Ordinal) ? "r2r" : "ngen";
+        Assert.All(found, r => Assert.Equal(expected, r.GetProperty("compilation").GetString()));
     }
 
     [Variants]
@@ -322,6 +332,62 @@ public sealed class JitTests(RunningPrograms programs)
         Assert.Equal(("read_budget", 0), (answer.GetProperty("stop").GetString(), answer.GetProperty("data").GetProperty("sizes").GetArrayLength()));
     }
 
+    [Variants]
+    [MemberData(nameof(Variants))]
+    public void Pages_are_whole_or_not_there(string variant)
+    {
+        const ulong Size = PageCache.PageSize;
+        RunningProgram program = programs[variant];
+        var memory = new ProgramMemory(program);
+        ulong first = WholeOf(program, memory).Bodies.Values.Where(b => b.Start is not null).Min(b => PageCache.PageOf(Convert.ToUInt64(b.Start, 16)));
+        ulong refused = first + 2 * Size;
+        memory.Refused.Add(refused);
+        using var helper = new Helper(memory);
+        helper.Rows("open", program.LiveArgs(), "runtimes");
+        helper.Call("refresh", program.LiveArgs());
+        bool IsThere(ulong page) => page != refused && program.Page(page).Length == (int)Size;
+
+        ulong[] pages = [.. Enumerable.Range(-2, 40).Select(i => first + (ulong)i * Size), 0, 0x1000];
+        JsonElement answer = helper.Call("jit_pages", new { pages = new[] { Range(first - 2 * Size, first + 38 * Size), Range(0, 0x2000) } });
+        Assert.True(Helper.IsComplete(answer), "a page that is not there is an answer, no hole");
+        JsonElement data = answer.GetProperty("data");
+        Assert.Equal(string.Concat(pages.Select(p => IsThere(p) ? '1' : '0')), data.GetProperty("have").GetString());
+        Assert.Equal(pages.Where(IsThere).SelectMany(p => program.Page(p)).ToArray(), Unpack(data));
+        Assert.Equal(JsonValueKind.Null, data.GetProperty("free").ValueKind);
+
+        ulong? Free(ulong low, ulong high, ulong size, ulong step, bool down)
+        {
+            JsonElement said = helper.Call("jit_pages", new { free = new[] { Range(low, low + size - Size), Range(low, high) }, size, step, down });
+            Assert.True(Helper.IsComplete(said), said.ToString());
+            return said.GetProperty("data").GetProperty("free").GetString() is string at ? Convert.ToUInt64(at, 16) : null;
+        }
+
+        bool IsFree(ulong at, ulong size) => Enumerable.Range(0, (int)(size / Size)).All(i => !IsThere(at + (ulong)i * Size));
+
+        ulong up = Free(first, first + 0x1000_0000, 3 * Size, Size, down: false)!.Value;
+        Assert.Equal(up, Steps(first, Size).First(at => IsFree(at, 3 * Size)));
+        ulong low = first > 0x1000_0000 ? first - 0x1000_0000 : 0;
+        ulong below = Free(low, first, Size, 0x10000, down: true)!.Value;
+        Assert.Equal(below, Enumerable.Range(1, 0x1000).Select(i => (first - Size) / 0x10000 * 0x10000 - (ulong)(i - 1) * 0x10000).First(at => IsFree(at, Size)));
+        Assert.Null(Free(first, first + Size, Size, Size, down: false));
+        Assert.Null(Free(first, first + Size, Size, Size, down: true));
+
+        helper.Call("refresh", program.LiveArgs());
+        memory.Budget = 0;
+        answer = helper.Call("jit_pages", new { pages = new[] { Range(first, first + Size) }, free = new[] { Range(first, first + 0x400_0000) } });
+        Assert.Equal("read_budget", answer.GetProperty("stop").GetString());
+        Assert.Equal("", answer.GetProperty("data").GetProperty("have").GetString());
+        Assert.Equal(JsonValueKind.Null, answer.GetProperty("data").GetProperty("free").ValueKind);
+    }
+
+    private static string[] Range(ulong start, ulong end) => [Text.Hex(start), Text.Hex(end)];
+
+    private static IEnumerable<ulong> Steps(ulong start, ulong step)
+    {
+        for (ulong at = start; ; at += step)
+            yield return at;
+    }
+
     private static byte[] Bytes(RunningProgram program, string? start, uint size)
     {
         ulong at = start is null ? 0 : Convert.ToUInt64(start, 16);
@@ -341,6 +407,11 @@ public sealed class JitTests(RunningPrograms programs)
     [InlineData("""{"bodies": [["0x10"]]}""", "jit_read")]
     [InlineData("""{"bodies": ["0x10"]}""", "jit_read")]
     [InlineData("""{"bodies": [["x", "0x10"]]}""", "jit_read")]
+    [InlineData("""{"pages": [["0x1000", "0x2001"]]}""", "jit_pages")]
+    [InlineData("""{"pages": [["0x2000", "0x1000"]]}""", "jit_pages")]
+    [InlineData("""{"pages": [["0x0", "0xfffffffffffff000"]]}""", "jit_pages")]
+    [InlineData("""{"free": [["0x1000", "0x2000"]], "size": 5}""", "jit_pages")]
+    [InlineData("""{"free": [["0x1000", "0x2000"]], "step": -4096}""", "jit_pages")]
     public void Bad_arguments_are_named(string args, string op)
     {
         using var helper = new Helper();

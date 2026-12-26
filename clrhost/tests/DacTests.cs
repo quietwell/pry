@@ -166,8 +166,12 @@ public sealed class DacTests : IDisposable
 
     private static readonly DacKey s_key = new("mscordaccore.dll", 1, 1, IsOwn: true);
 
-    private Dac Ask(DownloadLimits limits, params string[] servers) => new(
-        new DacSources("", true, servers, Cache), Path.Combine(_folder, "private"), CancellationToken.None, limits);
+    private static readonly DownloadLimits s_calm = new(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(20));
+
+    private Dac Ask(DownloadLimits limits, params string[] servers) => Ask(limits, CancellationToken.None, servers);
+
+    private Dac Ask(DownloadLimits limits, CancellationToken cancelled, params string[] servers) => new(
+        new DacSources("", true, servers, Cache), Path.Combine(_folder, "private"), cancelled, limits);
 
     /// <summary>
     /// A server can be anybody. Whatever it answers, its words are not in what we say, and the next one is asked.
@@ -187,14 +191,13 @@ public sealed class DacTests : IDisposable
     {
         using var bad = new Server(_ => Encoding.ASCII.GetBytes(answer));
         using var good = new Server(_ => Server.File(File.ReadAllBytes(s_genuine)));
-        var limits = new DownloadLimits(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(20));
 
-        Dac alone = Ask(limits, bad.Address);
+        Dac alone = Ask(s_calm, bad.Address);
         Assert.Null(alone.Find(Wanted(null, s_key)));
         Assert.Contains($"no mscordaccore.dll from {bad.Address}: {reason}", alone.Reason);
         Assert.DoesNotContain("IGNORE", alone.Reason);
 
-        using DacFile? file = Ask(limits, bad.Address, good.Address).Find(Wanted(null, s_key));
+        using DacFile? file = Ask(s_calm, bad.Address, good.Address).Find(Wanted(null, s_key));
         Assert.Equal("symbol_server", file?.Origin);
     }
 
@@ -205,36 +208,73 @@ public sealed class DacTests : IDisposable
         using var other = new Server(_ => Server.File(File.ReadAllBytes(s_genuine)));
         using var first = new Server(_ => Encoding.ASCII.GetBytes($"HTTP/1.1 302 Found\r\nLocation: {other.Address}/x\r\nContent-Length: 0\r\n\r\n"));
 
-        using DacFile? file = Ask(new(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(20)), first.Address).Find(Wanted(null, s_key));
+        using DacFile? file = Ask(s_calm, first.Address).Find(Wanted(null, s_key));
 
         Assert.Equal("symbol_server", file?.Origin);
         Assert.Equal((1, 1), (first.Requests, other.Requests));
     }
 
     /// <summary>
-    /// One that stalls, before or in the middle of its answer, or sends a byte now and then, gets its share of the time,
-    /// and is not asked for the other names. The rest is for the servers behind it.
+    /// One that stalls, before or in the middle of its answer, or sends a byte now and then, is given up, and is not asked for
+    /// the other names. Whether it is or not, the next one is asked before that.
     /// </summary>
     [Theory]
-    [InlineData("", 0, "it said nothing for 1 s")]
-    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabc", 0, "it said nothing for 1 s")]
-    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 60\r\n\r\nabc", 200, "it took too long")]
-    public void A_server_that_stalls_leaves_time_for_the_next_one(string start, int dripMs, string reason)
+    [InlineData("", 0, "it said nothing for 2 s")]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabc", 0, "it said nothing for 2 s")]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabc", 100, "it sends only 0 KB per second, which is too slow for any call")]
+    public void A_server_that_stalls_does_not_hold_up_the_next_one(string start, int dripMs, string reason)
     {
         using var slow = new Server(_ => Encoding.ASCII.GetBytes(start)) { StaysOpen = true, DripMs = dripMs };
         using var good = new Server(_ => Server.File(File.ReadAllBytes(s_genuine)));
-        var limits = new DownloadLimits(TimeSpan.FromSeconds(6), TimeSpan.FromSeconds(1));
+        var limits = new DownloadLimits(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(0.2));
         DacKey[] keys = [s_key, new("mscordaccore_amd64_amd64_10.0.0.0.dll", 1, 1, IsOwn: true)];
 
         var watch = Stopwatch.StartNew();
         Dac alone = Ask(limits, slow.Address);
         Assert.Null(alone.Find(Wanted(null, keys)));
         Assert.Contains(reason, alone.Reason);
-        Assert.InRange(watch.Elapsed.TotalSeconds, 0.5, 9);
+        Assert.InRange(watch.Elapsed.TotalSeconds, 1.5, 15);
         Assert.Equal(1, slow.Requests);
 
-        using DacFile? file = Ask(limits, slow.Address, good.Address).Find(Wanted(null, keys));
+        var patient = new DownloadLimits(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(50), TimeSpan.FromSeconds(0.2));
+        watch.Restart();
+        using DacFile? file = Ask(patient, slow.Address, slow.Address, good.Address).Find(Wanted(null, keys));
         Assert.Equal("symbol_server", file?.Origin);
+        Assert.InRange(watch.Elapsed.TotalSeconds, 0, 15);
+    }
+
+    /// <summary>It would be cut off when it has used up a share of the time, on each call again.</summary>
+    [Fact]
+    public void A_slow_server_that_goes_on_sending_gets_to_the_end()
+    {
+        byte[] bytes = File.ReadAllBytes(s_genuine);
+        using var slow = new Server(_ => Server.File(bytes)) { Pieces = 12, DripMs = 250 };
+        using var silent = new Server(_ => []) { StaysOpen = true };
+        var limits = new DownloadLimits(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(0.2));
+
+        using DacFile? file = Ask(limits, slow.Address, silent.Address, silent.Address).Find(Wanted(null, s_key));
+
+        Assert.Equal("symbol_server", file?.Origin);
+    }
+
+    /// <summary>pry ends a call when its time is over. What was missing was time, and that is what the answer has to say.</summary>
+    [Fact]
+    public void When_the_call_ends_the_reason_is_the_time()
+    {
+        using var half = new Server(_ => Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 4096000\r\n\r\n" + new string('x', 409600))) { StaysOpen = true };
+        using var silent = new Server(_ => []) { StaysOpen = true };
+        using var good = new Server(_ => Server.File(File.ReadAllBytes(s_genuine)));
+        var limits = new DownloadLimits(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(50), TimeSpan.FromSeconds(1));
+        using var call = new CancellationTokenSource(TimeSpan.FromSeconds(1.7));
+
+        Dac search = Ask(limits, call.Token, half.Address, silent.Address, good.Address);
+        Assert.Null(search.Find(Wanted(null, s_key)));
+
+        const string Time = "the time of this call ran out; a larger timeout_s helps";
+        Assert.Contains($"from {half.Address}: it had sent 400 KB of 4000 when {Time}", search.Reason);
+        Assert.Contains($"from {silent.Address}: it had not answered yet when {Time}", search.Reason);
+        Assert.Contains($"{good.Address} was not asked: {Time}", search.Reason);
+        Assert.Equal(0, good.Requests);
     }
 
     /// <summary>A web server that sends the bytes it is told, whatever they are.</summary>
@@ -255,6 +295,9 @@ public sealed class DacTests : IDisposable
         public bool StaysOpen { get; init; }
 
         public int DripMs { get; init; }
+
+        /// <summary>In how many pieces the answer comes, with a pause of <see cref="DripMs"/> before each.</summary>
+        public int Pieces { get; init; } = 1;
 
         public int Requests => _requests;
 
@@ -299,7 +342,13 @@ public sealed class DacTests : IDisposable
                         request.Append(Encoding.ASCII.GetString(piece, 0, got));
                     }
                     Interlocked.Increment(ref _requests);
-                    await stream.WriteAsync(_answer(request.ToString()), _end.Token);
+                    byte[] answer = _answer(request.ToString());
+                    foreach (byte[] part in answer.Chunk(Math.Max(1, answer.Length / Pieces + 1)))
+                    {
+                        if (Pieces > 1)
+                            await Task.Delay(DripMs, _end.Token);
+                        await stream.WriteAsync(part, _end.Token);
+                    }
                     while (StaysOpen)
                     {
                         await Task.Delay(DripMs != 0 ? DripMs : 1000, _end.Token);

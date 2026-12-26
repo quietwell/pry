@@ -258,22 +258,29 @@ internal abstract class TargetReader : IDataReader, IThreadReader
     /// </summary>
     public bool? IsInNativeModule(ulong address)
     {
-        TargetModule module = ListModules().Where(m => m.Base <= address).OrderByDescending(m => m.Base).FirstOrDefault();
-        if (module.Base == 0)
-            return null;
         bool? isNative = false;
         Trial(() =>
         {
-            if (!Read(module.Base + 0x3C, out uint header) || !Read(module.Base + header + 24 + 56, out uint size))
-                return false;
-            if (address - module.Base >= size)
-                isNative = null;
-            else if (!RuntimeNames.IsRuntime(module.Name) && !RuntimeNames.IsProgram(module.Name))
+            long failures = Failures;
+            if (PlaceOf(address) is not TargetModule module)
+                isNative = Failures == failures ? null : false;
+            else if (!RuntimeNames.IsRuntime(module.Name) && !RuntimeNames.IsProgram(module.Name) && Read(module.Base + 0x3C, out uint header))
                 isNative = IsNative(module, header);
             return false;
         });
         return isNative;
     }
+
+    /// <summary>The module that Windows has loaded around an address; null when there is none, or when its size cannot be read.</summary>
+    public TargetModule? PlaceOf(ulong address)
+    {
+        TargetModule module = ListModules().Where(m => m.Base <= address).OrderByDescending(m => m.Base).FirstOrDefault();
+        return module.Base != 0 && Read(module.Base + 0x3C, out uint header) && Read(module.Base + header + 24 + 56, out uint size)
+            && address - module.Base < size ? module : null;
+    }
+
+    /// <summary>The address that a module exports under a name; 0 when it has no such export.</summary>
+    public ulong ExportOf(ulong image, string name) => ModuleInfo.TryCreate(this, image, NameOfModule(image) ?? "", Limits)?.GetExportSymbolAddress(name) ?? 0;
 
     private bool IsNative(TargetModule module, uint header)
     {

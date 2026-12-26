@@ -53,7 +53,7 @@ internal sealed class HeapStat : IOp
         bool canAsk = !s.IsStopped;
         Row row = new Row()
             .Text("type", canAsk ? s.NameOf(kind.Type) : null)
-            .Text("module", kind.Type.Module?.Name is string name ? RuntimeNames.Leaf(name) : null)
+            .Text("module", s.NameOf(kind.Type.Module))
             .Address("method_table", kind.Type.MethodTable)
             .Set("count", kind.Count)
             .Set("bytes", kind.Bytes);

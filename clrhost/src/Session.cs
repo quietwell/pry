@@ -56,6 +56,8 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     private readonly Dictionary<ClrType, string?> _names = new();       // of this call, like the next
     private readonly Dictionary<ClrType, string> _nameless = new();
     private readonly Dictionary<ClrRuntime, MemoryRange[]?> _managed = new();
+    private readonly HashSet<ClrRuntime> _listed = new();               // those whose list of modules was read whole
+    private readonly Dictionary<ClrRuntime, ModulePlaces> _places = new();
     private readonly Dictionary<ulong, (string? Whole, string? Name)> _signatures = new();
     private TargetReader? _reader;
     private DataTarget? _target;
@@ -83,6 +85,9 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     /// <summary>The holes by reason, see <see cref="Gap"/>.</summary>
     public IReadOnlyDictionary<string, int> Gaps => _reader?.Gaps ?? new Dictionary<string, int>();
 
+    /// <summary>The tables of ReadyToRun images that were read in this call, by the place of the image; null for one without.</summary>
+    public Dictionary<ulong, Ops.ReadyToRunImage?> Images { get; } = new();
+
     /// <summary>Starts a new call.</summary>
     public void Begin(CancellationToken cancelled)
     {
@@ -91,6 +96,9 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         _nameless.Clear();
         _managed.Clear();
         _signatures.Clear();
+        _listed.Clear();
+        _places.Clear();
+        Images.Clear();
         _reader?.Begin(cancelled);
         if (_lacksMetadata)
             _reader?.Miss(Gap.Metadata);
@@ -138,9 +146,43 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         _reader = reader;
         reader.Begin(_cancelled);
         _target = new DataTarget(reader, Options());
-        Attempt(() => _runtimes.AddRange(FindRuntimes(_target, reader)));
+        Attempt(() => _runtimes.AddRange(FindRuntimes(_target, reader, Options())));
         foreach (RuntimeEntry entry in _runtimes.Where(r => r.Info is not null && r.Reason.Length == 0))
             FindDac(entry, dacs);
+        PutCopiesLast();
+    }
+
+    /// <summary>
+    /// A copy of the runtime that a program has only loaded looks like the one that runs, and may lie before it. Who does not
+    /// say which one he means gets the first.
+    /// </summary>
+    private void PutCopiesLast()
+    {
+        IGrouping<string, RuntimeEntry>[] doubles = _runtimes.Where(r => r.Status == RuntimeEntry.Ready)
+            .GroupBy(r => r.Module, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1).ToArray();
+        if (doubles.Length == 0)
+            return;
+        HashSet<RuntimeEntry> running = _runtimes.Where(IsRunning).ToHashSet();
+        foreach (IGrouping<string, RuntimeEntry> same in doubles.Where(g => !g.Any(running.Contains)))
+            Reader.Miss(Gap.Refused);           // the order stays as long as the target is open, and may be the wrong one
+        RuntimeEntry[] inOrder = _runtimes.OrderBy(r => r.Status == RuntimeEntry.Ready && !running.Contains(r)).ToArray();
+        _runtimes.Clear();
+        _runtimes.AddRange(inOrder);
+    }
+
+    /// <summary>
+    /// Whether it certainly runs. What is missing in this look does not count: a copy that does not run has nothing where the
+    /// runtime would have its threads, and that looks like a hole as well.
+    /// </summary>
+    private bool IsRunning(RuntimeEntry entry)
+    {
+        bool isRunning = false;
+        Reader.Trial(() =>
+        {
+            AttemptOne(() => isRunning = entry.Runtime?.Threads.Length > 0);
+            return false;
+        });
+        return isRunning;
     }
 
     /// <remarks>
@@ -171,7 +213,7 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
             _lacksMetadata |= _reader?.MissMetadata() == false;
     }
 
-    private static IEnumerable<RuntimeEntry> FindRuntimes(DataTarget target, TargetReader reader)
+    private static IEnumerable<RuntimeEntry> FindRuntimes(DataTarget target, TargetReader reader, DataTargetOptions options)
     {
         var known = new HashSet<ulong>();
         foreach (ClrInfo info in target.ClrVersions)
@@ -184,9 +226,9 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
                 Base = info.ModuleInfo.ImageBase,
                 Version = info.Version.Major == 0 ? null : info.Version.ToString(),
                 SingleFile = info.IsSingleFile,
-                Info = info,
+                Info = RuntimeView.Of(info, reader, options),
                 Arch = ArchOf(info.ModuleInfo, reader),
-                Reason = OtherBitness(ArchOf(info.ModuleInfo, reader)),
+                Reason = OtherBitness(ArchOf(info.ModuleInfo, reader), reader is DumpReader),
             };
         }
         foreach (ModuleInfo module in target.EnumerateModules())
@@ -230,8 +272,8 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     /// Why no debugging DLL can be loaded for a runtime: a dump that a 64-bit program wrote of a 32-bit process
     /// claims to be from a 64-bit one, and has the registers of the emulation instead of those of the program.
     /// </summary>
-    private static string OtherBitness(string? arch) => arch is null || arch == Architecture ? ""
-        : arch == "x86" ? "it is 32-bit code in a dump that a 64-bit program wrote; a dump written by a 32-bit one can be inspected"
+    private static string OtherBitness(string? arch, bool isDump) => arch is null || arch == Architecture ? ""
+        : arch == "x86" && isDump ? "it is 32-bit code in a dump that a 64-bit program wrote; a dump written by a 32-bit one can be inspected"
         : $"it is {arch} code, and this helper inspects {Architecture}";
 
     private void FindDac(RuntimeEntry entry, DacSources dacs)
@@ -266,7 +308,13 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     private ClrRuntime Load(RuntimeEntry entry)
     {
         _isStale = true;
-        return entry.Runtime ??= entry.Info!.CreateRuntime(entry.Dac!.Path, ignoreMismatch: false);
+        if (entry.Runtime is null)
+        {
+            ClrRuntime runtime = entry.Info!.CreateRuntime(entry.Dac!.Path, ignoreMismatch: false);
+            TypeNames.Install(runtime, Reader);
+            entry.Runtime = runtime;
+        }
+        return entry.Runtime;
     }
 
     // ------------------------------------------------------------ for the ops ----
@@ -314,8 +362,68 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         // The domains have to come first. About some of them the 32-bit debugging DLL of .NET Framework is asked
         // for a file name that they do not have; it then follows a variable without a value. After any other
         // question that is left-over text, whose refused reads look like holes.
+        _listed.Remove(runtime);
+        _places.Remove(runtime);
+        Images.Clear();
+        long failures = Reader.Failures;
         CheckCount(runtime.AppDomains.Length, TargetReader.Limits.MaxAppDomains);
+        if (Reader.Failures == failures && !IsStopped)
+            _listed.Add(runtime);           // ClrMD has read the modules of all domains with them
         return runtime;
+    }
+
+    /// <summary>
+    /// Where the modules of a runtime lie. What is missing there is not counted here, since most answers do not need it; whoever
+    /// does has to look at <see cref="ModulePlaces.IsWhole"/>.
+    /// </summary>
+    public ModulePlaces PlacesOf(ClrRuntime runtime)
+    {
+        if (_places.TryGetValue(runtime, out ModulePlaces? known))
+            return known;
+        Reader.Trial(() =>
+        {
+            long failures = Reader.Failures;
+            ClrModule[] all = [];
+            AttemptOne(() => all = runtime.EnumerateModules().ToArray());
+            var found = new List<(ulong, ulong, ClrModule)>();
+            bool isWhole = _listed.Contains(runtime) && all.Length != 0 && all.Length < TargetReader.Limits.MaxModules;
+            foreach (ClrModule module in all)
+            {
+                AttemptOne(() =>
+                {
+                    long before = Reader.Failures;
+                    if (!IsKnown(module))
+                        isWhole = false;
+                    else if (module.ImageBase != 0 && module.Layout != ModuleLayout.Flat && module.Size is not 0 and ulong size && Reader.Failures == before)
+                        found.Add((module.ImageBase, module.ImageBase + size, module));
+                });
+            }
+            known = new ModulePlaces(found.ToArray(), isWhole && Reader.Failures == failures && !IsStopped);
+            return false;
+        });
+        return _places[runtime] = known!;
+    }
+
+    /// <summary>
+    /// Whether the name of a module and its place could be read, or that it has none. Somebody can have asked for them before, so
+    /// that no read is refused now. The assembly is told after the place, and the layout with the size; .NET Framework
+    /// tells no layout.
+    /// </summary>
+    private static bool IsKnown(ClrModule module) => module.AssemblyAddress != 0 && (module.IsDynamic || module.Name is not null)
+        && (module.ImageBase == 0 || module.Layout != ModuleLayout.Unknown || module.AppDomain.Runtime.ClrInfo.Flavor != ClrFlavor.Core);
+
+    /// <summary>
+    /// What a module is called, without a folder. Null when it was made at run time, and when the name could not be read. That is
+    /// counted, also when somebody else has asked for it before: ClrMD does not look again.
+    /// </summary>
+    public string? NameOf(ClrModule? module)
+    {
+        long failures = Reader.Failures;
+        if (module?.Name is string name)
+            return RuntimeNames.Leaf(name);
+        if (module is { IsDynamic: false } && Reader.Failures == failures)
+            Reader.Miss(Gap.Refused);
+        return null;
     }
 
     public IReadOnlyList<ClrThread> ThreadsOf(ClrRuntime runtime)
@@ -362,12 +470,23 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
             name = null;        // or ClrMD has made up another one
         else if (name is null && (type.MetadataToken & 0xFFFFFF) == 0)
             _nameless[type] = "dynamic";
-        else if (name is null && mayBeUnloaded)
-            _nameless[type] = "unloaded";
         else if (name is null)
-            MissName();
+            ExplainNoName(type, mayBeUnloaded);
         // ClrMD takes the star of a one-dimensional array with a lower bound for a type argument.
         return _names[type] = name?.Replace("<*>", "[*]", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The look above may have missed something and ClrMD does not look again, so a name that is not there does not show that
+    /// the module is gone. Its domain tells that.
+    /// </summary>
+    private void ExplainNoName(ClrType type, bool mayBeUnloaded)
+    {
+        bool? isUnloaded = mayBeUnloaded ? IsUnloaded(type.Module!.AppDomain) : false;
+        if (isUnloaded == true)
+            _nameless[type] = "unloaded";
+        else if (isUnloaded == false)
+            MissName();             // otherwise nobody knows, which is counted already
     }
 
     /// <summary>
@@ -399,10 +518,13 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
     /// <summary>
     /// Whether no method can be at an address, whatever is there: it lies in a module without .NET, or
     /// outside of all modules and of all memory that the runtime has for code. This is for an address that the
-    /// debugging DLL could not judge, because it took what is there for pointers.
+    /// debugging DLL could not judge, because it took what is there for pointers. While a module may be missing in the
+    /// list of the runtime, it is false for every address.
     /// </summary>
     public bool CannotBeManaged(ClrRuntime runtime, ulong address)
     {
+        if (!PlacesOf(runtime).IsWhole)
+            return false;
         if (Reader.IsInNativeModule(address) is bool isNative)
             return isNative;
         if (!_managed.TryGetValue(runtime, out MemoryRange[]? ranges))
@@ -438,6 +560,8 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
         if (_signatures.TryGetValue(method.MethodDesc, out (string? Whole, string? Name) known))
             return known;
         long failures = Reader.Failures;
+        if (NameOf(method.Type) is string type && TypeNames.IsCut(type))
+            return _signatures[method.MethodDesc] = NameInMetadata(method) is string name ? ($"{type}.{name}(...)", $"{type}.{name}") : (null, null);
         string? text = method.Signature;
         int end = text?.IndexOf('(', StringComparison.Ordinal) ?? -1;
         if (end > 0 && Reader.Failures == failures && !IsStopped)
@@ -453,6 +577,16 @@ internal sealed class Session(IMemorySource source, PrivateFolder folder) : IDis
                 known = (null, text![..end]);
         }
         return _signatures[method.MethodDesc] = known;
+    }
+
+    /// <summary>The name of a method alone, without type arguments; null, and that is counted, when it cannot be read.</summary>
+    private string? NameInMetadata(ClrMethod method)
+    {
+        long failures = Reader.Failures;
+        string? name = Ops.ObjectsMetadata.Read(this, method.Type.Module)?.MethodName(method.MetadataToken);
+        if (name is null && Reader.Failures == failures)
+            MissName();
+        return name;
     }
 
     /// <summary>

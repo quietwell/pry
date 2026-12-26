@@ -56,11 +56,15 @@ function Get-SourceName([string]$variant) {
     return "Fixture.cs"
 }
 
-# The tests refuse a program that was built from other files than these.
+# The tests refuse a program that was built from other files than these. Line endings do
+# not count, because git may change them; tests/clr/_fixture.py reckons in the same way.
 function Get-SourceStamp([string]$variant) {
     $names = "Directory.Build.props", (Get-SourceName $variant), "pry-clr-fixture.csproj"
+    $bytes = [Text.Encoding]::GetEncoding(28591)      # Latin-1: each byte is one character
+    $sha256 = [Security.Cryptography.SHA256]::Create()
     return ($names | ForEach-Object {
-        (Get-FileHash -Algorithm SHA256 (Join-Path $source $_)).Hash.ToLowerInvariant() + "  " + $_
+        $text = $bytes.GetString([IO.File]::ReadAllBytes((Join-Path $source $_))).Replace("`r`n", "`n")
+        [BitConverter]::ToString($sha256.ComputeHash($bytes.GetBytes($text))).Replace("-", "").ToLowerInvariant() + "  " + $_
     }) -join "`n"
 }
 

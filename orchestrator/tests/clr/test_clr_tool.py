@@ -298,7 +298,17 @@ async def test_an_address_without_an_answer_is_unknown(rig):
     body = await rig.ok("method_at", addresses=["0x5000", METHOD["address"], "0x1000"])
     assert [(row["address"], row["status"]) for row in items(body)] == [
         ("0x5000", "unknown"), (METHOD["address"], "method"), ("0x1000", "not_managed")]
-    assert body["coverage"]["status"] == "partial"
+    assert body["coverage"]["status"] == "partial" and "note says why" in body["warnings"][-1]
+
+
+async def test_the_note_of_an_address_is_shown(rig):
+    note = "the code of several assemblies is in this image"
+    rig.configure(results={"method_at": {"rows": [
+        {"address": "0x2000", "status": "unknown", "note": note}]}},
+        gaps={"method_at": {"unsupported": 1}})
+    body = await rig.ok("method_at", addresses=["0x2000"])
+    assert items(body)[0]["note"] == note and body["coverage"]["limits"] == ["not_supported"]
+    assert "note says why" in body["warnings"][-1] and "next" not in body
 
 
 @pytest.mark.parametrize("action", [a for a in LOOKS if a != "runtimes"])
@@ -465,6 +475,67 @@ async def test_the_advice_blames_only_who_was_asked(rig, reason, may_download, s
     assert ("symbol server" in hint) is ("msdl" in reason)
     # the same call would end the same way, and nothing says otherwise
     assert error["retryable"] is False and "call again" not in hint
+
+
+NO_TIME = "the time of this call ran out; a larger timeout_s helps"      # as Dac.cs has it
+
+
+@pytest.mark.parametrize("reason, blamed", [
+    ("no mscordaccore.dll from https://a.example: it had sent 364 KB of 1324 when " + NO_TIME, 0),
+    ("no mscordaccore.dll from https://a.example: it had not answered yet when " + NO_TIME, 0),
+    ("https://a.example was not asked: " + NO_TIME, 0),
+    ("no mscordaccore.dll from https://a.example: nobody knows its name; "
+     "no mscordaccore.dll from https://b.example: it had not answered yet when " + NO_TIME, 1)])
+async def test_when_time_was_missing_the_advice_is_about_time(rig, reason, blamed):
+    """Not about the network, unless another server could not be reached at all."""
+    rig.configure(runtimes=[{**CORE, "status": "dac_missing", "reason": reason}],
+                  errors={"stack": ["dac_missing", "no debugging DLL", ""]})
+    for seconds, says in ((0, "raise timeout_s (55 at most)"), (20, "raise timeout_s"),
+                          (55, "too slow even for the longest call"), (99, "too slow even")):
+        error = await rig.refused("dac_missing", "stack", pid=7, timeout_s=seconds)
+        assert says in error["hint"], seconds
+        assert ("can reach it" in error["hint"]) is bool(blamed)
+        body = await rig.ok("runtimes", timeout_s=seconds)
+        told = next(text for text in body["warnings"] if "cannot be inspected" in text)
+        assert error["hint"] in told
+        assert "the time of this call ran out" in items(body)[0]["reason"]
+        # who has waited for the longest time already is not told to wait for longer
+        for text in (error["hint"], error["error"], told, items(body)[0]["reason"]):
+            assert "larger timeout_s" not in text and (
+                seconds < 55 or "raise timeout_s" not in text), text
+
+
+async def test_a_refused_dll_when_time_was_missing(rig):
+    """The server may have a good one, so nobody is told that there is none."""
+    refused = "mscordaccore.dll (target) is not signed by Microsoft as a debugging DLL: no EKU"
+    for more, says in (("", "whose files were changed"), (
+            "; no mscordaccore.dll from https://a.example: it had not answered yet when " + NO_TIME,
+            "raise timeout_s (55 at most)")):
+        rig.configure(runtimes=[{**CORE, "status": "dac_untrusted", "reason": refused + more}],
+                      errors={"stack": ["dac_untrusted", "refused", ""]})
+        await rig.call("close", pid=7)
+        hint = (await rig.refused("dac_untrusted", "stack", pid=7))["hint"]
+        assert says in hint and ("whose files were changed" in hint) is (not more)
+        assert "no setting turns the check off" in hint
+
+
+async def test_the_longest_call_is_not_to_be_longer(rig):
+    rig.spoil(stop="timeout")
+    for seconds, says in ((0, "raise timeout_s (55 at most)"), (55, "no call can have more")):
+        body = await rig.ok("heap_stat", timeout_s=seconds)
+        assert says in body["warnings"][-1]
+        assert ("more_time" in body["next"]) is (not seconds)
+        assert ("raise timeout_s" in body["warnings"][-1]) is (not seconds)
+
+
+async def test_a_server_that_only_trickles(rig):
+    """It was reached, and no timeout_s would do."""
+    rig.configure(runtimes=[{**CORE, "status": "dac_missing", "reason":
+                             "no mscordaccore.dll from https://a.example: it sends only 3 KB per "
+                             "second, which is too slow for any call"}],
+                  errors={"stack": ["dac_missing", "no debugging DLL", ""]})
+    hint = (await rig.refused("dac_missing", "stack", pid=7))["hint"]
+    assert "too slow" in hint and "can reach it" not in hint and "timeout_s" not in hint
 
 
 @pytest.mark.parametrize("where", ["live", "dump"])
@@ -777,6 +848,100 @@ async def test_each_reason_has_its_own_words(rig, reason, action):
     warning = next(w for w in warnings if w.startswith("not complete ("))
     assert dump in warning and "call again" not in warning
     assert ("full memory" in warning) == (reason in ("refused", "metadata"))
+
+
+def _incomplete(body: dict) -> str:
+    return next(text for text in body["warnings"] if text.startswith("not complete ("))
+
+
+@pytest.mark.parametrize("action", [a for a in LOOKS if a != "runtimes"])
+async def test_destroyed_metadata_stays_away(rig, monkeypatch, action):
+    """The first answer says how to tell, and a later one that misses as much
+    tells: then nobody is sent round and round."""
+    monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
+    rig.spoil(holes=2, gaps={"metadata": 2})
+    first = await rig.ok(action)
+    assert "call again. If as much is missing then" in _incomplete(first)
+    assert "more calls do not help" in _incomplete(first) and "again" in first["next"]
+    for _ in range(2):
+        await asyncio.sleep(0.1)
+        later = await rig.ok(action)
+        text = _incomplete(later)
+        assert "as much was missing 0 s ago, so more calls do not help" in text
+        # it may as well be there and refused each time
+        assert "has destroyed it" in text and "this view may not read it" in text
+        assert "call again" not in text and "next" not in later
+        assert later["coverage"] == first["coverage"]
+    # another number: something changes, so another call may help
+    rig.spoil(holes=1, gaps={"metadata": 1})
+    assert "again" in (await rig.ok(action))["next"]
+    # a moment that passed: what comes after a whole answer is a new case
+    rig.spoil(holes=0, gaps={})
+    assert (await rig.ok(action))["coverage"]["status"] == "complete"
+    await asyncio.sleep(0.1)
+    rig.spoil(holes=1, gaps={"metadata": 1})
+    assert "again" in (await rig.ok(action))["next"]
+
+
+async def test_two_calls_at_once_prove_nothing(rig):
+    rig.spoil(holes=2, gaps={"metadata": 2})
+    for body in [await rig.ok("stack") for _ in range(3)]:
+        assert "call again" in _incomplete(body) and "again" in body["next"]
+
+
+async def test_only_the_same_question_shows_that_it_stays(rig, monkeypatch):
+    """Other threads have other methods, and miss other names."""
+    monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
+    rig.spoil(holes=2, gaps={"metadata": 2})
+    await rig.ok("stack")
+    await asyncio.sleep(0.1)
+    for args in ({"tid": 101}, {"max_frames": 7}, {"pid": 8}):
+        assert "again" in (await rig.ok("stack", **args))["next"], args
+    # filter= and limit= are applied to the same rows
+    assert "next" not in await rig.ok("stack", filter="Main", limit=2)
+
+
+async def test_another_reason_can_still_pass(rig, monkeypatch):
+    monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
+    rig.spoil(holes=3, gaps={"metadata": 2, "refused": 1})
+    await rig.ok("threads")
+    await asyncio.sleep(0.1)
+    body = await rig.ok("threads")
+    assert "as much was missing" in _incomplete(body) and "again" in body["next"]
+
+
+async def test_the_pages_of_a_list_say_the_same_of_lost_metadata(rig, monkeypatch):
+    monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
+    rig.spoil(holes=2, gaps={"metadata": 2})
+    await rig.ok("stack")
+    await asyncio.sleep(0.1)
+    first = await rig.ok("stack", limit=1)
+    second = await rig.ok("stack", limit=1, cursor=first["summary"]["next_cursor"])
+    assert _incomplete(first) == _incomplete(second) and "next" not in second
+
+
+async def test_no_dump_has_destroyed_metadata(rig):
+    """Another call never helps there, and a full dump may be what was asked."""
+    rig.spoil(holes=2, gaps={"metadata": 2})
+    for _ in range(2):
+        body = await rig.ok("stack", path=rig.dump().name)
+        text = _incomplete(body)
+        assert "take one with full memory" in text and "another dump lacks it, too" in text
+        assert "call again" not in text and "next" not in body
+
+
+def test_how_long_something_is_missing(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(_pages.time, "monotonic", lambda: clock[0])
+    pages, seconds = _pages.Pages(), []
+    for at, count in ((0, 2), (5, 2), (9, 2), (10, 3), (12, 3), (13, 0), (14, 3), (15, 3),
+                      (15 + _pages.REMEMBER_S, 3), (16 + 2 * _pages.REMEMBER_S, 3)):
+        clock[0] = 100.0 + at
+        seconds.append(pages.missing_for("question", count))
+    assert seconds == [0, 5, 9, 0, 2, 0, 0, 1, 1 + _pages.REMEMBER_S, 0]
+    for n in range(2 * _pages.MAX_REMEMBERED):
+        pages.missing_for(n, 1)
+    assert len(pages._missing) == _pages.MAX_REMEMBERED
 
 
 async def test_reasons_add_up(rig):

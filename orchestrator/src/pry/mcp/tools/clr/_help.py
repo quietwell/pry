@@ -35,7 +35,9 @@ CLR_ACTION_HELP: dict[str, dict] = {
                      "(in_memory: loaded from bytes; dynamic: built at run time) and those "
                      "that no list of Windows modules shows. in_memory is null when it cannot "
                      "be told, as for the assemblies of a single-file program, which look the "
-                     "same as hidden ones. kind 'unloaded': its AppDomain is gone, and only the "
+                     "same as hidden ones. assembly_name: what the assembly calls itself, where "
+                     "that differs from name (merged or hidden programs); module= takes it too. "
+                     "kind 'unloaded': its AppDomain is gone, and only the "
                      "runtime's record is left. For types and methods of one pass its base and "
                      "size to bin_manage(action='dotnet', pid=4321, address='0x7ff9a1b20000', "
                      "size=40960); where layout is 'flat' or in_memory is true, save it with "
@@ -46,12 +48,17 @@ CLR_ACTION_HELP: dict[str, dict] = {
     "method_at": {
         "one_liner": "code address -> .NET method, type, module, token and IL offset; one row "
                      "per address (at most 1024), in input order. status: method; jit_helper "
-                     "(a routine of the runtime); not_managed; unknown (part of the memory "
-                     "could not be read, so nothing is claimed). native_start, native_size and "
-                     "offset are those of the code at the address, also when .NET has replaced "
-                     "it since; il_offset is null then, and jit_snapshot has the code that calls "
-                     "go to now (current=true). kind 'dynamic': made at run time, or a stub, so "
-                     "it has no type; 'unloaded': its assembly is gone",
+                     "(a routine of the runtime); not_managed (in no function of .NET, also in "
+                     "the room behind the end of one); unknown (it could not be told, so nothing "
+                     "is claimed: memory could not be read, or note says why). note also says "
+                     "why names are missing. compilation: jit, or made in advance: r2r (.NET) or "
+                     "ngen (.NET Framework). native_start, native_size and offset are those of "
+                     "the code at the address, also when .NET has replaced it since: jit_snapshot "
+                     "has the code that calls go to now (current=true). They are null at the "
+                     "entry of a method, a stub that leads to its code. il_offset is null in "
+                     "replaced code, in r2r code that the program has not used yet, and where "
+                     ".NET has none, as at the start and end of a method. kind 'dynamic': made at "
+                     "run time, or a stub, so it has no type; 'unloaded': its assembly is gone",
         "key_args": _WHERE + ", address | addresses, runtime",
         "options": MAX_READ,
         "example": "clr_manage(action='method_at', pid=4321, "

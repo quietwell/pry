@@ -11,6 +11,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -19,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from pry.analysis import pe
+from pry.mcp.tools.clr import _jit
 
 from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
     BUILD,
@@ -223,7 +225,9 @@ async def test_refused_memory_never_makes_a_method_new_or_gone(start_target, ver
     made.client.mem_read = refusing
     pick, known = random.Random(7), {row["native_start"]: row for row in items(whole)}
     harmed = 0
-    for trial in range(12):
+    for trial in range(60):
+        if trial >= 12 and harmed > 2:          # which pages matter differs from run to run
+            break
         refused.clear()
         refused.update(pick.sample(sorted(pages), 1 if trial % 2 else 20))
         taken = await one.call("jit_snapshot", pid=made.pid, limit=5000)
@@ -236,8 +240,8 @@ async def test_refused_memory_never_makes_a_method_new_or_gone(start_target, ver
             assert all(row[key] in (None, right[key]) for key in right if key != "token"), row
         assert is_whole(taken) is False or items(taken) == items(whole)
         for before, after in ((whole, taken), (taken, whole)):
-            body = await one.ok("jit_diff", before=before["summary"]["snapshot"],
-                                after=after["summary"]["snapshot"], limit=5000)
+            body = await one.between(before["summary"]["snapshot"],
+                                     after["summary"]["snapshot"], limit=5000)
             assert not {"new", "gone", "moved", "module_loaded", "module_unloaded"} \
                 & {row["change"] for row in items(body)}, items(body)[:3]
             if items(body):
@@ -250,7 +254,7 @@ async def test_a_tiny_budget_and_no_time(target, verbs):
     one = verbs(target.client)
     whole = await one.ok("jit_snapshot", pid=target.pid, limit=5000)
     x64 = target.manifest["arch"] == "x64"
-    for changed in ({"options": {"max_read_mb": 1}}, {"timeout_s": 0.4}):
+    for changed in ({"options": {"max_read_mb": 1}}, {"timeout_s": 0.4}, {"timeout_s": 0.01}):
         target.client.delay_s = 0.02 if "timeout_s" in changed else 0.0
         try:
             tiny = await one.call("jit_snapshot", pid=target.pid, limit=5000, **changed)
@@ -262,8 +266,9 @@ async def test_a_tiny_budget_and_no_time(target, verbs):
             assert items(tiny) == items(whole)
         elif tiny["ok"]:
             assert tiny["warnings"] and (not x64 or tiny["next"]["dump"]), tiny
-        else:
-            assert tiny["kind"] in ("bad_arg", "deadline_exceeded"), tiny
+        for body in (tiny, diff):
+            assert body["ok"] or "timeout_s" in changed and \
+                body["error"]["kind"] == "deadline_exceeded", body
         if diff["ok"]:
             assert not {"new", "gone"} & {row["change"] for row in items(diff)}
 
@@ -307,6 +312,93 @@ async def test_sos_says_the_same(start_target, verbs, variant):
         assert judged and listed == {name for name, is_there in judged.items() if is_there}, text
 
 
+def precompiled(image: bytes, x64: bool) -> tuple[set[int], dict[int, int]]:
+    """What a ReadyToRun image says itself: where its functions begin, and the methods that it
+    lists by token, start and token. Generic methods are in another table."""
+    def number(at: int) -> int:
+        return struct.unpack_from("<I", image, at)[0]
+
+    def packed(at: int) -> tuple[int, int]:             # how the tables write a number
+        size = next((n for n in range(4) if not image[at] >> n & 1), 4)
+        if size == 4:
+            return number(at + 1), at + 5
+        return int.from_bytes(image[at:at + size + 1], "little") >> size + 1, at + size + 1
+
+    options = number(60) + 24
+    header = number(number(options + (224 if x64 else 208)) + 64)
+    assert image[header:header + 4] == b"RTR\0"
+    tables = {kind: (at, size) for kind, at, size in struct.iter_unpack(
+        "<III", image[header + 16:header + 16 + 12 * number(header + 12)])}
+    at, size = tables[102]
+    begins = [number(entry) for entry in range(at, at + size, 12 if x64 else 8)]
+    head, base = packed(tables[103][0])
+    known = {}
+    for index in range(head >> 2):                      # a tree for every 16 methods
+        width = 1 << (head & 3)
+        block = base + index // 16 * width
+        at, bit = base + int.from_bytes(image[block:block + width], "little"), 8
+        while bit:
+            value, behind = packed(at)
+            if index & bit and value & 2:
+                at += value >> 2
+            elif not index & bit and value & 1:
+                at = behind
+            else:
+                break
+            bit >>= 1
+        value, behind = packed(at)
+        if bit:
+            if value & 3 or value >> 2 != index & 15:
+                continue                                # no code for this one
+            at = behind
+        entry, _ = packed(at)
+        known[begins[entry >> 2 if entry & 1 else entry >> 1]] = 0x06000001 + index
+    return set(begins), known
+
+
+@pytest.mark.parametrize("variant", ["net10-x64", "net10-x86", "net10-x64-single"])
+async def test_precompiled_methods_are_those_of_the_image(start_target, verbs, variant):
+    """Asked about such code that has not run yet, the debugging DLL names another method, and
+    SOS says the same. Here the tables in the image are the judge."""
+    made = start_target(variant)
+    one = verbs(made.client)
+    before = await one.ok("jit_snapshot", pid=made.pid, filter={"compilation": "r2r"}, limit=5000)
+    made.command("compile")
+    diff = await one.ok("jit_diff", pid=made.pid, before=before["summary"]["snapshot"], limit=5000)
+    code = await one.ok("export_symbols", pid=made.pid, filter={"compilation": "r2r"})
+    table, = [row["path"] for row in items(code) if row["format"] == "csv"]
+    text = (one.exports.parent.parent / table).read_text("utf-8-sig")
+    exported = [{**row, "native_start": row["address"]} for row in csv.DictReader(
+        io.StringIO(text)) if row["part"] == "hot"]
+    first_used = [row for row in items(diff) if row.get("reason") == "first_use"]
+    assert first_used and len(items(before)) > 500 and len(exported) > 500
+
+    stored = _jit._Store(one.ctx).load("test", diff["summary"]["after"])
+    (base, size), = ((int(row["base"], 16), row["size"]) for row in stored.modules.values()
+                     if row["name"].lower() == "system.private.corelib.dll")
+    pages = [await page_of(made, base + at) for at in range(0, size, 0x1000)]
+    begins, known = precompiled(b"".join(page or bytes(0x1000) for page in pages),
+                                "x86" not in variant)
+    assert len(known) > 20_000
+    for rows in (items(before), first_used, exported):
+        judged = 0
+        for row in rows:
+            start = int(row["native_start"], 16) - base
+            if 0 <= start < size:
+                assert start in begins, row
+                assert known.get(start, int(row["token"], 16)) == int(row["token"], 16), row
+                judged += start in known
+        assert judged > len(rows) / 3, "most methods are not generic"
+
+
+async def page_of(target, address: int) -> bytes | None:
+    """None when the process has nothing there."""
+    try:
+        return await target.client.mem_read(target.pid, address, 0x1000)
+    except RuntimeError:
+        return None
+
+
 @pytest.mark.parametrize("variant", ["net48-x64", "net48-x86"])
 async def test_an_inlined_method_has_no_code_although_it_ran(start_target, verbs, variant):
     """There are Node objects, so their constructor ran, and with it these two."""
@@ -347,11 +439,43 @@ async def test_the_exported_code_is_that_of_the_process(target, verbs, store):
         assert names[row["image"], row["symbol"]] == address
         assert images[row["image"]].read_va(address, size) == await target.client.mem_read(
             target.pid, address, size)
+    await assert_like(target, images.values())
     main, = [row for row in rows if row["symbol"] == "Pry.Fixture.Program.Main"]
     assert main["module"] == target.manifest["module"]
     in_dump = await verbs().ok("export_symbols", path=dump_of(target, store),
                                filter={"module": target.manifest["module"]})
     assert in_dump["summary"]["exported"] > 20
+
+
+async def assert_like(target, images) -> None:
+    """Every byte of every section is what the process has there. The header and the symbols
+    lie where the process has nothing."""
+    for image in images:
+        assert await page_of(target, image.image_base) is None
+        for section in image.sections:
+            start = image.image_base + section.va
+            for at in range(start, start + section.vsize, 0x1000):
+                assert (None if section.name == ".edata" else image.read_va(at, 0x1000)) \
+                    == await page_of(target, at), (section.name, hex(at))
+
+
+async def test_every_image_of_a_large_export_can_be_trusted(target, verbs, store, monkeypatch):
+    """At an address of the process an image has what the process has, or nothing."""
+    monkeypatch.setattr(_jit, "_MAX_NAMES", 20)
+    body = await verbs(target.client).ok("export_symbols", pid=target.pid,
+                                         filter={"compilation": "jit"})
+    *files, table = items(body)
+    images = {Path(file["path"]).name: pe.parse((store / file["path"]).read_bytes())
+              for file in files}
+    assert body["summary"]["images"] == len(images) >= 3
+    await assert_like(target, images.values())
+    rows = list(csv.DictReader(io.StringIO((store / table["path"]).read_text("utf-8-sig"))))
+    assert len(rows) == sum(len(image.exports) for image in images.values()) == table["symbols"]
+    for row in rows:
+        address, size = int(row["address"], 16), int(row["size"])
+        assert images[row["image"]].read_va(address, size) == await target.client.mem_read(
+            target.pid, address, size), row
+    assert len({step["args"]["name"] for step in body["next"].values()}) == len(images)
 
 
 # ------------------------------------------------------------------------ speed ----

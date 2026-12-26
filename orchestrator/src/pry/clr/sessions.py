@@ -524,9 +524,12 @@ class ClrSession:
             raise ClrError("clr_helper_failed", "the .NET helper opened the target "
                            "without a list of runtimes", REPORT_HINT)
         for row in rows:
+            if row.get("reason"):
+                # it does not know that there is a longest call; the tool says what helps
+                row["reason"] = str(row["reason"]).replace("; a larger timeout_s helps", "")
             if copy is not None and row.get("reason"):
                 # a path is always "config" for the helper
-                row["reason"] = str(row["reason"]).replace("(config)", "(target)")
+                row["reason"] = row["reason"].replace("(config)", "(target)")
             if row.get("status") in ("dac_missing", "dac_untrusted") and not row.get("version") \
                     and result["holes"]:
                 # nobody was asked for a DLL, because nothing tells which one it is

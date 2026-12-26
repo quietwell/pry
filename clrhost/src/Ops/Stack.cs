@@ -23,7 +23,9 @@ internal sealed class Stack : IOp
         var ended = new List<uint>();
         s.Attempt(() =>
         {
-            foreach (ClrThread thread in s.ThreadsOf(s.Runtime(args)))
+            ClrRuntime runtime = s.Runtime(args);
+            using var finder = new CodeFinder(s, runtime);
+            foreach (ClrThread thread in s.ThreadsOf(runtime))
             {
                 if (s.IsStopped || rows.IsFull)
                     break;
@@ -32,27 +34,31 @@ internal sealed class Stack : IOp
                 if (s.Reader.HasEnded(thread.OSThreadId))
                     ended.Add(thread.OSThreadId);
                 else
-                    s.AttemptOne(() => Walk(s, thread, maxFrames, rows));
+                    s.AttemptOne(() => Walk(s, finder, thread, maxFrames, rows));
             }
         });
         return new { rows, ended_tids = ended };        // gone from Windows, but still in the runtime's list
     }
 
-    private static void Walk(Session s, ClrThread thread, int maxFrames, RowList rows)
+    private static void Walk(Session s, CodeFinder finder, ClrThread thread, int maxFrames, RowList rows)
     {
         long failures = s.Reader.Failures;
         ClrStackFrame[] frames = [];
         s.Reader.WithDecoy(s_decoy, () => frames = thread.EnumerateStackTrace(includeContext: false, maxFrames).ToArray());
-        if (frames.Length == 1 && IsLeftOver(s, thread.Runtime, frames[0]))
+        if (frames.Length == 1 && IsLeftOver(s, finder, frames[0]))
             return;                 // the thread is in native code only
 
         var found = new List<Row>();
         ClrStackFrame? inner = null;
         foreach (ClrStackFrame frame in frames)
         {
-            if (frame.Kind == ClrStackFrameKind.ManagedMethod && frame.Method is null)
+            bool isManaged = frame.Kind == ClrStackFrameKind.ManagedMethod;
+            ulong at = IsCallSite(inner) ? frame.InstructionPointer - 1 : frame.InstructionPointer;
+            // Not frame.Method: when the code of a method ends with a call, the address behind it is that of the next one.
+            ClrMethod? method = isManaged ? finder.Find(at).Method : frame.Method;
+            if (isManaged && method is null)
                 s.Reader.MissUnlessExplained(failures);         // it is managed code, so there is a method
-            found.Add(Describe(s, thread, frame, found.Count, IsCallSite(inner)));
+            found.Add(Describe(s, thread, frame, method, found.Count, at));
             inner = frame;
         }
         // ClrMD names the frames after the walk: if it was stopped, they may all be there, but wrong.
@@ -67,7 +73,7 @@ internal sealed class Stack : IOp
     /// cannot be (see <see cref="TargetReader.WithDecoy"/>); should ClrMD find another buffer all the same,
     /// then the "managed" frame is in code that the runtime does not know.
     /// </summary>
-    private static bool IsLeftOver(Session s, ClrRuntime runtime, ClrStackFrame frame)
+    private static bool IsLeftOver(Session s, CodeFinder finder, ClrStackFrame frame)
     {
         if (frame.Kind != ClrStackFrameKind.ManagedMethod || frame.Method is not null)
             return false;
@@ -76,27 +82,26 @@ internal sealed class Stack : IOp
         bool isUnknown = false;
         s.Reader.Trial(() =>
         {
-            long failures = s.Reader.Failures;
-            isUnknown = runtime.GetMethodByInstructionPointer(frame.InstructionPointer) is null && s.Reader.Failures == failures;
+            isUnknown = finder.Find(frame.InstructionPointer).Kind == CodeKind.None;
             return false;
         });
-        return !s.IsStopped && (isUnknown || s.CannotBeManaged(runtime, frame.InstructionPointer));
+        return !s.IsStopped && isUnknown;
     }
 
-    private static Row Describe(Session s, ClrThread thread, ClrStackFrame frame, int index, bool isCallSite)
+    /// <param name="at">In the statement that the frame is at.</param>
+    private static Row Describe(Session s, ClrThread thread, ClrStackFrame frame, ClrMethod? method, int index, ulong at)
     {
         bool managed = frame.Kind == ClrStackFrameKind.ManagedMethod;
-        ulong at = isCallSite ? frame.InstructionPointer - 1 : frame.InstructionPointer;
         return new Row()
             .Set("tid", thread.OSThreadId)
             .Set("managed_id", thread.ManagedThreadId)
             .Set("frame", index)
             .Set("kind", managed ? "managed" : "runtime")
-            .Text("method", managed ? NameOf(s, frame.Method) : NameOf(s, frame))
-            .Text("module", frame.Method is null ? null : Methods.ModuleOf(frame.Method))
+            .Text("method", managed ? NameOf(s, method) : NameOf(s, frame))
+            .Text("module", s.NameOf(method?.Type.Module))
             .Address("ip", frame.InstructionPointer)
             .Address("sp", frame.StackPointer)
-            .Set("il_offset", managed && frame.Method is not null ? Methods.ILOffset(frame.Method, at) : null);
+            .Set("il_offset", managed && method is not null ? Methods.ILOffset(method, at) : null);
     }
 
     /// <summary>"Type.Method(Parameters)", or without the parentheses when the parameters cannot be read.</summary>

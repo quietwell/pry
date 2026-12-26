@@ -22,8 +22,8 @@ from pathlib import Path
 
 import pytest
 
-from ._fixture import (ROOT, VARIANTS, WINFORMS_VARIANTS, ask_debugger, start_target, target,
-                       unavailable)
+from ._fixture import (OBJECT_VARIANTS, ROOT, SOURCE, VARIANTS, WINFORMS_VARIANTS, ask_debugger,
+                       is_of, start_target, target, unavailable)
 from ._local_client import X64_REGS, X86_REGS, LocalClient
 
 pytestmark = pytest.mark.skipif(
@@ -58,6 +58,51 @@ def _gone(pid: int, timeout_s: float = 15.0) -> bool:
             return False
         time.sleep(0.1)
     return True
+
+
+# ------------------------------------------------ which program ----
+
+
+def _stamps(source: Path) -> dict[str, str]:
+    """What the build script says of these sources, for one variant of each program."""
+    script = (ROOT / "scripts" / "build_clr_fixture.ps1").read_text("utf-8")
+    parts = [re.search(rf"^function {name}\(.*?^}}", script, re.M | re.S)[0]
+             for name in ("Get-SourceName", "Get-SourceStamp")]
+    asked = [f"@('{variant}', (Get-SourceStamp '{variant}')) -join [char]10; '='"
+             for variant in (VARIANTS[0], OBJECT_VARIANTS[0])]
+    out = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "\n".join([f"$source = '{source}'", *parts, *asked])],
+        capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL).stdout
+    return dict(part.strip().split("\n", 1) for part in out.split("=")[:-1])
+
+
+def test_line_endings_do_not_make_a_program_old(tmp_path) -> None:
+    """Git changes them, and then every test with a real program was skipped."""
+    unix, windows = tmp_path / "unix", tmp_path / "windows"
+    for folder, ending in ((unix, b"\n"), (windows, b"\r\n")):
+        folder.mkdir()
+        for file in filter(Path.is_file, SOURCE.iterdir()):
+            text = file.read_bytes().replace(b"\r\n", b"\n")
+            (folder / file.name).write_bytes(text.replace(b"\n", ending))
+    said = _stamps(unix)
+    assert said == _stamps(windows) and len(said) == 2
+    stamp = tmp_path / "source.sha256"
+    for variant, text in said.items():
+        source = "ObjectsZoo.cs" if variant in OBJECT_VARIANTS else "Fixture.cs"
+        # that of an older build has the endings of Windows in it
+        names = [line.split()[1] for line in text.splitlines()]
+        assert source in names and len(names) == 3
+        older = "".join(f"{hashlib.sha256((windows / name).read_bytes()).hexdigest()}  {name}\n"
+                        for name in names)
+        for made in (text, older):
+            stamp.write_text(made)
+            assert is_of(stamp, unix) and is_of(stamp, windows)
+    with (unix / source).open("ab") as file:
+        file.write(b"// changed\n")
+    assert not is_of(stamp, unix) and is_of(stamp, windows)
+    stamp.write_text("")
+    assert not is_of(stamp, windows) and not is_of(tmp_path / "none", SOURCE)
 
 
 # ------------------------------------------------ the program ----

@@ -142,7 +142,6 @@ public sealed class AssemblyTypesTests : IDisposable
         TypeDefinitionHandle a = sample.Type("N", "A", sample.Object, TypeAttributes.NestedPublic);
         TypeDefinitionHandle b = sample.Type("N", "B", sample.Object, TypeAttributes.NestedPublic);
         TypeDefinitionHandle whole = sample.Type("N", "C", sample.Object);
-        sample.Type("N", new string('x', 5000), sample.Object);
         sample.Metadata.AddNestedType(a, b);
         sample.Metadata.AddNestedType(b, a);
         using var file = new PEReader(new MemoryStream(sample.Build()));
@@ -152,8 +151,63 @@ public sealed class AssemblyTypesTests : IDisposable
         Assert.Null(types.NameOf(a));
         Assert.Null(types.NameOf(b));
         Assert.Equal(whole, types.Find("N.C"));
-        Assert.Null(types.NameOf(MetadataTokens.TypeDefinitionHandle(5)));
+        Assert.Contains("nested in itself", types.WhyNoName(a));
         Assert.Equal("type_not_found", Assert.Throws<OpException>(() => types.Find("N.A")).Kind);
+    }
+
+    /// <summary>.NET runs types with names of any length; tools that hide programs make such names.</summary>
+    [Fact]
+    public void A_long_name_is_a_name()
+    {
+        string letters = new('\u20AC', 1100), other = letters[..^1] + "x", part = new('p', 100);
+        var sample = new AssemblySample();
+        TypeDefinitionHandle one = sample.Type("N", letters, sample.Object), two = sample.Type("N", other + "`1", sample.Object);
+        TypeDefinitionHandle inner = sample.Type("Deep", part, sample.Object);
+        for (int i = 1; i < 15; i++)
+        {
+            TypeDefinitionHandle next = sample.Type("", part, sample.Object, TypeAttributes.NestedPublic);
+            sample.Metadata.AddNestedType(next, inner);
+            inner = next;
+        }
+        using var file = new PEReader(new MemoryStream(sample.Build()));
+
+        var types = new AssemblyTypes(file.GetMetadataReader(), CancellationToken.None);
+
+        Assert.Equal(one, types.Find("N." + letters));
+        Assert.Equal(two, types.Find($"N.{other}<System.Int32>"));
+        Assert.Equal(two, types.Find("n." + other.ToUpperInvariant()));
+        Assert.Equal(inner, types.Find("Deep." + string.Join('/', Enumerable.Repeat(part, 15))));
+        Assert.Equal("type_not_found", Assert.Throws<OpException>(() => types.Find("N." + letters + "y")).Kind);
+        foreach (TypeDefinitionHandle type in (TypeDefinitionHandle[])[one, two, inner])
+        {
+            string shown = types.NameOf(type)!;
+            Assert.StartsWith(type == inner ? "Deep." + part : "N.\u20AC", shown);
+            Assert.True((bool)new Row().Text("name", shown)["truncated"]!);
+        }
+    }
+
+    [Fact]
+    public void A_type_with_a_long_name_can_be_decompiled()
+    {
+        string name = new('L', 1103);
+        var sample = new AssemblySample();
+        int token = MetadataTokens.GetToken(sample.Type("N", name, sample.Object));
+        sample.Method("Short", [0x02, 0x2A]);
+        sample.Method(new string('m', 3000), [0x02, 0x2A]);
+        string path = Path.Combine(Directory.CreateTempSubdirectory("pry-long-").FullName, "a.bin");
+        File.WriteAllBytes(path, sample.Build());
+        using var helper = new Helper();
+
+        foreach (object args in (object[])[new { file = path, token }, new { file = path, type = "N." + name }])
+        {
+            System.Text.Json.JsonElement answer = helper.Call("decompile", args);
+            Assert.True(Helper.IsComplete(answer), answer.ToString());
+            Assert.Contains("class " + name, answer.GetProperty("data").GetProperty("text").GetString());
+            Assert.StartsWith("N.LLL", answer.GetProperty("data").GetProperty("row").GetProperty("name").GetString());
+            Assert.Equal(["Short", new string('m', 1024)],
+                answer.GetProperty("data").GetProperty("members").EnumerateArray().Select(m => m.GetProperty("name").GetString()!));
+        }
+        Directory.Delete(Path.GetDirectoryName(path)!, recursive: true);
     }
 
     [Theory]

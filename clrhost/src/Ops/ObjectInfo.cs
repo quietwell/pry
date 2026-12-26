@@ -67,7 +67,7 @@ internal sealed class ObjectInfo : IOp
         Row about = found.Into(new Row());
         about["address"] = Text.Hex(address);
         about.Set("size", look.SizeOf(address, type))
-            .Text("module", type.Module?.Name is string module ? RuntimeNames.Leaf(module) : null)
+            .Text("module", look.Session.NameOf(type.Module))
             .Address("method_table", type.MethodTable)
             .Set("generation", GenerationOf(look, address));
 

@@ -12,6 +12,10 @@ from __future__ import annotations
 
 from typing import Any
 
+# the helper cannot tell these two apart
+_LOST = ("either the program has destroyed it, as protectors do, and then a dump lacks it, too, "
+         "or this view may not read it, and then the other one (kernel or user) perhaps can")
+
 # reason in ``gaps`` -> (coverage limit, for a process, for a dump)
 REASONS: dict[str, tuple[str, str, str]] = {
     "refused": (
@@ -22,9 +26,11 @@ REASONS: dict[str, tuple[str, str, str]] = {
         "take one with full memory, as dump_manage(action='process_snapshot') does by default"),
     "metadata": (
         "unreadable_metadata",
-        "the metadata of a module could not be read ({n} time(s)): call again",
+        "the metadata of a module could not be read ({n} time(s)): call again. If as much is "
+        f"missing then, more calls do not help: {_LOST}",
         "the dump lacks the metadata of a module ({n} time(s)): take one with full memory, "
-        "as dump_manage(action='process_snapshot') does by default"),
+        "as dump_manage(action='process_snapshot') does by default. If this is one, the "
+        "program had most likely destroyed the metadata, and another dump lacks it, too"),
     "gc": (
         "gc_running",
         "a garbage collection is moving the objects right now: call again in a moment",
@@ -46,6 +52,20 @@ REASONS: dict[str, tuple[str, str, str]] = {
         "{n} thing(s) are of a kind that this tool cannot read; note says why. As a rule "
         "another dump does not change that"),
 }
+A_MOMENT_S = 1.0          # after which what is still missing is taken for lost
+
+
+class Lasting(str):
+    """Why something is missing, when another call does not change that."""
+
+
+def lost_metadata(count: int, seconds: float) -> Lasting:
+    """What to say when as much was missing so long ago."""
+    return Lasting(
+        f"the metadata of a module cannot be read ({count} time(s)), and as much was missing "
+        f"{seconds:.0f} s ago, so more calls do not help: {_LOST}")
+
+
 # the limits that stand for memory which did not give what it should
 HOLES = {REASONS[reason][0] for reason in ("refused", "metadata", "gc", "inconsistent")}
 UNSUPPORTED = REASONS["unsupported"][0]
@@ -82,6 +102,10 @@ _OF_THE_NAMES = {"unreadable_metadata", "names_missing"}
 AGAIN = {*HOLES, MOVING, "runtimes_incomplete", "code_not_read", "helper_memory"}
 # a dump, which is of one moment, may give what a running process does not
 BY_DUMP = {"read_budget", "timeout", "inconsistent_data", MOVING, "helper_memory"}
+
+
+def another_call_helps(limits: dict[str, str]) -> bool:
+    return any(slug in AGAIN and not isinstance(why, Lasting) for slug, why in limits.items())
 
 
 def gaps_of(result: dict[str, Any]) -> dict[str, int]:

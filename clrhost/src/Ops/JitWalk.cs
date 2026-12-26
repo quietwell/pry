@@ -148,7 +148,7 @@ internal sealed class JitWalk(Session session, ClrRuntime runtime, JitDac dac)
         // An assembly that lies in memory as in its file has no such code, and nothing is where its headers say.
         // .NET Framework does not tell the two forms apart, but it loads its NGEN images as Windows modules.
         bool isMapped = runtime.ClrInfo.Flavor == ClrFlavor.Core ? module.Layout != ModuleLayout.Flat : _reader.IsLoadedModule(image);
-        if (image == 0 || !isMapped || !TryFindNativeHeader(image, out ulong header) || !_reader.Read(header, out uint signature))
+        if (image == 0 || !isMapped || !PortableExecutable.TryFindNativeHeader(_reader, image, out ulong header) || !_reader.Read(header, out uint signature))
             return [];
         switch (signature)
         {
@@ -168,22 +168,6 @@ internal sealed class JitWalk(Session session, ClrRuntime runtime, JitDac dac)
             default:
                 return [];
         }
-    }
-
-    /// <summary>The header of the precompiled code; false when a module has only IL.</summary>
-    private bool TryFindNativeHeader(ulong image, out ulong header)
-    {
-        header = 0;
-        if (!_reader.Read(image, out ushort mz) || mz != 0x5A4D || !_reader.Read(image + 0x3C, out uint pe)
-            || !_reader.Read(image + pe + 24, out ushort magic))
-            return false;
-        uint directories = magic == 0x20B ? 112u : 96u;
-        if (!_reader.Read(image + pe + 24 + directories + 14 * 8, out uint com) || com == 0)
-            return false;
-        if (!_reader.Read(image + com + 64, out uint native) || native == 0)
-            return false;
-        header = image + native;
-        return true;
     }
 
     private IEnumerable<JitCode> OfReadyToRun(ulong image, ulong header)
