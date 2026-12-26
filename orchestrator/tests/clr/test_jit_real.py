@@ -5,6 +5,7 @@ without them these tests are skipped."""
 from __future__ import annotations
 
 import csv
+import ctypes
 import io
 import json
 import os
@@ -15,6 +16,7 @@ import struct
 import subprocess
 import sys
 import time
+from ctypes import wintypes
 from pathlib import Path
 
 import pytest
@@ -25,6 +27,7 @@ from pry.mcp.tools.clr import _jit
 from ._fixture import (  # noqa: F401 — pytest finds the fixtures by name
     BUILD,
     VARIANTS,
+    WINFORMS_VARIANTS,
     ask_debugger,
     in_job,
     start_debugger,
@@ -182,6 +185,75 @@ async def test_compile_and_heat(start_target, store, verbs, variant):
     made.close()
     later = await verbs().ok("jit_diff", before=first, after=second, filter=mine)
     assert items(later) == items(fresh)
+
+
+def press_the_button(made) -> list[str]:
+    """As a click does it, without a mouse. Returns the methods that then ran for the first time."""
+    button = made.manifest["winforms"]["button"]
+    click, unless_it_hangs = 0x00F5, 2
+    assert ctypes.WinDLL("user32").SendMessageTimeoutW(
+        wintypes.HWND(int(button["hwnd"], 16)), click, 0, 0, unless_it_hangs, 20_000, None)
+    return sorted(button["runs"])
+
+
+async def false_functions(made, stored) -> dict[int, bytes]:
+    """Bytes before the tables of functions that look like one more: it begins where a method in
+    use does, and the rest of it leads to nowhere. The plain WinForms program of .NET 10 has
+    such bytes in its CoreLib. Only where the first function is not in use, because the
+    debugging DLL does not search so far otherwise."""
+    async def number(at: int) -> int:
+        return int.from_bytes(await made.client.mem_read(made.pid, at, 4), "little")
+
+    planted = {}
+    for row in stored.modules.values():
+        if row["image"] != "r2r":
+            continue
+        base = int(row["base"], 16)
+        used = sorted(at - base for at in (int(code["native_start"], 16) for code in stored.rows())
+                      if base <= at < base + row["size"])
+        header = base + await number(base + await number(base + await number(base + 60) + 248) + 64)
+        entries = range(header + 16, header + 16 + 12 * await number(header + 12), 12)
+        table, = [base + await number(at + 4) for at in entries if await number(at) == 102]
+        if used and await number(table) != used[0]:
+            nowhere = min([at for at in range(0x2000_0000, 0x7F00_0000, 1 << 24)
+                            if await page_of(made, base + at) is None])
+            planted[table - 3 * 12] = struct.pack("<III", used[-1], used[-1] + 1, nowhere)
+    return planted
+
+
+@pytest.mark.parametrize("variant, has_false_functions", [
+    *((variant, False) for variant in WINFORMS_VARIANTS), ("net10-x64-winforms", True)])
+async def test_a_click_shows_what_it_ran_for_the_first_time(start_target, verbs, variant,
+                                                            has_false_functions):
+    made = start_target(variant)
+    one = verbs(made.client)
+    if has_false_functions:
+        taken = await one.ok("jit_snapshot", pid=made.pid, limit=1)
+        planted = await false_functions(made, _jit._Store(one.ctx).load(
+            "test", taken["summary"]["snapshot"]))
+        assert planted, "this tests nothing"
+        read = made.client.mem_read
+
+        async def with_them(pid, address, size, *args, **kw):
+            data = bytearray(await read(pid, address, size, *args, **kw))
+            for at, false in planted.items():
+                for i, byte in enumerate(false, at - address):
+                    if 0 <= i < len(data):
+                        data[i] = byte
+            return bytes(data)
+
+        made.client.mem_read = with_them
+    before = await one.ok("jit_snapshot", pid=made.pid, limit=1)
+    assert before["coverage"]["limits"] == ([] if is_core(made) else ["ngen_not_listed"])
+    wanted = press_the_button(made)
+    after = await one.ok("jit_diff", pid=made.pid, before=before["summary"]["snapshot"],
+                         filter={"module": made.manifest["module"]})
+    assert after["coverage"] == {"scope": "enumeration", "status": "complete", "limits": []}
+    assert sorted((row["change"], f"{row['type']}.{row['method']}", row["reason"])
+                  for row in items(after)) == [("new", name, "compiled") for name in wanted]
+    assert not any(after["summary"][kind] for kind in ("maybe_new", "maybe_added", "maybe_gone"))
+    code = await one.ok("export_symbols", pid=made.pid, filter="Pry.Fixture.Pressed")
+    assert code["coverage"]["status"] == "complete" and code["summary"]["exported"] == 1
 
 
 async def test_a_reused_pid_is_noticed(start_target, verbs):

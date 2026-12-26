@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import os
 import random
 import re
 import struct
@@ -464,6 +466,48 @@ async def test_a_long_text_is_whole_in_the_artifact(
             assert artifact(body) == f'\t\treturn "{literal}";\n'
 
 
+async def test_the_parts_of_a_text_are_all_of_it(store, tmp_path):  # noqa: F811
+    """Texts that take more bytes in the answer than they have characters."""
+    texts = {"ascii": "x", "chinese": "\u4e2d", "emoji": "\U0001f600", "quotes": '\\"',
+             "mix": 'ab\\"\\\\\u4e2d\U0001f600\\u0001\u00e9'}
+    (tmp_path / "Wide.cs").write_text("public static class Wide { " + "\n".join(
+        f'public static string {name}{size}() {{ return "{one * (size // len(one))}"; }}'
+        for size in (3_000, 100_000) for name, one in texts.items()) + " }", "utf-8-sig")
+    subprocess.run([str(CSC), "-nologo", "-target:library", f"-out:{tmp_path / 'Wide.dll'}",
+                    str(tmp_path / "Wide.cs")], check=True, timeout=60)
+
+    def text_of(body: dict) -> str:
+        assert body["ok"] and body["coverage"]["status"] == "complete", body
+        if "artifact" not in body:
+            return body["data"]["text"]
+        return next((store / "spill").glob(body["artifact"]["sha256"] + "*")).read_bytes().decode()
+
+    async with Program(store, None) as tool:
+        where = {"path": put(store, tmp_path / "Wide.dll"), "type": "Wide"}
+        every = text_of(await tool.verb("decompile", limit=1_000_000, **where))
+        assert "\u4e2d" * 100_000 in every and "x" * 100_000 in every
+        assert "\\ud83d\\ude00" * 100_000 in every        # so the decompiler writes an emoji
+        parts, cut, body = [], 0, await tool.verb("decompile", **where)
+        while True:
+            text = body["data"]["text"]
+            assert isinstance(text, str) and "artifact" not in body
+            assert body["summary"]["size_bytes"] <= 32768
+            steps = body.get("next", {})
+            if "whole_line" in steps:
+                cut += 1
+                assert f"only the first {len(text):,} " in str(body["warnings"])
+                line = text_of(await tool.call(**steps["whole_line"]["args"]))
+                assert line.startswith(text)
+                text = line
+            parts.append(text)
+            if "rest" not in steps:
+                break
+            body = await tool.call(**steps["rest"]["args"])
+        assert "".join(parts) == every
+        long = [line for line in every.split("\n") if len(json.dumps(line)) - 2 > 32768 * 6 // 10]
+        assert cut == len(long) == len(texts) + 1            # the emoji are long in both
+
+
 async def test_a_long_name_is_no_obstacle(store, made_up):  # noqa: F811
     """Four nested types of 401 characters each: 1612 with the namespace."""
     path = put(store, made_up["Names"])
@@ -478,6 +522,76 @@ async def test_a_long_name_is_no_obstacle(store, made_up):  # noqa: F811
         assert await tool.text(path=path, token=row["token"]) == text
         body = await tool.verb("decompile", path=path, type=name[:-1] + "9")
         assert body["error"]["kind"] == "type_not_found", body
+
+
+# ----------------------------------------------------- machine code of C++/CLI ----
+
+USBVIEW = Path(r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\usbview.exe")
+
+
+async def test_native_methods_of_usbview(store):  # noqa: F811
+    """A program in C++/CLI from Microsoft's debuggers. It is only read."""
+    if not USBVIEW.exists():
+        pytest.skip("no usbview.exe (Windows SDK debuggers)")
+    net = dotnet.parse(pe.parse(USBVIEW.read_bytes()))
+    listed = {row["token"]: row for row in net.listing("methods").rows
+              if row["code"] in ("native", "marked_native")}
+    async with Program(store, None) as tool:
+        path = put(store, USBVIEW)
+        body = await tool.verb("decompile", path=path, type="<Module>")
+        assert body["ok"] and body["coverage"]["status"] == "complete", body
+        row, = body["data"]["items"]
+        assert "problems" not in row and row["native_count"] == len(listed) > 30
+        assert f"{len(listed)} method(s) are machine code" in str(body["warnings"])
+        for line in row["native"]:
+            token, _, name, *_, rva = line.split()
+            assert (listed[token]["name"], hex(listed[token]["rva"])) == (name.rstrip(","), rva)
+            body = await tool.verb("decompile", path=path, token=token)
+            assert body["coverage"]["status"] == "complete" and "extern" in body["data"]["text"]
+        # what is there is code, and the address is one that the disassembler takes
+        res = await tool.server.call_tool("bin_manage", {
+            "action": "disasm_func", "path": path, "func": rva})
+        assert res.structured_content["ok"], res.structured_content
+
+
+@pytest.mark.parametrize("arch", ["x64", "x86"])
+@pytest.mark.parametrize("ngen", [False, True])
+async def test_native_methods_of_a_loaded_module(store, arch, ngen):  # noqa: F811
+    """Windows has put it at another address, and .NET has made it ready to be called.
+    ``ngen``: .NET Framework may load a native image, which lacks the machine code."""
+    folder = CSC.parents[2] / ("Framework64" if arch == "x64" else "Framework") / "v4.0.30319"
+    shell = POWERSHELL if arch == "x64" else Path(str(POWERSHELL).replace("System32", "SysWOW64"))
+    file = folder / "Microsoft.VisualBasic.Activities.Compiler.dll"
+    script = (f"$x = [Reflection.Assembly]::LoadFrom('{file}'); $x.GetTypes().Length; "
+              "[Console]::ReadLine()")
+    proc = subprocess.Popen([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                            env={**os.environ, "COMPLUS_ZapDisable": "" if ngen else "1"},
+                            creationflags=0x08000000)
+    try:
+        in_job(proc)
+        assert int(proc.stdout.readline()) > 0
+        client = LocalClient(proc.pid)
+        async with Program(store, client, pid=proc.pid) as tool:
+            rows, limits = [], []
+            for where in ({"module": file.name}, {"path": put(store, file)}):
+                body = await tool.verb("decompile", type="<Module>", **where)
+                assert body["ok"] and "problems" not in body["data"]["items"][0], body
+                rows.append(body["data"]["items"][0])
+                limits.append(body["coverage"]["limits"])
+            live, on_disk = rows
+            assert live["native_count"] == on_disk["native_count"] > 200 and limits[1] == []
+            if live["image"] == "ngen":
+                assert ngen and limits[0] == ["native_elsewhere"]
+                assert [line.split()[0] for line in live["native"][:30]] == [
+                    line.split()[0] for line in on_disk["native"][:30]]
+            else:
+                assert live["image"] == "mixed" and limits[0] == []
+                assert live["native"] == on_disk["native"]
+        client.close()
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 # --------------------------------------------- references, and this PC's files ----

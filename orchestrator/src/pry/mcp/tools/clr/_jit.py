@@ -64,7 +64,8 @@ HELP: dict[str, dict] = {
                      "compilation: jit; r2r (came ready in the file; listed once the program "
                      "has used it); ngen (.NET Framework: such an image holds all its methods, "
                      "used or not, so they are left out and counted in ngen_not_listed; ngen= "
-                     "adds them). .NET 10 compiles often used methods again and keeps the old "
+                     "adds them, and a filter= for compilation jit or for another module needs "
+                     "none). .NET 10 compiles often used methods again and keeps the old "
                      "code: current=true is the one that calls go to. cold_*: a rarely used "
                      "part that lies elsewhere. Methods made at run time have token 0x06000000",
         "key_args": _WHERE + ", ngen, filter, limit, runtime",
@@ -74,8 +75,10 @@ HELP: dict[str, dict] = {
         "one_liner": "what was compiled between two jit_snapshots, or since one: snapshot, "
                      "trigger the action, diff. change: new; moved (calls go to other code now, "
                      "from_* says where it was); added (one more version, not used for calls); "
-                     "gone; module_loaded; module_unloaded; maybe_* when the snapshot that lacks "
-                     "the code is not complete, so it proves nothing. reason 'first_use': r2r "
+                     "gone; module_loaded; module_unloaded; maybe_new, maybe_added: it has this "
+                     "code now, but before= was not complete, so it may have had it before; "
+                     "maybe_gone: the same for after=. So take snapshots until one does not warn "
+                     "of this, then trigger the action. reason 'first_use': r2r "
                      "code taken from its file. No row for a method does not prove that it did "
                      "not run: it may have had its code before, or be inlined into its caller, "
                      "as small ones often are. A method made at run time has no lasting "
@@ -187,9 +190,11 @@ class Snapshot:
     def tier(self, body: Body) -> str | None:
         if body.tier is None or body.kind == _NGEN:
             return None
-        known = body.tier <= _SAME_TIERS or str(self.about["runtime"].get("version") or "") \
-            .startswith("10.")
-        return _TIERS.get(body.tier) if known else f"unknown_{body.tier}"
+        version = str(self.about["runtime"].get("version") or "")
+        if body.tier <= _SAME_TIERS or version.startswith("10."):
+            return _TIERS.get(body.tier)
+        # the number means something else in each version, and that one may not have been readable
+        return f"unknown_{body.tier}" if version else None
 
     def rows(self) -> list[dict[str, Any]]:
         out = []
@@ -452,8 +457,26 @@ async def jit_snapshot(look: Look, page: Page, *, runtime: int, ngen: Any = None
     async def see() -> Seen:
         return await _jit_snapshot(look, runtime, parts)
 
-    return await _answer(look, await look.seen(page, see, runtime=runtime, ngen=parts), page,
-                         default_limit=32)
+    seen = await look.seen(page, see, runtime=runtime, ngen=parts)
+    left = look.limits.get("ngen_not_listed")
+    if isinstance(left, _LeftOut) and not left.may_match(page.filter):
+        del look.limits["ngen_not_listed"]
+    return await _answer(look, seen, page, default_limit=32)
+
+
+class _LeftOut(str):
+    """Why the methods of these NGEN images are not listed."""
+
+    modules: list[str]
+
+    def may_match(self, wanted: Any) -> bool:
+        """Whether one of these methods could be a row for this filter=. If none can, the
+        answer to it is whole. Only two columns are known of them."""
+        if not isinstance(wanted, dict):
+            return True
+        known = {key: wanted[key] for key in ("module", "compilation") if key in wanted}
+        return bool(_filter_rows([{"module": name, "compilation": _KINDS[_NGEN]}
+                                  for name in self.modules], known))
 
 
 async def _answer(look: Look, seen: Seen, page: Page, *, default_limit: int = 64) -> str:
@@ -480,9 +503,12 @@ async def _jit_snapshot(look: Look, runtime: int, parts: list[str]) -> Seen:
     taken, packed, found = await _look_at_code(look, runtime, parts)
     left = _not_listed(taken)
     if left:
-        look.limits["ngen_not_listed"] = (
+        why = look.limits["ngen_not_listed"] = _LeftOut(
             f"the methods of {len(left)} NGEN image(s) are not listed, all of which are compiled: "
-            f"{named(left)}. Pass ngen=['*'] or some of the names")
+            f"{named(left)}. Pass ngen=['*'] or some of the names. Or ask for less, and the "
+            "answer is complete: filter={'compilation': 'jit'} is what the process has compiled "
+            "itself, filter={'module': ...} one module without such an image")
+        why.modules = left
     store = _Store(look.ctx)
     if taken.bodies:
         def save() -> list[str]:
@@ -501,7 +527,9 @@ async def _jit_snapshot(look: Look, runtime: int, parts: list[str]) -> Seen:
               **{kind: kinds[number] for number, kind in enumerate(_KINDS)},
               "ngen_not_listed": len(left)}
     return Seen(await asyncio.to_thread(taken.rows), found.runtime, totals=totals,
-                lacks="a method that is not listed may be compiled",
+                lacks="a method that is not listed may be compiled"
+                + (", and comes as maybe_new in a jit_diff with this one as before=: take "
+                   "another snapshot before you trigger an action" if look.is_live else ""),
                 reload=(lambda: store.load(look.action, taken.id).rows()) if taken.id else None)
 
 
@@ -539,13 +567,18 @@ async def _jit_diff(look: Look, runtime: int, before: str, after: str) -> Seen:
         raise Refused(look.action, "bad_arg", f"{old.id} and {new.id or 'now'} cannot be "
                       f"compared: {why}", "take two snapshots of the same process")
     seconds = _seconds_between(look, old, new)
-    for side, which in ((old, "before"), (new, "after")):
-        if not side.is_complete:
-            other, module = ("maybe_new", "loaded") if which == "before" \
-                else ("maybe_gone", "unloaded")
-            look.limits[f"{which}_incomplete"] = (
-                f"{side.id or 'the look now'} is not complete, so what it lacks may have been "
-                f"there: such methods are {other}, and no module is reported as {module}")
+    if not old.is_complete:
+        look.limits["before_incomplete"] = (
+            f"{old.id} is not complete. A method with maybe_new has code now, but may have had it "
+            "before: it is not proven that the action was the first to run it. No module is "
+            "reported as loaded. To be sure, start the program again, take snapshots until one "
+            "has no warning about maybe_new, and only then trigger the action: a method that "
+            "has code is not compiled for the next click")
+    if not new.is_complete:
+        look.limits["after_incomplete"] = (
+            f"{new.id or 'the look now'} is not complete. A method with maybe_gone may still "
+            "have its code, and a new one may be missing here. No module is reported as "
+            "unloaded. Call again" + ("" if look.is_live else " with a later snapshot"))
 
     left = _not_listed(new)
     if left:
@@ -565,7 +598,7 @@ async def _jit_diff(look: Look, runtime: int, before: str, after: str) -> Seen:
     # that nothing has changed is an answer, too, once something was compared
     return Seen(diff.rows, new.about["runtime"], totals=totals, source=new.about["source"],
                 learned=bool(diff.rows or diff.same), reload=reload if new.id else None,
-                lacks="methods may be missing, and maybe_* rows prove nothing")
+                lacks="methods may be missing, and maybe_* rows are not proven")
 
 
 def _seconds_between(look: Look, old: Snapshot, new: Snapshot) -> float | None:
@@ -872,7 +905,9 @@ async def _read_code(look: Look, found: Any, rows: list[dict[str, Any]]
             start = end
         at += len(sizes)
     if at < len(rows) and not look.limits:
-        look.limits["timeout"] = "the time was up: raise timeout_s, or choose with filter="
+        look.limits["timeout"] = "the time was up" + (
+            ": raise timeout_s, or choose with filter=" if look.more_time else
+            ", and no call can have more: choose with filter=")
     return out
 
 
@@ -1079,7 +1114,8 @@ class _Memory:
             await asyncio.to_thread(self._keep, wanted, have, answer.data["packed"])
             left[:0] = [(at, at + _PAGE) for at in wanted[len(have):]]
         if left and not self.look.limits:
-            self.look.limits["timeout"] = "the time was up: raise timeout_s"
+            self.look.limits["timeout"] = "the time was up" + (
+                ": raise timeout_s" if self.look.more_time else ", and no call can have more")
 
     def _keep(self, wanted: list[int], have: str, packed: str) -> None:
         data, at = zlib.decompress(base64.b64decode(packed)), 0

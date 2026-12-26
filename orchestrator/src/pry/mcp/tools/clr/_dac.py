@@ -72,7 +72,8 @@ def advice(kind: str, runtime: dict[str, Any], *, may_download: bool, is_dump: b
     steps += late
     if refused != {"config"} and not late:     # else nobody knows what the server has
         steps.append("old .NET Framework builds such as 4.8.9032 have no DLL with that "
-                     "signature: update .NET Framework on the target"
+                     "signature: update .NET Framework on the "
+                     + ("PC that the dump is from, and take another one" if is_dump else "target")
                      if flavor == "framework" else
                      "a .NET build that is not from Microsoft, or whose files were changed, has "
                      "no DLL with that signature")

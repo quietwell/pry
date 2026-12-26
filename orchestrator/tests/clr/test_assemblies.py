@@ -20,7 +20,7 @@ from pry.clr.errors import ClrError
 from pry.clr.sessions import ClrSession
 from pry.mcp.error_maps import is_known_kind
 from pry.mcp.tools.clr import _assemblies, _pages
-from pry.mcp.tools.clr._common import TIMEOUT_S
+from pry.mcp.tools.clr._common import MAX_TIMEOUT_S, TIMEOUT_S
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="the helper runs on Windows only")
 
@@ -246,6 +246,144 @@ async def test_a_line_that_is_too_long(verbs):
     assert "warnings" not in body and "whole_line" not in body.get("next", {})
 
 
+def units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+@pytest.fixture
+def dealt(verbs, monkeypatch):
+    """The helper has this text, and gives the lines that are asked for, cut as Excerpt.Of
+    in AssemblyText.cs does it: by UTF-16 units."""
+    def configure(text: str, **made) -> None:
+        lines = text.splitlines(keepends=True)
+
+        async def call(session, op, args, **more):
+            first, taken, cut, room = args["first_line"], [], None, args.get("max_chars", 1 << 30)
+            for line in lines[first:first + args["max_lines"]]:
+                if units(line) > room:
+                    if not taken:
+                        cut = units(line.rstrip("\n"))
+                        taken = [line.encode("utf-16-le")[:2 * room].decode("utf-16-le", "ignore")]
+                    break
+                taken.append(line)
+                room -= units(line)
+            start, part = units("".join(lines[:first])), "".join(taken)
+            return {"stop": "", "gaps": {}, "holes": 0, "data": {
+                **MADE, **made, "text": part, "from_char": start, "to_char": start + units(part),
+                "end_char": start + units(part), "first_line": first, "lines": len(taken),
+                "all_lines": len(lines), "all_chars": units(text), "is_line_cut": cut is not None,
+                "line_chars": cut}}
+
+        monkeypatch.setattr(ClrSession, "call", call)
+
+    return configure
+
+
+def whole(verbs: Verbs, body: dict) -> str:
+    """All of the text of an answer, also when it went to an artifact."""
+    if "artifact" not in body:
+        return body["data"]["text"]
+    file, = verbs.rig.ctx.cfg.spill_dir().glob(f"{body['artifact']['sha256']}*")
+    return file.read_bytes().decode()
+
+
+def in_answer(text: str) -> int:
+    """The bytes that it takes there."""
+    return len(json.dumps(text)) - 2
+
+
+async def read_on(verbs: Verbs, budget: int, **args) -> list[str]:
+    """The parts of a text, got with the calls that the answers name. What each says
+    about itself is checked."""
+    parts, body = [], await verbs.ok("decompile", **args)
+    while True:
+        text = body["data"]["text"]
+        assert isinstance(text, str) and "artifact" not in body, "it has to be in the answer"
+        assert body["summary"]["size_bytes"] <= budget
+        text.encode()                                        # no half of a character
+        steps = body.get("next", {})
+        if "whole_line" in steps:
+            told = next(one for one in body["warnings"] if "of the line at offset=" in one)
+            assert re.search(r"only the first ([\d,]+) ", told)[1] == f"{len(text):,}"
+            assert body["data"]["line_count"] == 1 and body["summary"]["truncated"]
+            line = whole(verbs, await verbs.ok(**steps["whole_line"]["args"]))
+            assert line.startswith(text) and line.count("\n") == 1 and len(line) > len(text) + 1
+            text = line
+        else:
+            assert text.count("\n") == body["data"]["line_count"]
+        parts.append(text)
+        if "rest" not in steps:
+            return parts
+        body = await verbs.ok(**steps["rest"]["args"])
+
+
+KINDS = {"ascii": "x", "chinese": "\u4e2d", "emoji": "\U0001f600", "quotes": '"',
+         "backslashes": "\\", "control": "\x01", "mix": 'ab"\\\u4e2d\U0001f600\t\x7f\u00e9'}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_text_is_cut_by_what_it_takes_in_the_answer(verbs, dealt, kind):
+    """At both sides of the limit, in one line and in two; and far above it."""
+    budget = verbs.rig.ctx.cfg.mcp_max_bytes()
+    room, one = budget * 6 // 10, KINDS[kind]
+    fits = (room // in_answer(one)) * len(one)
+    for count in (fits - 1, fits, fits + 1, fits + len(one) + 1, 20 * fits):
+        line = (one * (count // len(one) + 1))[:count]
+        text = f"{line}\nthe end\n"
+        dealt(text)
+        parts = await read_on(verbs, budget)
+        assert "".join(parts) == text
+        first = (await verbs.ok("decompile"))
+        shown = first["data"]["text"]
+        if in_answer(line) <= room:
+            assert shown.startswith(f"{line}\n") and "whole_line" not in first.get("next", {})
+        else:                                                # and no more is lost than has to be
+            assert room - 12 < in_answer(shown) <= room
+        # the same in two lines: the second goes to the next part, whole
+        text = f"{line[:count // 2]}\n{line[count // 2:]}\n"
+        dealt(text)
+        parts = await read_on(verbs, budget)
+        assert "".join(parts) == text and all(part.endswith("\n") for part in parts)
+
+
+async def test_many_lines_of_all_kinds_are_read_to_the_end(verbs, dealt):
+    lines = [one * (37 * n % 900) for n, one in enumerate(list(KINDS.values()) * 40)]
+    lines[100] = KINDS["mix"] * 9000
+    text = "".join(f"{line}\n" for line in lines)
+    dealt(text)
+    parts = await read_on(verbs, verbs.rig.ctx.cfg.mcp_max_bytes())
+    assert "".join(parts) == text and len(parts) > 20
+
+
+async def test_the_count_of_a_cut_line_names_its_unit(verbs, dealt):
+    """.NET counts an emoji twice, and what the reader sees is one."""
+    dealt("\u4e2d" * 90_000 + "\n")
+    text, = (await verbs.ok("decompile"))["warnings"]
+    assert "the first 3,276 of the 90,000 characters of the line" in text
+    dealt("\U0001f600" * 45_000 + "\n")
+    text, = (await verbs.ok("decompile"))["warnings"]
+    assert "the first 1,638 characters (3,276 of 90,000 UTF-16 units) of the line" in text
+
+
+@pytest.mark.parametrize("char", ["x", "\u4e2d", "\U0001f600"])
+async def test_long_names_do_not_push_the_text_out(verbs, dealt, char):
+    """The helper gives up to 1024 characters of a name."""
+    name = char * (1024 // units(char))
+    token = {"token": "0x06000001", "kind": "method", "name": name}
+    row = {**MADE["row"], "name": name, "problem_count": 20,
+           "references_used": [name[:200]] * 200, "references_missing": [name[:200]] * 200,
+           "problems": [{**token, "problem": "damaged"}] * 20}
+    text = f"{KINDS['mix'] * 9}\n" * 3000
+    dealt(text, row=row, members=[{**token, "il_size": 12}] * 500, member_count=500)
+    assert "".join(await read_on(verbs, verbs.rig.ctx.cfg.mcp_max_bytes())) == text
+    body = await verbs.ok("decompile")
+    shown, = items(body)
+    assert shown["member_count"] == 500 and len(shown["members"]) < 60
+    for names in (shown["references_used"], shown["references_missing"]):
+        assert names[-1] == f"... {200 - len(names) + 1} more"
+    assert "20 method(s) could not be decompiled" in str(body["warnings"])
+
+
 @pytest.fixture
 def in_pieces(verbs, monkeypatch):
     """The helper hands over a text of 9 lines in pieces; ``ends`` is where each ends."""
@@ -295,7 +433,8 @@ async def test_pieces_that_do_not_come_are_missed(verbs, in_pieces, broken, word
     assert body["coverage"] == {"scope": "decompiler", "status": "partial",
                                 "limits": ["text_cut"]}
     assert "only 55 of the 90 characters of these lines came" in body["warnings"][0]
-    assert words in body["warnings"][0]
+    assert words in body["warnings"][0] and "next.rest" in body["warnings"][0]
+    assert body["next"]["rest"]["args"]["cursor"].startswith("offset:5@")
     assert body["summary"]["next_cursor"].startswith("offset:5@")
 
 
@@ -310,13 +449,61 @@ async def test_a_text_without_end_says_what_is_missing(verbs):
     assert "not to be had here" in warning and "members" not in warning
 
 
+NO_TEXT = {"text": None, "first_line": None, "lines": None, "all_lines": None, "all_chars": None,
+           "is_line_cut": None, "out_of_time": True}
+
+
 async def test_no_text_in_time(verbs):
-    verbs.configure(made={"text": None, "first_line": None, "lines": None, "all_lines": None,
-                          "all_chars": None, "is_line_cut": None, "out_of_time": True})
+    verbs.configure(made=NO_TEXT)
     body = await verbs.ok("decompile")
     assert body["data"]["text"] is None and items(body)[0]["members"]
     assert body["coverage"] == {"scope": "decompiler", "status": "partial", "limits": ["timeout"]}
     assert "one by one" in body["warnings"][0]
+    # a dump would be decompiled just as slowly, whatever is wrong with some methods
+    assert list(body["next"]) == ["more_time"]
+    problem = {"token": "0x06000009", "kind": "method", "name": "Bad", "problem": "damaged"}
+    await verbs.again(made={**NO_TEXT, "row": {"problems": [problem], "problem_count": 1}})
+    assert list((await verbs.ok("decompile"))["next"]) == ["more_time"]
+    # but reading takes no time there
+    verbs.rig.spoil(stop="timeout")
+    assert "dump" in (await verbs.ok("decompile"))["next"]
+
+
+@pytest.mark.parametrize("where", [{"pid": 7}, {"sha256": SHA}])
+@pytest.mark.parametrize("what", [{"type": "A"}, {"token": 0x02000002}, {"token": 0x06000001}])
+async def test_nobody_is_told_to_do_what_was_done(verbs, where, what):
+    """Longer than the longest call, single members for a member, or a file for a file."""
+    def fits(advice: str) -> bool:
+        return (("one by one" in advice) is (what != {"token": 0x06000001})
+                and ("dump_assembly" in advice) is ("pid" in where))
+
+    verbs.configure(made=NO_TEXT)
+    for seconds in (0, 20, MAX_TIMEOUT_S, 99):
+        body = await verbs.ok("decompile", timeout_s=seconds, **where, **what)
+        told = next(one for one in body["warnings"] if "before there was any text" in one)
+        can_have_more = seconds < MAX_TIMEOUT_S
+        assert ("raise timeout_s (55 at most)" in told) is can_have_more
+        assert ("no call can have more" in told) is not can_have_more
+        assert ("more_time" in body.get("next", {})) is can_have_more
+        assert can_have_more or fits(told), told
+    for kind in ("deadline_exceeded", "clr_helper_failed"):
+        await verbs.again(errors={"decompile": [kind, "it broke", "raise timeout_s"]})
+        error = await verbs.refused(kind, "decompile", **where, **what, **(
+            {"module": "app.dll"} if "pid" in where else {}))
+        assert "break decompilers" in error["hint"] and fits(error["hint"]), error
+
+
+@pytest.mark.parametrize("stop, args, more", [
+    ("timeout", {}, True), ("timeout", {"timeout_s": 55}, False), ("read_budget", {}, True),
+    ("read_budget", {"options": {"max_read_mb": 2048}}, False)])
+@pytest.mark.parametrize("action", VERBS)
+async def test_a_stop_at_the_highest_limit(verbs, action, stop, args, more):
+    verbs.configure(results={"dump_assembly": {}, "decompile": {}})
+    verbs.rig.spoil(stop=stop)
+    what = {"type": "A"} if action == "decompile" else {}
+    kind = "bad_arg" if stop == "read_budget" else "deadline_exceeded"
+    error = await verbs.refused(kind, action, pid=7, module="app.dll", **what, **args)
+    assert ("raise" in error["hint"]) is more and ("no call" in error["hint"]) is not more
 
 
 async def test_what_could_not_be_decompiled(verbs):
@@ -327,6 +514,50 @@ async def test_what_could_not_be_decompiled(verbs):
     assert items(body)[0]["problems"] == [problem]
     assert body["coverage"]["limits"] == ["damaged_code"]
     assert any("1 referenced" in text for text in body["warnings"])
+
+
+async def test_machine_code_is_no_damage(verbs):
+    native = {"token": "0x06000081", "kind": "method", "name": "WinMain", "native_rva": "0x1dc64"}
+    row = {"native": [native] * 100, "native_count": 295}
+    verbs.configure(made={"row": row, "all_lines": 9, "members": [native], "member_count": 1})
+    body = await verbs.ok("decompile")
+    assert body["coverage"] == {"scope": "decompiler", "status": "complete", "limits": []}
+    shown, = items(body)
+    told = "0x06000081 method WinMain, machine code at 0x1dc64"
+    assert shown["native_count"] == 295 and shown["members"] == [told]
+    assert shown["native"] == [told] * 40 and "problems" not in shown
+    warning, = body["warnings"]
+    assert warning.startswith("295 method(s) are machine code") and "disassembler" in warning
+    # said once, with the first part
+    await verbs.again(made={"row": row, "first_line": 3, "all_lines": 9})
+    body = await verbs.ok(**body["next"]["rest"]["args"])
+    assert "native" not in items(body)[0] and items(body)[0]["native_count"] == 295
+    assert "warnings" not in body
+
+
+async def test_a_native_image_does_not_have_the_machine_code(verbs):
+    native = {"token": "0x06000081", "kind": "method", "name": "WinMain", "native_rva": "0x1dc64",
+              "is_elsewhere": True}
+    row = {"image": "ngen", "native": [native], "native_count": 1}
+    verbs.configure(made={"row": row, "all_lines": 9})
+    body = await verbs.ok("decompile")
+    assert body["coverage"] == {"scope": "decompiler", "status": "partial",
+                                "limits": ["native_elsewhere"]}
+    assert "own file" in items(body)[0]["native"][0] and "not checked" in body["warnings"][0]
+    await verbs.again(made={"row": row, "first_line": 3, "all_lines": 9})
+    body = await verbs.ok(**body["next"]["rest"]["args"])
+    assert body["coverage"]["limits"] == ["native_elsewhere"] and "native" not in items(body)[0]
+
+
+async def test_marked_as_machine_code_is_no_proof(verbs):
+    """The helper has found IL there: then it is a gap, and nobody says that there is no more."""
+    problem = {"token": "0x06000009", "kind": "method", "name": "Bad", "il_size": 40,
+               "problem": "by its flags it has no IL, but the 40 bytes can be read as IL"}
+    verbs.configure(made={"row": {"problems": [problem], "problem_count": 1, "native": [],
+                                  "native_count": 0}})
+    body = await verbs.ok("decompile")
+    assert body["coverage"]["limits"] == ["damaged_code"] and items(body)[0]["problems"] == [problem]
+    assert "native" not in items(body)[0] and "machine code" not in str(body["warnings"])
 
 
 @pytest.mark.parametrize("stop, holes", [("read_budget", 0), ("", 2), ("timeout", 1)])

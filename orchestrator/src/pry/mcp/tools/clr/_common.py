@@ -96,7 +96,7 @@ class Look:
     runtime: dict[str, Any] | None = None                    # the one it is about
     look_age_s: int | None = None     # of a kept look that this page is from
     session: ClrSession | None = None
-    dump_helps: bool = True           # False for an address, which means nothing in a later dump
+    dump_helps: bool = True           # False e.g. for an address: it means nothing in a later dump
 
     # ------------------------------------------------------------ the target ----
 
@@ -161,6 +161,14 @@ class Look:
     @property
     def read_mb(self) -> int:
         return self.options.get("max_read_mb", READ_MB)
+
+    def possible(self, hint: str) -> str:
+        """A hint of the bridge, which does not know what this call has had already."""
+        if not self.more_time:
+            hint = hint.replace("raise timeout_s", "no call can have more time")
+        if self.read_mb >= MAX_READ_MB:
+            hint = hint.replace("raise options.max_read_mb", "no call may read more")
+        return hint
 
     # ----------------------------------------------------------- the runtime ----
 
@@ -227,7 +235,7 @@ class Look:
             said, wrote, stderr = str(exc).partition("; it wrote: ")
             if wrote:          # the helper's log, which may name things of the target
                 text = f"{own_words(said)}{wrote}{quoted(stderr[-_LOG_TOLD:], _LOG_TOLD)}"
-            hint = own_words(exc.hint)
+            hint = self.possible(own_words(exc.hint))
             if runtime is not None and kind in KIND_OF.values():
                 if KIND_OF.get(str(runtime.get("status"))) == kind:
                     text = (f"{quoted(runtime.get('module'))} {version_of(runtime)} cannot be "
@@ -265,8 +273,9 @@ class Look:
         stop, gaps = result["stop"], gaps_of(result)
         if stop:
             slug, why = {
-                "read_budget": ("read_budget", f"the call has read all it may "
-                                f"({self.read_mb} MB): raise options={{'max_read_mb': ...}}"),
+                "read_budget": ("read_budget", f"the call has read all it may ({self.read_mb} MB)"
+                                + (": raise options={'max_read_mb': ...}"
+                                   if self.read_mb < MAX_READ_MB else ", and no call may read more")),
                 "channel": ("connection_lost", "the connection to the target failed: check "
                             "target_manage(action='status')"),
                 "helper_memory": ("helper_memory", HELPER_MEMORY[self.is_live]),
