@@ -23,7 +23,7 @@ internal sealed class HeapStat : IOp
         int types = 0, below = 0;
         s.Attempt(() =>
         {
-            walk = new HeapWalk(s, s.Runtime(args).Heap);
+            walk = new HeapWalk(s, ObjectsLook.HeapOf(s, s.Runtime(args)));
             walk.Run();
             HeapKind[] kinds = walk.Kinds.Where(k => k.Count >= minCount).OrderByDescending(k => k.Bytes).ToArray();
             types = kinds.Length;

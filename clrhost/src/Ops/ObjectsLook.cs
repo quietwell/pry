@@ -47,7 +47,7 @@ internal sealed class ObjectsLook
             Runtime.FlushCachedData();
             Runtime = session.Runtime(args);
         }
-        Heap = Runtime.Heap;
+        Heap = HeapOf(session, Runtime);
         _core = Heap.ObjectType.Module?.Address ?? 0;
         Seen = new ObjectsSeen(Reader, Heap);
         Types = new ObjectsTypes(this);
@@ -147,6 +147,24 @@ internal sealed class ObjectsLook
         if (!_isWhole.TryGetValue(type, out bool isWhole))
             _isWhole[type] = isWhole = IsWholeNow(type);
         return isWhole ? type : null;
+    }
+
+    /// <summary>
+    /// The heap of a runtime. ClrMD makes room for as many generations as the debugging DLL gives it, and that is a number from the
+    /// target: where it is damaged, there can be billions, or fewer than ClrMD takes for granted. That is a hole like any other.
+    /// </summary>
+    public static ClrHeap HeapOf(Session session, ClrRuntime runtime)
+    {
+        long failures = session.Reader.Failures;
+        try
+        {
+            return runtime.Heap;
+        }
+        catch (Exception e) when (e is not (OpException or InvalidDataException or ClrDiagnosticsException))
+        {
+            session.Reader.MissUnlessExplained(failures);
+            throw;                      // Attempt takes it from here
+        }
     }
 
     /// <summary>

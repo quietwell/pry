@@ -6,6 +6,7 @@ value is. ``scripts/build_clrhost.ps1`` and ``scripts/build_clr_fixture.ps1`` bu
 what is needed."""
 from __future__ import annotations
 
+import contextlib
 import random
 import re
 import sys
@@ -811,6 +812,49 @@ async def test_a_single_wrong_value_that_ends_the_helper(animals, store, monkeyp
         for error in ends:                              # none, once Microsoft has mended it
             assert error["kind"] == "clr_helper_failed" and re.search(ENDS, error["error"]), error
             assert "Microsoft's debugging DLL" in error["hint"], error
+
+
+@pytest.mark.parametrize("animals", [v for v in VARIANTS if "net10" in v], indirect=True)
+@pytest.mark.parametrize("number", [0x7FFFFFFF, 0])
+async def test_an_absurd_number_in_the_target_is_told_as_damage(animals, number, store, monkeypatch):
+    """ClrMD asks the debugging DLL how many generations the heap has, and makes room for
+    them. The number is one of the program's. With billions of them there is no such room,
+    and ClrMD does not expect to find none. The name of an exception would help nobody."""
+    size, read = 8 if "x64" in animals.manifest["arch"] else 4, animals.client.mem_read
+    name = "pry-clr-fixture.exe" if "single" in animals.variant else "coreclr.dll"
+    [module] = [m for m in await animals.client.mem_modules(animals.pid) if m["name"].lower() == name]
+    # The garbage collector notes its version, 2 and something, how large the record of a generation
+    # is, and how many there are: 0, 1, 2, that of the large objects and that of the pinned ones.
+    found = []
+    for at in range(0, module["size"], 0x10000):
+        with contextlib.suppress(Exception):
+            image = await read(animals.pid, module["base"] + at, min(0x10000, module["size"] - at))
+            words = [int.from_bytes(image[i:i + size], "little") for i in range(0, len(image) - size + 1, size)]
+            found += [module["base"] + at + (i + 2) * size for i in range(len(words) - 2)
+                      if words[i] & 0xFF == 2 and words[i] < 0x1000 and 0x40 < words[i + 1] < 0x1000 and words[i + 2] == 5]
+    assert found, "the runtime keeps it elsewhere: this tests nothing"
+
+    async def damaged(pid, address, length, *args, **kwargs):
+        data = bytearray(await read(pid, address, length, *args, **kwargs))
+        for place in found:
+            for i, byte in enumerate(number.to_bytes(4, "little")):
+                if address <= place + i < address + len(data):
+                    data[place + i - address] = byte
+        return bytes(data)
+
+    async with Tool(store, animals.client) as rig:
+        for verb, args in (("find_objects", {"type": Z + "Sample"}), ("heap_stat", {}), ("object", {"address": "0x10000"}),
+                           ("read_path", {"value": Z + "Program.Child.Name"}), ("statics", {"type": Z + "Sample"}),
+                           ("threads", {}), ("stack", {}), ("modules", {})):
+            assert (await rig.call("close", pid=animals.pid))["ok"]
+            monkeypatch.setattr(animals.client, "mem_read", damaged)
+            body = await rig.call(verb, pid=animals.pid, **args)
+            monkeypatch.setattr(animals.client, "mem_read", read)
+            assert body["ok"], body
+            if verb not in ("threads", "stack", "modules"):         # these need no heap
+                assert body["coverage"]["status"] != "complete" and "call again" in str(body["warnings"]), body
+            body = await rig.call("read_path", pid=animals.pid, value=Z + "Program.Child.Name")
+            assert body["ok"] and body["coverage"]["status"] == "complete", body
 
 
 # ------------------------------ objects of one type that differ in kind ----
