@@ -21,6 +21,10 @@ namespace Pry.ClrHost;
 /// <item>The text also doubles with each level of P&lt;P&lt;..., ...&gt;, P&lt;..., ...&gt;&gt;, although the runtime has each of
 /// these types only once. Thirty lines of a program make a type whose name has gigabytes, and the debugging DLL writes it
 /// to its end. Of such a name only the beginning is written here.</item>
+/// <item>If one page of the metadata of a module is missing, the debugging DLL of .NET Framework has a name for none of its
+/// types and methods, and each question costs as much memory as all of the metadata: see <see cref="WastedMemory"/>. So
+/// it is asked once for each module; after that they have no name for the same reason. After a stop all reads fail, and
+/// nobody asks it at all.</item>
 /// </list>
 /// </summary>
 internal sealed class TypeNames : IAbstractTypeHelpers
@@ -39,9 +43,13 @@ internal sealed class TypeNames : IAbstractTypeHelpers
     private readonly IAbstractModuleHelpers _modules;
     private readonly IAbstractMethodLocator _methods;
     private readonly TargetReader _reader;
+    private readonly bool _isFramework;
+    private readonly Dictionary<ulong, ulong> _holes = new();       // by module: the first address of its metadata that is missing
+    private readonly HashSet<ulong> _looked = [];                   // the modules whose metadata was looked at
 
-    private TypeNames(IServiceProvider services, TargetReader reader)
+    private TypeNames(IServiceProvider services, TargetReader reader, bool isFramework)
     {
+        _isFramework = isFramework;
         _inner = Get<IAbstractTypeHelpers>(services);
         _modules = Get<IAbstractModuleHelpers>(services);
         _methods = Get<IAbstractMethodLocator>(services);
@@ -52,14 +60,23 @@ internal sealed class TypeNames : IAbstractTypeHelpers
     /// Takes the place in a new runtime. Two private fields of ClrMD lead there, which is why its version is pinned; the
     /// interfaces are public. A test notices when they have changed.
     /// </summary>
-    public static void Install(ClrRuntime runtime, TargetReader reader)
+    public static TypeNames Install(ClrRuntime runtime, TargetReader reader)
     {
         const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
         var services = (IServiceProvider?)typeof(ClrRuntime).GetField("_services", Private)?.GetValue(runtime);
         System.Reflection.FieldInfo? place = services?.GetType().GetField("_typeHelper", Private);
         if (services is null || place is null)
             throw new NotSupportedException("this ClrMD keeps its helpers for types somewhere else");
-        place.SetValue(services, new TypeNames(services, reader));
+        var names = new TypeNames(services, reader, runtime.ClrInfo.Flavor == ClrFlavor.Desktop);
+        place.SetValue(services, names);
+        return names;
+    }
+
+    /// <summary>Starts a new call: what was missing may be there now.</summary>
+    public void Begin()
+    {
+        _holes.Clear();
+        _looked.Clear();
     }
 
     /// <summary>
@@ -70,8 +87,18 @@ internal sealed class TypeNames : IAbstractTypeHelpers
 
     public string? GetTypeName(ulong module, ulong methodTable, int token)
     {
+        // What the runtime makes for itself has no row in the metadata, and a name all the same.
+        bool hasRow = (token & 0xFFFFFF) != 0 || ArgumentsOf(methodTable).Length != 0;
+        if (HasNoNames(methodTable, hasRow))
+            return null;
         if (!IsEndless(methodTable))
-            return NameOf(module, methodTable, token);
+        {
+            long failures = _reader.Failures;
+            string? name = NameOf(module, methodTable, token);
+            if (name is null)
+                FindHoles(methodTable, failures);
+            return name;
+        }
         var text = new StringBuilder();
         return Write(text, methodTable, new Dictionary<ulong, int>()) && text.Length > MaxLength
             ? $"{text.ToString(0, MaxLength)}{Cut}{methodTable:x}" : null;
@@ -82,8 +109,107 @@ internal sealed class TypeNames : IAbstractTypeHelpers
         ?? (NameInMetadata(module, token) is string name ? s_parse(name) : null);
 
     /// <summary>Null, too, for a method whose type has a name that is only written in part.</summary>
-    public string? GetMethodSignature(ulong methodDesc) =>
-        IsEndless(_methods.GetMethodHandleContainingType(methodDesc)) ? null : _inner.GetMethodSignature(methodDesc);
+    public string? GetMethodSignature(ulong methodDesc)
+    {
+        ulong type = _methods.GetMethodHandleContainingType(methodDesc);
+        bool hasRow = _holes.Count == 0 || !_methods.GetMethodInfo(methodDesc, out MethodInfo method) || (method.Token & 0xFFFFFF) != 0;
+        if (HasNoNames(type, hasRow) || IsEndless(type))
+            return null;
+        long failures = _reader.Failures;
+        string? signature = _inner.GetMethodSignature(methodDesc);
+        FindHoles(type, failures);                  // the DLL has other words than none for a method without a name
+        return signature;
+    }
+
+    // -------------------------------------------- incomplete metadata ----
+
+    /// <summary>
+    /// Whether it is known already that the debugging DLL cannot name a type, because the metadata of its module, or of the
+    /// module of a type argument, is incomplete. That is counted each time, as if the DLL had tried.
+    /// </summary>
+    /// <param name="methodTable">The type.</param>
+    /// <param name="hasRow">Whether what is to be named is in the metadata.</param>
+    private bool HasNoNames(ulong methodTable, bool hasRow)
+    {
+        if (_reader.Stop != StopReason.None)
+            return true;
+        if (_holes.Count == 0 || !hasRow)
+            return false;
+        foreach (ulong module in ModulesOf(methodTable))
+        {
+            if (_holes.TryGetValue(module, out ulong hole))
+            {
+                Miss(hole);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>Finds out whether incomplete metadata is why there was no name.</summary>
+    /// <param name="failures">As many as there were before the DLL was asked.</param>
+    private void FindHoles(ulong methodTable, long failures)
+    {
+        if (!_isFramework || _reader.Failures == failures || _reader.Stop != StopReason.None)
+            return;
+        foreach (ulong module in ModulesOf(methodTable))
+        {
+            if (_looked.Add(module) && HoleOf(module) is not 0 and ulong hole)
+                Miss(_holes[module] = hole);
+        }
+    }
+
+    private ulong HoleOf(ulong module)
+    {
+        const ulong Part = 0x10000, Most = 128 << 20;
+        ClrModuleInfo info = _modules.GetModuleInfo(module);
+        ulong start = info.MetadataAddress, size = info.MetadataSize, hole = 0;
+        if (info.IsDynamic || size is 0 or > Most || !_reader.CanExist(start) || !_reader.CanExist(start + size - 1))
+            return 0;
+        _reader.Trial(() =>
+        {
+            byte[] part = new byte[Part];
+            for (ulong at = 0; at < size && hole == 0; at += Part)
+            {
+                int count = (int)Math.Min(Part, size - at), got = _reader.Read(start + at, part.AsSpan(0, count));
+                if (got != count)
+                    hole = start + at + (uint)got;
+            }
+            return false;
+        });
+        return _reader.Stop == StopReason.None ? hole : 0;
+    }
+
+    private void Miss(ulong hole)
+    {
+        _reader.Read(hole, out byte _);
+        _reader.MissMetadata();
+    }
+
+    /// <summary>
+    /// The modules that a name of a type comes from: its own one, and those of its arguments. Not every argument is a type,
+    /// so what cannot be read here is no hole.
+    /// </summary>
+    private HashSet<ulong> ModulesOf(ulong methodTable)
+    {
+        var modules = new HashSet<ulong>();
+        var known = new HashSet<ulong>();
+        var open = new Stack<ulong>([methodTable]);
+        _reader.Trial(() =>
+        {
+            while (known.Count < MaxTypes && open.TryPop(out ulong next))
+            {
+                if (next == 0 || !known.Add(next))
+                    continue;
+                if (_inner.GetTypeInfo(next, out TypeInfo type) && type.ModuleAddress != 0)
+                    modules.Add(type.ModuleAddress);
+                foreach (ulong argument in ArgumentsOf(next))
+                    open.Push(argument);
+            }
+            return false;
+        });
+        return modules;
+    }
 
     // ------------------------------------------------- made at run time ----
 

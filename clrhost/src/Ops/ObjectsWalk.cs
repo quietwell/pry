@@ -129,7 +129,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
                     throw NeedsArguments(finder, generic);
             }
             if (_path.UnknownModule.Length != 0)
-                throw NoPlace(_path.UnknownModule);
+                throw finder.NoPlace(_path.UnknownModule);
             string[] similar = names < 2 ? [] : keys.Values.Skip(1).Take(names - 1).Append(keys.Values.First())
                 .OrderByDescending(k => k.Steps).SelectMany(k => finder.Similar(k.Key)).Distinct().Take(8).ToArray();
             throw new ObjectsRefusal("type_not_found", $"no type begins the path {Text.Quote(_path.UpTo(names))}"
@@ -177,7 +177,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
                 WantLast?.Invoke();
             foreach ((ClrAppDomain domain, Found value) in _statics.Read(field))
             {
-                if (_path.Module.Length == 0 || !IsDomain(_path.Module) || ObjectsTypes.IsNamed(domain, _path.Module))
+                if (look.Types.IsMeant(hit.Type.Module, domain, _path.Module))
                     found.Add((hit.Type.Module, domain, value, hit.Steps, field, hit.IsProperty));
             }
         }
@@ -199,28 +199,23 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
     }
 
     /// <summary>
-    /// What to put before a path so that it leads to one of these. The same file can be loaded several times, into
-    /// one domain or into several load contexts, and then only the address tells one from the other.
+    /// What to put before a path so that it leads to one of these. Modules that were loaded from bytes can all have the same
+    /// name, and then their assemblies have others. The same file can also be loaded several times, into one domain or into
+    /// several load contexts, and then only the address tells one from the other.
     /// </summary>
     private string[] PlacesOf((ClrModule Module, ClrAppDomain Domain)[] all)
     {
-        Func<(ClrModule Module, ClrAppDomain Domain), string>[] ways =
+        Func<(ClrModule Module, ClrAppDomain Domain), string?>[] ways =
         [
-            p => look.Runtime.AppDomains.Length > 1 ? ObjectsLook.NameOf(p.Domain) ?? "" : RuntimeNames.Leaf(p.Module.Name ?? ""),
+            p => look.Runtime.AppDomains.Length > 1 ? ObjectsLook.NameOf(p.Domain) : AssemblyModules.NameOf(look.Session, p.Module),
+            p => look.Types.AssemblyOf(p.Module).Name,
             p => ObjectsTypes.BaseOf(p.Module),
             p => $"{p.Domain.Name}#{p.Domain.Id}",
         ];
-        foreach (var way in ways)
-        {
-            string[] places = all.Select(way).Distinct().ToArray();
-            if (places.Length == all.Length && !places.Contains(""))
-                return places.Select(Text.Cut).Take(16).ToArray();
-        }
-        return [];
+        string?[] places = all.Select(one => ways.Select(way => way(one)).FirstOrDefault(p => p is { Length: > 0 and <= Text.MaxLength }
+            && all.Count(a => look.Types.IsMeant(a.Module, a.Domain, p)) == 1)).ToArray();
+        return places.Contains(null) ? [] : places.OfType<string>().Take(16).ToArray();
     }
-
-    public static ObjectsRefusal NoPlace(string name) =>
-        new("type_not_found", $"no module or application domain is called {Text.Quote(name)}", ObjectsTypes.Advice("", name, ""));
 
     /// <summary>The types that a name means, for all of their static fields.</summary>
     public List<ClrType> TypesNamed(string written)
@@ -233,7 +228,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
         {
             if (finder.FindGeneric(key, module) is [NamedType generic, ..])
                 throw NeedsArguments(finder, generic);
-            throw unknown.Length != 0 ? NoPlace(unknown)
+            throw unknown.Length != 0 ? finder.NoPlace(unknown)
                 : new ObjectsRefusal("type_not_found", $"there is no type {Text.Quote(name)}" + (module.Length != 0 ? $" in {Text.Quote(module)}" : ""),
                     ObjectsTypes.Advice(name, "", "give the full name, namespace included; a nested type is Outer+Inner")).With("similar", finder.Similar(key));
         }
@@ -264,8 +259,6 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
 
     private bool IsLastAfterStart(int used) => used == _path.Steps.Count - 1;
 
-    private bool IsDomain(string name) => look.Runtime.AppDomains.Any(d => ObjectsTypes.IsNamed(d, name));
-
     /// <summary>The type itself, or what the program has made of it with these arguments.</summary>
     private IEnumerable<ClrType> Close(ObjectsTypes finder, NamedType type, string key)
     {
@@ -273,7 +266,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
         {
             if (type.IsGeneric && !key.Contains('<'))
                 throw NeedsArguments(finder, type);
-            throw new ObjectsRefusal("type_not_found", $"{Text.Quote(type.Name)} is in {Text.Quote(RuntimeNames.Leaf(type.Module.Name ?? "?"))}, "
+            throw new ObjectsRefusal("type_not_found", $"{Text.Quote(type.Name)} is in {Text.Quote(look.Session.NameOf(type.Module) ?? "?")}, "
                 + "but the program has not used it yet, so there are no values", "call again after the program has used the type");
         }
         if (!key.Contains('<') || !type.IsGeneric && !type.Module.IsDynamic)
@@ -516,8 +509,13 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
         return null;
     }
 
-    private ObjectsRefusal NoIndex(Found of, string why) =>
-        Refuse("not_supported", $"{(of.Type is string itself ? Text.Quote(itself) : Here)} {why}", "go through its fields; an indexer is code of the program, which is not run")
+    /// <summary>
+    /// Whatever has parts may have an indexer of its own. A number or a time certainly has none, and that is known of it, so that
+    /// find_objects does not leave the object undecided.
+    /// </summary>
+    private ObjectsRefusal NoIndex(Found of, string why) => !of.HasParts && of.Kind != Found.Text
+        ? Refuse("member_not_found", $"{Here} is {(of.Type is string value ? Text.Quote(value) : "a value")}, a value without items: {Text.Quote(values.Preview(of))}")
+        : Refuse("not_supported", $"{(of.Type is string itself ? Text.Quote(itself) : Here)} {why}", "go through its fields; an indexer is code of the program, which is not run")
             .With("fields", of.ObjectType is ClrType type && of.Kind == Found.Object ? Names(FieldLevels(type, 0)) : Array.Empty<string>());
 
     private Found Item(Found of, Step step)
@@ -677,10 +675,13 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
         ClrElementType element = key.Kind == ShapeKind.Primitive ? key.Element
             : key.Type is { IsEnum: true } type ? type.Fields.FirstOrDefault(f => f.Name == "value__")?.ElementType ?? ClrElementType.Unknown : ClrElementType.Unknown;
         bool isWhole = element is >= ClrElementType.Int8 and <= ClrElementType.UInt64;
-        if (isText ? key.Name != "System.String" : !isWhole || step.Numbers.Length != 1)
+        // A key that is a reference may be declared as anything that a text is: object, IComparable and more.
+        if (isText ? key.Kind != ShapeKind.Reference : !isWhole || step.Numbers.Length != 1)
         {
-            throw Refuse("not_supported", $"the keys of {Here} are {(key.Name is string keys ? Text.Quote(keys) : "of an unknown type")}, "
-                + $"and {(isText ? "a text" : "a number")} is none of them", "only texts and whole numbers can be looked up; [*] lists all entries");
+            bool canBeAnything = key.Kind is ShapeKind.Reference or ShapeKind.Unknown && key.Name != "System.String";
+            throw Refuse("not_supported", $"the keys of {Here} are {(key.Name is string keys ? Text.Quote(keys) : "of an unknown type")}, and "
+                + $"{(isText ? "a text" : "a number")} " + (canBeAnything ? "among such keys cannot be looked up here" : "is none of them"),
+                "only texts, and the keys of a dictionary of whole numbers, can be looked up; [*] lists all entries");
         }
         int found = isText ? FindText(entries, step.Name) : FindNumber(entries, step.Numbers[0], ObjectsValues.SizeOf(element, look.PointerSize), element);
         if (found >= 0)
@@ -729,6 +730,14 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
         return -1;
     }
 
+    private bool IsText(ulong methodTable) => (methodTable & ~(ulong)(look.PointerSize - 1)) == look.Heap.StringType.MethodTable;
+
+    private ulong KeyOf(Entries entries, int i)
+    {
+        ReadOnlySpan<byte> bytes = entries.KeyBytes(i);
+        return look.PointerSize == 8 ? MemoryMarshal.Read<ulong>(bytes) : MemoryMarshal.Read<uint>(bytes);
+    }
+
     private int FindText(Entries entries, string wanted)
     {
         byte[] text = Encoding.Unicode.GetBytes(wanted), start = new byte[4 + text.Length];
@@ -739,8 +748,7 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
         {
             if (!entries.IsUsed(i))
                 continue;
-            ReadOnlySpan<byte> bytes = entries.KeyBytes(i);
-            keys.Add((look.PointerSize == 8 ? MemoryMarshal.Read<ulong>(bytes) : MemoryMarshal.Read<uint>(bytes), i));
+            keys.Add((KeyOf(entries, i), i));
         }
         // In the order of memory, so that what is read on the way is used.
         keys.Sort();
@@ -753,7 +761,9 @@ internal sealed class ObjectsWalk(ObjectsLook look, ObjectsValues values)
                 break;
             if (look.Reader.Read(address + look.PointerSize, length) != 4 || !length.AsSpan().SequenceEqual(start.AsSpan(0, 4)))
                 continue;
-            if (look.Reader.Read(address + look.PointerSize, buffer) == buffer.Length && buffer.AsSpan().SequenceEqual(start))
+            // Something else than a text can have the same bytes there.
+            if (look.Reader.Read(address + look.PointerSize, buffer) == buffer.Length && buffer.AsSpan().SequenceEqual(start)
+                && look.Reader.ReadPointer(address, out ulong methodTable) && IsText(methodTable))
             {
                 found = index;
                 break;

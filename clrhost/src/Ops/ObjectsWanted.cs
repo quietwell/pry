@@ -20,7 +20,13 @@ internal enum Fit
     /// <summary>The value has not been read.</summary>
     Unknown,
 
-    /// <summary>No value of this type can ever be what is wanted, so somebody has made a mistake.</summary>
+    /// <summary>
+    /// This one cannot be compared with what is wanted, and the next one of the same type may be: whether a DateTime has a
+    /// zone is in its value. If it is so for all objects, somebody has made a mistake.
+    /// </summary>
+    Other,
+
+    /// <summary>No value of this type can ever be what is wanted, whatever the object. Only the type of the field may say so.</summary>
     Never,
 }
 
@@ -110,7 +116,11 @@ internal sealed partial class ObjectsWanted
 
     private bool IsNull => _value.ValueKind == JsonValueKind.Null;
 
-    /// <param name="why">For <see cref="Fit.Never"/>, what the value can be.</param>
+    /// <summary>The object that is meant, if it is one: as the answers write an address, "0x1f2a3b4c5d0".</summary>
+    public ulong Address => _text?.StartsWith("0x", StringComparison.OrdinalIgnoreCase) == true && _number is { IsWhole: true } number
+        && number.Whole <= ulong.MaxValue ? (ulong)number.Whole : 0;
+
+    /// <param name="why">For <see cref="Fit.Never"/> and <see cref="Fit.Other"/>, what the value can be.</param>
     public Fit Compare(Found found, ObjectsLook look, out string why)
     {
         why = "";
@@ -169,7 +179,11 @@ internal sealed partial class ObjectsWanted
             case "datetime":
                 return CompareDate(found, out why);
             default:
-                why = found.Kind == Found.Struct ? "it has parts, so name one of them: Corner.X" : "it is an object, so name one of its fields, or compare it with null";
+                why = "";
+                if (found.Kind != Found.Struct && Address != 0)
+                    return Is(found.Address == Address);
+                why = found.Kind == Found.Struct ? "it has parts, so name one of them: Corner.X"
+                    : "it is an object, so name one of its fields, or compare it with null or with the address of an object, like \"0x1f2a3b4c5d0\"";
                 return Fit.Never;
         }
     }
@@ -264,7 +278,7 @@ internal sealed partial class ObjectsWanted
     /// </summary>
     private Fit CompareDate(Found found, out string why)
     {
-        why = "write it like \"2026-01-31T12:30:00\", or only the day; with Z or an offset at the end only when the value has one, too";
+        why = "write it like \"2026-01-31T12:30:00\", or only the day; Z or an offset can follow";
         Match form = DateForm.Match(_text ?? "");
         string there = (string)found.Value!, zone = form.Groups[3].Value;
         if (!form.Success || !DateTime.TryParse($"{form.Groups[1].Value}T{(form.Groups[2].Success ? form.Groups[2].Value : "00:00")}",
@@ -274,8 +288,13 @@ internal sealed partial class ObjectsWanted
         DateTime shown = DateTime.Parse($"{own.Groups[1].Value}T{own.Groups[2].Value}", CultureInfo.InvariantCulture);
         if (zone.Length == 0)
             return Is(clock == shown);
-        if (!own.Groups[3].Success || !TryOffset(zone, out TimeSpan wantedOffset) || !TryOffset(own.Groups[3].Value, out TimeSpan ownOffset))
+        if (!TryOffset(zone, out TimeSpan wantedOffset))
             return Fit.Never;
+        if (!own.Groups[3].Success || !TryOffset(own.Groups[3].Value, out TimeSpan ownOffset))
+        {
+            why = "none of the times there has a zone, so write it without Z or an offset";
+            return Fit.Other;
+        }
         return Is(clock.Ticks - wantedOffset.Ticks == shown.Ticks - ownOffset.Ticks);
     }
 

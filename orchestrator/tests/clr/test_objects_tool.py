@@ -156,14 +156,48 @@ async def test_a_hole_while_objects_move_is_tried_again(rig):
     missing = {**VALUE, "rows": [{"path": NAME["path"], "type": None, "kind": "unreadable", "value": None, "note": "x"}]}
     rig.says("read_path", (missing, {"gaps": {"refused": 1}}), VALUE, still=[{**STILL, "moved": True}, STILL])
     assert (await rig.ok("read_path", **READ))["data"]["items"] == [NAME]
-    # when nothing moves it is a hole of the process, and another try would find the same
+    # A thread that ends takes its memory along: the next look does not meet it any more.
+    rig.says("read_path", (missing, {"gaps": {"refused": 1}}), VALUE)
+    assert (await rig.ok("read_path", **READ))["coverage"]["status"] == "complete"
+    # What is missing in the second look, too, is a hole of the process.
     rig.says("read_path", (missing, {"gaps": {"refused": 1}}))
     body = await rig.ok("read_path", **READ)
-    assert rig.count("read_path") == 1 and body["coverage"]["limits"] == ["unreadable_memory"]
+    assert rig.count("read_path") == 2 and body["coverage"]["limits"] == ["unreadable_memory"]
+    # A second look that sees less than the first one is not the answer.
+    rig.says("read_path", (missing, {"gaps": {"refused": 1}}), (missing, {"gaps": {"refused": 1, "gc": 1}}))
+    assert (await rig.ok("read_path", **READ))["coverage"]["limits"] == ["unreadable_memory"]
     # and when it always moves, the advice for that is given
     rig.says("read_path", (missing, {"gaps": {"refused": 1}}), still=[{**STILL, "moved": True}])
     body = await rig.ok("read_path", **READ)
     assert set(body["coverage"]["limits"]) == {"unreadable_memory", "moving_objects"}
+
+
+async def test_a_struct_that_the_program_changes_all_the_time(rig):
+    mixed = {**STILL, "mixed": [-1]}
+    rig.says("read_path", VALUE, still=[mixed, STILL])
+    body = await rig.ok("read_path", **READ)
+    assert body["data"]["items"] == [NAME] and rig.count("read_path") == 2 and "warnings" not in body
+    # It never stands still: the value is told, and what it is worth.
+    rig.says("read_path", VALUE, still=[mixed])
+    body = await rig.ok("read_path", **READ)
+    [row] = body["data"]["items"]
+    assert row["value"] == "anna" and "may be of two moments" in row["note"]
+    assert rig.count("read_path") == _objects._CALMER and "mix of two moments" in body["warnings"][0]
+    assert body["coverage"]["status"] == "complete", "nothing is missing"
+    # only the rows that it is about, and what they say already stays
+    rows = [{"name": n, "type": "System.Decimal", "kind": "decimal", "value": n, **note}
+            for n, note in (("a", {}), ("b", {"note": "known"}), ("c", {}))]
+    rig.says("statics", {"rows": rows, "refusal": None, "calm": True, "token": "t"}, still=[{**STILL, "mixed": [1]}])
+    items = (await rig.ok("statics", type="App.Main"))["data"]["items"]
+    assert [r.get("note", "")[:7] for r in items] == ["", "known; ", ""]
+    # a search looks at the whole heap, so it is not begun anew for that
+    found = {"rows": [{"address": "0x1000", "type": "A.B", "preview": "X=1, Y=2"}], "objects": 5, "of_type": 1,
+             "matches": 1, "undecided": 0, "whole": True, "refusal": None, "calm": True, "token": "t",
+             "named": [{"address": "0x2000", "type": "A.C"}]}
+    rig.says("find_objects", found, still=[{**STILL, "mixed": [0]}])
+    body = await rig.ok("find_objects", type="A.B", where={"C": "0x2000"}, fields=["address", "note"])
+    assert rig.count("find_objects") == 1 and "two moments" in body["data"]["items"][0]["note"]
+    assert any("object at 0x2000, which is a \"A.C\" now" in text for text in body["warnings"])
 
 
 async def test_a_check_that_is_cut_off_proves_nothing(rig):

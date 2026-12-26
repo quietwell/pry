@@ -25,6 +25,7 @@ internal sealed class ObjectsTypes(ObjectsLook look)
 
     private Extent[]? _typeMemory;
     private HashSet<ulong>? _modules;
+    private Dictionary<ulong, OwnName>? _assemblies;        // by module: what its assembly calls itself
 
     /// <summary>
     /// The types with one of these names, given as keys without type arguments, in all modules. A name can be
@@ -67,16 +68,54 @@ internal sealed class ObjectsTypes(ObjectsLook look)
         return found;
     }
 
-    /// <summary>Whether somebody means this module, or its domain: by name, by name and number, or by its address.</summary>
-    public static bool IsNamed(ClrModule module, string name)
+    /// <summary>
+    /// Whether somebody means this module: by its name or that of its assembly, by its address, or by its domain.
+    /// </summary>
+    public bool IsNamed(ClrModule module, string name) => IsCalled(module, name) || IsNamed(module.AppDomain, name);
+
+    /// <summary>
+    /// Whether somebody means what a module has in a domain. .NET Framework calls the first domain like the program, so the
+    /// name of a module means it in all domains, also when one of them has the same name.
+    /// </summary>
+    public bool IsMeant(ClrModule module, ClrAppDomain domain, string place) =>
+        place.Length == 0 || IsCalled(module, place) || IsNamed(domain, place);
+
+    private bool IsCalled(ClrModule module, string name)
     {
         if (name.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
             && ulong.TryParse(name.AsSpan(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong address))
             return address != 0 && (address == module.ImageBase || address == module.Address);
-        string leaf = RuntimeNames.Leaf(module.Name ?? "");
-        return leaf.Equals(name, StringComparison.OrdinalIgnoreCase)
-            || (leaf.LastIndexOf('.') is > 0 and int dot && leaf[..dot].Equals(name, StringComparison.OrdinalIgnoreCase))
-            || IsNamed(module.AppDomain, name);
+        return AssemblyModules.IsCalled(module, AssemblyOf(module).Name, name);
+    }
+
+    /// <summary>
+    /// What the assembly of a module calls itself. That this is missing for one module is no gap in an answer about another
+    /// one, so it is not counted here: see <see cref="CheckNames"/>.
+    /// </summary>
+    public OwnName AssemblyOf(ClrModule module)
+    {
+        if (_assemblies is null)
+        {
+            _assemblies = [];
+            look.Session.PlacesOf(look.Runtime);        // first: whoever comes later does not see what is missing in the list
+            look.Reader.Trial(() =>
+            {
+                foreach (ClrModule[] some in look.Runtime.EnumerateModules().DistinctBy(m => m.Address).Chunk(AssemblyNames.AtOnce))
+                {
+                    foreach ((ClrModule each, OwnName own) in some.Zip(AssemblyNames.Read(look.Session, some)))
+                        _assemblies[each.Address] = own;
+                }
+                return false;
+            });
+        }
+        return _assemblies.GetValueOrDefault(module.Address);
+    }
+
+    /// <summary>Notes a hole when somebody has asked for a module by name, and what the assembly of one is called could not be read.</summary>
+    public void CheckNames()
+    {
+        foreach ((ulong module, OwnName _) in _assemblies?.Where(a => !a.Value.IsTold) ?? [])
+            look.Reader.Miss(Gap.Metadata, module);
     }
 
     /// <summary>Two domains can have the same name, so the number of a domain can follow it.</summary>
@@ -85,8 +124,27 @@ internal sealed class ObjectsTypes(ObjectsLook look)
     /// <summary>What tells a module from another one of the same name, as the list of modules has it.</summary>
     public static string BaseOf(ClrModule module) => Text.Hex(module.ImageBase != 0 ? module.ImageBase : module.Address);
 
-    /// <summary>Whether there is a module or a domain that somebody can mean with this.</summary>
-    public bool IsPlace(string name) => look.Runtime.AppDomains.Any(d => IsNamed(d, name)) || look.Runtime.EnumerateModules().Any(m => IsNamed(m, name));
+    /// <summary>
+    /// Whether there is a module or a domain that somebody can mean with this. If one was found, another of the same name may
+    /// be missing.
+    /// </summary>
+    public bool IsPlace(string name)
+    {
+        bool isPlace = look.Runtime.AppDomains.Any(d => IsNamed(d, name)) || look.Runtime.EnumerateModules().Any(m => IsNamed(m, name));
+        if (isPlace)
+            look.Session.CheckModules(look.Runtime);
+        return isPlace;
+    }
+
+    /// <summary>What to say when nothing is called like what stands before the exclamation mark.</summary>
+    public ObjectsRefusal NoPlace(string name)
+    {
+        IEnumerable<string?> names = look.Runtime.EnumerateModules().SelectMany(m => new[] { AssemblyModules.FileOf(m),
+                AssemblyOf(m).Name is string own && AssemblyModules.IsOtherName(m, own) ? own : null })
+            .Concat(look.Runtime.AppDomains.Select(ObjectsLook.NameOf));
+        return new ObjectsRefusal("type_not_found", $"no module, assembly or application domain is called {Text.Quote(name)}", Advice("", name, ""))
+            .With("similar", Near.To(name, names.OfType<string>().Distinct(), 8, System.IO.Path.GetFileNameWithoutExtension));
+    }
 
     /// <summary>
     /// Takes a name like <c>app.dll!MyApp.Settings</c> apart. A domain can be called anything, and an exclamation mark
@@ -108,7 +166,7 @@ internal sealed class ObjectsTypes(ObjectsLook look)
     /// <summary>What to say when there is no type of a name, if the way it is written may be the reason.</summary>
     public static string Advice(string name, string unknown, string usual) =>
         name.Contains("::", StringComparison.Ordinal) ? $"names in .NET have a dot, or a plus before a nested type, and no \"::\": {Text.Quote(name.Replace("::", ".", StringComparison.Ordinal))}"
-        : unknown.Length != 0 ? "modules lists the modules; before the exclamation mark can be the name of one, its base address, or the name of an application domain" : usual;
+        : unknown.Length != 0 ? "modules lists the modules; before the exclamation mark can be the name of one or of its assembly, its base address, or the name of an application domain" : usual;
 
     /// <summary>
     /// All the types that the program has made of a generic one, by going through the memory in which the

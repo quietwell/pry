@@ -72,7 +72,7 @@ internal sealed class JitMap : IOp
         {
             if (s.IsStopped)
                 return false;
-            string name = module.Name is string path ? RuntimeNames.Leaf(path) : "";
+            string name = s.NameOf(module) ?? "";
             bool isWanted = ngen.Any(n => n == "*" || name.Contains(n, StringComparison.OrdinalIgnoreCase));
             isWhole &= s.AttemptOne(() =>
             {
@@ -104,7 +104,7 @@ internal sealed class JitMap : IOp
     /// <param name="walk">Null when the facts about the module are not known.</param>
     private static Row Describe(Session s, ClrModule module, JitWalk? walk) => walk is null ? new Row().Address("id", module.Address) : new Row()
         .Address("id", module.Address)
-        .Text("name", module.Name is string name ? RuntimeNames.Leaf(name) : null)
+        .Text("name", s.NameOf(module))
         .Address("base", module.ImageBase)
         .Set("size", module.ImageBase != 0 && module.Size is > 0 and <= uint.MaxValue ? module.Size : null)
         .Address("assembly", module.AssemblyAddress)

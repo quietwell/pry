@@ -273,6 +273,15 @@ def test_gaps(sent, gaps, holes):
     assert (result["gaps"], result["holes"]) == (gaps, holes)
 
 
+@pytest.mark.parametrize("results, lost", [
+    ([], None), ([({}, None)], None), ([({"refused": 1}, None)], None),
+    ([({"metadata": 1}, "a")], "a"), ([({"metadata": 1}, "a"), ({"metadata": 1}, "b")], "a+b"),
+    ([({}, None), ({"metadata": 1}, "a")], "a"),
+    ([({"metadata": 1}, "a"), ({"metadata": 1}, None)], None)])            # an older helper
+def test_which_metadata_is_missing(results, lost):
+    assert host_module.lost_in(*({"gaps": gaps, "lost": word} for gaps, word in results)) == lost
+
+
 async def test_a_refusal_of_the_helper(rig):
     host = await rig.start(errors={"modules": ["clr_unsupported", "too old", "use 4.x"]})
     with pytest.raises(ClrError) as caught:
@@ -462,6 +471,20 @@ async def test_killed_or_crashed(rig, code, kind):
     assert "exited with code" in await _fails(_call(host, "echo"), kind)
 
 
+@pytest.mark.parametrize("code, says", [
+    (0xC0000409, "(0xC0000409): Windows or .NET ended it"), (0xC0000374, "its heap was damaged"),
+    (0xC0000005, "memory that is not there"), (0x80000003, "a state that cannot be"),
+    (0xE0434352, None), (0xC00000FD, None)])
+async def test_a_crash_is_explained(rig, code, says):
+    """These come from the debugging DLL; an exception of ours has another code."""
+    host = await rig.start()
+    with pytest.raises(ClrError) as caught:
+        await _call(host, "die", {"code": code - (1 << 32)})
+    assert caught.value.kind == "clr_helper_failed" and "exited with code" in str(caught.value)
+    assert (says or "exited") in str(caught.value)
+    assert ("Microsoft's debugging DLL" in caught.value.hint) == (says is not None)
+
+
 async def test_exit_during_a_read(rig):
     host = await rig.start()
     assert "exited with code 4" in await _fails(
@@ -520,6 +543,7 @@ async def test_reads_that_belong_to_no_call(rig):
     '{"ok": true, "data": {}, "stop": "", "holes": 0, "gaps": 1}',
     '{"ok": true, "data": {}, "stop": "", "holes": 0, "gaps": {"gc": "1"}}',
     '{"ok": true, "data": {}, "stop": "", "holes": 0, "gaps": {"gc": -1}}',
+    '{"ok": true, "data": {}, "stop": "", "holes": 0, "gaps": {}, "lost": 1}',
 ])
 async def test_malformed_result(rig, result):
     assert "malformed RESULT" in await _fails(

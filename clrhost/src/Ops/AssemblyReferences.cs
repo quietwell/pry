@@ -43,7 +43,7 @@ internal sealed class AssemblyReferences(Func<string, MetadataFile?> load) : IAs
         ILookup<string, ClrModule>? modules = null;
         return new AssemblyReferences(name =>
         {
-            modules ??= AssemblyModules.List(s, runtime).Where(m => m.MetadataAddress != 0 && AssemblyModules.NameOf(m) is not null)
+            modules ??= AssemblyModules.List(s, runtime).Where(m => m.MetadataAddress != 0 && AssemblyModules.NameOf(s, m) is not null)
                 .ToLookup(SimpleNameOf, StringComparer.OrdinalIgnoreCase);
             return modules[name].Select(m => Load(s, m)).FirstOrDefault(f => f is not null
                 && f.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
@@ -76,7 +76,7 @@ internal sealed class AssemblyReferences(Func<string, MetadataFile?> load) : IAs
 
     private static string SimpleNameOf(ClrModule module)
     {
-        string name = AssemblyModules.NameOf(module)!;
+        string name = AssemblyModules.FileOf(module)!;
         return Path.GetExtension(name).ToLowerInvariant() is ".dll" or ".exe" ? Path.GetFileNameWithoutExtension(name) : name;
     }
 

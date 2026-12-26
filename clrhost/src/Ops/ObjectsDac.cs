@@ -39,6 +39,7 @@ internal sealed unsafe class ObjectsDac : IDisposable
     private const int BasesSlot = 0, BasesOfThreadSlot = 1, StateSlot = 2;     // of ISOSDacInterface14
     private const int UnknownSlots = 3;             // those of IUnknown come first
     private const byte IsReady = 1, HasFailed = 2;
+    private const ulong LowestAddress = 0x10000;    // Windows gives no memory below
 
     private static readonly Guid s_sos = new("436f00f2-b42a-4b9f-870c-e73db66ae930");
     private static readonly Guid s_sos14 = new("9aa22aca-6dc6-4a0c-b4e0-70d2416b9837");
@@ -137,8 +138,18 @@ internal sealed unsafe class ObjectsDac : IDisposable
         // One module for all domains, each of which has its own values. The answer for one that has not loaded it is an error.
         if (OfModule(module) is not ModuleData data)
             return null;
-        return ((delegate* unmanaged[Stdcall]<nint, ulong, int, LocalModule*, int>)Slot(_sos, LocalModuleOfDomainSlot))(
-            _sos, Out(domain.Address), (int)data.Id, &local) >= 0 ? local : default(LocalModule);
+        long failures = _reader.Failures;
+        LocalModule ofDomain = default;
+        _reader.Trial(() =>
+        {
+            LocalModule found = default;
+            if (((delegate* unmanaged[Stdcall]<nint, ulong, int, LocalModule*, int>)Slot(_sos, LocalModuleOfDomainSlot))(
+                _sos, Out(domain.Address), (int)data.Id, &found) >= 0)
+                ofDomain = found;
+            // The DLL finds that out by following a null pointer, and there is never any memory: that is no gap.
+            return _reader.Failures == failures || _reader.LastShort >= LowestAddress;
+        });
+        return ofDomain;
     }
 
     private ModuleData? OfModule(ClrModule module)

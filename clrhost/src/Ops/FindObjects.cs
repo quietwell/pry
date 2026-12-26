@@ -27,7 +27,7 @@ internal sealed class FindObjects : IOp
         {
             rows = search.Rows,
             objects = search.Scanned, of_type = search.OfType, matches = search.Matches, undecided = search.Undecided,
-            whole = search.IsWhole, in_windows = search.InWindows, similar = search.Similar, refusal = search.Refusal, calm = search.IsCalm, token = search.Token,
+            whole = search.IsWhole, in_windows = search.InWindows, named = search.Named, similar = search.Similar, refusal = search.Refusal, calm = search.IsCalm, token = search.Token,
         };
     }
 
@@ -39,6 +39,9 @@ internal sealed class FindObjects : IOp
 
         /// <summary>For how many objects it was looked at, or did not have to be.</summary>
         public long Tried { get; set; }
+
+        /// <summary>How many objects have a value there that could not be read.</summary>
+        public long Unread { get; set; }
 
         /// <summary>The first reason why it makes no sense for an object.</summary>
         public ObjectsRefusal? Problem { get; set; }
@@ -66,6 +69,7 @@ internal sealed class FindObjects : IOp
         private string _key = "", _place = "";
         private readonly Dictionary<ulong, bool> _wanted = new();
         private readonly HashSet<ulong> _tried = [];
+        private readonly Dictionary<ulong, string?> _objects = [];      // that conditions name by address, and what they are
         private bool _isBeyond;                 // whether this tool cannot do a step for some of the objects
         private readonly Dictionary<ulong, Condition> _lacking = new();     // types of which no object can fit, and why
         private ObjectsLook _look = null!;
@@ -90,6 +94,9 @@ internal sealed class FindObjects : IOp
         /// <summary>Controls whose text only Windows knows.</summary>
         public int InWindows { get; private set; }
 
+        /// <summary>The objects that conditions name by their address: what is there now.</summary>
+        public object[] Named => _objects.Select(o => new { address = Text.Hex(o.Key), type = Text.Cut(o.Value ?? "?") }).ToArray();
+
         public string[] Similar { get; private set; } = [];
 
         public object? Refusal { get; private set; }
@@ -109,7 +116,7 @@ internal sealed class FindObjects : IOp
             }
             catch (ObjectsRefusal e)
             {
-                Refusal = e.ToAnswer();
+                Refusal = _look.Refuse(e);
             }
             Token = _look.Token;
             IsCalm = _look.Heap.CanWalkHeap;
@@ -142,7 +149,7 @@ internal sealed class FindObjects : IOp
             if (all > found.Count)
                 s.Reader.Miss(Gap.Cut);
             if (all == 0 && unknown.Length != 0)
-                throw ObjectsWalk.NoPlace(unknown);
+                throw _look.Types.NoPlace(unknown);
             if (all == 0 && own.Contains("::", StringComparison.Ordinal))
                 throw new ObjectsRefusal("type_not_found", $"there are no objects of a type {Text.Quote(own)}", ObjectsTypes.Advice(own, "", ""));
             if (all == 0)
@@ -172,7 +179,7 @@ internal sealed class FindObjects : IOp
             {
                 if (_look.NameOf(level) is not string own)
                     continue;
-                isWanted = ObjectsNames.IsMeant(_key, own) && (_place.Length == 0 || (level.Module is ClrModule module && ObjectsTypes.IsNamed(module, _place)));
+                isWanted = ObjectsNames.IsMeant(_key, own) && (_place.Length == 0 || (level.Module is ClrModule module && _look.Types.IsNamed(module, _place)));
             }
             return _wanted[type.MethodTable] = isWanted;
         }
@@ -208,10 +215,11 @@ internal sealed class FindObjects : IOp
             _look.Seen.IsOff = false;
             _look.MaxChars = usual;
             // One that fits none of them, whatever it is compared with, is a mistake: a name that is not there, or a text
-            // for a number. "0 objects" would be true, and would be taken for something else.
+            // for a number. "0 objects" would be true, and would be taken for something else. But a value that was not read
+            // may be one that can be compared.
             foreach (Condition condition in where)
             {
-                if (condition.Problem is not null && condition.Compared == 0 && condition.Tried == found.Count && found.Count != 0)
+                if (condition.Problem is not null && condition.Compared + condition.Unread == 0 && condition.Tried == found.Count && found.Count != 0)
                     throw condition.Problem;
             }
             if (_isBeyond)
@@ -235,7 +243,7 @@ internal sealed class FindObjects : IOp
                 condition.Tried++;
                 switch (Compare(condition, start, type))
                 {
-                    case Fit.No or Fit.Null or Fit.Never:
+                    case Fit.No or Fit.Null or Fit.Other or Fit.Never:
                         fits = false;
                         break;
                     case Fit.Unknown when fits == true:
@@ -260,12 +268,22 @@ internal sealed class FindObjects : IOp
                 Fit fit = condition.Wanted.Compare(value, _look, out string why);
                 if (fit is Fit.Yes or Fit.No)
                     condition.Compared++;
+                if (fit == Fit.Unknown)
+                    condition.Unread++;
+                if (fit == Fit.Other)
+                    condition.Problem ??= new ObjectsRefusal("bad_arg", $"no object has {condition.Wanted} in {Text.Quote(condition.Name)}: {why}");
                 if (fit == Fit.Never)
                 {
                     Misfit(condition, type, new ObjectsRefusal("bad_arg", $"{Text.Quote(condition.Name)} is {Text.Quote(value.Type)}, "
                         + $"which can never be {condition.Wanted}: {why}"));
                 }
+                if (condition.Wanted.Address != 0 && value.HasParts && value.Kind != Found.Struct)
+                    Name(condition);
                 return fit;
+            }
+            catch (ObjectsRefusal e) when (e.Kind == "invalid_address")
+            {
+                throw;
             }
             catch (ObjectsRefusal e) when (e.Kind is "offset_out_of_range" or "not_found")
             {
@@ -274,6 +292,7 @@ internal sealed class FindObjects : IOp
             }
             catch (ObjectsRefusal e) when (e.Kind == "read_failed")
             {
+                condition.Unread++;
                 return Fit.Unknown;
             }
             catch (ObjectsRefusal e) when (e.Kind == "not_supported")
@@ -290,6 +309,25 @@ internal sealed class FindObjects : IOp
             }
         }
 
+        /// <summary>
+        /// Makes sure that there is an object where a condition says so. If it has moved since somebody saw the address, then
+        /// nothing refers to that any more, and "none" would be taken for "nobody holds it".
+        /// </summary>
+        private void Name(Condition condition)
+        {
+            ulong address = condition.Wanted.Address;
+            if (_objects.ContainsKey(address))
+                return;
+            if (_look.ObjectAt(address, out string why) is not ClrType there)
+            {
+                throw new ObjectsRefusal("invalid_address", $"{Text.Quote(condition.Name)} is compared with the object at {Text.Hex(address)}, but there is none: {why}",
+                    "the garbage collector moves objects, so an address from an earlier answer may be out of date. "
+                    + "Find the object again with find_objects or read_path, or ask a dump, where nothing moves");
+            }
+            _objects[address] = _look.NameOf(there);
+        }
+
+        /// <summary>Notes that a condition makes no sense for an object, and so for none of its type, unless the way there went through another object.</summary>
         private void Misfit(Condition condition, ClrType type, ObjectsRefusal problem)
         {
             condition.Problem ??= problem;

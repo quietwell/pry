@@ -131,6 +131,7 @@ class Rig(Verbs):
         self.map = code_map(method("Run", 0x10000))
         self.stop, self.holes, self.lost = "", 0, set()
         self.gaps: dict[str, int] = {}
+        self.lost_names: str | None = None
         self.asked: list[tuple[str, dict]] = []
         self.per_read = 1 << 30
         self.more: list[tuple[int, bytes]] = []         # memory that is not of a method
@@ -146,7 +147,8 @@ class Rig(Verbs):
                 return {"data": {"have": "", "packed": packed(b""), "free": None},
                         "stop": "timeout", "holes": 0, "gaps": {}}
             gaps = rig.gaps or ({"refused": rig.holes} if rig.holes else {})
-            return {"data": data, "stop": rig.stop, "holes": sum(gaps.values()), "gaps": gaps}
+            return {"data": data, "stop": rig.stop, "holes": sum(gaps.values()), "gaps": gaps,
+                    "lost": rig.lost_names}
 
         monkeypatch.setattr(ClrSession, "call", call)
 
@@ -287,8 +289,9 @@ async def test_why_code_is_missing(rig, gaps, limit, step):
 async def test_names_that_the_program_destroyed(rig, monkeypatch):
     monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
     rig.map, rig.gaps = code_map(method("Run", 0x10000), method(None, 0x20000)), {"metadata": 1}
-    assert "again" in (await rig.ok("jit_snapshot", pid=7))["next"]
-    await asyncio.sleep(0.1)
+    for rig.lost_names in (None, None, "b", "a"):         # nobody says what, or it is something else
+        assert "again" in (await rig.ok("jit_snapshot", pid=7))["next"]
+        await asyncio.sleep(0.1)
     body = await rig.ok("jit_snapshot", pid=7)
     assert body["coverage"]["limits"] == ["names_missing"] and list(body["next"]) == ["jit_diff"]
     assert "more calls do not help" in body["warnings"][0]

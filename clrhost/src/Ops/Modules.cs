@@ -74,7 +74,7 @@ internal sealed class Modules : IOp
         string? domain = isWhole || IsCore(module) ? module.AppDomain.Name : null;
 
         Row row = new Row()
-            .Text("name", module.Name is string name ? RuntimeNames.Leaf(name) : null)
+            .Text("name", s.NameOf(module))
             .Text("assembly", assembly);
         // Tools that merge or hide assemblies leave modules that are all called the same.
         if (!own.IsTold)

@@ -148,7 +148,7 @@ internal sealed class JitTable(Session session)
                 if (found is null)
                     session.Reader.Miss();
                 else
-                    session.MissName();
+                    session.MissName(found.Type.Module);
             }
             return;
         }

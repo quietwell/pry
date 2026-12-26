@@ -32,6 +32,9 @@ internal sealed class ObjectsSeen(TargetReader reader, ClrHeap heap)
     private readonly record struct Note(int Row, ulong Address, byte[] Bytes, bool IsNumber)
     {
         public bool WasRefused { get; init; }
+
+        /// <summary>Numbers that belong together. If they are others now, they may have been of two moments before.</summary>
+        public bool IsWhole { get; init; }
     }
 
     public string Token { get; } = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
@@ -76,6 +79,25 @@ internal sealed class ObjectsSeen(TargetReader reader, ClrHeap heap)
         _notes.Add(new Note(Row, address, bytes.ToArray(), isNumber));
     }
 
+    /// <summary>
+    /// Notes the bytes of a value that has several parts, or is too large for the processor to write it at once. The program
+    /// can be in the middle of writing it, and then the value was never there.
+    /// </summary>
+    public void AddWhole(ulong address, int size)
+    {
+        const int Most = 4096;
+        if (!_isLive || IsOff || size <= reader.PointerSize || size > Most || _bytes > MaxBytes)
+            return;
+        byte[] bytes = new byte[size];
+        bool isRead = false;
+        // What is in between of the parts, or was left out of the answer, is no gap in it.
+        reader.Trial(() => isRead = reader.Read(address, bytes) == size);
+        if (!isRead)
+            return;
+        _bytes += size + 32;
+        _notes.Add(new Note(Row, address, bytes, true) { IsWhole = true });
+    }
+
     /// <summary>Notes what could not be read, which is an answer too, and wrong if it can be read afterwards.</summary>
     public void Refused(ulong address, int size)
     {
@@ -100,19 +122,21 @@ internal sealed class ObjectsSeen(TargetReader reader, ClrHeap heap)
 
     /// <summary>The rows that cannot be relied on; all of them when -1 is among them.</summary>
     /// <param name="hasMoved">Whether objects may have moved in between, any of the whole heap.</param>
-    public IReadOnlyCollection<int> Changed(ClrHeap now, out bool hasMoved)
+    /// <param name="mixed">The rows with a value whose parts may be of two moments.</param>
+    public IReadOnlyCollection<int> Changed(ClrHeap now, out bool hasMoved, out IReadOnlyCollection<int> mixed)
     {
         hasMoved = true;
+        mixed = [];
         // A number that differs is a newer value if no object has moved, and otherwise maybe that of another object.
         bool noneMoved = _wasCalm && _young.IsSubsetOf(Places(now, young: true)) && _old.SetEquals(Places(now, young: false));
         hasMoved = !noneMoved;
         if (_bytes > MaxBytes)
             return [-1];
         reader.Walk(Merge());
-        var changed = new HashSet<int>();
+        HashSet<int> changed = [], others = [];
         foreach (Note note in _notes.OrderBy(n => n.Address))
         {
-            if (changed.Contains(note.Row) || (note.IsNumber && noneMoved))
+            if (changed.Contains(note.Row) || (note.IsNumber && noneMoved && !note.IsWhole))
                 continue;
             byte[] again = new byte[note.Bytes.Length];
             bool isRead = false;
@@ -122,9 +146,11 @@ internal sealed class ObjectsSeen(TargetReader reader, ClrHeap heap)
             else
                 isRead = reader.Read(note.Address, again) == again.Length && again.AsSpan().SequenceEqual(note.Bytes);
             if (isRead == note.WasRefused)
-                changed.Add(note.Row);
+                (note.IsWhole ? others : changed).Add(note.Row);
         }
         reader.Walk([]);
+        others.ExceptWith(changed);
+        mixed = others;
         return changed;
     }
 
@@ -173,14 +199,14 @@ internal sealed class ObjectsStill : IOp
     {
         ObjectsSeen? seen = ObjectsSeen.Find(s, Args.Text(args, "token"));
         bool isCalm = false, hasMoved = true;
-        IReadOnlyCollection<int> changed = [-1];
+        IReadOnlyCollection<int> changed = [-1], mixed = [];
         ObjectsLook.Attempt(s, () =>
         {
             ClrHeap heap = s.Runtime(args).Heap;
             isCalm = heap.CanWalkHeap;          // false while a garbage collection is moving objects
             if (seen is not null && isCalm)
-                changed = seen.Changed(heap, out hasMoved);
+                changed = seen.Changed(heap, out hasMoved, out mixed);
         });
-        return new { known = seen is not null, calm = isCalm && !s.IsStopped, moved = hasMoved, changed };
+        return new { known = seen is not null, calm = isCalm && !s.IsStopped, moved = hasMoved, changed, mixed };
     }
 }

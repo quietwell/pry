@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using Xunit;
@@ -224,6 +225,50 @@ public class ReaderTests
         Assert.Empty(reader.Gaps);
         reader.Read(0x5000, new byte[8]);
         Assert.Equal([new("metadata", 1)], reader.Gaps);
+    }
+
+    /// <summary>As much may be missing as before and still be something else, which another call may well give.</summary>
+    [Fact]
+    public void What_is_missing_of_the_metadata_can_be_compared()
+    {
+        var known = new HashSet<string>();
+        string New(string? lost) => lost is not null && known.Add(lost) ? lost : throw new InvalidOperationException($"not new: {lost}");
+        string? After(params Action<TargetReader>[] steps)
+        {
+            RemoteReader reader = Readers.Open(new FakeMemory());
+            Array.ForEach(steps, step => step(reader));
+            return reader.Lost;
+        }
+
+        static void Page(TargetReader reader, ulong address) { reader.Read(address, new byte[8]); reader.MissMetadata(); }
+
+        string one = New(After(r => Page(r, 0x5000)));
+        Assert.Equal(one, After(r => Page(r, 0x5000), r => Page(r, 0x5008)));                   // the same page
+        Assert.Equal(one, After(r => Page(r, 0x5000), r => r.Read(0x9000, new byte[8])));       // the other one is no metadata
+        New(After(r => Page(r, 0x6000)));
+        string two = New(After(r => Page(r, 0x5000), r => Page(r, 0x6000)));
+        Assert.Equal(two, After(r => Page(r, 0x6000), r => Page(r, 0x5000)));
+        string module = New(After(r => r.Miss(Gap.Metadata, 0x5000)));                          // a module and not a page
+        Assert.Equal(module, After(r => r.Miss(Gap.Metadata, 0x5000), r => r.Miss(Gap.Metadata, 0x5000), r => r.Miss()));
+        New(After(r => r.Miss(Gap.Metadata, 0x6000)));
+        New(After(r => Page(r, 0x5000), r => r.Miss(Gap.Metadata, 0x5000)));
+
+        // what a look on trial has missed does not count, and what was missing before it does
+        Assert.Equal(module, After(r => r.Miss(Gap.Metadata, 0x5000), r => r.Trial(() =>
+        {
+            Page(r, 0x7000);
+            r.Miss(Gap.Metadata, 0x6000);
+            r.Miss(Gap.Metadata);
+            return false;
+        })));
+
+        // nothing to compare: nothing is missing, or nobody says what
+        Assert.Null(After());
+        Assert.Null(After(r => r.Miss(), r => r.Read(0x9000, new byte[8])));
+        Assert.Null(After(r => Page(r, 0x5000), r => r.Miss(Gap.Metadata)));
+        Assert.Null(After(r => Page(r, 0x5000), r => r.Begin(default)));
+        Assert.Null(After(r => r.Miss(Gap.Metadata), r => r.Begin(default)));
+        Assert.Equal(module, After(r => r.Miss(Gap.Metadata), r => r.Begin(default), r => r.Miss(Gap.Metadata, 0x5000)));
     }
 
     /// <summary>After that nothing was refused, only not asked for.</summary>

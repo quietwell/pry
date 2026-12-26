@@ -50,7 +50,7 @@ internal sealed class ReadPath : IOp
             }
             catch (ObjectsRefusal e)
             {
-                refusal = e.ToAnswer();
+                refusal = look.Refuse(e, isByName: path.Address == 0);
             }
             (token, calm) = (look.Token, look.Heap.CanWalkHeap);
         });

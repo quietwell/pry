@@ -31,10 +31,11 @@ from ..mem.heap_open import Refused, unreadable
 from ._dac import advice, why_not
 from ._gaps import (
     A_MOMENT_S,
-    BY_DUMP,
     HELPER_MEMORY,
     REASONS,
+    a_dump_helps,
     another_call_helps,
+    ended_again,
     gaps_of,
     lacks,
     lost_metadata,
@@ -277,11 +278,15 @@ class Look:
         for reason, count in gaps.items():
             slug, live, dump = REASONS[reason]
             self.limits[slug] = (live if self.is_live else dump).format(n=count)
-        if question and self.is_live and not stop:
-            count = gaps.get("metadata", 0)
-            seconds = self.pages.missing_for((session.key, *question), count)
+        if question and self.is_live and stop in ("", "helper_memory"):
+            count, lost = gaps.get("metadata", 0), result.get("lost")
+            # as much may be missing as before, and still be something that comes with the next call
+            seconds = self.pages.missing_for(
+                (session.key, *question), (stop, count, lost) if count and lost else None)
             if seconds >= A_MOMENT_S:
                 self.limits["unreadable_metadata"] = lost_metadata(count, seconds)
+                if stop:
+                    self.limits[stop] = ended_again(seconds)
         if (stop or gaps.keys() - {"cut"}) and stop != "channel" and self.is_live \
                 and await self._has_ended(session):
             self.ended = True
@@ -425,7 +430,7 @@ class Look:
                     **self.options, "max_read_mb": min(4 * self.read_mb, MAX_READ_MB)})
         if "timeout" in limits and self.more_time:
             steps["more_time"] = self.repeat(timeout_s=int(MAX_TIMEOUT_S))
-        if self.is_live and self.dump_helps and limits.keys() & BY_DUMP:
+        if self.is_live and self.dump_helps and a_dump_helps(limits):
             steps.update(self._by_dump())
         return {**steps, **self.steps}
 

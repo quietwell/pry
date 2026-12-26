@@ -32,6 +32,16 @@ _PIPE_LIMIT = 1 << 20
 BUILD_HINT = "build it with scripts/build_clrhost.ps1"
 REPORT_HINT = ("the next call starts a new helper, but the same call on the same data ends the "
                "same way: report this text. On a running process another moment may do")
+# How Windows and .NET end a program that has lost its way. With the helper that was
+# always Microsoft's debugging DLL, which does not check all that it reads.
+_CRASHES = {
+    0xC0000409: "Windows or .NET ended it: its memory was overwritten, or used after it was freed",
+    0xC0000374: "Windows ended it: its heap was damaged",
+    0xC0000005: "it used memory that is not there",
+    0x80000003: "it met a state that cannot be"}
+CRASH_HINT = ("mostly data of the target that is damaged, or in the middle of a change, leads "
+              "Microsoft's debugging DLL there. The next call starts a new helper, but the same data "
+              "ends it again: ask about something else, or, on a running process, at another moment")
 CLOSED_HINT = ("the user view cannot read what the program has closed, and the kernel view not what "
                "is paged out: try the other view, or a dump")
 LACKS_HINT = "the dump lacks memory: take a full one"
@@ -259,13 +269,16 @@ class ClrHost:
             return ClrError("clr_helper_lost", text, "call again: a new helper is started"
                             if self.hello else
                             f"call again; if that happens every time, {BUILD_HINT}")
-        return ClrError("clr_helper_failed", text, REPORT_HINT if self.hello else BUILD_HINT)
+        hint = CRASH_HINT if (self._proc.returncode or 0) & 0xFFFFFFFF in _CRASHES else REPORT_HINT
+        return ClrError("clr_helper_failed", text, hint if self.hello else BUILD_HINT)
 
     async def _exited(self, code: int) -> ClrError:
         # A program that crashes ends with a code from 0x80000000 on, and ours
         # returns 0. A small one is from whoever ended it, like the Task Manager;
         # but before the HELLO it is from Windows or .NET, which could not run it.
-        return await self._failed(f"exited with code {code}",
+        crash = _CRASHES.get(code & 0xFFFFFFFF)
+        return await self._failed(f"exited with code {code}" + (
+                                      f" (0x{code & 0xFFFFFFFF:X}): {crash}" if crash else ""),
                                   lost=bool(self.hello) and 0 < code < 1 << 31)
 
     async def _drain_stderr(self) -> None:
@@ -423,6 +436,7 @@ def _well_formed(result: dict[str, Any]) -> bool:
         gaps = result.get("gaps", {})
         return (isinstance(result.get("data"), dict) and result.get("stop") in _STOPS
                 and type(result.get("holes")) is int and isinstance(gaps, dict)
+                and isinstance(result.get("lost"), str | None)
                 and all(type(count) is int and count >= 0 for count in gaps.values()))
     return result.get("ok") is False and isinstance(result.get("kind"), str)
 
@@ -434,6 +448,14 @@ def set_gaps(result: dict[str, Any], gaps: dict[str, int], *, at_least: int = 0)
     if untold > 0:
         result["gaps"][REFUSED] = result["gaps"].get(REFUSED, 0) + untold
     result["holes"] = sum(result["gaps"].values())
+
+
+def lost_in(*results: dict[str, Any]) -> str | None:
+    """What of the metadata is missing in one of these RESULTs, as a word that is the
+    same when the same is missing. None when nothing is, or nobody can say what: an
+    older helper never can."""
+    words = [result.get("lost") or "" for result in results if result["gaps"].get("metadata")]
+    return "+".join(words) if words and all(words) else None
 
 
 def _checked(result: dict[str, Any], op: str, late: bool,

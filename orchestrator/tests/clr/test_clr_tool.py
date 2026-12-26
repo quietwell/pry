@@ -856,35 +856,71 @@ def _incomplete(body: dict) -> str:
 
 @pytest.mark.parametrize("action", [a for a in LOOKS if a != "runtimes"])
 async def test_destroyed_metadata_stays_away(rig, monkeypatch, action):
-    """The first answer says how to tell, and a later one that misses as much
-    tells: then nobody is sent round and round."""
+    """A later answer that misses the same says so: then nobody is sent round and
+    round."""
     monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
-    rig.spoil(holes=2, gaps={"metadata": 2})
+    rig.spoil(holes=2, gaps={"metadata": 2}, lost="a")
     first = await rig.ok(action)
-    assert "call again. If as much is missing then" in _incomplete(first)
-    assert "more calls do not help" in _incomplete(first) and "again" in first["next"]
+    assert "call again. If that stays so, either the program" in _incomplete(first)
+    assert "do not help" not in _incomplete(first) and "again" in first["next"]
     for _ in range(2):
         await asyncio.sleep(0.1)
         later = await rig.ok(action)
         text = _incomplete(later)
-        assert "as much was missing 0 s ago, so more calls do not help" in text
+        assert "the same was missing 0 s ago, so more calls do not help" in text
         # it may as well be there and refused each time
         assert "has destroyed it" in text and "this view may not read it" in text
         assert "call again" not in text and "next" not in later
         assert later["coverage"] == first["coverage"]
-    # another number: something changes, so another call may help
-    rig.spoil(holes=1, gaps={"metadata": 1})
-    assert "again" in (await rig.ok(action))["next"]
+    # something else, or more of it: something changes, so another call may help
+    for changed in ({"lost": "b"}, {"lost": "b", "holes": 3, "gaps": {"metadata": 3}},
+                    {"lost": "a", "holes": 2, "gaps": {"metadata": 2}}):
+        rig.spoil(**changed)
+        text = _incomplete(body := await rig.ok(action))
+        assert "again" in body["next"] and "do not help" not in text, changed
+        await asyncio.sleep(0.1)
     # a moment that passed: what comes after a whole answer is a new case
     rig.spoil(holes=0, gaps={})
     assert (await rig.ok(action))["coverage"]["status"] == "complete"
     await asyncio.sleep(0.1)
-    rig.spoil(holes=1, gaps={"metadata": 1})
+    rig.spoil(holes=2, gaps={"metadata": 2}, lost="a")
     assert "again" in (await rig.ok(action))["next"]
 
 
+@pytest.mark.parametrize("stop, gaps", [
+    ("", {"metadata": 2}), ("helper_memory", {"metadata": 2}), ("helper_memory", {})])
+async def test_nobody_can_say_whether_the_same_is_missing(rig, monkeypatch, stop, gaps):
+    """As much as before proves nothing, so another call is still worth it."""
+    monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
+    rig.spoil(stop=stop, holes=sum(gaps.values()), gaps=gaps, lost=None)
+    for _ in range(3):
+        body = await rig.ok("heap_stat")
+        assert "again" in body["next"] and "do not help" not in _incomplete(body)
+        await asyncio.sleep(0.1)
+
+
+async def test_a_helper_that_ends_the_call_each_time(rig, monkeypatch):
+    monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
+    rig.spoil(stop="helper_memory", holes=1, gaps={"metadata": 1}, lost="a")
+    first = await rig.ok("heap_stat")
+    assert "call again, for the page may be there then" in _incomplete(first)
+    assert {"again", "dump"} <= first["next"].keys()
+    for _ in range(2):
+        await asyncio.sleep(0.1)
+        later = await rig.ok("heap_stat")
+        assert later["coverage"] == first["coverage"]
+        assert "the call was ended early. The same was missing 0 s ago" in _incomplete(later)
+        assert "call again" not in _incomplete(later) and "next" not in later
+    rig.spoil(lost="b")
+    body = await rig.ok("heap_stat")
+    assert {"again", "dump"} <= body["next"].keys() and "do not help" not in _incomplete(body)
+    # another reason to stop may be over with the next call, and with more time
+    rig.spoil(stop="timeout", holes=0, gaps={})
+    assert "more_time" in (await rig.ok("heap_stat"))["next"]
+
+
 async def test_two_calls_at_once_prove_nothing(rig):
-    rig.spoil(holes=2, gaps={"metadata": 2})
+    rig.spoil(holes=2, gaps={"metadata": 2}, lost="a")
     for body in [await rig.ok("stack") for _ in range(3)]:
         assert "call again" in _incomplete(body) and "again" in body["next"]
 
@@ -892,7 +928,7 @@ async def test_two_calls_at_once_prove_nothing(rig):
 async def test_only_the_same_question_shows_that_it_stays(rig, monkeypatch):
     """Other threads have other methods, and miss other names."""
     monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
-    rig.spoil(holes=2, gaps={"metadata": 2})
+    rig.spoil(holes=2, gaps={"metadata": 2}, lost="a")
     await rig.ok("stack")
     await asyncio.sleep(0.1)
     for args in ({"tid": 101}, {"max_frames": 7}, {"pid": 8}):
@@ -903,16 +939,16 @@ async def test_only_the_same_question_shows_that_it_stays(rig, monkeypatch):
 
 async def test_another_reason_can_still_pass(rig, monkeypatch):
     monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
-    rig.spoil(holes=3, gaps={"metadata": 2, "refused": 1})
+    rig.spoil(holes=3, gaps={"metadata": 2, "refused": 1}, lost="a")
     await rig.ok("threads")
     await asyncio.sleep(0.1)
     body = await rig.ok("threads")
-    assert "as much was missing" in _incomplete(body) and "again" in body["next"]
+    assert "the same was missing" in _incomplete(body) and "again" in body["next"]
 
 
 async def test_the_pages_of_a_list_say_the_same_of_lost_metadata(rig, monkeypatch):
     monkeypatch.setattr(_common, "A_MOMENT_S", 0.05)
-    rig.spoil(holes=2, gaps={"metadata": 2})
+    rig.spoil(holes=2, gaps={"metadata": 2}, lost="a")
     await rig.ok("stack")
     await asyncio.sleep(0.1)
     first = await rig.ok("stack", limit=1)
@@ -922,7 +958,7 @@ async def test_the_pages_of_a_list_say_the_same_of_lost_metadata(rig, monkeypatc
 
 async def test_no_dump_has_destroyed_metadata(rig):
     """Another call never helps there, and a full dump may be what was asked."""
-    rig.spoil(holes=2, gaps={"metadata": 2})
+    rig.spoil(holes=2, gaps={"metadata": 2}, lost="a")
     for _ in range(2):
         body = await rig.ok("stack", path=rig.dump().name)
         text = _incomplete(body)
@@ -934,13 +970,13 @@ def test_how_long_something_is_missing(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(_pages.time, "monotonic", lambda: clock[0])
     pages, seconds = _pages.Pages(), []
-    for at, count in ((0, 2), (5, 2), (9, 2), (10, 3), (12, 3), (13, 0), (14, 3), (15, 3),
-                      (15 + _pages.REMEMBER_S, 3), (16 + 2 * _pages.REMEMBER_S, 3)):
+    for at, what in ((0, "a"), (5, "a"), (9, "a"), (10, "b"), (12, "b"), (13, None), (14, "b"),
+                     (15, "b"), (15 + _pages.REMEMBER_S, "b"), (16 + 2 * _pages.REMEMBER_S, "b")):
         clock[0] = 100.0 + at
-        seconds.append(pages.missing_for("question", count))
+        seconds.append(pages.missing_for("question", what))
     assert seconds == [0, 5, 9, 0, 2, 0, 0, 1, 1 + _pages.REMEMBER_S, 0]
     for n in range(2 * _pages.MAX_REMEMBERED):
-        pages.missing_for(n, 1)
+        pages.missing_for(n, "a")
     assert len(pages._missing) == _pages.MAX_REMEMBERED
 
 

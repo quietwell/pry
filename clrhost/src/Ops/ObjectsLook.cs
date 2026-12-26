@@ -19,6 +19,9 @@ internal sealed record Shape(ShapeKind Kind, string? Name, ClrElementType Elemen
 
     /// <summary>What that counts as; null when it only follows from something that was missing before.</summary>
     public Gap? Reason { get; init; }
+
+    /// <summary>The module whose metadata does not say it, if that is the reason.</summary>
+    public ulong Module { get; init; }
 }
 
 /// <summary>One look at the objects of a runtime: what the four ops about objects share.</summary>
@@ -27,7 +30,6 @@ internal sealed class ObjectsLook
     private const int UsualChars = 1024, MostChars = 1 << 16;
 
     private readonly Dictionary<ulong, ObjectsMetadata?> _metadata = new();
-    private readonly Dictionary<ulong, ulong> _missing = new();     // by module: an address of its metadata that cannot be read
     private readonly Dictionary<ulong, ClrType?> _types = new();
     private readonly Dictionary<ClrType, bool> _isWhole = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(ulong, int), Shape> _shapes = new();
@@ -84,6 +86,19 @@ internal sealed class ObjectsLook
     /// <summary>Whether everything that was asked for so far was there. Without that nobody can say that something does not exist.</summary>
     public bool IsWhole => !Reader.Incomplete;
 
+    /// <summary>
+    /// Whether nothing at all was missing so far, also of what ClrMD has read only once, like the list of domains: who uses
+    /// such a list later sees no refused read. Without that nobody can say that something has no value yet.
+    /// </summary>
+    public bool IsCertain
+    {
+        get
+        {
+            Session.CheckModules(Runtime);
+            return !Reader.HasHoles;
+        }
+    }
+
     /// <summary>Whether nothing was missing since the reader had this many failures.</summary>
     public bool IsWholeSince(long failures) => Reader.Failures == failures && !Session.IsStopped;
 
@@ -97,30 +112,12 @@ internal sealed class ObjectsLook
         if (module is null)
             return null;
         if (!_metadata.TryGetValue(module.Address, out ObjectsMetadata? found))
-        {
-            _metadata[module.Address] = found = ObjectsMetadata.Read(Session, module, out ulong missing);
-            if (missing != 0)
-                _missing[module.Address] = missing;
-        }
+            _metadata[module.Address] = found = ObjectsMetadata.Read(Session, module);
         return found;
     }
 
     /// <summary>The name of a type; null when it has none, or when it could not be read, which is counted then.</summary>
-    /// <remarks>
-    /// Where a part of a module's metadata is missing, the debugging DLL of .NET Framework has a name for none of its
-    /// types, and every question costs as much memory as all of the metadata: see <see cref="WastedMemory"/>. So it is
-    /// asked once for each module, and after that only the missing page is.
-    /// </remarks>
-    public string? NameOf(ClrType type)
-    {
-        if (IsFramework && type.Module is ClrModule module && _missing.TryGetValue(module.Address, out ulong missing) && !Reader.Read(missing, out byte _))
-            return null;
-        long failures = Reader.Failures;
-        string? name = Session.NameOf(type);
-        if (name is null && IsFramework && !Session.IsStopped && Reader.Failures != failures)
-            MetadataOf(type.Module);    // finds out whether that is the reason
-        return name;
-    }
+    public string? NameOf(ClrType type) => Session.NameOf(type);
 
     /// <summary>Whether a type is the one of this name in .NET itself; a program can have its own System.DateTime.</summary>
     public bool IsCore(ClrType? type, string name) =>
@@ -167,6 +164,21 @@ internal sealed class ObjectsLook
             Log.Write("given up, as if the target were damaged", e);
             session.Reader.Miss(Gap.Inconsistent);
         }
+    }
+
+    /// <summary>
+    /// A refusal as a part of the answer. That there is no such type can only be said when nothing is unknown about the
+    /// modules, and that a type lacks a field only when no other module can have one of the same name.
+    /// </summary>
+    /// <param name="refusal">What the ops say.</param>
+    /// <param name="isByName">Whether the way began with the name of a type, and not with an address.</param>
+    public object Refuse(ObjectsRefusal refusal, bool isByName = false)
+    {
+        if (refusal.Kind == "type_not_found")
+            Types.CheckNames();
+        if (refusal.Kind == "type_not_found" || (isByName && refusal.Kind == "member_not_found"))
+            Session.CheckModules(Runtime);
+        return refusal.ToAnswer();
     }
 
     private bool IsWholeNow(ClrType type)
@@ -235,13 +247,25 @@ internal sealed class ObjectsLook
 
     private Shape Resolve(ClrField field, string[] arguments)
     {
+        Shape shape = Decode(field, arguments);
+        if (shape.Kind == ShapeKind.Unknown)
+        {
+            // Which of them has misled this look is not known: the type of a field can be from any module.
+            foreach (ObjectsMetadata? read in _metadata.Values)
+                read?.Doubt();
+        }
+        return shape;
+    }
+
+    private Shape Decode(ClrField field, string[] arguments)
+    {
         ClrModule? module = field.ContainingType.Module;
         Signature? signature = MetadataOf(module)?.TypeOf(field.Token, arguments);
         if (signature is null)
         {
             // Only a module that was made at run time has no metadata; there is no better source then.
             if (module?.IsDynamic != true)
-                return Unknown(null, "the metadata that says what it is could not be read", Gap.Metadata);
+                return Unknown(null, "the metadata that says what it is could not be read", Gap.Metadata, module?.Address ?? 0);
             return field.Type is { MethodTable: not 0 } type && field.Size > 0 ? ShapeOf(type)
                 : Unknown(null, "the runtime does not say what it is", Gap.Unsupported);
         }
@@ -344,8 +368,8 @@ internal sealed class ObjectsLook
         return new Shape(ShapeKind.Reference, name, type.ElementType, null, arguments);
     }
 
-    private static Shape Unknown(string? name, string problem, Gap? reason = null) =>
-        new(ShapeKind.Unknown, name, ClrElementType.Unknown, null, []) { Problem = problem, Reason = reason };
+    private static Shape Unknown(string? name, string problem, Gap? reason = null, ulong module = 0) =>
+        new(ShapeKind.Unknown, name, ClrElementType.Unknown, null, []) { Problem = problem, Reason = reason, Module = module };
 
     // ------------------------------------------------------------- objects ----
 

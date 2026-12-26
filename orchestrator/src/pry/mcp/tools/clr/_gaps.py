@@ -26,8 +26,8 @@ REASONS: dict[str, tuple[str, str, str]] = {
         "take one with full memory, as dump_manage(action='process_snapshot') does by default"),
     "metadata": (
         "unreadable_metadata",
-        "the metadata of a module could not be read ({n} time(s)): call again. If as much is "
-        f"missing then, more calls do not help: {_LOST}",
+        "the metadata of a module could not be read ({n} time(s)): call again. If that "
+        f"stays so, {_LOST}",
         "the dump lacks the metadata of a module ({n} time(s)): take one with full memory, "
         "as dump_manage(action='process_snapshot') does by default. If this is one, the "
         "program had most likely destroyed the metadata, and another dump lacks it, too"),
@@ -60,9 +60,9 @@ class Lasting(str):
 
 
 def lost_metadata(count: int, seconds: float) -> Lasting:
-    """What to say when as much was missing so long ago."""
+    """What to say when the same was missing so long ago."""
     return Lasting(
-        f"the metadata of a module cannot be read ({count} time(s)), and as much was missing "
+        f"the metadata of a module cannot be read ({count} time(s)), and the same was missing "
         f"{seconds:.0f} s ago, so more calls do not help: {_LOST}")
 
 
@@ -76,14 +76,21 @@ HOLD_STILL = ("call again, or stop the process for the moment with process_manag
               "action='suspend') (if it is stopped already, in the middle of a garbage "
               "collection, let it run and stop it again), or inspect a dump")
 
+_ENDED = ("a part of the metadata of a module could not be read. For each name in there, "
+          "Microsoft's debugging DLL takes as much memory as all of it has, on pry's PC, so the "
+          "call was ended early")
 # the helper ended the call, by whether the target is a process
-HELPER_MEMORY = {live: (
-    "a part of the metadata of a module could not be read. For each name in there, Microsoft's "
-    "debugging DLL takes as much memory as all of it has, on pry's PC, so the call was ended "
-    "early: " + what) for live, what in (
-        (True, "call again, for the page may be there then, or use a dump with full memory"),
-        (False, "take a dump with full memory, as dump_manage(action='process_snapshot') does "
-                "by default"))}
+HELPER_MEMORY = {
+    True: f"{_ENDED}: call again, for the page may be there then, or use a dump with full memory",
+    False: f"{_ENDED}: take a dump with full memory, as "
+           "dump_manage(action='process_snapshot') does by default"}
+
+
+def ended_again(seconds: float) -> Lasting:
+    """What to say when the helper has ended the same call for the same reason so long ago."""
+    return Lasting(f"{_ENDED}. The same was missing {seconds:.0f} s ago, so more calls do "
+                   f"not help: {_LOST}")
+
 
 # what may be missing when the look itself was not complete
 _LACKS = {
@@ -106,6 +113,10 @@ BY_DUMP = {"read_budget", "timeout", "inconsistent_data", MOVING, "helper_memory
 
 def another_call_helps(limits: dict[str, str]) -> bool:
     return any(slug in AGAIN and not isinstance(why, Lasting) for slug, why in limits.items())
+
+
+def a_dump_helps(limits: dict[str, str]) -> bool:
+    return any(slug in BY_DUMP and not isinstance(why, Lasting) for slug, why in limits.items())
 
 
 def gaps_of(result: dict[str, Any]) -> dict[str, int]:

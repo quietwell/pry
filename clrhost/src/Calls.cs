@@ -72,6 +72,7 @@ internal sealed class Calls(Session session)
             writer.WriteNumber("holes", session.Holes);
             writer.WritePropertyName("gaps");
             JsonSerializer.Serialize(writer, session.Gaps, Json.Options);
+            writer.WriteString("lost", session.Lost);
             writer.WriteEndObject();
         }
         return buffer.WrittenSpan.ToArray();
